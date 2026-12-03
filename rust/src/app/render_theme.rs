@@ -19,16 +19,16 @@ fn light_visuals() -> egui::Visuals {
     // A half-covered glyph edge gets ~55% opacity without changing glyph metrics.
     visuals.text_options.color_transfer_function =
         egui::epaint::FontColorTransferFunction::Gamma(0.86);
-    let panel = Color32::from_gray(232);
-    let paper = Color32::from_gray(241);
+    let panel = Color32::from_gray(247);
+    let paper = Color32::WHITE;
     let ink = Color32::from_gray(57);
     let strong_ink = Color32::from_gray(44);
-    let divider = Color32::from_gray(179);
+    let divider = Color32::from_gray(205);
 
     visuals.panel_fill = panel;
-    visuals.window_fill = Color32::from_gray(237);
+    visuals.window_fill = Color32::from_gray(250);
     visuals.extreme_bg_color = paper;
-    visuals.code_bg_color = Color32::from_gray(223);
+    visuals.code_bg_color = Color32::from_gray(240);
     visuals.window_stroke.color = divider;
     visuals.weak_text_color = Some(Color32::from_gray(83));
     visuals.hyperlink_color = LIGHT_ACCENT;
@@ -43,29 +43,32 @@ fn light_visuals() -> egui::Visuals {
     widgets.noninteractive.weak_bg_fill = panel;
     widgets.noninteractive.bg_stroke.color = divider;
     widgets.noninteractive.fg_stroke.color = ink;
-    let idle_fill = Color32::from_gray(201);
-    let hover_fill = Color32::from_gray(189);
+    let idle_fill = Color32::from_gray(212);
+    let hover_fill = Color32::from_gray(207);
+    let active_fill = Color32::from_gray(195);
+    let hover_border = Color32::from_gray(105);
     for (state, fill, border, text) in [
         (
             &mut widgets.inactive,
             idle_fill,
             Color32::from_gray(138),
-            ink,
-        ),
-        (&mut widgets.hovered, hover_fill, LIGHT_ACCENT, strong_ink),
-        (
-            &mut widgets.active,
-            LIGHT_SELECTION,
-            LIGHT_ACCENT,
             strong_ink,
         ),
-        (&mut widgets.open, hover_fill, LIGHT_ACCENT, strong_ink),
+        (&mut widgets.hovered, hover_fill, hover_border, strong_ink),
+        (
+            &mut widgets.active,
+            active_fill,
+            Color32::from_gray(79),
+            strong_ink,
+        ),
+        (&mut widgets.open, hover_fill, hover_border, strong_ink),
     ] {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
-        // Keep egui's stroke widths so resting controls only draw their fill.
+        // Preserve egui's borderless resting style and its interaction strokes.
         state.bg_stroke.color = border;
         state.fg_stroke.color = text;
+        state.corner_radius = egui::CornerRadius::same(5);
     }
     visuals
 }

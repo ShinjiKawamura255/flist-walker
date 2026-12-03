@@ -77,11 +77,55 @@ pub(super) fn action_button<'a>(label: impl egui::IntoAtoms<'a>) -> impl egui::W
 }
 
 pub(super) fn baseline_button(button: egui::Button<'_>) -> impl egui::Widget + '_ {
-    move |ui: &mut egui::Ui| baseline_control(ui, |ui| ui.add(button))
+    aligned_button(button, CaptionAlignment::SharedBaseline)
 }
 
 pub(super) fn ink_centered_button(button: egui::Button<'_>) -> impl egui::Widget + '_ {
-    move |ui: &mut egui::Ui| align_control(ui, CaptionAlignment::InkCenter, |ui| ui.add(button))
+    aligned_button(button, CaptionAlignment::InkCenter)
+}
+
+fn aligned_button(button: egui::Button<'_>, alignment: CaptionAlignment) -> impl egui::Widget + '_ {
+    move |ui: &mut egui::Ui| {
+        align_control(ui, alignment, |ui| {
+            if ui.is_enabled() || ui.visuals().dark_mode {
+                ui.add(button)
+            } else {
+                draw_disabled_light_button(ui, button)
+            }
+        })
+    }
+}
+
+fn draw_disabled_light_button(ui: &mut egui::Ui, button: egui::Button<'_>) -> egui::Response {
+    let layer = ui.layer_id();
+    let start = ui
+        .ctx()
+        .graphics(|layers| layers.get(layer).map_or(0, |list| list.next_idx().0));
+    let response = ui.add(button.fill(ui.visuals().panel_fill));
+    let outline = egui::Color32::from_gray(183).gamma_multiply(ui.visuals().disabled_alpha());
+    // Add the outline after layout to preserve the button's size and any focus ring.
+    ui.ctx().graphics_mut(|layers| {
+        let list = layers.entry(layer);
+        let frame = list
+            .all_entries()
+            .enumerate()
+            .skip(start)
+            .find_map(|(index, entry)| match &entry.shape {
+                egui::Shape::Rect(rect) if rect.rect == response.rect && rect.stroke.is_empty() => {
+                    Some(egui::layers::ShapeIdx(index))
+                }
+                _ => None,
+            });
+        if let Some(frame) = frame {
+            list.mutate_shape(frame, |entry| {
+                if let egui::Shape::Rect(rect) = &mut entry.shape {
+                    rect.stroke = egui::Stroke::new(1.0, outline);
+                    rect.stroke_kind = egui::StrokeKind::Inside;
+                }
+            });
+        }
+    });
+    response
 }
 
 pub(super) fn baseline_selectable_value<'a, T: PartialEq>(

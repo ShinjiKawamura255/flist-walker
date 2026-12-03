@@ -421,6 +421,10 @@ fn render_paged_preview(
     );
     ui.weak(&focus_hint);
     ui.horizontal_wrapped(|ui| {
+        if !ui.visuals().dark_mode {
+            // Readable disabled labels on the white preview surface.
+            ui.visuals_mut().disabled_alpha = 0.67;
+        }
         for candidate in PreviewAction::ALL {
             let label = match candidate {
                 PreviewAction::ToggleColor => if color_enabled { "Color: on" } else { "Color: off" },
@@ -1384,6 +1388,72 @@ mod preview_render_tests {
                     preview_token_color(SyntaxTokenKind::Column(index as u8 + 8), dark),
                     "theme dark={dark}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn light_preview_footer_keeps_disabled_button_labels_readable() {
+        let root = crate::app::tests::test_root("light-preview-footer-contrast");
+        fs::create_dir_all(&root).expect("fixture root");
+        let path = root.join("plain.txt");
+        fs::write(&path, "one line\n").expect("fixture");
+        let document = PagedTextPreview::initial(&path, &|| false).expect("preview");
+        fs::remove_dir_all(root).expect("cleanup fixture");
+        let ctx = egui::Context::default();
+        render_theme::apply_theme(&ctx, ThemeMode::Light);
+        let background = ctx.style_of(egui::Theme::Light).visuals.extreme_bg_color;
+
+        begin_preview_control_probe();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                render_paged_preview(ui, &document, &mut PagedPreviewView::default());
+            },
+        );
+        let controls = take_preview_control_probe();
+        assert_eq!(controls.len(), 3);
+
+        for (control, (label, enabled)) in controls.iter().zip([
+            ("Color: on", false),
+            ("Load more", false),
+            ("Reload preview", true),
+        ]) {
+            assert_eq!(control.enabled, enabled, "{label}");
+            let frame = output
+                .shapes
+                .iter()
+                .find_map(|paint| match &paint.shape {
+                    egui::Shape::Rect(rect) if rect.rect == control.rect => Some(rect),
+                    _ => None,
+                })
+                .expect("button frame");
+            let fill = background.blend(frame.fill);
+            let ink = output
+                .shapes
+                .iter()
+                .find_map(|paint| match &paint.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.fallback_color)
+                    }
+                    _ => None,
+                })
+                .expect("button label");
+            let ratio = text_contrast(ink, fill);
+            assert!(ratio >= 4.5, "{label} contrast={ratio:.2}");
+            let fill_ratio = text_contrast(fill, background);
+            if enabled {
+                assert!(fill_ratio >= 1.3, "{label} fill contrast={fill_ratio:.2}");
+            } else {
+                assert!(fill_ratio <= 1.1, "{label} fill contrast={fill_ratio:.2}");
+                assert!(!frame.stroke.is_empty(), "{label} needs a visible outline");
+                assert!((1.3..2.0).contains(&text_contrast(frame.stroke.color, background)));
             }
         }
     }

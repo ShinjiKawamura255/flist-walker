@@ -264,6 +264,8 @@
 
 ### Theme and Results header regression coverage (SP-010, SP-024)
 
+- `light_theme_buttons_use_rounded_neutral_fills_with_interaction_outlines` と `light_theme_button_paint_distinguishes_enabled_and_disabled_actions` は、Light の標準ボタンの無彩色、角丸、操作時の枠とコントラスト、有効・無効を区別できる描画出力を検証する。文字コントラストは `light_theme_secondary_text_and_controls_remain_readable` で確認する。
+- `light_preview_footer_keeps_disabled_button_labels_readable` は、Light の Preview 下部に描画された有効・無効ラベルのコントラストと、無効ボタンの輪郭を検証する。
 - `tab_title_and_symbols_center_visible_ink_in_their_controls` は、タブ枠・タブ名・閉じる記号・追加・設定の実描画位置を、字形の縦位置と倍率を変えて照合する。`ordinary_buttons_keep_a_common_baseline_and_center_cap_height` は標準ボタンの大文字の位置とベースラインを検証する。
 - `top_toolbar_geometry_preserves_order_baselines_and_query_space`: 上部filterとactionの既存の読み順、同一行baseline、字形の画面/clip内収容、filter → query → actionの非重複を640/1200pt、Light/Dark、DPI 100/125/200%の実描画で検証。狭幅は折返しの発生も要求し、全面座標固定はしない。[変更前後比較](../GUI-TESTPLAN.md#layout-regression-checks-and-beforeafter-comparison)は影響領域と隣接領域を対象とし、意図しない失敗の期待値追従更新を禁止する。
 - `native_titlebar_theme_follows_app_preference_and_releases_system_override`: Dark → Light → System の root viewport command と OS テーマ変更時の本体追従/固定。Windows の実タイトルバーは独立した native 確認が必要。`gui_launch::windows_theme` の callback seam は既定処理後の再適用、破棄前解除、無関係なメッセージの維持、同期再入の抑止を検証する。
