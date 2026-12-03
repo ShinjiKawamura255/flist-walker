@@ -56,6 +56,13 @@
 - self-update 後も universal の `LICENSE.txt` / `THIRD_PARTY_NOTICES.txt` と CLI の `fw.LICENSE.txt` / `fw.THIRD_PARTY_NOTICES.txt` をvariant別に保持し、同一ディレクトリでversion skewがあっても互いを上書きしない。
 - 依存変更時は、少なくとも `docs/RELEASE.md` に書かれている配布物一覧と矛盾しないことを確認する。
 
+## Ed25519 security update (2026-12-04)
+
+- [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) affects the AVX-512 backend of the locked `curve25519-dalek 4.1.3`, which requires nightly on that version. Official builds use pinned stable Rust. `ed25519-dalek 3.0.0` resolves to the fixed `curve25519-dalek 5.1.0`.
+- The updater and signing tool use the existing Ed25519 wire format with 32-byte keys and 64-byte signatures. The RFC 8032 vector exercises signing and verification against published bytes. The key-generation tool uses the existing OS random source to fill the signing seed and reports a random-source failure before emitting keys.
+- The project keeps its direct SHA-256 dependency on `sha2 0.10`. Ed25519 pulls in the SHA-512 implementation from `sha2 0.11`. The updated crates retain BSD-3-Clause or MIT/Apache-2.0 licensing in the packaged target graphs. The notice includes the updated Dalek copyright and license text and continues to travel through the archive, standalone sidecar, app bundle and self-update paths.
+- Fresh registry metadata also marked `pin-project-lite 0.2.16` as yanked. The lockfile selects `0.2.19`, whose MIT and Apache-2.0 license files match the previous version.
+
 ## rustix security update (2026-11-17)
 
 - The release candidate audit reported [RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486.html) on transitive `rustix 1.1.3`. Refresh that package to the first patched release `1.1.6`, with its required `linux-raw-sys` dependency from0.11.0 to0.12.1. The independent rustix0.38.44 graph is outside the affected range and remains unchanged. No application exposure or incident is inferred and no audit ignore is added.
