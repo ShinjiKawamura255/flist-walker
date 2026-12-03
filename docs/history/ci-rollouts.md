@@ -2,6 +2,13 @@
 
 Completed rollout records and point-in-time CI measurements. These records preserve the evidence and procedure used at the time; they are not current instructions or authorization. Use [CI Operations](../CI_OPERATIONS.md) for current policy and [Maintenance History](INDEX.md) for other records.
 
+## Actions event policy for CI Policy Guardian (2026-12-04)
+
+- [GitHub's default event policy](https://github.blog/changelog/2026-11-02-pull_request_target-blocked-by-default-december-2/) blocked the Guardian at startup in [run 47135168029](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/47135168029). The repository had no explicit Actions event policies. The failed run had zero jobs and GitHub rejected a retry of that run.
+- After approval and independent review, repository [Actions policy 21336](https://github.com/ShinjiKawamura255/flist-walker/settings/actions/rules/21336) was added in active mode. The policy matches the exact path `.github/workflows/ci-policy-guardian.yml` and allows the `pull_request_target` event for that workflow. The workflow continues to read the trusted base and treats selected PR files as data.
+- Before/after read-back matched the complete branch protection and applicable rules. Both required checks (`CI Gate` and `CI Policy Guardian`, GitHub Actions app ID `15368`) remained active with strict base synchronization. Repository merge configuration remained rebase-only with automatic deletion of merged head branches. The rollback boundary is the newly created policy ID, subject to approval and verification of the resulting Guardian availability.
+- [PR #279](https://github.com/ShinjiKawamura255/flist-walker/pull/279) exercises the restored protected route. This evidence commit supplies a new PR synchronization event after the startup failure. The PR and its linked runs own the final checks, merge outcome, and post-merge Security Audit evidence.
+
 ## Timing baseline and hosted acceptance (2026-08-25)
 
 - PR runs `32772324004`, `32774669250`, `32788084487` は約18-19分で、GNU cross build自体は約3-4分だったが、E2Eは約11分のWindows native job完了後に開始して約7-8分を追加していた。

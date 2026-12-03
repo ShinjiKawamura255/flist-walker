@@ -159,6 +159,10 @@ trusted policy の構造変更では、明示承認、設定 snapshot、独立 f
 
 現在の手順と制約はこの文書が所有する。過去の snapshot、PR/run、commit 対応、所要時間は [CI rollout history](history/ci-rollouts.md) に記録する。過去の実施記録を現在の承認や現在 HEAD の検証結果として扱わない。
 
+### CI Policy Guardian の Actions イベントポリシー
+
+GitHub の公開リポジトリ向け既定ポリシーで `pull_request_target` がブロックされるため、このリポジトリの Actions ポリシーは `.github/workflows/ci-policy-guardian.yml` に限って同イベントを許可する。Guardian は `master` の信頼済みチェッカーを読み取り専用で実行し、PR 側からは許可リスト上のファイルをデータとして取得する。ポリシーの適用と保護経路の確認は [2026-12-04 の復旧記録](history/ci-rollouts.md#actions-event-policy-for-ci-policy-guardian-2026-12-04) を参照する。
+
 ## Repository policy rollout record (2026-07-28)
 
 [Historical evidence](history/ci-rollouts.md#repository-policy-rollout-record-2026-07-28).
