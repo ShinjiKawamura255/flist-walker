@@ -2471,8 +2471,8 @@ fn saved_theme_preference_overrides_system_and_system_mode_tracks_os() {
             assert_eq!(ctx.theme(), expected);
             let active = &ctx.global_style().visuals;
             if expected == egui::Theme::Light {
-                assert_eq!(active.panel_fill, egui::Color32::from_gray(232));
-                assert_eq!(active.extreme_bg_color, egui::Color32::from_gray(241));
+                assert_eq!(active.panel_fill, egui::Color32::from_gray(247));
+                assert_eq!(active.extreme_bg_color, egui::Color32::WHITE);
                 let glyph_edge = active.text_options.color_transfer_function;
                 let half_covered = glyph_edge.alpha_from_coverage(0.5);
                 assert!(
@@ -2498,9 +2498,7 @@ fn light_theme_chrome_and_body_text_are_neutral_gray() {
         visuals.text_edit_bg_color(),
         visuals.code_bg_color,
         visuals.window_stroke.color,
-        visuals.widgets.inactive.weak_bg_fill,
         visuals.widgets.inactive.bg_stroke.color,
-        visuals.widgets.hovered.weak_bg_fill,
         visuals.text_color(),
         visuals.weak_text_color(),
         visuals.strong_text_color(),
@@ -2510,7 +2508,7 @@ fn light_theme_chrome_and_body_text_are_neutral_gray() {
 }
 
 #[test]
-fn light_theme_buttons_are_borderless_at_rest_and_outlined_on_interaction() {
+fn light_theme_buttons_use_rounded_neutral_fills_with_interaction_outlines() {
     use egui::widget_style::WidgetState;
 
     let ctx = egui::Context::default();
@@ -2518,21 +2516,77 @@ fn light_theme_buttons_are_borderless_at_rest_and_outlined_on_interaction() {
     let style = ctx.style_of(egui::Theme::Light);
     let frame = |state| style.button_style(&Default::default(), state).frame;
     let idle = frame(WidgetState::Inactive);
+    let hovered = frame(WidgetState::Hovered);
+    let active = frame(WidgetState::Active);
+    assert!(idle.fill.r() > hovered.fill.r() && hovered.fill.r() > active.fill.r());
     assert!(idle.stroke.is_empty());
-    for background in [
+    assert!(idle.corner_radius.nw >= 5);
+    let backgrounds = [
         style.visuals.panel_fill,
         style.visuals.window_fill,
         style.visuals.extreme_bg_color,
-    ] {
-        assert!(
-            text_contrast(idle.fill, background) >= 1.3,
-            "borderless button fill {0:?} must stand out on {background:?}",
-            idle.fill
-        );
+    ];
+    for surface in backgrounds {
+        assert!(text_contrast(idle.fill, surface) >= 1.3);
     }
-    assert!(!frame(WidgetState::Hovered).stroke.is_empty());
-    assert!(!frame(WidgetState::Active).stroke.is_empty());
-    assert!(!style.visuals.widgets.open.bg_stroke.is_empty());
+    for fill in [idle.fill, hovered.fill, active.fill] {
+        assert_eq!(fill, egui::Color32::from_gray(fill.r()));
+    }
+    for (fill, stroke) in [
+        (hovered.fill, hovered.stroke),
+        (active.fill, active.stroke),
+        (
+            style.visuals.widgets.open.bg_fill,
+            style.visuals.widgets.open.bg_stroke,
+        ),
+    ] {
+        for color in [fill, stroke.color] {
+            assert_eq!(color, egui::Color32::from_gray(color.r()), "{color:?}");
+        }
+        assert!(!stroke.is_empty());
+        assert!(text_contrast(stroke.color, fill) >= 3.0);
+        for surface in backgrounds {
+            assert!(text_contrast(stroke.color, surface) >= 3.0);
+        }
+    }
+}
+
+#[test]
+fn light_theme_button_paint_distinguishes_enabled_and_disabled_actions() {
+    use crate::app::render::action_button;
+
+    let ctx = egui::Context::default();
+    render_theme::apply_theme(&ctx, crate::runtime_config::ThemeMode::Light);
+    let background = ctx.style_of(egui::Theme::Light).visuals.panel_fill;
+    let mut buttons = [egui::Rect::NOTHING; 2];
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        buttons[0] = ui.add(action_button("Stop Indexing")).rect;
+        let disabled = ui.add_enabled(false, action_button("Stop Indexing"));
+        assert!(!disabled.enabled());
+        buttons[1] = disabled.rect;
+    });
+    assert_eq!(buttons[0].size(), buttons[1].size());
+    let [enabled, disabled] = buttons.map(|button| {
+        output
+            .shapes
+            .iter()
+            .find_map(|paint| match &paint.shape {
+                egui::Shape::Rect(rect) if rect.rect == button => Some(rect),
+                _ => None,
+            })
+            .expect("painted button frame")
+    });
+    assert!(enabled.stroke.is_empty());
+    assert!(
+        !disabled.stroke.is_empty(),
+        "disabled button needs a visible outline"
+    );
+    assert!((1.3..2.0).contains(&text_contrast(disabled.stroke.color, background)));
+    let enabled_fill = background.blend(enabled.fill);
+    let disabled_fill = background.blend(disabled.fill);
+    assert!(text_contrast(enabled_fill, background) >= 1.3);
+    assert!(text_contrast(disabled_fill, background) <= 1.05);
+    assert!(text_contrast(enabled_fill, disabled_fill) >= 1.3);
 }
 
 #[test]
