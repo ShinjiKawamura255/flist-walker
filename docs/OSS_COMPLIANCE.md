@@ -56,6 +56,11 @@
 - self-update 後も universal の `LICENSE.txt` / `THIRD_PARTY_NOTICES.txt` と CLI の `fw.LICENSE.txt` / `fw.THIRD_PARTY_NOTICES.txt` をvariant別に保持し、同一ディレクトリでversion skewがあっても互いを上書きしない。
 - 依存変更時は、少なくとも `docs/RELEASE.md` に書かれている配布物一覧と矛盾しないことを確認する。
 
+## CI audit tool dependencies
+
+- PR、定期、リリースの監査jobで使用する `cargo-audit` は、[CI運用の固定版](CI_OPERATIONS.md#version-addressed-required-environment) に従って構築する。公開版 `0.22.2` と `0.23.0` のロックファイルは撤回済みの `pin-project-lite 0.2.17` を選択する。固定した上流コミットのロックファイルは `0.2.19` を選択する。
+- cargo-auditとその依存はCIランナー上の監査に使用する。配布物へ含める依存と通知ファイルは、FlistWalkerのロックファイルおよび上記の配布ターゲットを基準に確認する。
+
 ## Ed25519 security update (2026-12-04)
 
 - [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) affects the AVX-512 backend of the locked `curve25519-dalek 4.1.3`, which requires nightly on that version. Official builds use pinned stable Rust. `ed25519-dalek 3.0.0` resolves to the fixed `curve25519-dalek 5.1.0`.

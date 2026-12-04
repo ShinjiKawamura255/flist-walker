@@ -163,38 +163,97 @@ class CiPolicyTests(unittest.TestCase):
             with self.subTest(legacy=name):
                 self.assertTrue(POLICY.validate_indexing_perf_contract(text.replace(name, "removed_test")))
 
+    def test_audit_workflows_require_the_locked_upstream_install_and_audit(self) -> None:
+        for workflow_name, job_name in (
+            ("ci-cross-platform.yml", "cargo-audit"),
+            ("security-audit.yml", "audit"),
+            ("release-tagged.yml", "release-cargo-audit"),
+        ):
+            workflow = (ROOT / ".github/workflows" / workflow_name).read_text()
+            install = next(
+                line for line in workflow.splitlines()
+                if line.startswith("        run: cargo +") and " install cargo-audit " in line
+            )
+            step = f"      - name: Install cargo-audit\n{install}"
+            audit_step = "      - name: Run cargo audit\n        run: cargo audit"
+            self.assertIn("--rev 8fd04ff6ab0f95e3be8e30d819e54051d889da24", install)
+            self.assertEqual([], POLICY.validate_workflow(workflow_name, workflow))
+            mutations = (
+                (step, ""),
+                (f"  {job_name}:\n", f"  {job_name}:\n    if: false\n"),
+                (f"  {job_name}:\n", f'  {job_name}:\n    "if": false\n'),
+                (f"  {job_name}:\n", f"  {job_name}:\n    continue-on-error: true\n"),
+                (f"  {job_name}:\n", f"  {job_name}:\n    'continue-on-error': true\n"),
+                ("        shell: bash\n        working-directory: rust\n",
+                 "        shell: bash\n        working-directory: .\n"),
+                (step, step + "\n        if: false"),
+                (step, step + "\n        continue-on-error: true"),
+                (install, install.replace(" --locked", "")),
+                (install, install.replace(" --force", "")),
+                (install, install.replace(f" +{POLICY.PINNED_RUST}", "")),
+                (install, install.replace("--rev ", "--branch ")),
+                (install, install.replace("rustsec/rustsec.git", "example/rustsec.git")),
+                (install, install.replace("8fd04ff6ab0f95e3be8e30d819e54051d889da24", "8fd04ff")),
+                (install, install + " --rev " + "0" * 40),
+                (install, install + " || true"),
+                (audit_step, ""),
+                (audit_step, audit_step + " --ignore RUSTSEC-2026-0620"),
+                (audit_step, audit_step + "\n        if: false"),
+                (step + "\n\n" + audit_step, audit_step + "\n\n" + step),
+            )
+            for old, new in mutations:
+                with self.subTest(workflow=workflow_name, mutation=new):
+                    modified = workflow.replace(old, new)
+                    self.assertNotEqual(workflow, modified)
+                    self.assertTrue(any("cargo-audit" in item for item in
+                                        POLICY.validate_workflow(workflow_name, modified)))
+
+        workflow = (ROOT / ".github/workflows/ci-cross-platform.yml").read_text()
+        condition = "    if: ${{ needs.detect-changes.outputs.cargo_changed == 'true' }}\n"
+        self.assertIn(condition, workflow)
+        for replacement in ("", "    if: false\n"):
+            modified = workflow.replace(condition, replacement)
+            self.assertTrue(any("cargo-audit" in item for item in
+                                POLICY.validate_workflow("ci-cross-platform.yml", modified)))
+
     def test_install_tool_pins_cover_explicit_rust_selector(self) -> None:
-        workflow = (ROOT / ".github/workflows/release-tagged.yml").read_text()
-        original = f"cargo +{POLICY.PINNED_RUST} install cargo-audit --version {POLICY.PINNED_CARGO_AUDIT} --locked --force"
-        for tool, version in (("cargo-audit", POLICY.PINNED_CARGO_AUDIT), ("cargo-llvm-cov", POLICY.PINNED_CARGO_LLVM_COV)):
-            for selector in ("", f" +{POLICY.PINNED_RUST}"):
-                with self.subTest(tool=tool, selector=selector):
-                    command = f"cargo{selector} install {tool} --version {version} --locked --force"
-                    candidate = workflow.replace(original, command)
-                    self.assertEqual([], POLICY.validate_workflow("release-tagged.yml", candidate))
-                    wrong = workflow.replace(original, command.replace(f"--version {version}", "--version 0.0.0"))
-                    self.assertTrue(any(f"{tool} must be pinned" in v for v in POLICY.validate_workflow("release-tagged.yml", wrong)))
-                    missing = workflow.replace(original, command.replace(f" --version {version}", ""))
-                    self.assertTrue(any(f"{tool} must be pinned" in v for v in POLICY.validate_workflow("release-tagged.yml", missing)))
-            for suffix in (f" # --version {version}", f" ; echo --version {version}"):
-                wrong_with_borrowed_pin = workflow.replace(original, f"cargo +{POLICY.PINNED_RUST} install {tool} --version 0.0.0 --locked --force{suffix}")
-                self.assertTrue(any(f"{tool} must be pinned" in v for v in POLICY.validate_workflow("release-tagged.yml", wrong_with_borrowed_pin)))
-            lookalike = workflow.replace(original, f"cargo +{POLICY.PINNED_RUST} install {tool}-other --version {version} --locked --force")
-            self.assertTrue(any("unrecognized pinned Cargo tool" in v for v in POLICY.validate_workflow("release-tagged.yml", lookalike)))
-            wrong_rust = workflow.replace(original, f"cargo +stable install {tool} --version {version} --locked --force")
-            self.assertTrue(any("install Rust must be pinned" in v for v in POLICY.validate_workflow("release-tagged.yml", wrong_rust)))
+        workflow_name = "ci-cross-platform.yml"
+        workflow = (ROOT / ".github/workflows" / workflow_name).read_text()
+        version = POLICY.PINNED_CARGO_LLVM_COV
+        tool = "cargo-llvm-cov"
+        original = f"cargo +{POLICY.PINNED_RUST} install {tool} --version {version} --locked --force"
+        self.assertIn(original, workflow)
+        for selector in ("", f" +{POLICY.PINNED_RUST}"):
+            with self.subTest(selector=selector):
+                command = f"cargo{selector} install {tool} --version {version} --locked --force"
+                candidate = workflow.replace(original, command)
+                self.assertEqual([], POLICY.validate_workflow(workflow_name, candidate))
+                wrong = workflow.replace(original, command.replace(f"--version {version}", "--version 0.0.0"))
+                self.assertTrue(any(f"{tool} must be pinned" in v for v in POLICY.validate_workflow(workflow_name, wrong)))
+                missing = workflow.replace(original, command.replace(f" --version {version}", ""))
+                self.assertTrue(any(f"{tool} must be pinned" in v for v in POLICY.validate_workflow(workflow_name, missing)))
+        for suffix in (f" # --version {version}", f" ; echo --version {version}"):
+            wrong_with_borrowed_pin = workflow.replace(original, f"cargo +{POLICY.PINNED_RUST} install {tool} --version 0.0.0 --locked --force{suffix}")
+            self.assertTrue(any(f"{tool} must be pinned" in v for v in POLICY.validate_workflow(workflow_name, wrong_with_borrowed_pin)))
+        lookalike = workflow.replace(original, original.replace(tool, tool + "-other"))
+        self.assertTrue(any("unrecognized pinned Cargo tool" in v for v in POLICY.validate_workflow(workflow_name, lookalike)))
+        wrong_rust = workflow.replace(original, original.replace(f"+{POLICY.PINNED_RUST}", "+stable"))
+        self.assertTrue(any("install Rust must be pinned" in v for v in POLICY.validate_workflow(workflow_name, wrong_rust)))
 
     def test_install_tool_pins_inspect_each_adjacent_command(self) -> None:
-        workflow = (ROOT / ".github/workflows/release-tagged.yml").read_text()
-        original = f"cargo +{POLICY.PINNED_RUST} install cargo-audit --version {POLICY.PINNED_CARGO_AUDIT} --locked --force"
-        tools = (("cargo-audit", POLICY.PINNED_CARGO_AUDIT), ("cargo-llvm-cov", POLICY.PINNED_CARGO_LLVM_COV))
-        for first, second in (tools, tools[::-1]):
+        workflow_name = "ci-cross-platform.yml"
+        workflow = (ROOT / ".github/workflows" / workflow_name).read_text()
+        cov = f"cargo +{POLICY.PINNED_RUST} install cargo-llvm-cov --version {POLICY.PINNED_CARGO_LLVM_COV} --locked --force"
+        audit = next(line.strip().removeprefix("run: ") for line in workflow.splitlines()
+                     if "run: cargo +" in line and " install cargo-audit " in line)
+        for first, second in ((cov, audit), (audit, cov)):
+            second_tool = second.split()[3]
+            old_pin = POLICY.PINNED_CARGO_LLVM_COV if second_tool == "cargo-llvm-cov" else POLICY.PINNED_CARGO_AUDIT_REV
             for separator in (";", "&&", "|"):
-                for selector in ("", f" +{POLICY.PINNED_RUST}"):
-                    with self.subTest(first=first, separator=separator, selector=selector):
-                        commands = f"cargo{selector} install {first[0]} --version {first[1]} {separator} cargo{selector} install {second[0]} --version 0.0.0"
-                        violations = POLICY.validate_workflow("release-tagged.yml", workflow.replace(original, commands))
-                        self.assertTrue(any(f"{second[0]} must be pinned" in v for v in violations))
+                with self.subTest(second_tool=second_tool, separator=separator):
+                    commands = f"{first} {separator} {second.replace(old_pin, 'invalid-pin')}"
+                    violations = POLICY.validate_workflow(workflow_name, workflow.replace(cov, commands))
+                    self.assertTrue(any(f"{second_tool} must be pinned" in v for v in violations))
 
     def test_repository_cargo_tool_installs_select_the_pinned_compiler(self) -> None:
         # cargo install outside the workspace can otherwise select a different
@@ -420,6 +479,12 @@ jobs:
         with mock.patch.object(Path, "read_text", return_value=invalid_pin):
             _, violations = POLICY.read_proposed_pins(ROOT)
         self.assertTrue(any("invalid PINNED_RUST" in item for item in violations))
+
+        changed_revision = checker.replace(POLICY.PINNED_CARGO_AUDIT_REV, "1" * 40)
+        self.assertNotEqual(
+            POLICY.normalize_trusted_policy("scripts/check_ci_policy.py", checker),
+            POLICY.normalize_trusted_policy("scripts/check_ci_policy.py", changed_revision),
+        )
 
         guardian_path = ROOT / ".github" / "workflows" / "ci-policy-guardian.yml"
         guardian = guardian_path.read_text(encoding="utf-8")

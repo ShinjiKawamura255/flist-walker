@@ -10,8 +10,14 @@ from pathlib import Path
 
 
 PINNED_RUST = "1.97.1"
-PINNED_CARGO_AUDIT = "0.22.2"
+PINNED_CARGO_AUDIT_REV = "8fd04ff6ab0f95e3be8e30d819e54051d889da24"
+CARGO_AUDIT_REPOSITORY = "https://github.com/rustsec/rustsec.git"
 PINNED_CARGO_LLVM_COV = "0.8.7"
+AUDIT_JOBS = {
+    "ci-cross-platform.yml": "cargo-audit",
+    "security-audit.yml": "audit",
+    "release-tagged.yml": "release-cargo-audit",
+}
 REQUIRED_WORKFLOWS = {
     "ci-cross-platform.yml",
     "ci-policy-guardian.yml",
@@ -46,20 +52,20 @@ LATEST_RUNNER_RE = re.compile(r"\b(?:ubuntu|windows|macos)-latest\b")
 ACTION_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^@\s]+)@([^\s#]+)", re.MULTILINE)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 PIN_ASSIGNMENT_RE = re.compile(
-    r'(?m)^(PINNED_(?:RUST|CARGO_AUDIT|CARGO_LLVM_COV) = ")[^"]+("\s*)$'
+    r'(?m)^(PINNED_(?:RUST|CARGO_LLVM_COV) = ")[^"]+("\s*)$'
 )
 ACTION_LINE_RE = re.compile(
     r"(?m)^(\s*uses:\s*[^@\s]+@)[0-9a-f]{40}(\s+#.*)?$"
 )
 RUNNER_GENERATION_RE = re.compile(r"\b(ubuntu|windows|macos)-[0-9][A-Za-z0-9.-]*\b")
 WORKFLOW_VERSION_LINE_RE = re.compile(
-    r"(?m)^(\s*(?:RUST_VERSION|CARGO_AUDIT_VERSION|CARGO_LLVM_COV_VERSION|toolchain):\s*)"
+    r"(?m)^(\s*(?:RUST_VERSION|CARGO_LLVM_COV_VERSION|toolchain):\s*)"
     r"[0-9]+\.[0-9]+\.[0-9]+(\s*)$"
 )
 TOOLCHAIN_CHANNEL_RE = re.compile(
     r'(?m)^(\s*channel\s*=\s*")[0-9]+\.[0-9]+\.[0-9]+("\s*)$'
 )
-PIN_NAMES = ("PINNED_RUST", "PINNED_CARGO_AUDIT", "PINNED_CARGO_LLVM_COV")
+PIN_NAMES = ("PINNED_RUST", "PINNED_CARGO_LLVM_COV")
 AUDIT_RELEVANT_PATH_RE = re.compile(
     r"(^|/)Cargo\.(toml|lock)$|^rust/\.cargo/audit\.toml$|"
     r"^\.github/workflows/(ci-cross-platform|security-audit)\.yml$|"
@@ -88,6 +94,59 @@ def _named_step_blocks(job_block: str, step_name: str) -> list[str]:
         rf"(?ms)(^      - name: {re.escape(step_name)}\n.*?)(?=^      - |\Z)",
         job_block,
     )
+
+
+def _audit_install_arguments() -> list[str]:
+    return [
+        "--git", CARGO_AUDIT_REPOSITORY,
+        "--rev", PINNED_CARGO_AUDIT_REV,
+        "--locked", "--force",
+    ]
+
+
+def _validate_blocking_audit_job(workflow_name: str, text: str) -> list[str]:
+    job_name = AUDIT_JOBS[workflow_name]
+    violation = (
+        f"{workflow_name}: {job_name} must install locked cargo-audit from the pinned "
+        "upstream commit and run the blocking audit"
+    )
+    blocks = [block for name, block in _job_blocks(text) if name == job_name]
+    if len(blocks) != 1:
+        return [violation]
+
+    job = blocks[0]
+    # Validate the canonical job properties so quoted, duplicate, or alternate
+    # YAML keys cannot introduce a condition or make an audit failure optional.
+    properties = re.findall(r"(?m)^    ([^\s#].*)$", job)
+    property_names = [line.split(":", 1)[0] for line in properties]
+    required_properties = {"name", "runs-on", "timeout-minutes", "defaults", "steps"}
+    if workflow_name == "ci-cross-platform.yml":
+        required_properties.update(("if", "needs"))
+        if "if: ${{ needs.detect-changes.outputs.cargo_changed == 'true' }}" not in properties:
+            return [violation]
+        if "needs: detect-changes" not in properties:
+            return [violation]
+    elif workflow_name == "release-tagged.yml":
+        required_properties.add("needs")
+        if "needs: release-context" not in properties:
+            return [violation]
+    if set(property_names) != required_properties or len(property_names) != len(required_properties):
+        return [violation]
+    if job.count("    defaults:\n      run:\n        shell: bash\n        working-directory: rust\n") != 1:
+        return [violation]
+    install = " ".join(
+        [f"cargo +{PINNED_RUST} install cargo-audit", *_audit_install_arguments()]
+    )
+    previous_step = -1
+    for step_name, command in (("Install cargo-audit", install), ("Run cargo audit", "cargo audit")):
+        steps = _named_step_blocks(job, step_name)
+        if len(steps) != 1 or steps[0].strip() != f"- name: {step_name}\n        run: {command}":
+            return [violation]
+        step_offset = job.index(steps[0])
+        if step_offset <= previous_step:
+            return [violation]
+        previous_step = step_offset
+    return []
 
 
 def _validate_blocking_clippy_step(
@@ -335,10 +394,6 @@ def validate_workflow(name: str, text: str) -> list[str]:
     if not is_canary and "rust-toolchain@" in text and f"toolchain: {PINNED_RUST}" not in text:
         violations.append(f"{name}: Rust must be pinned to {PINNED_RUST}")
     # Parse one shell command so comments/adjacent commands cannot lend a pin.
-    installed_tool_pins = {
-        "cargo-audit": PINNED_CARGO_AUDIT,
-        "cargo-llvm-cov": PINNED_CARGO_LLVM_COV,
-    }
     for install in re.finditer(
         r"\bcargo(?:[ \t]+\+\S+)?[ \t]+install[ \t]+(?:cargo-audit|cargo-llvm-cov)",
         text,
@@ -361,11 +416,20 @@ def validate_workflow(name: str, text: str) -> list[str]:
             violations.append(f"{name}: incomplete Cargo tool install command")
             continue
         tool = tokens[tool_index]
-        if tool not in installed_tool_pins:
+        if tool not in {"cargo-audit", "cargo-llvm-cov"}:
             violations.append(f"{name}: unrecognized pinned Cargo tool {tool}")
             continue
-        expected = installed_tool_pins[tool]
         arguments = tokens[tool_index + 1:]
+        if tool == "cargo-audit":
+            if arguments != _audit_install_arguments():
+                violations.append(
+                    f"{name}: cargo-audit must be pinned to the locked upstream commit "
+                    f"{PINNED_CARGO_AUDIT_REV}"
+                )
+            if toolchain != PINNED_RUST:
+                violations.append(f"{name}: cargo-audit install Rust must be pinned to {PINNED_RUST}")
+            continue
+        expected = PINNED_CARGO_LLVM_COV
         positions = [index for index, token in enumerate(arguments) if token == "--version"]
         if (len(positions) != 1 or positions[0] + 1 >= len(arguments)
                 or arguments[positions[0] + 1] != expected):
@@ -373,6 +437,8 @@ def validate_workflow(name: str, text: str) -> list[str]:
         if toolchain is not None and toolchain != PINNED_RUST:
             violations.append(f"{name}: {tool} install Rust must be pinned to {PINNED_RUST}")
 
+    if name in AUDIT_JOBS:
+        violations.extend(_validate_blocking_audit_job(name, text))
     return violations
 
 
