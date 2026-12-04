@@ -121,7 +121,7 @@ fn sha256_file_with_cancel(path: &Path, should_cancel: &dyn Fn() -> bool) -> Res
         }
         hasher.update(&buf[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(update_security::encode_hex(&hasher.finalize()))
 }
 
 #[cfg(test)]

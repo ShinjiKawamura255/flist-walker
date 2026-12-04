@@ -65,6 +65,43 @@ Additional notice-bearing components
   NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+- sha2 0.11.3 / const-oid 0.10.3
+  License: MIT (available under MIT OR Apache-2.0)
+  Sources:
+  https://github.com/RustCrypto/hashes
+  https://github.com/RustCrypto/formats
+  sha2:
+  Copyright (c) 2016-2026 The RustCrypto Project Developers
+  Copyright (c) 2016 Artyom Pavlov
+  Copyright (c) 2009-2013 Mozilla Foundation
+  Copyright (c) 2006-2009 Graydon Hoare
+  const-oid:
+  Copyright (c) 2020-2026 The RustCrypto Project Developers
+
+  Permission is hereby granted, free of charge, to any
+  person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the
+  Software without restriction, including without
+  limitation the rights to use, copy, modify, merge,
+  publish, distribute, sublicense, and/or sell copies of
+  the Software, and to permit persons to whom the Software
+  is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright notice and this permission notice
+  shall be included in all copies or substantial portions
+  of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+  ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+  TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+  PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+  SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+  CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+  IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
+
 - pin-project-lite 0.2.19
   License: Apache-2.0 OR MIT
   Source: https://github.com/taiki-e/pin-project-lite
@@ -148,7 +185,7 @@ The main direct dependencies currently used by FlistWalker are under the
 following license families:
 
 - MIT OR Apache-2.0: anyhow 1.0.104, clap, eframe, libc, memory-stats, rand_core, rayon,
-  regex, resvg, semver 1.0.28, serde, serde_json 1.0.151, sha2, unicode-width, ureq
+  regex, resvg, semver 1.0.28, serde, serde_json 1.0.151, sha2 0.11.3, unicode-width, ureq
 - MIT/Apache-2.0: ctrlc
 - MIT: crossterm, fuzzy-matcher, ico 0.5.0, native-dialog, tracing,
   tracing-subscriber, winres, objc2 0.6.5, objc2-foundation 0.3.2 (macOS only; includes NSURL for Finder reveal)
