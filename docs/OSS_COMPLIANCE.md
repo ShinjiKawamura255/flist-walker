@@ -61,11 +61,17 @@
 - PR、定期、リリースの監査jobで使用する `cargo-audit` は、[CI運用の固定版](CI_OPERATIONS.md#version-addressed-required-environment) に従って構築する。公開版 `0.22.2` と `0.23.0` のロックファイルは撤回済みの `pin-project-lite 0.2.17` を選択する。固定した上流コミットのロックファイルは `0.2.19` を選択する。
 - cargo-auditとその依存はCIランナー上の監査に使用する。配布物へ含める依存と通知ファイルは、FlistWalkerのロックファイルおよび上記の配布ターゲットを基準に確認する。
 
+## sha2 0.11.3 dependency review
+
+- The updater's direct SHA-256 dependency now uses the resolved `sha2 0.11.3` release already used by Ed25519. The updater continues to encode SHA-256 checksums and transaction hashes as 64 lowercase hexadecimal characters.
+- The lockfile removes `sha2 0.10.9` and its older `block-buffer`, `cpufeatures`, `crypto-common`, `digest`, and `generic-array` dependencies. `digest 0.11.3` now also references the existing `const-oid 0.10.3` package. `sha2` and `const-oid` are MIT or Apache-2.0 licensed.
+- `THIRD_PARTY_NOTICES.txt` records the resolved `sha2` version and includes both RustCrypto copyright notices and their common MIT license text. Release archives, standalone sidecars, macOS app bundles and self-update use the existing license and notice paths.
+
 ## Ed25519 security update (2026-12-04)
 
 - [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620) affects the AVX-512 backend of the locked `curve25519-dalek 4.1.3`, which requires nightly on that version. Official builds use pinned stable Rust. `ed25519-dalek 3.0.0` resolves to the fixed `curve25519-dalek 5.1.0`.
 - The updater and signing tool use the existing Ed25519 wire format with 32-byte keys and 64-byte signatures. The RFC 8032 vector exercises signing and verification against published bytes. The key-generation tool uses the existing OS random source to fill the signing seed and reports a random-source failure before emitting keys.
-- The project keeps its direct SHA-256 dependency on `sha2 0.10`. Ed25519 pulls in the SHA-512 implementation from `sha2 0.11`. The updated crates retain BSD-3-Clause or MIT/Apache-2.0 licensing in the packaged target graphs. The notice includes the updated Dalek copyright and license text and continues to travel through the archive, standalone sidecar, app bundle and self-update paths.
+- The Ed25519 update introduced the SHA-512 implementation from `sha2 0.11` while keeping the direct SHA-256 dependency on `sha2 0.10` at that point. The updated crates retain BSD-3-Clause or MIT/Apache-2.0 licensing in the packaged target graphs. The notice includes the updated Dalek copyright and license text and continues to travel through the archive, standalone sidecar, app bundle and self-update paths.
 - Fresh registry metadata also marked `pin-project-lite 0.2.16` as yanked. The lockfile selects `0.2.19`, whose MIT and Apache-2.0 license files match the previous version.
 
 ## rustix security update (2026-11-17)

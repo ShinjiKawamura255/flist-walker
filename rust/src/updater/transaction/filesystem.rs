@@ -3,6 +3,7 @@ use super::model::{
 };
 #[cfg(target_os = "windows")]
 use super::platform::windows_file_replace;
+use crate::update_security::encode_hex;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -706,7 +707,7 @@ pub(super) fn copy_new_synced(source: &Path, destination: &Path) -> Result<Strin
     output
         .sync_all()
         .with_context(|| format!("failed to sync {}", destination.display()))?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(encode_hex(&hasher.finalize()))
 }
 pub(super) fn sha256_file(path: &Path) -> Result<String> {
     let mut input =
@@ -722,7 +723,7 @@ pub(super) fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..count]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(encode_hex(&hasher.finalize()))
 }
 pub(super) fn hash_if_regular(path: &Path) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {

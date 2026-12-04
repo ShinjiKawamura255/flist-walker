@@ -363,7 +363,7 @@ fn copy_bounded_and_hash_with_cancel(
         hasher.update(&buffer[..read]);
     }
     writer.flush().context("failed to flush update body")?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(update_security::encode_hex(&hasher.finalize()))
 }
 
 fn write_new_staged_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -718,7 +718,7 @@ mod tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        hex_bytes(&Sha256::digest(bytes))
     }
 
     fn tc157_assets(candidate: &UpdateCandidate) -> &crate::updater::AutoUpdateAssets {
