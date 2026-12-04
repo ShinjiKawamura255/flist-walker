@@ -40,13 +40,13 @@ The trusted checker rejects removal/bypass of the collector, changes to the orig
 - Related Tests: `test_ci_contract_requires_both_windows_gnu_updater_variants_regression`。
 - Notes for Future Changes: updater variantを追加または改名する場合はworkflow、trusted checker、各tokenのnegative testを同一変更で更新する。
 
-### Regression Guard: explicit Rust selector and independent Cargo install pins
+### Regression Guard: locked cargo-audit source and explicit Rust selector
 
-- Scenario: release auditをproject toolchain directoryでinstallすると、暗黙のdefault toolchainをproject pinがoverrideする警告が出る。一方、`cargo +1.97.1 install`をliteral `cargo install`だけの検査へ追加するとtool pinを検査しなくなる。また行末を一度に消費するparserは同じ行の後続installを見落とす。
-- Expected Behavior: release audit installはRust `1.97.1`とcargo-audit `0.22.2`を明示し、警告を抑制せず原因を除く。trusted checkerはimplicit/explicit selectorを検査し、誤ったRust/tool版、欠落・重複したversion、comment/隣接commandから借りたpin、tool名のlookalikeを拒否する。同一行の各installを独立に検査し、`;` / `&&` / `|`とtool順序で判定が変わらない。
+- Scenario: PR・定期・リリース監査で使う公開版cargo-auditのlockfileに、crates.ioで撤回された `pin-project-lite 0.2.17` が固定されている。暗黙のRust選択も警告につながり、行末を一度に消費するparserは同じ行の後続installを見落とす。
+- Expected Behavior: 3つの監査jobは、明示したRust `1.97.1` で、下表のRustSecリポジトリと完全なcommit SHAを指定し `--locked` でインストールしてから `rust/` で `cargo audit` を実行する。checkerは別source、欠落・重複したpin、既定外のjob条件、条件付きstep、失敗を握りつぶすcommandを拒否する。Cargo toolの同一行の各installを独立に検査し、`;` / `&&` / `|` とtoolの順序で判定が変わらない。
 - Non-goals: auditのskip、warning filter、Actionのvendor patch、branch protectionの恒久的変更、release warning例外の一般化。
-- Related Tests: `test_install_tool_pins_cover_explicit_rust_selector`, `test_install_tool_pins_inspect_each_adjacent_command`。
-- Notes for Future Changes: Rust/tool pin promotionではexplicit install commandも揃える。workflow/checkerの構造変更は通常のpin例外へ正規化せず、controlled trusted-policy rolloutと復元後のprotected proofで検証する。
+- Related Tests: `test_audit_workflows_require_the_locked_upstream_install_and_audit`, `test_install_tool_pins_cover_explicit_rust_selector`, `test_install_tool_pins_inspect_each_adjacent_command`。
+- Notes for Future Changes: 修正を含む正式版が利用可能になったら、その配布lockfileとインストールログを確認して3経路とcheckerを揃える。上流リポジトリ・revisionの変更や公開版への移行はcontrolled trusted-policy rolloutと復元後のprotected proofで検証する。
 
 ### Regression Guard: fail-closed documentation skip and updater DAG
 
@@ -77,7 +77,7 @@ The trusted checker rejects removal/bypass of the collector, changes to the orig
 | Windows runner generation | `windows-2025-vs2026` |
 | macOS arm64 runner generation | `macos-26` |
 | macOS x64 release runner generation | `macos-26-intel` |
-| cargo-audit | `0.22.2` |
+| cargo-audit | [RustSec `8fd04ff6ab0f95e3be8e30d819e54051d889da24`](https://github.com/rustsec/rustsec/commit/8fd04ff6ab0f95e3be8e30d819e54051d889da24) (`0.24.0` 開発版、`--locked`) |
 | cargo-llvm-cov | `0.8.7` |
 
 GitHub-hosted runner の番号付き label は runner 世代を固定するが、image 内の OS package までは immutable にしない。各 job は `ImageOS` と `ImageVersion` を step summary に残す。Actions は full commit SHA で固定し、cache は Cargo download data に限定して tool binary と `rust/target` を共有しない。

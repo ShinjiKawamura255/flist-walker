@@ -21,7 +21,6 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   RUST_VERSION: 1.97.1
-  CARGO_AUDIT_VERSION: 0.22.2
 
 jobs:
   release-context:
@@ -153,7 +152,7 @@ jobs:
           toolchain: 1.97.1
 
       - name: Install cargo-audit
-        run: cargo +1.97.1 install cargo-audit --version 0.22.2 --locked --force
+        run: cargo +1.97.1 install cargo-audit --git https://github.com/rustsec/rustsec.git --rev 8fd04ff6ab0f95e3be8e30d819e54051d889da24 --locked --force
 
       - name: Run cargo audit
         run: cargo audit
