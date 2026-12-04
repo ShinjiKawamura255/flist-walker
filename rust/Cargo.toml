@@ -53,7 +53,7 @@ crossterm = "0.29"
 unicode-width = "0.1"
 rayon = "1.10"
 semver = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 tracing = { version = "0.1.41", features = ["release_max_level_info"] }
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
 ureq = { version = "2.10", default-features = true }
