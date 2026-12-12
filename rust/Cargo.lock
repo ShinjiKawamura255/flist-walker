@@ -1090,6 +1090,7 @@ dependencies = [
  "sha2",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "unicode-width",
  "ureq",
  "winres",

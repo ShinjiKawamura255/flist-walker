@@ -148,6 +148,10 @@
 - `THIRD_PARTY_NOTICES.txt` now lists `libc` in the direct dependency summary. No additional notice or copyleft condition applies.
 - Packaging is unchanged; existing archive, standalone sidecar, macOS bundle, and self-update `LICENSE` / `THIRD_PARTY_NOTICES` paths remain authoritative and require verification through the normal VM-005 checks.
 
+## TUI grapheme boundaries
+
+- `unicode-segmentation 1.13.2` (MIT OR Apache-2.0) is also a direct dependency for terminal clipping. The version already resolved in Cargo.lock is unchanged. The direct dependency summary in `THIRD_PARTY_NOTICES.txt` covers it. Archive and standalone sidecar paths are unchanged.
+
 ## CLI terminal dependency review (2026-07-26)
 
 - Direct dependencies: `crossterm 0.28.1` (MIT, <https://github.com/crossterm-rs/crossterm>) and `unicode-width 0.1.14` (MIT OR Apache-2.0, <https://github.com/unicode-rs/unicode-width>).

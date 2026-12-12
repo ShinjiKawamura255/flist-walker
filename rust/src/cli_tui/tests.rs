@@ -983,6 +983,34 @@ fn tc_162_page_navigation_uses_dynamic_viewport_rows() {
 }
 
 #[test]
+fn tc_162_redraw_respects_emoji_sequences_and_variation_selectors() {
+    let mut state = TuiState::new("");
+    let mut display = DisplayCache::default();
+    let mut output = Vec::new();
+    state.status = "ABCD".into();
+    display
+        .draw_at(&mut output, &mut state, false, 4, 3)
+        .unwrap();
+    for (status, painted) in [("👩‍💻", "👩‍💻  "), ("ABCD", "ABCD"), ("abc❤️", "abc ")]
+    {
+        state.status = status.into();
+        output.clear();
+        display
+            .draw_at(&mut output, &mut state, false, 4, 3)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            format!("\x1b[?2026h\x1b[3;1H{painted}\x1b[?2026l")
+        );
+    }
+    assert_eq!(clip_to_width("👩‍💻abc", 3), "👩‍💻a");
+    assert_eq!(clip_to_width("a❤️", 2), "a");
+    state.query = "abc👩‍💻".into();
+    state.query_cursor = state.query.chars().count();
+    assert_eq!(query_line_for_width(&state, 5), "> 👩‍💻│");
+}
+
+#[test]
 fn tc_162_unicode_clipping_uses_terminal_column_width() {
     assert_eq!(clip_to_width("a界b", 3), "a界");
     assert_eq!(clip_to_width("a界b", 2), "a");
