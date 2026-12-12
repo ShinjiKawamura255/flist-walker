@@ -24,6 +24,25 @@
 ### Known issues
 - なし。
 
+## [0.34.2] - 2026-12-13
+### Changed
+- TUI で入力、索引の進捗、検索結果の更新時に画面全体を消去せず、結果とプレビューで変化した行だけを描画してちらつきを抑える。全角文字や連結絵文字を含む行が短くなったときも、末尾に古い表示を残さない。
+- TUI で連続する検索要求をまとめ、大量の候補の選択処理やハイライトの再計算による入力待ちを減らす。
+- ライトテーマでボタンの輪郭と背景のコントラストを調整し、操作できるボタンを見分けやすくする。
+- Windows のビルドと検証で Cargo の出力先設定を尊重し、今回生成した実行ファイルを使用する。
+- 配布元で取り下げられた `serde`、`serde_core`、`serde_derive` 1.0.229 を 1.0.230 に更新する。
+
+### Fixed
+- 検索キャッシュを使ったときに同点の候補の順序が変わる問題と、正規表現内の大文字・小文字の指定が順位や強調表示に反映されない問題を修正する。
+- TUI で検索結果のファイル・フォルダー種別を保持する。
+- TUI でファイル一覧の作成に失敗したときは復旧情報を残し、再試行の前に改めて確認する。リリースビルドでも処理中のパニック時にロールバックを試みる。
+
+### Security
+- 更新の署名検証に使う `ed25519-dalek` を 3.0.0 に更新し、`curve25519-dalek` 5.1.0 を採用する。署名とチェックサムの形式は維持する。
+
+### Known issues
+- macOS 向け配布物は notarization（Apple の公証）を実施していない。
+
 ## [0.34.1] - 2026-11-23
 ### Changed
 - 大きな索引から検索候補を準備するとき、順位に必要な情報に絞る。パス順の上位表示では、上位 K 件だけを選んでから並べる。照合結果、スコア、順位は維持する。
@@ -2422,7 +2441,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.1...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.2...HEAD
+[0.34.2]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.1...v0.34.2
 [0.34.1]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.33.1...v0.34.0
 [0.33.1]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.33.0...v0.33.1
