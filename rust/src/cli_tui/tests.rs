@@ -1525,17 +1525,42 @@ fn tc_162_help_and_history_overlays_clear_the_full_terminal() {
 
         offset: 0,
     };
-    let mut history_output = Vec::new();
-    render_history_overlay(&mut history_output, &history, true, 40, 8, true)
-        .expect("render history");
-    let mut help_output = Vec::new();
-    render_help_overlay(&mut help_output, HelpContext::Normal, true, 40, 8).expect("render help");
-
-    for output in [&history_output, &help_output] {
+    for show_history in [true, false] {
+        let mut state = TuiState::new("");
+        state.preview_preferred = true;
+        state.preview = "private preview".into();
+        let mut display = DisplayCache::default();
+        let mut output = Vec::new();
+        display
+            .draw_at(&mut output, &mut state, true, 120, 24)
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("private preview"));
+        output.clear();
+        if show_history {
+            state.history = Some(history.clone());
+        } else {
+            state.help = Some(HelpContext::Normal);
+        }
+        display
+            .draw_at(&mut output, &mut state, true, 120, 24)
+            .unwrap();
         assert!(
             output.windows(4).any(|window| window == b"\x1b[2J"),
             "overlay must clear terminal before rendering"
         );
+        assert!(!String::from_utf8_lossy(&output).contains("private preview"));
+        output.clear();
+        state.status = "Indexing...".into();
+        display
+            .draw_at(&mut output, &mut state, true, 120, 24)
+            .unwrap();
+        assert!(output.is_empty());
+        state.history = None;
+        state.help = None;
+        display
+            .draw_at(&mut output, &mut state, true, 120, 24)
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("private preview"));
     }
 }
 
@@ -2584,10 +2609,140 @@ fn tc_162_history_overlay_renderer_clips_control_text() {
 }
 
 #[test]
+fn tc_162_draw_cleans_unicode_tails_removed_results_and_resizes() {
+    let mut state = TuiState::new("");
+    state.preview_preferred = false;
+    state.results = test_rows(vec![("row.txt".into(), 1.0)]);
+    state.status = "日本語".to_string();
+    let mut display = DisplayCache::default();
+    let mut output = Vec::new();
+    display
+        .draw_at(&mut output, &mut state, false, 6, 5)
+        .unwrap();
+    state.status = "A".into();
+    state.results = test_rows(vec![]);
+    output.clear();
+    display
+        .draw_at(&mut output, &mut state, false, 6, 5)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "\x1b[?2026h\x1b[3;1HA     \x1b[5;1H      \x1b[?2026l"
+    );
+    for (width, height) in [(1, 1), (0, 0), (6, 5), (130, 50)] {
+        output.clear();
+        display
+            .draw_at(&mut output, &mut state, false, width, height)
+            .unwrap();
+        assert_eq!(output.windows(4).any(|w| w == b"\x1b[2J"), width != 0);
+    }
+}
+
+#[test]
+fn tc_162_partial_write_ends_sync_and_invalidates_the_screen() {
+    #[derive(Default)]
+    struct InterruptedFrame(Vec<u8>, usize);
+    impl Write for InterruptedFrame {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.1 += 1;
+            match self.1 {
+                1 => self.0.write(&data[..8]),
+                2 => Err(io::Error::other("interrupted frame")),
+                _ => self.0.write(data),
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut state = TuiState::new("before");
+    let mut display = DisplayCache::default();
+    let mut output = Vec::new();
+    display
+        .draw_at(&mut output, &mut state, false, 40, 8)
+        .unwrap();
+    state.status = "after".into();
+    let mut broken = InterruptedFrame::default();
+    assert!(display
+        .draw_at(&mut broken, &mut state, false, 40, 8)
+        .is_err());
+    assert!(broken.0.ends_with(b"\x1b[?2026l"));
+    output.clear();
+    display
+        .draw_at(&mut output, &mut state, false, 40, 8)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output).contains("FlistWalker CLI"));
+}
+
+#[test]
+fn tc_162_terminal_traffic_for_typing_progress_and_selection() {
+    let mut state = TuiState::new("");
+    state.preview_preferred = true;
+    state.preview = "unchanged preview\n".repeat(36);
+    state.set_results(
+        test_rows(
+            (0..1000)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("src/日本語/module-{i:04}-example.rs")),
+                        1.0,
+                    )
+                })
+                .collect(),
+        ),
+        None,
+    );
+    let mut display = DisplayCache::default();
+    let mut payload = Vec::new();
+    display
+        .draw_at(&mut payload, &mut state, true, 120, 40)
+        .unwrap();
+    let first = payload.len();
+    let mut traffic = [0; 3];
+    let mut clears = 0;
+    let start = Instant::now();
+    for (case, bytes) in traffic.iter_mut().enumerate() {
+        for i in 0..30 {
+            match case {
+                0 => {
+                    state.query = "x".repeat(i + 1);
+                    state.query_cursor = i + 1;
+                }
+                1 => state.status = format!("Indexing... {} candidates", 1000 + i),
+                _ => state.move_selection(1),
+            }
+            payload.clear();
+            display
+                .draw_at(&mut payload, &mut state, true, 120, 40)
+                .unwrap();
+            *bytes += payload.len();
+            clears += payload.windows(4).filter(|w| *w == b"\x1b[2J").count();
+        }
+    }
+    eprintln!(
+        "tui_traffic first={first} bytes={traffic:?} clears={clears} elapsed={:?}",
+        start.elapsed()
+    );
+    assert_eq!(clears, 0);
+    assert!(traffic.iter().all(|&bytes| bytes > 0 && bytes < first * 5));
+    payload.clear();
+    display
+        .draw_at(&mut payload, &mut state, true, 120, 40)
+        .unwrap();
+    assert!(
+        payload.is_empty(),
+        "unchanged frames must not touch the terminal"
+    );
+}
+
+#[test]
 fn tc_162_tui_frame_is_wrapped_in_synchronized_terminal_update() {
     let mut output = Vec::new();
 
-    write_synchronized_frame(&mut output, b"frame").expect("write synchronized frame");
+    let mut state = TuiState::new("frame");
+    DisplayCache::default()
+        .draw_at(&mut output, &mut state, false, 80, 24)
+        .expect("write synchronized frame");
 
     let rendered = String::from_utf8(output).expect("terminal output is UTF-8");
     let begin = rendered

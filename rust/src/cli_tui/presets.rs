@@ -406,7 +406,7 @@ pub(super) fn handle_preset_key(state: &mut TuiState, key: KeyEvent) -> KeyActio
     KeyAction::Continue
 }
 
-pub(super) fn render_presets<W: std::io::Write>(
+pub(super) fn render_presets<W: super::render::Rows>(
     output: &mut W,
     modal: &PresetModal,
     busy: bool,
@@ -415,12 +415,6 @@ pub(super) fn render_presets<W: std::io::Write>(
     height: u16,
 ) -> std::io::Result<()> {
     use super::render::{clip_to_width, overlay_window_start};
-    use crossterm::{
-        cursor::MoveTo,
-        execute,
-        style::Print,
-        terminal::{Clear, ClearType},
-    };
     let mut lines = vec!["Presets — save current search / delete".to_string()];
     let enter = if emacs { "Enter/Ctrl+J/M" } else { "Enter" };
     let escape = if emacs { "Esc/Ctrl+G" } else { "Esc" };
@@ -483,13 +477,8 @@ pub(super) fn render_presets<W: std::io::Write>(
         }
         PresetPhase::Delete(name) => lines.push(format!("Delete preset '{name}'?")),
     }
-    execute!(output, Clear(ClearType::All))?;
     for (row, line) in lines.iter().take(height as usize).enumerate() {
-        execute!(
-            output,
-            MoveTo(0, row as u16),
-            Print(clip_to_width(line, width as usize))
-        )?;
+        output.text(row as u16, &clip_to_width(line, width as usize))?;
     }
     Ok(())
 }
