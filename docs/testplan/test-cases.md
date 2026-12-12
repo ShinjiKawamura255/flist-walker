@@ -221,7 +221,7 @@
 | TC-204 | unit+integration+regression | lifecycleとcommitted snapshot有無を直交させ、Dormant/Evicted activation、Ready再activation、Loading/Refreshing成功・失敗・scheduler cancelを検証する。generation一致Finishedだけがbuildingをcommitし、refresh failureはlast-good Results/selectionを保持し、stale terminalは後続generationをsettleしない | SP-010 |
 | TC-205 | unit+integration+regression | 2 worker schedulerはActive 1 + Warm最大1をrole/activation sequenceで決定し、Warm activationは同requestをpromote、旧Active demotionはsole Warm、A/B使用中のC activationはdeterministic victim 1件だけをcancelする。rapid A→B→C→Aでduplicate generation、一括preempt、unordered victim、orphan trackingを生じない | SP-010 |
 | TC-206 | unit+integration+regression | request mailboxはdata 8 batchとfixed Started/Truncated/terminal slotを持ち、mailbox-local sequenceでStarted < data/ReplaceAll < Truncated < terminalを維持する。data Full/retry中もactive mailboxとshutdownが進み、terminalは失われずpreceding-data drain後だけcommitする。cancel、receiver close、disconnect、stale、shutdownでworker/mailbox/job trackingが有限時間に解放される | SP-010 |
-| TC-207 | unit+integration+regression | open-inactive/closed heavy snapshot共通LRUはcount 2・weight 1,000,000 entry-unitを守り、active/sole Warmをpinnedとする。closed intent 25件はroot/query/history/filter/source/depth/accent/index/sort/PIN/selectionを保持し、Evicted restoreは新tab ID/generationでLoadingする。named reclaimer queue 4、Full/error/cancel/shutdownでfinal dropがUI thread外となり、反復refresh/close/switchでもcache+eviction-pending+reclaimer+fixed terminal slotのowner式を超えない。background Finished は default、mixed partial+continuation、file/dir filter、Walker unknown-kind の10万件 fixtureを初回 pending・1 frame 最大2,048件・複数 frame・各frame 100ms未満で増分settleする。Create File List は既存 Walker snapshot を UI frame 内で全件 clone せず、通常 request を supersede する `walker_max_entries` 非適用の専用 Walker request を開始し、active/background のどちらでも同じ paced finalization から完全 path snapshot を取得する。snapshot の capture/consume は pending intent に記録した専用 request ID と terminal request ID が一致する場合だけ許可し、先行する通常 Walker の terminal は intent を保持したまま完了して専用 request を後続起動する。active terminal 到着時に固定2 finalizer が満杯なら panic/slot超過/entries移送を行わず、pending terminalを保持してcapacity解放後に再試行する。finalization 中の filter policy 変更は FileList path accumulation も先頭から再構築し、重複・旧新policy混在を防ぐ。タブ切替/cancel/send failure は request-owned build/snapshot を固定 reclaimerへ渡し、Full時は固定1 debtとして保持する。Ignore List のOFF→ON/ON→OFF、late filter phaseのoff-UI reclaimとFull rollback、Active promotion中のFiles/Folders変更を最新policyへ反映する。固定2 finalizerとreclaimer Fullでもpublished terminalがworker slotを解放して新Active requestを優先し、第三terminalはmailboxに留まり、deferred activation後にpartial/pending/continuation 10万件を完全commitすることを検証する。superseded Warmの再activationは全ownerのreclaimer admission完了まで延期し、terminal mailboxとFull debtのproduction frame順序でもfresh generationを1回だけ開始する。current再選択・新規tab・closed-tab restore・active closeは古いdeferred activationを取り消す。A→B→C→Aの24回反復でinflight 2・queue 4・route/mailbox/superseded 6・finalizer 2・stale debt 1の上限と最終quiescenceを直接検証する。current+superseded generationのclose成功/Full rollbackとshutdownのmailbox/ReplaceAll/stale debt、未完了/scratch待ちfinalizationを直接検証する。同requestのActive→Warm→Activeと複数往復でold pending/remainder/後続Batchの受信順を最終all/visible snapshotまで保持し、両terminal route、ReplaceAll、空ownerのreclaimer Full復元、request-scopeと別Warm quota、deferred controlの早期適用防止を検証する。finalization frameの100ms wall-clock上限は維持し、要求ID・frame番号・処理前後の進捗・Unixのthread CPU時間と計測bracket・CPU実行外時間の下限を記録し、macOS/LinuxではOS thread IDと単調時計windowも相関に使う。CPU実行外時間だけでscheduler待ちと断定しない。明示的なtest-only CPU/sleep/process-stop対照実験も元の100ms超過をFAILのまま保持する。CPU時間が小さくてもwall超過を失敗とするguard testを持ち、再試行やCPU時間への置換で合格にしない | SP-010 |
+| TC-207 | unit+integration+regression | [タブ資源と確定処理の判定項目](#tc-207-checks)をすべて満たす。各上限、受信順、終了時の解放、100ms 未満のフレーム時間を個別に判定する。 | SP-010 |
 | TC-208 | unit+perf+GUI+manual | TC-154 release fixtureのp95 16ms target/50ms hard ceilingを維持しつつ、GSM-007/GSM-010でrestore session、large FileList、Walker、empty/non-empty query、stale generationを含むA→B→C→Aを反復する。tab/statusは次frame、input/scrollは継続、Readyは即時、Dormant/EvictedはLoading、Refreshing/Failedはlast-good表示、reclaim pressureはstatus表示し、headful process livenessをnative interaction PASSの代用にしない | SP-010 |
 | TC-209 | unit+regression | active tenure 中に query 等の meaningful interaction があれば2秒未満でも committed snapshot を持つ直前 tab を Recent Inactive として確定し、soft weight超過中でも30秒の猶予内のA→B→AでReady snapshotを再利用してindex requestを作らない。2秒未満かつ操作のないBを経由するA→B→CではBがAのRecent Inactive枠を置換しない | SP-010 |
 | TC-210 | unit | meaningful interaction がなくてもactive tenureが2秒以上ならRecent Inactive候補になり、tab reorderは同一active tabのtenureをリセットしない。hard pressure時は予約済みreclaimer slotへ保護snapshotを単一batch transferして空queueなら操作を完了する。通常retirementは予約slotを消費できず、予約/送信がFullまたはdisconnectedとなるswitch/create/closed restore/active closeはbatch、既存Recent Inactive、active engagementをtransaction rollbackで復元する。active close成功時はcandidateを確定しない | SP-010 |
@@ -255,6 +255,39 @@
 
 | TC-235 | unit+process+platform | 本番の内部子entrypoint、同じsupervisor/decoderによる停止・再試行、2件停止後の正常要求、pipe背圧/partial frame/EOF/crash、native path/effective settings、physical leaseとexit回収、回収不能時の上限を検証する。in-process algorithm testsを本番process証拠へ昇格しない | SP-027 |
 | TC-236 | unit+GUI+manual | 現在/全停止、保留・遅延更新の取消、停止ボタンの処理中/待機/確定待ち/遅延更新での有効化と完了/停止/失敗後の無効化、背景タブだけ処理中の全停止、描画から実行までに完了した操作の無作用、停止後のtab作成/切替/設定変更/late completion、対象tabだけの明示更新、旧確定snapshot保持を検証する。実共有フォルダ切断・復帰は各platformの実行軸を別記する | SP-027 |
+
+### TC-207 checks
+
+タブ資源と確定処理（SP-010）は `rust/` で `cargo test --locked --lib tc_207` を実行して検証する。各項目のリンクは該当する主なテストを示す。
+
+- **[タブの保持と解放](../../rust/src/app/tests/tab_lifecycle.rs)**
+  - open-inactive/closed heavy snapshot共通LRUはcount 2・weight 1,000,000 entry-unitを守り、active/sole Warmをpinnedとする。
+  - closed intent 25件はroot/query/history/filter/source/depth/accent/index/sort/PIN/selectionを保持し、Evicted restoreは新tab ID/generationでLoadingする。
+  - named reclaimer queue 4、Full/error/cancel/shutdownでfinal dropがUI thread外となり、反復refresh/close/switchでもcache+eviction-pending+reclaimer+fixed terminal slotのowner式を超えない。
+- **[バックグラウンドでの確定処理](../../rust/src/app/tests/tab_background_responses.rs)**
+  - background Finished は default、mixed partial+continuation、file/dir filter、Walker unknown-kind の10万件 fixtureを初回 pending・1 frame 最大2,048件・複数 frame・各frame 100ms未満で増分settleする。
+  - Ignore List のOFF→ON/ON→OFF、late filter phaseのoff-UI reclaimとFull rollback、Active promotion中のFiles/Folders変更を最新policyへ反映する。
+- **[FileList 作成と取り消し](../../rust/src/app/tests/index_pipeline/filelist_lifecycle.rs)**
+  - Create File List は既存 Walker snapshot を UI frame 内で全件 clone せず、通常 request を supersede する `walker_max_entries` 非適用の専用 Walker request を開始し、active/background のどちらでも同じ paced finalization から完全 path snapshot を取得する。
+  - snapshot の capture/consume は pending intent に記録した専用 request ID と terminal request ID が一致する場合だけ許可し、先行する通常 Walker の terminal は intent を保持したまま完了して専用 request を後続起動する。
+  - active terminal 到着時に固定2 finalizer が満杯なら panic/slot超過/entries移送を行わず、pending terminalを保持してcapacity解放後に再試行する。
+  - finalization 中の filter policy 変更は FileList path accumulation も先頭から再構築し、重複・旧新policy混在を防ぐ。
+  - タブ切替/cancel/send failure は request-owned build/snapshot を固定 reclaimerへ渡し、Full時は固定1 debtとして保持する。
+- **[メールボックスの容量と優先順位](../../rust/src/app/tests/index_pipeline/mailbox_arbitration.rs)**
+  - 固定2 finalizerとreclaimer Fullでもpublished terminalがworker slotを解放して新Active requestを優先し、第三terminalはmailboxに留まり、deferred activation後にpartial/pending/continuation 10万件を完全commitすることを検証する。
+- **[再アクティブ化と要求の上限](../../rust/src/app/tests/pipeline_tests.rs)**
+  - superseded Warmの再activationは全ownerのreclaimer admission完了まで延期し、terminal mailboxとFull debtのproduction frame順序でもfresh generationを1回だけ開始する。
+  - current再選択・新規tab・closed-tab restore・active closeは古いdeferred activationを取り消す。
+  - A→B→C→Aの24回反復でinflight 2・queue 4・route/mailbox/superseded 6・finalizer 2・stale debt 1の上限と最終quiescenceを直接検証する。
+- **[終了時の所有権](../../rust/src/app/tests/shutdown.rs)**
+  - current+superseded generationのclose成功/Full rollbackとshutdownのmailbox/ReplaceAll/stale debt、未完了/scratch待ちfinalizationを直接検証する。
+- **[タブ切替時の受信順](../../rust/src/app/tests/tab_background_responses.rs)**
+  - 同requestのActive→Warm→Activeと複数往復でold pending/remainder/後続Batchの受信順を最終all/visible snapshotまで保持し、両terminal route、ReplaceAll、空ownerのreclaimer Full復元、request-scopeと別Warm quota、deferred controlの早期適用防止を検証する。
+- **[フレーム時間の判定](../../rust/src/app/tests/finalization_timing.rs)**
+  - finalization frameの100ms wall-clock上限は維持し、要求ID・frame番号・処理前後の進捗・Unixのthread CPU時間と計測bracket・CPU実行外時間の下限を記録し、macOS/LinuxではOS thread IDと単調時計windowも相関に使う。
+  - CPU実行外時間だけでscheduler待ちと断定しない。
+  - 明示的なtest-only CPU/sleep/process-stop対照実験も元の100ms超過をFAILのまま保持する。
+  - CPU時間が小さくてもwall超過を失敗とするguard testを持ち、再試行やCPU時間への置換で合格にしない。
 
 ### Preview timezone coverage (TC-012B, TC-221 / SP-010, SP-025)
 
