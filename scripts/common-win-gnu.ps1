@@ -224,6 +224,22 @@ function Get-FlistWalkerTargetDirectory {
     }
 }
 
+function Get-FlistWalkerBuiltExecutable {
+    param([Parameter(Mandatory = $true)][string[]]$Messages)
+
+    $paths = @(foreach ($line in $Messages) {
+        $item = $line | ConvertFrom-Json
+        if ($item.reason -eq 'compiler-artifact' -and $item.target.name -ceq 'flistwalker' -and
+            $item.target.kind -contains 'bin' -and $item.executable) {
+            $item.executable
+        }
+    })
+    if ($paths.Count -ne 1 -or -not [IO.Path]::IsPathRooted($paths[0])) {
+        throw 'Expected exactly one flistwalker executable in Cargo build output.'
+    }
+    return $paths[0]
+}
+
 function Get-FlistWalkerDebugExecutable {
     param(
         [Parameter(Mandatory = $true)][string]$RustDir,

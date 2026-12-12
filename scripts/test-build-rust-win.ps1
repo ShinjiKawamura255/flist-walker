@@ -56,6 +56,15 @@ foreach ($script in $scripts) {
 
 . (Join-Path $PSScriptRoot 'common-win-gnu.ps1')
 
+$artifacts = @(
+    '{"reason":"compiler-artifact","target":{"name":"other","kind":["bin"]},"executable":"C:/other.exe"}'
+    '{"reason":"compiler-artifact","target":{"name":"flistwalker","kind":["bin"]},"executable":"C:/out/custom/debug/flistwalker.exe"}'
+    '{"reason":"build-finished","success":true}'
+)
+Assert-Equal (Get-FlistWalkerBuiltExecutable $artifacts) 'C:/out/custom/debug/flistwalker.exe' 'Use the binary Cargo actually built.'
+Assert-Throws { Get-FlistWalkerBuiltExecutable @($artifacts[0]) } 'No fallback to stale binaries.'
+Assert-Throws { Get-FlistWalkerBuiltExecutable ($artifacts + $artifacts) } 'Do not guess between multiple build outputs.'
+
 $rustDir = (Resolve-Path (Join-Path $PSScriptRoot '..\rust')).Path
 $expectedDir = Join-Path $rustDir 'alternate output'
 foreach ($arguments in @(@('--target-dir', 'alternate output'), @('--target-dir=alternate output'))) {
