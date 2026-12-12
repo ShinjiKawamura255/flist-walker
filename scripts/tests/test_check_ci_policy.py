@@ -170,14 +170,19 @@ class CiPolicyTests(unittest.TestCase):
             ("release-tagged.yml", "release-cargo-audit"),
         ):
             workflow = (ROOT / ".github/workflows" / workflow_name).read_text()
-            install = next(
-                line for line in workflow.splitlines()
-                if line.startswith("        run: cargo +") and " install cargo-audit " in line
-            )
+            install = workflow.split("      - name: Install cargo-audit\n", 1)[1].split(
+                "\n      - name:", 1
+            )[0].rstrip()
             step = f"      - name: Install cargo-audit\n{install}"
             audit_step = "      - name: Run cargo audit\n        run: cargo audit"
-            self.assertIn("--rev 8fd04ff6ab0f95e3be8e30d819e54051d889da24", install)
+            self.assertIn("update -p serde@1.0.229 --precise 1.0.230", install)
+            self.assertIn("--detach 8fd04ff6ab0f95e3be8e30d819e54051d889da24", install)
+            self.assertIn("706ae64be594c5e95979667dcf28b488fc1dfd3e659877682afb9b769ffa8d41  Cargo.lock", install)
+            self.assertIn("sha256sum --check -", install)
             self.assertEqual([], POLICY.validate_workflow(workflow_name, workflow))
+            extra_install = workflow + f"\n          cargo +{POLICY.PINNED_RUST} install cargo-audit --path ./cargo-audit --locked --force\n"
+            self.assertTrue(any("cargo-audit install count" in item for item in
+                                POLICY.validate_workflow(workflow_name, extra_install)))
             mutations = (
                 (step, ""),
                 (f"  {job_name}:\n", f"  {job_name}:\n    if: false\n"),
@@ -191,7 +196,13 @@ class CiPolicyTests(unittest.TestCase):
                 (install, install.replace(" --locked", "")),
                 (install, install.replace(" --force", "")),
                 (install, install.replace(f" +{POLICY.PINNED_RUST}", "")),
-                (install, install.replace("--rev ", "--branch ")),
+                (install, install.replace("--detach ", "--branch ")),
+                (install, install.replace("set -euo pipefail", "set +e")),
+                (install, install.replace("serde@1.0.229", "serde_json")),
+                (install, install.replace("--precise 1.0.230", "--precise 1.0.229")),
+                (install, install.replace("706ae64b", "00000000")),
+                (install, install.replace("sha256sum --check -", "cat")),
+                (install, install.replace("--path ./cargo-audit", "--path .")),
                 (install, install.replace("rustsec/rustsec.git", "example/rustsec.git")),
                 (install, install.replace("8fd04ff6ab0f95e3be8e30d819e54051d889da24", "8fd04ff")),
                 (install, install + " --rev " + "0" * 40),
@@ -244,11 +255,11 @@ class CiPolicyTests(unittest.TestCase):
         workflow_name = "ci-cross-platform.yml"
         workflow = (ROOT / ".github/workflows" / workflow_name).read_text()
         cov = f"cargo +{POLICY.PINNED_RUST} install cargo-llvm-cov --version {POLICY.PINNED_CARGO_LLVM_COV} --locked --force"
-        audit = next(line.strip().removeprefix("run: ") for line in workflow.splitlines()
-                     if "run: cargo +" in line and " install cargo-audit " in line)
+        audit = next(line.strip() for line in workflow.splitlines()
+                     if line.strip().startswith("cargo +") and " install cargo-audit " in line)
         for first, second in ((cov, audit), (audit, cov)):
             second_tool = second.split()[3]
-            old_pin = POLICY.PINNED_CARGO_LLVM_COV if second_tool == "cargo-llvm-cov" else POLICY.PINNED_CARGO_AUDIT_REV
+            old_pin = POLICY.PINNED_CARGO_LLVM_COV if second_tool == "cargo-llvm-cov" else "./cargo-audit"
             for separator in (";", "&&", "|"):
                 with self.subTest(second_tool=second_tool, separator=separator):
                     commands = f"{first} {separator} {second.replace(old_pin, 'invalid-pin')}"

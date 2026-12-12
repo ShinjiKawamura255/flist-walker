@@ -311,7 +311,16 @@ jobs:
           toolchain: 1.97.1
 
       - name: Install cargo-audit
-        run: cargo +1.97.1 install cargo-audit --git https://github.com/rustsec/rustsec.git --rev 8fd04ff6ab0f95e3be8e30d819e54051d889da24 --locked --force
+        run: |
+          set -euo pipefail
+          audit_src="$(mktemp -d)"
+          git -C "$audit_src" init --quiet
+          git -C "$audit_src" fetch --depth 1 https://github.com/rustsec/rustsec.git 8fd04ff6ab0f95e3be8e30d819e54051d889da24
+          git -C "$audit_src" checkout --quiet --detach 8fd04ff6ab0f95e3be8e30d819e54051d889da24
+          cd "$audit_src"
+          cargo +1.97.1 update -p serde@1.0.229 --precise 1.0.230
+          echo "706ae64be594c5e95979667dcf28b488fc1dfd3e659877682afb9b769ffa8d41  Cargo.lock" | sha256sum --check -
+          cargo +1.97.1 install cargo-audit --path ./cargo-audit --locked --force
 
       - name: Run cargo audit
         run: cargo audit

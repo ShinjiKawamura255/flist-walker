@@ -11,6 +11,7 @@ from pathlib import Path
 
 PINNED_RUST = "1.97.1"
 PINNED_CARGO_AUDIT_REV = "8fd04ff6ab0f95e3be8e30d819e54051d889da24"
+AUDIT_LOCK_SHA256 = "706ae64be594c5e95979667dcf28b488fc1dfd3e659877682afb9b769ffa8d41"
 CARGO_AUDIT_REPOSITORY = "https://github.com/rustsec/rustsec.git"
 PINNED_CARGO_LLVM_COV = "0.8.7"
 AUDIT_JOBS = {
@@ -97,11 +98,24 @@ def _named_step_blocks(job_block: str, step_name: str) -> list[str]:
 
 
 def _audit_install_arguments() -> list[str]:
-    return [
-        "--git", CARGO_AUDIT_REPOSITORY,
-        "--rev", PINNED_CARGO_AUDIT_REV,
-        "--locked", "--force",
+    return ["--path", "./cargo-audit", "--locked", "--force"]
+
+
+def _audit_install_block() -> str:
+    # The upstream lock still contains three yanked Serde packages. Bind the
+    # entire replacement lock before any of the tool's build scripts can run.
+    lines = [
+        "set -euo pipefail",
+        'audit_src="$(mktemp -d)"',
+        'git -C "$audit_src" init --quiet',
+        f'git -C "$audit_src" fetch --depth 1 {CARGO_AUDIT_REPOSITORY} {PINNED_CARGO_AUDIT_REV}',
+        f'git -C "$audit_src" checkout --quiet --detach {PINNED_CARGO_AUDIT_REV}',
+        'cd "$audit_src"',
+        f"cargo +{PINNED_RUST} update -p serde@1.0.229 --precise 1.0.230",
+        f'echo "{AUDIT_LOCK_SHA256}  Cargo.lock" | sha256sum --check -',
+        " ".join([f"cargo +{PINNED_RUST} install cargo-audit", *_audit_install_arguments()]),
     ]
+    return "|\n          " + "\n          ".join(lines)
 
 
 def _validate_blocking_audit_job(workflow_name: str, text: str) -> list[str]:
@@ -134,9 +148,7 @@ def _validate_blocking_audit_job(workflow_name: str, text: str) -> list[str]:
         return [violation]
     if job.count("    defaults:\n      run:\n        shell: bash\n        working-directory: rust\n") != 1:
         return [violation]
-    install = " ".join(
-        [f"cargo +{PINNED_RUST} install cargo-audit", *_audit_install_arguments()]
-    )
+    install = _audit_install_block()
     previous_step = -1
     for step_name, command in (("Install cargo-audit", install), ("Run cargo audit", "cargo audit")):
         steps = _named_step_blocks(job, step_name)
@@ -393,6 +405,10 @@ def validate_workflow(name: str, text: str) -> list[str]:
 
     if not is_canary and "rust-toolchain@" in text and f"toolchain: {PINNED_RUST}" not in text:
         violations.append(f"{name}: Rust must be pinned to {PINNED_RUST}")
+    # A local source path is valid only once, inside the verified audit job.
+    audit_installs = re.findall(r"\bcargo(?:[ \t]+\+\S+)?[ \t]+install[ \t]+cargo-audit\b", text)
+    if len(audit_installs) != int(name in AUDIT_JOBS):
+        violations.append(f"{name}: unexpected cargo-audit install count")
     # Parse one shell command so comments/adjacent commands cannot lend a pin.
     for install in re.finditer(
         r"\bcargo(?:[ \t]+\+\S+)?[ \t]+install[ \t]+(?:cargo-audit|cargo-llvm-cov)",
