@@ -50,7 +50,9 @@ def rule_matches(path: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
 
 
-def classify_paths(paths: list[str], rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def classify_paths(
+    paths: list[str], rules: list[dict[str, Any]], *, unclassified: list[str] | None = None
+) -> list[dict[str, Any]]:
     selected: dict[str, dict[str, Any]] = {}
     for path in paths:
         matched = False
@@ -59,6 +61,8 @@ def classify_paths(paths: list[str], rules: list[dict[str, Any]]) -> list[dict[s
                 selected[rule["id"]] = rule
                 matched = True
         if not matched:
+            if unclassified is not None:
+                unclassified.append(path)
             fallback = next(rule for rule in rules if rule["id"] == "VM-002")
             selected[fallback["id"]] = fallback
     return [selected[key] for key in sorted(selected)]
@@ -66,6 +70,7 @@ def classify_paths(paths: list[str], rules: list[dict[str, Any]]) -> list[dict[s
 
 def build_plan(paths: list[str], rules: list[dict[str, Any]]) -> dict[str, Any]:
     changed = sorted(set(paths))
+    unclassified: list[str] = []
     validations = [
         {
             "id": rule["id"],
@@ -73,7 +78,7 @@ def build_plan(paths: list[str], rules: list[dict[str, Any]]) -> dict[str, Any]:
             "detail": rule["detail"],
             "checklists": rule["checklists"],
         }
-        for rule in classify_paths(changed, rules)
+        for rule in classify_paths(changed, rules, unclassified=unclassified)
     ]
     return {
         "schema": "flistwalker.validation-plan.v1",
@@ -81,6 +86,7 @@ def build_plan(paths: list[str], rules: list[dict[str, Any]]) -> dict[str, Any]:
         "validations": validations,
         "notes": [
             "Unknown non-document paths fail closed to VM-002.",
+            *(f"Unclassified: {path}" for path in unclassified),
             "Read every selected intent checklist and detail document; filenames cannot infer every required condition.",
         ],
     }

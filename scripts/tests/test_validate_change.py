@@ -25,7 +25,13 @@ class ValidateChangeTests(unittest.TestCase):
             "rust/src/app/render.rs": {"VM-002"},
             "rust/src/indexer/walker.rs": {"VM-003"},
             "rust/src/query.rs": {"VM-004"},
-            "rust/src/updater.rs": {"VM-005"},
+            "rust/src/query/compiled.rs": {"VM-004"},
+            "rust/src/ignore_list.rs": {"VM-004"},
+            "rust/src/actions.rs": {"VM-004", "VM-005"},
+            "rust/src/actions/backend.rs": {"VM-004", "VM-005"},
+            "rust/src/command_exec.rs": {"VM-005"},
+            "rust/src/update_security.rs": {"VM-005"},
+            "rust/src/cli_tui/filelist.rs": {"VM-003", "VM-005"},
             "scripts/gui-headful-smoke.sh": {"VM-006"},
             ".github/ISSUE_TEMPLATE/bug_report.yml": {"VM-007"},
             "rust/src/runtime_config.rs": {"VM-008"},
@@ -62,6 +68,8 @@ class ValidateChangeTests(unittest.TestCase):
                 self.assertTrue(expected <= selected, selected)
 
     def test_unknown_non_document_path_fails_closed_to_general_code(self) -> None:
+        plan = VALIDATE.build_plan(["tools/unknown.rs", "rust/src/query.rs"], self.rules)
+        self.assertIn("Unclassified: tools/unknown.rs", VALIDATE.render_text(plan))
         selected = {
             item["id"]
             for item in VALIDATE.classify_paths(["tools/new-unknown-file.xyz"], self.rules)
