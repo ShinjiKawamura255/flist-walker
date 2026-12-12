@@ -367,6 +367,16 @@ def test_regression_v0340_accepts_exact_v0341_inventory(
     assert result.returncode == 0, result.stderr
 
 
+def test_regression_v0341_accepts_exact_v0342_inventory(
+    script: Path, manifest: Path, digest: str
+) -> None:
+    names = release_inventory("0.34.2")
+    assert len(names) == 26
+    write_manifest(manifest, names, digest)
+    result = run(script, manifest, "0.34.1", "0.34.2")
+    assert result.returncode == 0, result.stderr
+
+
 def test_regression_v0340_rejects_non_increasing_versions(
     script: Path, manifest: Path, digest: str
 ) -> None:
@@ -433,6 +443,7 @@ def main() -> int:
         test_regression_v0331_rejects_non_increasing_versions(script, manifest, digest)
         test_regression_v0340_accepts_exact_v0341_inventory(script, manifest, digest)
         test_regression_v0340_rejects_non_increasing_versions(script, manifest, digest)
+        test_regression_v0341_accepts_exact_v0342_inventory(script, manifest, digest)
         test_regression_candidate_must_be_newer_than_previous_release(
             script, manifest, digest
         )
