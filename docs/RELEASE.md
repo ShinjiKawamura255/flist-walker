@@ -115,7 +115,8 @@
   - `x86_64-w64-mingw32-windres`
   - `x86_64-w64-mingw32-strip`
 - Ubuntu / Debian 系: `sudo apt install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64`
-- release profile は `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"` を使い、ビルド後に `x86_64-w64-mingw32-strip` で最終 EXE を追加圧縮する
+- release profile は `lto = "thin"`, `codegen-units = 1`, `panic = "unwind"`, `strip = "symbols"` を使い、ビルド後に `x86_64-w64-mingw32-strip` で最終 EXE を追加圧縮する
+- FileList の置換・復旧中の panic を捕捉するため、配布ビルドで abort に上書きしない。profile 変更時は `rust/` で `cargo rustc --release --locked --lib -- --print cfg` の `panic="unwind"` と TC-165 の rollback・強制終了後の再試行を確認する。
 
 2. リリースアセットを生成する。
 - WSL/Linux: `./scripts/prepare-release.sh v0.2.0`

@@ -15,6 +15,13 @@ SPEC.loader.exec_module(CONTRACT)
 
 
 class RepoContractTests(unittest.TestCase):
+    def test_tc165_release_supports_filelist_panic_recovery(self) -> None:
+        # Rust test harnesses unwind even if the shipping profile aborts.
+        import tomllib
+
+        manifest = tomllib.loads((ROOT / "rust/Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual("unwind", manifest["profile"]["release"].get("panic", "unwind"))
+
     def write(self, root: Path, relative: str, text: str) -> None:
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)

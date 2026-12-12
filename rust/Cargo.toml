@@ -79,5 +79,6 @@ winres = "0.1"
 [profile.release]
 codegen-units = 1
 lto = "thin"
-panic = "abort"
+# FileList replacement and rollback report failures via catch_unwind.
+panic = "unwind"
 strip = "symbols"
