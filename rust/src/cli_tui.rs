@@ -377,7 +377,13 @@ fn run_event_loop<W: Write>(
             state.last_query_change = None;
             state.status = "Searching...".to_string();
             state.dirty = true;
-            let _ = search_tx.send(state.next_search_request(state.root.clone(), options.limit));
+            if search_tx
+                .send(state.next_search_request(state.root.clone(), options.limit))
+                .is_err()
+            {
+                state.cancel_active_search();
+                state.status = "Search worker unavailable".into();
+            }
         }
 
         if state.dirty {
@@ -785,7 +791,7 @@ fn update_preview_visibility(state: &mut TuiState, width: u16, height: u16) -> b
     visible
 }
 
-fn request_preview_for_current(state: &mut TuiState, preview_tx: &mpsc::Sender<PreviewRequest>) {
+fn request_preview_for_current(state: &mut TuiState, preview_tx: &LatestSender<PreviewRequest>) {
     let Some(request) = state.next_preview_request() else {
         state.dirty = true;
         return;

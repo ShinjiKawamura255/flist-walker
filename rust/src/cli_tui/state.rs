@@ -1,3 +1,4 @@
+use super::protocol::LatestSender;
 use super::protocol::{
     CandidateBatches, FileListDiscoveryOwnership, FileListWorkerResult, IndexRequest,
     PreviewRequest, SearchRequest, TuiActionFreshness, TuiActionRequest,
@@ -212,7 +213,7 @@ pub(super) struct PreviewRequestIdentity {
 impl TuiState {
     pub(super) fn dispatch_current_index(
         &mut self,
-        index_tx: &mpsc::Sender<IndexRequest>,
+        index_tx: &LatestSender<IndexRequest>,
         freshness: &TuiIndexFreshness,
     ) -> Result<(), mpsc::SendError<IndexRequest>> {
         let request = self.next_index_request(self.root.clone());

@@ -1,4 +1,5 @@
 use super::input::selected_paths;
+use super::protocol::LatestSender;
 use super::protocol::{
     FileListWorkerResult, IndexRequest, TuiActionFreshness, TuiExit, TuiFileListDiscoveryRequest,
     TuiFileListRequest, TuiIndexFreshness,
@@ -212,7 +213,7 @@ pub(super) fn settle_filelist_discovery(
     request_id: u64,
     root: &Path,
     settlement: FileListDiscoverySettlement,
-    index_tx: &mpsc::Sender<IndexRequest>,
+    index_tx: &LatestSender<IndexRequest>,
     index_freshness: &TuiIndexFreshness,
     action_freshness: &TuiActionFreshness,
 ) -> Option<TuiExit> {
@@ -305,7 +306,7 @@ pub(super) fn filelist_worker_failure(
 pub(super) fn settle_filelist(
     state: &mut TuiState,
     settlement: FileListSettlement,
-    index_tx: &mpsc::Sender<IndexRequest>,
+    index_tx: &LatestSender<IndexRequest>,
     index_freshness: &TuiIndexFreshness,
     action_freshness: &TuiActionFreshness,
 ) -> Option<TuiExit> {
