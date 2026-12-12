@@ -80,6 +80,8 @@ pub struct PreparedCandidate {
 struct MatchText<'a> {
     name: &'a str,
     full: &'a str,
+    original_name: &'a str,
+    original_full: &'a str,
     prepared: Option<&'a PreparedCandidate>,
 }
 
@@ -117,6 +119,8 @@ impl PreparedCandidate {
         MatchText {
             name: &self.name,
             full: &self.full,
+            original_name: &self.filename,
+            original_full: &self.visible,
             prepared: Some(self),
         }
     }
@@ -241,6 +245,7 @@ pub struct CompiledQuery {
     score_query: String,
     ignore_case: bool,
     rank_projection: RankProjection,
+    preserve_regex_case: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -346,6 +351,10 @@ impl CompiledQuery {
         Ok(Self {
             exact_terms,
             exclude_terms,
+            preserve_regex_case: options.ignore_case
+                && include_terms
+                    .iter()
+                    .any(|term| matches!(term.matcher, IncludeMatcher::Regex(_))),
             include_terms,
             include_literal_bonus_terms,
             include_exact_bonus_terms,
@@ -451,6 +460,7 @@ impl CompiledQuery {
             let normalized_path = normalize_windows_path(path);
             let (filename, mut full) = filename_and_visible(&normalized_path, scope);
             let name = normalize_text(filename, self.ignore_case);
+            let original = self.preserve_regex_case.then(|| full.clone());
             if self.ignore_case {
                 full.make_ascii_lowercase();
             }
@@ -458,6 +468,8 @@ impl CompiledQuery {
                 MatchText {
                     name: &name,
                     full: &full,
+                    original_name: filename,
+                    original_full: original.as_deref().unwrap_or(&full),
                     prepared: None,
                 },
                 matcher,
@@ -475,6 +487,7 @@ impl CompiledQuery {
         // Unknown kinds start with their filename suffix. Only probe the
         // filesystem if removing it for a directory changes the result.
         candidate.extension.clear();
+        candidate.extension_visible.clear();
         let directory_score = self.rank_text(candidate.match_text(), matcher);
         if score != directory_score && resolve_is_dir() {
             directory_score
@@ -798,7 +811,21 @@ fn matches_include_literal(pattern: &LiteralPattern, name: &str, full: &str) -> 
 fn matches_include_matcher(matcher: &ScopedIncludeMatcher, candidate: MatchText<'_>) -> bool {
     let (name, full) = candidate.field(matcher.field);
     match &matcher.matcher {
-        IncludeMatcher::Regex(regex) => regex.is_match(name) || regex.is_match(full),
+        // Inline flags can disable case folding for only part of a pattern.
+        // The engine must see the same original characters as the highlighter.
+        IncludeMatcher::Regex(regex) => match matcher.field {
+            QueryField::Any => {
+                regex.is_match(candidate.original_name) || regex.is_match(candidate.original_full)
+            }
+            QueryField::Name => regex.is_match(candidate.original_name),
+            field => {
+                let prepared = candidate
+                    .prepared
+                    .expect("scoped regex requires prepared fields");
+                let (text, _) = prepared.regex_field(field);
+                regex.is_match(&text)
+            }
+        },
         IncludeMatcher::Alternatives(alternatives) => alternatives.iter().any(|alternative| {
             if alternative.exact {
                 matches_anchored_literal(&alternative.literal, name)
@@ -1036,6 +1063,26 @@ fn add_pattern_positions(
     spans.extend(visible_hits);
 }
 
+impl PreparedCandidate {
+    fn regex_field(&self, field: QueryField) -> (std::borrow::Cow<'_, str>, usize) {
+        match field {
+            QueryField::Any => unreachable!("unscoped regex tries basename and path"),
+            QueryField::Name => (self.filename.as_str().into(), self.filename_start),
+            QueryField::Path => (
+                self.visible[self.field_path_byte_start..]
+                    .replace('\\', "/")
+                    .into(),
+                self.field_path_start,
+            ),
+            QueryField::Dir => (
+                self.directory_visible.replace('\\', "/").into(),
+                self.field_path_start,
+            ),
+            QueryField::Ext => (self.extension_visible.as_str().into(), self.extension_start),
+        }
+    }
+}
+
 fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec<usize> {
     let mut spans = BTreeSet::new();
     let text = candidate.match_text();
@@ -1070,22 +1117,7 @@ fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec
                         );
                     }
                 } else {
-                    let (text, offset) = match matcher.field {
-                        QueryField::Any => unreachable!(),
-                        QueryField::Name => (candidate.filename.clone(), candidate.filename_start),
-                        QueryField::Path => (
-                            candidate.visible[candidate.field_path_byte_start..].replace('\\', "/"),
-                            candidate.field_path_start,
-                        ),
-                        QueryField::Dir => (
-                            candidate.directory_visible.replace('\\', "/"),
-                            candidate.field_path_start,
-                        ),
-                        QueryField::Ext => (
-                            candidate.extension_visible.clone(),
-                            candidate.extension_start,
-                        ),
-                    };
+                    let (text, offset) = candidate.regex_field(matcher.field);
                     spans.extend(
                         regex_positions(&text, regex)
                             .into_iter()

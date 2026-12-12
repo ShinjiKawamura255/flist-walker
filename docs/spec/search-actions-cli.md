@@ -10,6 +10,7 @@
 - MUST: `^` / `$` は非 regex モードでは「先頭/末尾の隣接文字制約 + ファジー評価」として評価する。
 - MUST: regex モードでも include token が regex 構文（例: `[](){}.*+?\\`）を含まない plain token の場合は、非 regex モードと同じファジー条件として評価する。
 - MUST: regex モードで include token が regex 構文を含む場合のみ、その token を regex として評価する。
+- MUST: regex は元の文字の大小を保って照合する。Ignore Case は初期値として適用し、`(?-i)` などの局所指定は検索と強調表示の両方で尊重する。
 - MUST: regex token では括弧・文字クラス・escape の外側にある `|` に query-level OR を適用する。exact alternative は regex と混在してもリテラル条件を保ち、空 alternative によって全候補へ一致してはならない。
 - MUST: token 内の `|` は OR alternative として評価し、空 alternative は別の有効 alternative がある場合に無視する。各 alternative の先頭にある `'` はその alternative だけを完全一致にする。
 - MUST: 検索結果のハイライトは search と同じ query interpretation を用い、exact / include / exclude / anchor / OR の解釈差を生じさせてはならない。

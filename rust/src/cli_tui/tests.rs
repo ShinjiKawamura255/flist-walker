@@ -1691,6 +1691,25 @@ fn tc_162_stale_index_responses_are_discarded_by_identity() {
 }
 
 #[test]
+fn tc_155_tui_regex_inline_case_preserves_original_basename() {
+    let mut state = TuiState::new("name:(?-i)ABC");
+    state.runtime_options.regex = true;
+    state.runtime_options.ignore_case = true;
+    let root = PathBuf::from("root");
+    state
+        .entries
+        .push(vec![root.join("ABC.txt"), root.join("abc.txt")]);
+    let (results, error) = search(
+        &state.next_search_request(root.clone(), 2),
+        &mut SearchPrefixCache::default(),
+        &mut TuiSearchSnapshotCache::default(),
+    );
+    assert!(error.is_none());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0, root.join("ABC.txt"));
+}
+
+#[test]
 fn tc_162_tui_search_applies_ignore_in_worker_snapshot_and_sorts_before_limit() {
     let entries = Arc::new(vec![CandidateBatch::from(vec![
         PathBuf::from("root/zeta.txt"),
