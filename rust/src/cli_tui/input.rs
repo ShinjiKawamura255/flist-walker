@@ -490,6 +490,32 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
     }
     let original_key = key;
     let key = normalize_emacs_shortcut(key);
+    if state.filelist_failure.is_some() {
+        use super::state::PendingFileListIntent;
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return KeyAction::Cancel,
+            (KeyCode::Esc, _) | (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
+                state.pending_filelist_intent = None;
+                state.filelist_failure = None;
+                state.dirty = true;
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                state.dirty = true;
+                state.filelist_failure = None;
+                return match state.pending_filelist_intent.take() {
+                    Some(PendingFileListIntent::SwitchRoot(path)) => KeyAction::SwitchRoot(path),
+                    Some(PendingFileListIntent::SelectOutput)
+                        if !state.pinned.is_empty() || state.current_path().is_some() =>
+                    {
+                        KeyAction::Select
+                    }
+                    _ => KeyAction::Continue,
+                };
+            }
+            _ => {}
+        }
+        return KeyAction::Continue;
+    }
     if state.preset_modal.is_some() {
         return super::presets::handle_preset_key(state, key);
     }
@@ -720,6 +746,7 @@ pub(super) fn insert_paste(state: &mut TuiState, pasted: &str) {
         return;
     }
     if pasted.is_empty()
+        || state.filelist_failure.is_some()
         || state.help.is_some()
         || state.options_overlay.is_some()
         || state.sort_picker.is_some()

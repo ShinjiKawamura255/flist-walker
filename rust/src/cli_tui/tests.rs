@@ -3061,6 +3061,103 @@ fn tc_166_stale_discovery_response_preserves_new_request_and_intent_regression()
 }
 
 #[test]
+fn tc_166_completion_between_polls_delivers_queued_report_before_disconnect() {
+    let (tx, result) = mpsc::channel();
+    let (start, wait) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        wait.recv().unwrap();
+        tx.send(FileListWorkerResult::DiscoveryFinished {
+            request_id: 7,
+            root: "root".into(),
+            discovered: None,
+            canceled: false,
+        })
+        .unwrap();
+        done_tx.send(()).unwrap();
+    });
+    let worker = ActiveFileListWorker {
+        cancel: Arc::new(AtomicBool::new(false)),
+        result,
+        done,
+        handle: Some(handle),
+    };
+    assert!(worker.poll_result().is_none());
+    start.send(()).unwrap();
+    while !worker.is_finished() {
+        thread::yield_now();
+    }
+    assert!(matches!(
+        worker.poll_result(),
+        Some(Ok(FileListWorkerResult::DiscoveryFinished {
+            request_id: 7,
+            ..
+        }))
+    ));
+    worker.join();
+}
+
+#[test]
+fn tc_166_failed_write_shows_recovery_and_dismisses_without_replay() {
+    let mut state = TuiState::new("");
+    state.pending_filelist_intent = Some(PendingFileListIntent::SwitchRoot("chosen".into()));
+    state.filelist_failure = Some("rollback failed at root/FileList.txt".into());
+    let mut frame = Vec::new();
+    render_filelist_failure(
+        &mut frame,
+        &state,
+        state.filelist_failure.as_ref().unwrap(),
+        80,
+        12,
+    )
+    .unwrap();
+    let text = String::from_utf8(frame).unwrap();
+    assert!(text.contains("chosen") && text.contains("FileList.txt"));
+    assert!(matches!(
+        handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        KeyAction::Continue
+    ));
+    assert!(state.filelist_failure.is_none() && state.pending_filelist_intent.is_none());
+}
+
+#[test]
+fn tc_166_failed_write_preserves_explicit_retry_and_never_replays_implicitly() {
+    let (tx, rx) = mpsc::channel();
+    let mut state = TuiState::new("draft");
+    let root = PathBuf::from("next");
+    for intent in [
+        PendingFileListIntent::SwitchRoot(root.clone()),
+        PendingFileListIntent::SelectOutput,
+    ] {
+        state.pinned = vec![PathBuf::from("chosen")];
+        state.pending_filelist_intent = Some(intent.clone());
+        assert!(settle_filelist(
+            &mut state,
+            FileListSettlement::Failed("rollback failed".into()),
+            &tx,
+            &TuiIndexFreshness::new(),
+            &TuiActionFreshness::new()
+        )
+        .is_none());
+        assert_eq!(state.pending_filelist_intent, Some(intent.clone()));
+        insert_paste(&mut state, "ignored");
+        assert_eq!(state.query, "draft");
+        assert!(rx.try_recv().is_err());
+        let action = handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        match intent {
+            PendingFileListIntent::SwitchRoot(_) => {
+                assert!(matches!(action, KeyAction::SwitchRoot(path) if path == root))
+            }
+            _ => assert!(matches!(action, KeyAction::Select)),
+        }
+        assert!(state.pending_filelist_intent.is_none());
+    }
+}
+
+#[test]
 fn tc_166_filelist_failure_does_not_resume_select_or_root_but_cancel_exits_one() {
     let (index_tx, _index_rx) = mpsc::channel();
     let freshness = TuiIndexFreshness::new();
@@ -3160,6 +3257,7 @@ fn tc_166_filelist_missing_or_panicked_worker_never_resumes_success_intents() {
     while !worker.is_finished() {
         thread::yield_now();
     }
+    assert!(matches!(worker.poll_result(), Some(Err(_))));
     assert!(matches!(
         worker.result.try_recv(),
         Err(mpsc::TryRecvError::Disconnected)
