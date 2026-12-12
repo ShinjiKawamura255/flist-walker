@@ -269,20 +269,25 @@ $ReportTemplate = Join-Path $RepoRoot "docs\GUI-TESTREPORT.template.md"
 Initialize-GuiFixture -FixtureDir $FixtureDir -DestinationBase $BaseDir `
     -EvidenceDir $EvidenceDir -ReportTemplate $ReportTemplate
 
-if (-not $NoBuild) {
+if ($NoBuild) {
+    $SourceAppPath = Get-FlistWalkerDebugExecutable -RustDir $RustDir -Cargo $Cargo
+} else {
+    $previousEncoding = [Console]::OutputEncoding
     Push-Location -LiteralPath $RustDir
     try {
-        & $Cargo build --locked --bin flistwalker
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $messages = & $Cargo build --locked --bin flistwalker --message-format=json-render-diagnostics
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with code $LASTEXITCODE"
         }
+        $SourceAppPath = Get-FlistWalkerBuiltExecutable $messages
     }
     finally {
         Pop-Location
+        [Console]::OutputEncoding = $previousEncoding
     }
 }
 
-$SourceAppPath = Get-FlistWalkerDebugExecutable -RustDir $RustDir -Cargo $Cargo
 if (-not (Test-Path -LiteralPath $SourceAppPath -PathType Leaf)) {
     throw "Missing executable: $SourceAppPath"
 }
