@@ -17,12 +17,14 @@ from pathlib import Path
 
 from scripts import indexing_perf_contract as contract
 from scripts import indexing_perf as collector
+from scripts.tests.posix_case import posix_case
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@unittest.skipUnless(os.name == "posix", "collection requires POSIX; receipt validation is portable")
+@unittest.skipUnless(os.name in ("nt", "posix"), "collection requires POSIX; receipt validation is portable")
 class ProcessTests(unittest.TestCase):
+    @posix_case
     def test_simulated_collection_keeps_compiler_cache_out_of_runtime_fixtures(self):
         text=control_log();blueprint=synthetic_receipt(text)
         with tempfile.TemporaryDirectory() as name:
@@ -54,6 +56,7 @@ class ProcessTests(unittest.TestCase):
             receipt["fixtures_after"]=["xcrun_db"]
             with self.assertRaises(contract.ValidationError):collector.validate_receipt(receipt,text,"f1")
 
+    @posix_case
     def test_success_nonzero_timeout_and_surviving_descendant(self):
         programs = [
             ("print('owned child')", 5, True),
@@ -71,6 +74,7 @@ class ProcessTests(unittest.TestCase):
                     self.assertEqual(receipt["orphan_detected"], index == 3)
                     self.assertEqual(receipt["timed_out"], index == 2)
 
+    @posix_case
     def test_child_configuration_is_explicit_without_runtime_override_values(self):
         inherited = {"PATH":"path", "HOME":"same", "FLISTWALKER_SEARCH_THREADS":"secret",
                      "FW_INDEX_PERF_EXTRA_ENTRIES":"1", "RUSTFLAGS":"-C opt-level=0",
@@ -84,6 +88,7 @@ class ProcessTests(unittest.TestCase):
         for key in ["FLISTWALKER_SEARCH_THREADS", "RUSTFLAGS", "CARGO_BUILD_TARGET", "RUSTUP_TOOLCHAIN"]:
             self.assertNotIn(key, env)
 
+    @posix_case
     def test_failed_collection_preserves_receipt_log_and_owned_remnants_without_summary(self):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name);out=root/"run"
@@ -108,6 +113,7 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(receipt["compiler_temp_after"],["retained-root"])
             self.assertFalse((out/"summary.json").exists())
 
+    @posix_case
     def test_disposable_source_identity_rejects_untracked_or_modified_source(self):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)

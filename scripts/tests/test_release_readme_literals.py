@@ -7,11 +7,17 @@ import tempfile
 import unittest
 import zipfile
 
+if __package__:
+    from .posix_case import posix_case
+else:
+    from posix_case import posix_case
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReleaseReadmeLiteralTests(unittest.TestCase):
+    @posix_case
     def test_packaging_keeps_markdown_literals_without_executing_them(self):
         for platform, script, target, universal, fw in (
             ("windows-x86_64", "prepare-release.sh", "x86_64-pc-windows-gnu", "FlistWalker.exe", "fw.exe"),

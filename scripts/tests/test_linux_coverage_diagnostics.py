@@ -16,6 +16,11 @@ import types
 import unittest
 from unittest.mock import patch
 
+if __package__:
+    from .posix_case import posix_case
+else:
+    from posix_case import posix_case
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("linux_coverage_diagnostics", ROOT / "scripts/linux_coverage_diagnostics.py")
@@ -50,6 +55,7 @@ def core(path, executable, entry=0x401000, executable_mapping=True):
 
 
 class CoreIdentityTests(unittest.TestCase):
+    @posix_case
     def test_direct_child_core_is_identified_without_pid_index(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = DIAG.prepare_directory(Path(tmp))
@@ -61,6 +67,7 @@ class CoreIdentityTests(unittest.TestCase):
             self.assertEqual(actual["snapshot"], expected["snapshot"])
             self.assertEqual(actual["pid"], 321)
 
+    @posix_case
     def test_path_in_data_or_wrong_entry_does_not_identify_main_executable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = DIAG.prepare_directory(Path(tmp))
@@ -71,6 +78,7 @@ class CoreIdentityTests(unittest.TestCase):
                     with self.assertRaises(DIAG.DiagnosticError):
                         DIAG.identify_core(core(root / "cores/core-321-11", program, entry, execute), DIAG.registry(root))
 
+    @posix_case
     def test_binary_revision_cannot_replace_first_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = DIAG.prepare_directory(Path(tmp))
@@ -84,6 +92,7 @@ class CoreIdentityTests(unittest.TestCase):
             with self.assertRaises(DIAG.DiagnosticError):
                 DIAG.identify_core(core(root / "cores/core-321-11", program), DIAG.registry(root))
 
+    @posix_case
     def test_malformed_and_oversized_note_are_rejected_without_bulk_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = DIAG.prepare_directory(Path(tmp))
@@ -97,6 +106,7 @@ class CoreIdentityTests(unittest.TestCase):
                 with self.assertRaises(DIAG.DiagnosticError):
                     DIAG.identify_core(dumped, DIAG.registry(root))
 
+    @posix_case
     def test_invalid_file_note_and_elf_header_fields_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = DIAG.prepare_directory(Path(tmp))
@@ -127,6 +137,7 @@ class CoreIdentityTests(unittest.TestCase):
 
 
 class CoreReportingTests(unittest.TestCase):
+    @posix_case
     def test_unknown_or_failed_core_does_not_hide_later_parent_stack_and_all_raw_is_removed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = DIAG.prepare_directory(Path(tmp))
@@ -160,6 +171,7 @@ class CoreReportingTests(unittest.TestCase):
         with self.assertRaises(DIAG.DiagnosticError):
             DIAG.structured_output(json.dumps({"coverage_record": "PRIVATE_ARGUMENT_PROBE"}))
 
+    @posix_case
     def test_extractor_timeout_preserves_already_captured_fault_stack(self):
         for interrupted, unreaped in ((False, False), (True, False), (False, True), (True, True)):
             with self.subTest(interrupted=interrupted, unreaped=unreaped):
@@ -280,6 +292,7 @@ class ControllerTests(unittest.TestCase):
             self.assertTrue(any(command[-1] == "kernel.core_pattern=" + initial["pattern"] for command, _ in calls))
             return result, saved
 
+    @posix_case
     def test_original_exit_survives_extraction_and_restoration_failures(self):
         for options in ({}, {"restore_error": True}, {"extractor_error": True}):
             with self.subTest(options=options):
@@ -287,16 +300,19 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(code, 101)
                 self.assertEqual(saved["coverage_exit"], 101)
 
+    @posix_case
     def test_restore_failure_is_not_success_and_interruption_restores(self):
         self.assertEqual(self.exercise(0)[0], 0)
         self.assertEqual(self.exercise(0, restore_error=True)[0], 2)
         self.assertEqual(self.exercise(0, interrupted=True)[0], 143)
 
+    @posix_case
     def test_failed_native_pretest_blocks_real_coverage(self):
         code, saved = self.exercise(0, selftest_error=True)
         self.assertEqual(code, 2)
         self.assertIsNone(saved["coverage_exit"])
 
+    @posix_case
     def test_signal_during_second_analysis_preserves_first_stack_and_original_exit(self):
         code, saved = self.exercise(101, analysis_signal=True)
         self.assertEqual(code, 101)
@@ -305,6 +321,7 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("second_fault", saved["cores"][1]["stack"])
         self.assertIn("interrupted", saved["errors"])
 
+    @posix_case
     def test_signal_during_restore_finishes_both_restorations_and_readback(self):
         code, saved = self.exercise(101, restore_signal=True)
         self.assertEqual(code, 101)
