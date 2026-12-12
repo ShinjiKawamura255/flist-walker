@@ -15,6 +15,10 @@ use std::sync::Mutex;
 use std::thread;
 use unicode_width::UnicodeWidthChar;
 
+fn test_rows(rows: Vec<(PathBuf, f64)>) -> Arc<SearchRows> {
+    SearchRows::build(rows, || false).unwrap()
+}
+
 fn settle_filelist_discovery_for_test(
     state: &mut TuiState,
     request_id: u64,
@@ -203,7 +207,7 @@ fn tc_006_interactive_query_editing_marks_search_dirty() {
 #[test]
 fn tc_006_interactive_enter_returns_selected_path() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(vec![(PathBuf::from("selected.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("selected.txt"), 1.0)]);
 
     assert!(matches!(
         handle_key(
@@ -227,7 +231,7 @@ fn tc_006_escape_cancels_without_selecting() {
 #[test]
 fn tc_006_tab_toggles_multiple_pins() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(vec![
+    state.results = test_rows(vec![
         (PathBuf::from("one.txt"), 1.0),
         (PathBuf::from("two.txt"), 1.0),
     ]);
@@ -246,7 +250,7 @@ fn tc_006_tab_toggles_multiple_pins() {
 #[test]
 fn tc_162_tui_emacs_navigation_pin_and_select_follow_runtime_toggle() {
     let mut enabled = TuiState::new("");
-    enabled.results = Arc::new(
+    enabled.results = test_rows(
         (0..8)
             .map(|index| (PathBuf::from(format!("{index}.txt")), 1.0))
             .collect(),
@@ -335,7 +339,7 @@ fn tc_162_tui_emacs_navigation_pin_and_select_follow_runtime_toggle() {
 fn tc_162_tui_tab_pin_move_setting_applies_to_tab_backtab_and_ctrl_i() {
     let mut state = TuiState::new("");
     state.tab_pin_moves_to_next_row = true;
-    state.results = Arc::new(
+    state.results = test_rows(
         (0..3)
             .map(|index| (PathBuf::from(format!("{index}.txt")), 1.0))
             .collect(),
@@ -410,19 +414,100 @@ fn tc_162_tui_emacs_query_editing_uses_the_same_runtime_toggle() {
 }
 
 #[test]
+fn tc_162_tui_redraw_reuses_regex_and_skips_colorless_highlight() {
+    let mut state = TuiState::new("name:m.*rs");
+    state.runtime_options.regex = true;
+    state.runtime_options.ignore_case = true;
+    state.set_results(test_rows(vec![("main.rs".into(), 1.0)]), None);
+    crate::query::reset_compile_counts();
+    for (color, expected) in [(false, 0), (true, 1), (true, 1)] {
+        render_at(&mut Vec::new(), &mut state, color, 90, 20).unwrap();
+        assert_eq!(crate::query::query_compile_count(), expected);
+    }
+    state.runtime_options.ignore_case = false;
+    render_at(&mut Vec::new(), &mut state, true, 90, 20).unwrap();
+    assert_eq!(crate::query::query_compile_count(), 2);
+}
+
+#[test]
+fn tc_162_walker_kind_survives_tui_search_projection() {
+    let temp = TestTempDir::new("worker-kind");
+    fs::create_dir(temp.path.join("folder.rs")).unwrap();
+    let mut state = TuiState::new("ext:rs");
+    state.root = temp.path.clone();
+    state.runtime_options.source = TuiSource::Walker;
+    let request = state.next_index_request(temp.path.clone());
+    process_index_request(request, &|| false, |response| {
+        apply_worker_response(&mut state, response).unwrap()
+    });
+    let request = state.next_search_request(temp.path.clone(), 5);
+    let mut projected = TuiSearchSnapshotCache::default();
+    assert_eq!(state.entries.len(), 1);
+    // A known directory must not be reclassified using a later filesystem probe.
+    fs::remove_dir(temp.path.join("folder.rs")).unwrap();
+    let (results, error) = search(&request, &mut SearchPrefixCache::default(), &mut projected);
+    assert!(error.is_none() && results.is_empty());
+}
+
+#[test]
+fn tc_162_tui_row_lookup_is_cancellable_and_preserves_first_duplicate() {
+    let rows = vec![(PathBuf::from("repeated"), 0.0); 513];
+    let polls = std::cell::Cell::new(0);
+    assert!(SearchRows::build(rows.clone(), || {
+        polls.set(polls.get() + 1);
+        polls.get() == 2
+    })
+    .is_none());
+    let rows = test_rows(rows);
+    assert_eq!(rows.position(Path::new("repeated")), Some(0));
+    assert_eq!(rows.position(Path::new("missing")), None);
+}
+
+#[test]
+fn tc_162_tui_navigation_and_result_refresh_100k() {
+    let mut state = TuiState::new("name:module.*rs");
+    state.runtime_options.regex = true;
+    state.set_results(
+        test_rows(
+            (0..100_000)
+                .map(|i| (PathBuf::from(format!("module{i:06}.rs")), 1.0))
+                .collect(),
+        ),
+        None,
+    );
+    let rows = Arc::clone(&state.results);
+    state.selected = 99_998;
+    let mut samples = Vec::new();
+    for _ in 0..11 {
+        let start = Instant::now();
+        state.move_selection(1);
+        state.set_results(Arc::clone(&rows), None);
+        render_at(&mut Vec::new(), &mut state, true, 90, 24).unwrap();
+        samples.push(start.elapsed());
+        assert_eq!(state.selected, 99_999);
+        state.move_selection(-1);
+    }
+    samples.sort();
+    eprintln!(
+        "tui_100k navigation+refresh+render median={:?} max={:?}",
+        samples[5], samples[10]
+    );
+}
+
+#[test]
 fn tc_162_result_refresh_preserves_the_selected_path() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(vec![
+    state.results = test_rows(vec![
         (PathBuf::from("one.txt"), 1.0),
         (PathBuf::from("two.txt"), 0.5),
     ]);
     state.selected = 1;
 
     state.set_results(
-        vec![
+        test_rows(vec![
             (PathBuf::from("zero.txt"), 2.0),
             (PathBuf::from("two.txt"), 1.5),
-        ],
+        ]),
         None,
     );
 
@@ -433,9 +518,9 @@ fn tc_162_result_refresh_preserves_the_selected_path() {
 #[test]
 fn tc_162_hidden_pins_remain_part_of_the_final_selection() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(vec![(PathBuf::from("pinned.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("pinned.txt"), 1.0)]);
     handle_key(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    state.results = Arc::new(vec![(PathBuf::from("visible.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("visible.txt"), 1.0)]);
     state.selected = 0;
 
     assert_eq!(selected_paths(&state), vec![PathBuf::from("pinned.txt")]);
@@ -473,7 +558,7 @@ fn tc_162_stale_search_response_is_ignored_by_request_id() {
     let mut state = TuiState::new("new");
     state.root = PathBuf::from("root");
     state.active_search_request_id = Some(2);
-    state.results = Arc::new(vec![(PathBuf::from("current.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("current.txt"), 1.0)]);
     let search_options = state.runtime_options.search_options(state.sort_mode);
 
     apply_search_response(
@@ -482,7 +567,7 @@ fn tc_162_stale_search_response_is_ignored_by_request_id() {
         Path::new("root"),
         "new",
         search_options,
-        vec![(PathBuf::from("stale.txt"), 2.0)],
+        test_rows(vec![(PathBuf::from("stale.txt"), 2.0)]),
         None,
     );
     assert_eq!(state.results[0].0, PathBuf::from("current.txt"));
@@ -493,7 +578,7 @@ fn tc_162_stale_search_response_is_ignored_by_request_id() {
         Path::new("root"),
         "new",
         search_options,
-        vec![(PathBuf::from("latest.txt"), 3.0)],
+        test_rows(vec![(PathBuf::from("latest.txt"), 3.0)]),
         None,
     );
     assert_eq!(state.results[0].0, PathBuf::from("latest.txt"));
@@ -505,7 +590,7 @@ fn tc_162_stale_search_response_is_ignored_by_request_id() {
         Path::new("other-root"),
         "new",
         search_options,
-        vec![(PathBuf::from("wrong-root.txt"), 4.0)],
+        test_rows(vec![(PathBuf::from("wrong-root.txt"), 4.0)]),
         None,
     );
     assert_eq!(state.results[0].0, PathBuf::from("latest.txt"));
@@ -620,7 +705,7 @@ fn tc_162_initial_filelist_discovery_is_consumed_without_rescan_regression() {
     assert!(responses.iter().any(|response| matches!(
         response,
         WorkerResponse::IndexedBatch { entries, .. }
-            if entries.iter().any(|path| path.ends_with("listed.txt"))
+            if entries.iter().any(|entry| entry.path.ends_with("listed.txt"))
     )));
     assert!(responses.iter().any(|response| matches!(
         response,
@@ -805,18 +890,22 @@ fn tc_180_tui_index_request_applies_max_depth() {
         })
         .flatten()
         .collect::<Vec<_>>();
-    assert!(emitted.iter().any(|path| path.ends_with("visible.txt")));
-    assert!(!emitted.iter().any(|path| path.ends_with("hidden.txt")));
+    assert!(emitted
+        .iter()
+        .any(|entry| entry.path.ends_with("visible.txt")));
+    assert!(!emitted
+        .iter()
+        .any(|entry| entry.path.ends_with("hidden.txt")));
 }
 
 #[test]
 fn tc_162_candidate_batches_append_without_cloning_existing_paths() {
     let mut candidates = CandidateBatches::default();
-    candidates.push(vec![PathBuf::from("first.txt")]);
+    candidates.push(vec![PathBuf::from("first.txt").into()]);
     let search_snapshot = candidates.snapshot();
     let first_batch = Arc::clone(&search_snapshot[0].entries);
 
-    candidates.push(vec![PathBuf::from("second.txt")]);
+    candidates.push(vec![PathBuf::from("second.txt").into()]);
 
     assert_eq!(candidates.len(), 2);
     assert!(Arc::ptr_eq(&first_batch, &candidates.snapshot()[0].entries));
@@ -857,7 +946,7 @@ fn tc_162_query_editor_supports_delete_home_end_and_unicode_paste() {
 #[test]
 fn tc_162_page_navigation_uses_dynamic_viewport_rows() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(
+    state.results = test_rows(
         (0..20)
             .map(|index| (PathBuf::from(format!("{index}.txt")), 1.0))
             .collect(),
@@ -901,7 +990,7 @@ fn tc_162_unicode_clipping_uses_terminal_column_width() {
 #[test]
 fn tc_162_preview_toggle_collapse_and_reexpansion_preserve_preference() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(vec![(PathBuf::from("selected.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("selected.txt"), 1.0)]);
 
     assert!(update_preview_visibility(
         &mut state,
@@ -961,7 +1050,7 @@ fn tc_162_preview_toggle_collapse_and_reexpansion_preserve_preference() {
 fn tc_162_preview_response_requires_matching_request_root_and_path() {
     let mut state = TuiState::new("");
     state.root = PathBuf::from("root-a");
-    state.results = Arc::new(vec![
+    state.results = test_rows(vec![
         (PathBuf::from("root-a/one.txt"), 1.0),
         (PathBuf::from("root-a/two.txt"), 1.0),
     ]);
@@ -1513,7 +1602,7 @@ fn tc_162_help_overlay_matches_emacs_runtime_config() {
 #[test]
 fn tc_162_f2_options_and_f3_sort_overlays_have_precedence_without_side_effects() {
     let mut state = TuiState::new("draft");
-    state.results = Arc::new(vec![(PathBuf::from("selected.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("selected.txt"), 1.0)]);
     state.pinned.push(PathBuf::from("pinned.txt"));
 
     handle_key(&mut state, KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
@@ -1632,7 +1721,7 @@ fn tc_162_stale_index_responses_are_discarded_by_identity() {
         WorkerResponse::IndexedBatch {
             request_id: 1,
             root: PathBuf::from("root-a"),
-            entries: vec![PathBuf::from("stale.txt")],
+            entries: vec![PathBuf::from("stale.txt").into()],
         },
     )
     .expect("stale response ignored");
@@ -1642,7 +1731,7 @@ fn tc_162_stale_index_responses_are_discarded_by_identity() {
         WorkerResponse::IndexedBatch {
             request_id: 2,
             root: PathBuf::from("root-b"),
-            entries: vec![PathBuf::from("fresh.txt")],
+            entries: vec![PathBuf::from("fresh.txt").into()],
         },
     )
     .expect("fresh response accepted");
@@ -1682,7 +1771,7 @@ fn tc_162_stale_index_responses_are_discarded_by_identity() {
             root: PathBuf::from("root-b"),
             query: String::new(),
             options,
-            results: Arc::new(vec![(PathBuf::from("fresh.txt"), 1.0)]),
+            results: test_rows(vec![(PathBuf::from("fresh.txt"), 1.0)]),
             error: None,
         },
     )
@@ -1696,9 +1785,10 @@ fn tc_155_tui_regex_inline_case_preserves_original_basename() {
     state.runtime_options.regex = true;
     state.runtime_options.ignore_case = true;
     let root = PathBuf::from("root");
-    state
-        .entries
-        .push(vec![root.join("ABC.txt"), root.join("abc.txt")]);
+    state.entries.push(vec![
+        root.join("ABC.txt").into(),
+        root.join("abc.txt").into(),
+    ]);
     let (results, error) = search(
         &state.next_search_request(root.clone(), 2),
         &mut SearchPrefixCache::default(),
@@ -1997,7 +2087,7 @@ fn tc_162_source_transition_clears_source_scoped_state_before_reindex() {
 fn tc_162_every_reindex_clears_current_preview_and_pending_search_without_clearing_pins() {
     let mut state = TuiState::new("");
     state.root = PathBuf::from("root");
-    state.results = Arc::new(vec![(PathBuf::from("root/current.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("root/current.txt"), 1.0)]);
     state.pinned.push(PathBuf::from("root/pinned.txt"));
     state.preview = "stale preview".to_string();
     state.active_preview_request = Some(PreviewRequestIdentity {
@@ -2019,7 +2109,7 @@ fn tc_162_every_reindex_clears_current_preview_and_pending_search_without_cleari
 #[test]
 fn tc_162_root_picker_precedence_empty_state_and_small_viewport_are_safe() {
     let mut state = TuiState::new("query");
-    state.results = Arc::new(vec![(PathBuf::from("current.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("current.txt"), 1.0)]);
     handle_key(&mut state, KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
     assert!(state.root_picker.is_some());
     handle_key(
@@ -2061,7 +2151,7 @@ fn tc_162_root_switch_clears_old_scope_before_new_index_and_preserves_query_opti
     state.history_enabled = true;
     state.history_entries = vec!["history".to_string()];
     state.runtime_options.regex = true;
-    state.results = Arc::new(vec![(PathBuf::from("old-root/current.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("old-root/current.txt"), 1.0)]);
     state.pinned.push(PathBuf::from("old-root/pinned.txt"));
     state.preview = "old preview".to_string();
     state.active_search_request_id = Some(5);
@@ -2095,7 +2185,7 @@ fn tc_162_root_picker_selects_the_highlighted_root_and_refresh_keeps_pins() {
         KeyAction::SwitchRoot(ref root) if root == Path::new("second")
     ));
     state.pinned.push(PathBuf::from("old-root/pinned.txt"));
-    state.results = Arc::new(vec![(PathBuf::from("old-root/current.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("old-root/current.txt"), 1.0)]);
     state.next_index_request(state.root.clone());
     assert_eq!(state.pinned, vec![PathBuf::from("old-root/pinned.txt")]);
     assert!(state.results.is_empty());
@@ -2293,7 +2383,7 @@ fn tc_164_tui_actions_snapshot_only_the_current_row_not_pins() {
     let (root, current, pinned) = action_fixture("current-only");
     let mut state = TuiState::new("");
     state.root = root.clone();
-    state.results = Arc::new(vec![(current.clone(), 1.0)]);
+    state.results = test_rows(vec![(current.clone(), 1.0)]);
     state.pinned.push(pinned.clone());
     let freshness = TuiActionFreshness::new();
     let request = state
@@ -2419,7 +2509,7 @@ fn tc_164_tui_action_stale_cancel_and_executor_errors_are_safe() {
 #[test]
 fn tc_162_tui_action_keys_are_current_only_and_disabled_in_overlays() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(vec![(PathBuf::from("current.txt"), 1.0)]);
+    state.results = test_rows(vec![(PathBuf::from("current.txt"), 1.0)]);
     state.pinned.push(PathBuf::from("pinned.txt"));
     assert!(matches!(
         handle_key(
@@ -2689,7 +2779,9 @@ fn tc_166_filelist_uses_fresh_walker_snapshot_not_partial_tui_entries() {
     state.root = temp.path.clone();
     state.runtime_options.include_files = true;
     state.runtime_options.include_dirs = false;
-    state.entries.push(vec![temp.path.join("visible.txt")]);
+    state
+        .entries
+        .push(vec![temp.path.join("visible.txt").into()]);
     let request = state.next_filelist_request(false, true);
 
     let entries = build_filelist_snapshot(&request.root, request.follow_links, &|| false)
@@ -2968,7 +3060,7 @@ fn tc_166_select_output_intent_never_leaks_past_discovery_regression() {
     for outcome in ["success", "cancel", "failure"] {
         let mut state = TuiState::new("query");
         state.root = PathBuf::from("root");
-        state.results = Arc::new(vec![(PathBuf::from("picked.txt"), 1.0)]);
+        state.results = test_rows(vec![(PathBuf::from("picked.txt"), 1.0)]);
         let discovery = state.open_filelist_if_ready().expect("start discovery");
         assert!(matches!(
             handle_key(
@@ -3289,7 +3381,7 @@ fn alignment_tui_help_remains_discoverable_in_a_narrow_viewport() {
 #[test]
 fn alignment_tui_preview_supersession_cancels_old_request() {
     let mut state = TuiState::new("");
-    state.results = Arc::new(vec![
+    state.results = test_rows(vec![
         (PathBuf::from("first"), 1.0),
         (PathBuf::from("second"), 0.0),
     ]);
@@ -3381,7 +3473,7 @@ fn follow_links_tui_search_and_fresh_filelist_keep_link_options() {
     assert!(responses.iter().any(|response| match response {
         WorkerResponse::IndexedBatch { entries, .. } => entries
             .iter()
-            .any(|path| path.ends_with("alias/linked.txt")),
+            .any(|entry| entry.path.ends_with("alias/linked.txt")),
         _ => false,
     }));
     let filelist_request = state.next_filelist_request(false, false);

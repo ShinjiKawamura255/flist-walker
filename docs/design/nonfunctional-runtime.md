@@ -11,11 +11,12 @@
 - UI から各 bounded queue への送信は non-blocking `try_send` とし、`Full` では action を未受理として扱い、kind は queue 先頭、index は tab ごとの latest-only pending slot へ戻す。いずれも UI thread で capacity 解放を待たない。
 - kind worker は tab identity / epoch の最新性を metadata I/O より前に検証し、stale、tab 消失、共有状態の poison は metadata call 0 件の `kind=None` terminal response にする。index worker は supersede/cancel を root canonicalize より前に検証し、stale request は filesystem I/O 0 件の `Canceled` response にする。
 - 検索要求は入力ごとに発行しつつ、ワーカーでキューを集約して最新要求のみ処理する。同一 GUI tab または TUI current request の新要求は旧要求の token を cancel し、検索 collect loop は 256 候補ごとに停止判定して partial result を publish しない。
-- interactive CLI の候補 snapshot は immutable path batch を共有し、増分 append で既存 path 全件を複製しない。同じ batch identity と root/ignore scope の検索では worker-local の projected `Arc<Vec<Entry>>` を再利用し、prefix cache の source identity を維持する。
+- interactive CLI の候補 snapshot は種別付きの immutable Entry batch を共有し、増分 append で既存 path 全件を複製しない。同じ batch identity と root/ignore scope の検索では worker-local の projected `Arc<Vec<Entry>>` を再利用し、prefix cache の source identity を維持する。
 - interactive CLI の event loop は worker 応答を 1 iteration 最大 64 件だけ反映する。backlog 中は次回 poll timeout を 0 にするが、各 iteration の key polling は省略しない。
 - 検索要求は query を1回だけ `CompiledQuery` に変換し、各 path を1回だけ `PreparedCandidate` に変換する。rank-only 評価は match/score だけを返し、UI は query/options scope に保持した同じ compiled representation から可視行だけ span 付き評価する。
 - prefix cache は raw query の単調延長だけでなく、`ignore_case`、`prefer_relative`、正規化 root、live snapshot identity が一致する場合だけ候補 index を再利用する。
 - regex の照合と span 生成には大小文字を保持した同一の field 表現を渡す。大小文字の判定は regex engine に委ね、通常語とスコア用の正規化から分離する。
+- TUI は結果が256件を超えると search worker で最初の出現位置を path ごとに記録し、結果と同じ解放 guard に載せる。256件以下は直接探索する。描画用の compiled query と失敗結果は現在の query・regex・case に限って保持する。
 - unknown-kind の `ext:` query は candidate を file/directory projection の両方で評価し、match/score が異なる候補だけ `is_dir` を解決する。同値の候補では filesystem probe を行わない。
 - 10万件検索は TC-156 の fixed fixture、release mode、5回以上の sample で compile/cold/warm/query-shape/unknown-kind-ext/evaluated-candidate を分離計測し、100ms median target と weekly CI の 250ms hard ceiling を別々に扱う。
 - 100万件検索は TC-185 として TC-156 の weekly release-mode entrypoint 内で続けて実行する。fixture は計測外で構築し、selective/dense の2 shapeを空 cacheで各7回測定して nearest-rank p50/p95/p99 と deterministic result signature を出力する。RSS は fixture 前後、検索中 peak、候補・結果・cache drop 後の最大1秒 quiescence後に samplingし、stable labelの観測値として保持するが閾値判定には使わない。

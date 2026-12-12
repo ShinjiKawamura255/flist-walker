@@ -3,6 +3,7 @@ use crate::actions::{
     execute_or_open, AuthorizedActionBackend, AuthorizedActionGuard, AuthorizedActionMode,
     AuthorizedActionReport, AuthorizedActionRequest,
 };
+use crate::entry::Entry;
 use crate::indexer::FileListWriteReport;
 use crate::indexer::MaxDepth;
 use crate::persistence::AsyncHistoryPersistence;
@@ -25,7 +26,7 @@ pub(super) enum WorkerResponse {
     IndexedBatch {
         request_id: u64,
         root: PathBuf,
-        entries: Vec<PathBuf>,
+        entries: Vec<Entry>,
     },
     IndexedFinished {
         request_id: u64,
@@ -48,7 +49,7 @@ pub(super) enum WorkerResponse {
         root: PathBuf,
         query: String,
         options: SearchOptions,
-        results: Arc<Vec<(PathBuf, f64)>>,
+        results: Arc<SearchRows>,
         error: Option<String>,
     },
     Previewed {
@@ -95,26 +96,69 @@ pub(super) struct SearchRequest {
     pub(super) cancel: Arc<AtomicBool>,
 }
 
-pub(super) type IndexBatchOwner = Arc<Mutex<Vec<Arc<[PathBuf]>>>>;
+// Keep the lookup and rows under the same producer-owned retirement guard.
+#[derive(Default)]
+pub(super) struct SearchRows {
+    rows: Vec<(PathBuf, f64)>,
+    positions: std::collections::HashMap<PathBuf, usize>,
+}
+
+impl SearchRows {
+    const LINEAR_LIMIT: usize = 256;
+
+    pub(super) fn build(
+        rows: Vec<(PathBuf, f64)>,
+        canceled: impl Fn() -> bool,
+    ) -> Option<Arc<Self>> {
+        let mut positions = std::collections::HashMap::new();
+        if rows.len() > Self::LINEAR_LIMIT {
+            positions.reserve(rows.len());
+            for (index, (path, _)) in rows.iter().enumerate() {
+                if index.is_multiple_of(Self::LINEAR_LIMIT) && canceled() {
+                    return None;
+                }
+                positions.entry(path.clone()).or_insert(index);
+            }
+        }
+        Some(Arc::new(Self { rows, positions }))
+    }
+
+    pub(super) fn position(&self, selected: &Path) -> Option<usize> {
+        if self.rows.len() <= Self::LINEAR_LIMIT {
+            self.rows.iter().position(|(path, _)| path == selected)
+        } else {
+            self.positions.get(selected).copied()
+        }
+    }
+}
+
+impl std::ops::Deref for SearchRows {
+    type Target = [(PathBuf, f64)];
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+pub(super) type IndexBatchOwner = Arc<Mutex<Vec<Arc<[Entry]>>>>;
 
 // The owner field drops after entries. The recycler retains the owner while any
 // response, UI snapshot or search request may still hold one of its batches.
 #[derive(Clone, Debug)]
 pub(super) struct CandidateBatch {
-    pub(super) entries: Arc<[PathBuf]>,
+    pub(super) entries: Arc<[Entry]>,
     pub(super) _owner: Option<IndexBatchOwner>,
 }
 #[cfg(test)]
 impl From<Vec<PathBuf>> for CandidateBatch {
     fn from(entries: Vec<PathBuf>) -> Self {
         Self {
-            entries: Arc::from(entries),
+            entries: entries.into_iter().map(Entry::from).collect(),
             _owner: None,
         }
     }
 }
 impl std::ops::Deref for CandidateBatch {
-    type Target = [PathBuf];
+    type Target = [Entry];
     fn deref(&self) -> &Self::Target {
         &self.entries
     }
@@ -127,7 +171,7 @@ pub(super) struct CandidateBatches {
 }
 
 impl CandidateBatches {
-    pub(super) fn push(&mut self, entries: Vec<PathBuf>) {
+    pub(super) fn push(&mut self, entries: Vec<Entry>) {
         if entries.is_empty() {
             return;
         }
