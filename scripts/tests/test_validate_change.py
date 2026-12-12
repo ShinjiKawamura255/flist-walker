@@ -32,6 +32,7 @@ class ValidateChangeTests(unittest.TestCase):
             "rust/src/command_exec.rs": {"VM-005"},
             "rust/src/update_security.rs": {"VM-005"},
             "rust/src/cli_tui/filelist.rs": {"VM-003", "VM-005"},
+            "rust/tests/cli_contract.rs": {"VM-002", "VM-004", "VM-005"},
             "scripts/gui-headful-smoke.sh": {"VM-006"},
             ".github/ISSUE_TEMPLATE/bug_report.yml": {"VM-007"},
             "rust/src/runtime_config.rs": {"VM-008"},
