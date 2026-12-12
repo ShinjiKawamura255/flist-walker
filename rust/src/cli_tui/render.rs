@@ -2,13 +2,13 @@ use super::state::{
     FileListConfirmation, HelpContext, HistoryOverlay, OptionsOverlay, RootPicker, SortPicker,
     TuiState, SORT_MODES,
 };
-use super::{preview_visible_for_size, tui_path_label, CliTuiOptions};
+use super::{preview_visible_for_size, tui_path_label};
 use crate::query::{CompiledQuery, QueryOptions};
 use crate::ui_model::display_path_with_mode;
 use anyhow::Result;
 use crossterm::cursor::MoveTo;
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
-use crossterm::terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
+use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use crossterm::{execute, queue};
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -50,40 +50,157 @@ pub(super) fn normal_help_line(sort: crate::search::SearchSortMode, width: usize
     )
 }
 
-pub(super) fn draw<W: Write>(
-    terminal_output: &mut W,
-    state: &mut TuiState,
-    options: &CliTuiOptions,
-) -> Result<()> {
-    let mut frame = Vec::new();
-    render_frame(&mut frame, state, options)?;
-    write_synchronized_frame(terminal_output, &frame)?;
-    Ok(())
+// A line is a complete, style-balanced payload. Columns count display cells,
+// not UTF-8 bytes or ANSI commands.
+#[derive(Default, PartialEq)]
+struct Line {
+    data: Vec<u8>,
+    columns: usize,
 }
 
-pub(super) fn write_synchronized_frame<W: Write>(
-    terminal_output: &mut W,
-    frame: &[u8],
-) -> io::Result<()> {
-    queue!(terminal_output, BeginSynchronizedUpdate)?;
-    let frame_result = terminal_output.write_all(frame);
-    let end_result = queue!(terminal_output, EndSynchronizedUpdate);
-    let flush_result = terminal_output.flush();
-    frame_result?;
-    end_result?;
-    flush_result
+pub(super) trait Rows {
+    fn at(&mut self, x: u16, y: u16, columns: usize) -> io::Result<&mut Vec<u8>>;
+
+    fn text(&mut self, y: u16, value: &str) -> io::Result<()> {
+        self.at(0, y, cells(value))?
+            .extend_from_slice(value.as_bytes());
+        Ok(())
+    }
+
+    fn heading(&mut self, x: u16, y: u16, value: &str) -> io::Result<()> {
+        let out = self.at(x, y, cells(value))?;
+        queue!(
+            out,
+            SetAttribute(Attribute::Bold),
+            Print(value),
+            SetAttribute(Attribute::Reset)
+        )
+    }
+
+    fn hint(&mut self, y: u16, value: &str, color: bool) -> io::Result<()> {
+        if !color {
+            return self.text(y, value);
+        }
+        let out = self.at(0, y, cells(value))?;
+        queue!(
+            out,
+            SetForegroundColor(Color::DarkGrey),
+            Print(value),
+            ResetColor
+        )
+    }
 }
 
-pub(super) fn render_frame<W: Write>(
-    terminal_output: &mut W,
-    state: &mut TuiState,
-    options: &CliTuiOptions,
-) -> Result<()> {
-    let (width, height) = terminal::size()?;
-    render_at(terminal_output, state, options.color_enabled, width, height)
+fn cells(text: &str) -> usize {
+    text.chars().filter_map(UnicodeWidthChar::width).sum()
 }
 
-pub(super) fn render_at<W: Write>(
+// Standalone renderer tests inspect cursor coordinates and terminal styles.
+#[cfg(test)]
+impl Rows for Vec<u8> {
+    fn at(&mut self, x: u16, y: u16, _: usize) -> io::Result<&mut Vec<u8>> {
+        queue!(self, MoveTo(x, y))?;
+        Ok(self)
+    }
+}
+
+#[derive(Default)]
+struct Frame {
+    lines: Vec<Line>,
+    overlay: bool,
+}
+
+impl Rows for Frame {
+    fn at(&mut self, x: u16, y: u16, columns: usize) -> io::Result<&mut Vec<u8>> {
+        let line = &mut self.lines[y as usize];
+        // The preview shares its physical row with the left column.
+        let gap = (x as usize).saturating_sub(line.columns);
+        line.data.resize(line.data.len() + gap, b' ');
+        line.columns = x as usize + columns;
+        Ok(&mut line.data)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DisplayCache {
+    size: Option<(u16, u16)>,
+    previous: Frame,
+    next: Frame,
+    payload: Vec<u8>,
+}
+
+impl DisplayCache {
+    pub(super) fn invalidate(&mut self) {
+        self.size = None;
+    }
+
+    pub(super) fn draw_at<W: Write>(
+        &mut self,
+        output: &mut W,
+        state: &mut TuiState,
+        color: bool,
+        width: u16,
+        height: u16,
+    ) -> Result<()> {
+        if width == 0 || height == 0 {
+            self.invalidate();
+            return Ok(());
+        }
+        self.next.lines.resize_with(height as usize, Line::default);
+        self.next.overlay = state.filelist_failure.is_some()
+            || state.preset_modal.is_some()
+            || state.help.is_some()
+            || state.options_overlay.is_some()
+            || state.sort_picker.is_some()
+            || state.root_picker.is_some()
+            || state.filelist_confirmation.is_some()
+            || state.history.is_some();
+        for line in &mut self.next.lines {
+            line.data.clear();
+            line.columns = 0;
+        }
+        render_at(&mut self.next, state, color, width, height)?;
+        let full =
+            self.size != Some((width, height)) || (self.next.overlay && !self.previous.overlay);
+        self.payload.clear();
+        queue!(self.payload, BeginSynchronizedUpdate)?;
+        let start = self.payload.len();
+        if full {
+            queue!(self.payload, Clear(ClearType::All))?;
+        }
+        let blank = Line::default();
+        for (y, line) in self.next.lines.iter().enumerate() {
+            let old = if full {
+                &blank
+            } else {
+                &self.previous.lines[y]
+            };
+            if line == old {
+                continue;
+            }
+            queue!(self.payload, MoveTo(0, y as u16))?;
+            self.payload.extend_from_slice(&line.data);
+            let tail = old.columns.saturating_sub(line.columns);
+            self.payload.resize(self.payload.len() + tail, b' ');
+        }
+        if self.payload.len() == start {
+            return Ok(());
+        }
+        queue!(self.payload, EndSynchronizedUpdate)?;
+        // A short write or failed flush makes the actual screen unknown.
+        self.invalidate();
+        if let Err(error) = output.write_all(&self.payload) {
+            let _ = execute!(output, EndSynchronizedUpdate);
+            return Err(error.into());
+        }
+        output.flush()?;
+        std::mem::swap(&mut self.previous, &mut self.next);
+        self.size = Some((width, height));
+        Ok(())
+    }
+}
+
+pub(super) fn render_at<W: Rows>(
     terminal_output: &mut W,
     state: &mut TuiState,
     color_enabled: bool,
@@ -112,94 +229,6 @@ pub(super) fn render_at<W: Write>(
     };
     state.viewport_rows = visible.max(1);
     state.ensure_selection_visible();
-    let start = state.offset.min(state.results.len());
-    execute!(
-        terminal_output,
-        Clear(ClearType::All),
-        MoveTo(0, 0),
-        SetAttribute(Attribute::Bold),
-        Print(clip_to_width("FlistWalker CLI", list_width as usize)),
-        SetAttribute(Attribute::Reset),
-    )?;
-    if height > 1 {
-        execute!(
-            terminal_output,
-            MoveTo(0, 1),
-            Print(query_line_for_width(state, list_width as usize))
-        )?;
-    }
-    if height > 2 {
-        let status = clip_to_width(&state.status_line(), list_width as usize);
-        if color_enabled {
-            execute!(
-                terminal_output,
-                MoveTo(0, 2),
-                SetForegroundColor(Color::DarkGrey),
-                Print(status),
-                ResetColor
-            )?;
-        } else {
-            execute!(terminal_output, MoveTo(0, 2), Print(status))?;
-        }
-    }
-    if height > 3 {
-        let help = normal_help_line(state.sort_mode, list_width as usize);
-        if color_enabled {
-            execute!(
-                terminal_output,
-                MoveTo(0, 3),
-                SetForegroundColor(Color::DarkGrey),
-                Print(help),
-                ResetColor
-            )?;
-        } else {
-            execute!(terminal_output, MoveTo(0, 3), Print(help))?;
-        }
-    }
-    let compiled = if color_enabled {
-        state.highlight.get(
-            &state.query,
-            QueryOptions {
-                use_regex: state.runtime_options.regex,
-                ignore_case: state.runtime_options.ignore_case,
-            },
-        )
-    } else {
-        None
-    };
-    for (row, (path, _score)) in state.results.iter().skip(start).take(visible).enumerate() {
-        let is_selected = start + row == state.selected;
-        let is_pinned = state.pinned.contains(path);
-        let marker = match (is_selected, is_pinned) {
-            (true, true) => "*>",
-            (true, false) => "> ",
-            (false, true) => "* ",
-            (false, false) => "  ",
-        };
-        let display = display_path_with_mode(path, &state.root, true);
-        let positions = compiled
-            .map(|query| {
-                crate::ui_model::match_positions_for_path_with_compiled(
-                    path,
-                    &state.root,
-                    query,
-                    true,
-                )
-            })
-            .unwrap_or_default();
-        print_highlighted(
-            terminal_output,
-            (row + 4) as u16,
-            marker,
-            &display,
-            &positions,
-            list_width,
-            color_enabled,
-        )?;
-    }
-    if preview_visible {
-        render_preview_pane(terminal_output, state, list_width, width, height)?;
-    }
     if let Some(modal) = &state.preset_modal {
         super::presets::render_presets(
             terminal_output,
@@ -259,11 +288,69 @@ pub(super) fn render_at<W: Write>(
             height,
             color_enabled,
         )?;
+    } else {
+        let start = state.offset.min(state.results.len());
+        terminal_output.heading(0, 0, &clip_to_width("FlistWalker CLI", list_width as usize))?;
+        if height > 1 {
+            terminal_output.text(1, &query_line_for_width(state, list_width as usize))?;
+        }
+        if height > 2 {
+            let status = clip_to_width(&state.status_line(), list_width as usize);
+            terminal_output.hint(2, &status, color_enabled)?;
+        }
+        if height > 3 {
+            let help = normal_help_line(state.sort_mode, list_width as usize);
+            terminal_output.hint(3, &help, color_enabled)?;
+        }
+        let compiled = if color_enabled {
+            state.highlight.get(
+                &state.query,
+                QueryOptions {
+                    use_regex: state.runtime_options.regex,
+                    ignore_case: state.runtime_options.ignore_case,
+                },
+            )
+        } else {
+            None
+        };
+        for (row, (path, _score)) in state.results.iter().skip(start).take(visible).enumerate() {
+            let is_selected = start + row == state.selected;
+            let is_pinned = state.pinned.contains(path);
+            let marker = match (is_selected, is_pinned) {
+                (true, true) => "*>",
+                (true, false) => "> ",
+                (false, true) => "* ",
+                (false, false) => "  ",
+            };
+            let display = display_path_with_mode(path, &state.root, true);
+            let positions = compiled
+                .map(|query| {
+                    crate::ui_model::match_positions_for_path_with_compiled(
+                        path,
+                        &state.root,
+                        query,
+                        true,
+                    )
+                })
+                .unwrap_or_default();
+            print_highlighted(
+                terminal_output,
+                (row + 4) as u16,
+                marker,
+                &display,
+                &positions,
+                list_width,
+                color_enabled,
+            )?;
+        }
+        if preview_visible {
+            render_preview_pane(terminal_output, state, list_width, width, height)?;
+        }
     }
     Ok(())
 }
 
-pub(super) fn render_filelist_failure<W: Write>(
+pub(super) fn render_filelist_failure<W: Rows>(
     output: &mut W,
     state: &TuiState,
     error: &str,
@@ -284,7 +371,6 @@ pub(super) fn render_filelist_failure<W: Write>(
             .unwrap_or_else(|| "No selection".into()),
         _ => "Enter: return to search".into(),
     };
-    execute!(output, Clear(ClearType::All))?;
     let mut rows = Vec::new();
     for line in [
         "FileList creation failed",
@@ -311,19 +397,18 @@ pub(super) fn render_filelist_failure<W: Write>(
         .filelist_failure_scroll
         .min(rows.len().saturating_sub(height as usize));
     for (row, text) in rows.iter().skip(start).take(height as usize).enumerate() {
-        execute!(output, MoveTo(0, row as u16), Print(text))?;
+        output.text(row as u16, text)?;
     }
     Ok(start)
 }
 
-pub(super) fn render_filelist_confirmation<W: Write>(
+pub(super) fn render_filelist_confirmation<W: Rows>(
     terminal_output: &mut W,
     confirmation: &FileListConfirmation,
     emacs_keybindings_enabled: bool,
     width: u16,
     height: u16,
 ) -> Result<()> {
-    execute!(terminal_output, Clear(ClearType::All))?;
     let cancel_keys = overlay_cancel_keys(emacs_keybindings_enabled);
     let lines = match confirmation {
         FileListConfirmation::Mode {
@@ -360,16 +445,12 @@ pub(super) fn render_filelist_confirmation<W: Write>(
         ],
     };
     for (row, line) in lines.into_iter().take(height as usize).enumerate() {
-        execute!(
-            terminal_output,
-            MoveTo(0, row as u16),
-            Print(clip_to_width(&line, width as usize)),
-        )?;
+        terminal_output.text(row as u16, &clip_to_width(&line, width as usize))?;
     }
     Ok(())
 }
 
-pub(super) fn render_root_picker<W: Write>(
+pub(super) fn render_root_picker<W: Rows>(
     terminal_output: &mut W,
     picker: &RootPicker,
     roots: &[PathBuf],
@@ -377,28 +458,19 @@ pub(super) fn render_root_picker<W: Write>(
     width: u16,
     height: u16,
 ) -> Result<()> {
-    execute!(terminal_output, Clear(ClearType::All))?;
     let cancel_keys = overlay_cancel_keys(emacs_keybindings_enabled);
     let lines = [
         "Saved roots".to_string(),
         format!("Enter switch | {cancel_keys} cancel | Ctrl+C exit | arrows/Page move"),
     ];
     for (row, line) in lines.iter().enumerate().take(height as usize) {
-        execute!(
-            terminal_output,
-            MoveTo(0, row as u16),
-            Print(clip_to_width(line, width as usize)),
-        )?;
+        terminal_output.text(row as u16, &clip_to_width(line, width as usize))?;
     }
     if roots.is_empty() {
         if height > 2 {
-            execute!(
-                terminal_output,
-                MoveTo(0, 2),
-                Print(clip_to_width(
-                    "No saved roots are available.",
-                    width as usize
-                )),
+            terminal_output.text(
+                2,
+                &clip_to_width("No saved roots are available.", width as usize),
             )?;
         }
         return Ok(());
@@ -413,19 +485,15 @@ pub(super) fn render_root_picker<W: Write>(
         .enumerate()
     {
         let marker = if index == picker.selected { "> " } else { "  " };
-        execute!(
-            terminal_output,
-            MoveTo(0, (row + 2) as u16),
-            Print(clip_to_width(
-                &format!("{marker}{}", tui_path_label(root)),
-                width as usize
-            )),
+        terminal_output.text(
+            (row + 2) as u16,
+            &clip_to_width(&format!("{marker}{}", tui_path_label(root)), width as usize),
         )?;
     }
     Ok(())
 }
 
-pub(super) fn render_options_overlay<W: Write>(
+pub(super) fn render_options_overlay<W: Rows>(
     terminal_output: &mut W,
     overlay: &OptionsOverlay,
     emacs_keybindings_enabled: bool,
@@ -444,13 +512,8 @@ pub(super) fn render_options_overlay<W: Write>(
         format!("Ignore: {}", on_off(overlay.draft.ignore_enabled)),
         format!("Source: {}", overlay.draft.source.label()),
     ];
-    execute!(terminal_output, Clear(ClearType::All))?;
     for (row, line) in lines.iter().take(2).enumerate().take(height as usize) {
-        execute!(
-            terminal_output,
-            MoveTo(0, row as u16),
-            Print(clip_to_width(line, width as usize)),
-        )?;
+        terminal_output.text(row as u16, &clip_to_width(line, width as usize))?;
     }
     let option_rows = &lines[2..];
     let visible = height.saturating_sub(2) as usize;
@@ -467,23 +530,21 @@ pub(super) fn render_options_overlay<W: Write>(
         } else {
             "  "
         };
-        execute!(
-            terminal_output,
-            MoveTo(0, (row + 2) as u16),
-            Print(clip_to_width(&format!("{marker}{line}"), width as usize)),
+        terminal_output.text(
+            (row + 2) as u16,
+            &clip_to_width(&format!("{marker}{line}"), width as usize),
         )?;
     }
     Ok(())
 }
 
-pub(super) fn render_sort_picker<W: Write>(
+pub(super) fn render_sort_picker<W: Rows>(
     terminal_output: &mut W,
     picker: &SortPicker,
     emacs_keybindings_enabled: bool,
     width: u16,
     height: u16,
 ) -> Result<()> {
-    execute!(terminal_output, Clear(ClearType::All))?;
     let cancel_keys = overlay_cancel_keys(emacs_keybindings_enabled);
     let heading = [
         "Sort results".to_string(),
@@ -491,11 +552,7 @@ pub(super) fn render_sort_picker<W: Write>(
     ];
     for (row, line) in heading.into_iter().enumerate() {
         if row < height as usize {
-            execute!(
-                terminal_output,
-                MoveTo(0, row as u16),
-                Print(clip_to_width(&line, width as usize)),
-            )?;
+            terminal_output.text(row as u16, &clip_to_width(&line, width as usize))?;
         }
     }
     let visible = height.saturating_sub(2) as usize;
@@ -508,13 +565,9 @@ pub(super) fn render_sort_picker<W: Write>(
         .enumerate()
     {
         let marker = if index == picker.selected { "> " } else { "  " };
-        execute!(
-            terminal_output,
-            MoveTo(0, (row + 2) as u16),
-            Print(clip_to_width(
-                &format!("{marker}{}", mode.label()),
-                width as usize
-            )),
+        terminal_output.text(
+            (row + 2) as u16,
+            &clip_to_width(&format!("{marker}{}", mode.label()), width as usize),
         )?;
     }
     Ok(())
@@ -531,7 +584,7 @@ pub(super) fn overlay_window_start(selected: usize, total: usize, visible: usize
         .min(total.saturating_sub(visible))
 }
 
-pub(super) fn render_history_overlay<W: Write>(
+pub(super) fn render_history_overlay<W: Rows>(
     terminal_output: &mut W,
     history: &HistoryOverlay,
     emacs_keybindings_enabled: bool,
@@ -539,22 +592,11 @@ pub(super) fn render_history_overlay<W: Write>(
     height: u16,
     color_enabled: bool,
 ) -> Result<()> {
-    execute!(
-        terminal_output,
-        Clear(ClearType::All),
-        MoveTo(0, 0),
-        SetAttribute(Attribute::Bold),
-        Print(clip_to_width("History", width as usize)),
-        SetAttribute(Attribute::Reset),
-    )?;
+    terminal_output.heading(0, 0, &clip_to_width("History", width as usize))?;
     if height > 1 {
-        execute!(
-            terminal_output,
-            MoveTo(0, 1),
-            Print(clip_to_width(
-                &format!("Filter: {}", history.filter),
-                width as usize,
-            )),
+        terminal_output.text(
+            1,
+            &clip_to_width(&format!("Filter: {}", history.filter), width as usize),
         )?;
     }
     if height > 2 {
@@ -565,17 +607,7 @@ pub(super) fn render_history_overlay<W: Write>(
             ),
             width as usize,
         );
-        if color_enabled {
-            execute!(
-                terminal_output,
-                MoveTo(0, 2),
-                SetForegroundColor(Color::DarkGrey),
-                Print(help),
-                ResetColor,
-            )?;
-        } else {
-            execute!(terminal_output, MoveTo(0, 2), Print(help))?;
-        }
+        terminal_output.hint(2, &help, color_enabled)?;
     }
     let visible = height.saturating_sub(3) as usize;
     for (row, entry) in history
@@ -590,11 +622,9 @@ pub(super) fn render_history_overlay<W: Write>(
         } else {
             "  "
         };
-        execute!(
-            terminal_output,
-            MoveTo(0, (row + 3) as u16),
-            Print(clip_to_width(marker, width as usize)),
-            Print(clip_to_width(entry, width.saturating_sub(2) as usize)),
+        terminal_output.text(
+            (row + 3) as u16,
+            &clip_to_width(&format!("{marker}{entry}"), width as usize),
         )?;
     }
     Ok(())
@@ -608,7 +638,7 @@ pub(super) fn overlay_cancel_keys(emacs_keybindings_enabled: bool) -> &'static s
     }
 }
 
-pub(super) fn render_help_overlay<W: Write>(
+pub(super) fn render_help_overlay<W: Rows>(
     terminal_output: &mut W,
     context: HelpContext,
     emacs_keybindings_enabled: bool,
@@ -654,18 +684,13 @@ pub(super) fn render_help_overlay<W: Write>(
             .to_string(),
         ]),
     }
-    execute!(terminal_output, Clear(ClearType::All))?;
     for (row, line) in lines.into_iter().take(height as usize).enumerate() {
-        execute!(
-            terminal_output,
-            MoveTo(0, row as u16),
-            Print(clip_to_width(&line, width as usize)),
-        )?;
+        terminal_output.text(row as u16, &clip_to_width(&line, width as usize))?;
     }
     Ok(())
 }
 
-pub(super) fn render_preview_pane<W: Write>(
+pub(super) fn render_preview_pane<W: Rows>(
     terminal_output: &mut W,
     state: &TuiState,
     list_width: u16,
@@ -677,29 +702,22 @@ pub(super) fn render_preview_pane<W: Write>(
     if pane_width == 0 {
         return Ok(());
     }
-    execute!(
-        terminal_output,
-        MoveTo(x, 0),
-        SetAttribute(Attribute::Bold),
-        Print(clip_to_width("Preview", pane_width as usize)),
-        SetAttribute(Attribute::Reset),
-    )?;
+    terminal_output.heading(x, 0, &clip_to_width("Preview", pane_width as usize))?;
     for (index, line) in state
         .preview
         .lines()
         .take(terminal_height.saturating_sub(1) as usize)
         .enumerate()
     {
-        execute!(
-            terminal_output,
-            MoveTo(x, (index + 1) as u16),
-            Print(clip_to_width(line, pane_width as usize)),
-        )?;
+        let text = clip_to_width(line, pane_width as usize);
+        terminal_output
+            .at(x, (index + 1) as u16, cells(&text))?
+            .extend_from_slice(text.as_bytes());
     }
     Ok(())
 }
 
-pub(super) fn print_highlighted<W: Write>(
+pub(super) fn print_highlighted<W: Rows>(
     terminal_output: &mut W,
     row: u16,
     marker: &str,
@@ -708,43 +726,29 @@ pub(super) fn print_highlighted<W: Write>(
     width: u16,
     color_enabled: bool,
 ) -> Result<()> {
-    execute!(
-        terminal_output,
-        MoveTo(0, row),
-        Print(clip_to_width(marker, width as usize))
-    )?;
+    let marker = clip_to_width(marker, width as usize);
+    let text = clip_to_width(text, width.saturating_sub(2) as usize);
+    let terminal_output = terminal_output.at(0, row, cells(&marker) + cells(&text))?;
+    terminal_output.extend_from_slice(marker.as_bytes());
+    if !color_enabled || positions.is_empty() {
+        terminal_output.extend_from_slice(text.as_bytes());
+        return Ok(());
+    }
     let mut highlighted = false;
-    let mut chunk = String::new();
-    let available = width.saturating_sub(2) as usize;
-    let mut used = 0;
     for (index, ch) in text.chars().enumerate() {
-        let display_char = terminal_safe_char(ch);
-        let char_width = UnicodeWidthChar::width(display_char).unwrap_or(0);
-        if used + char_width > available {
-            break;
-        }
-        used += char_width;
         let next = positions.contains(&index);
         if next != highlighted {
-            if !chunk.is_empty() {
-                execute!(terminal_output, Print(std::mem::take(&mut chunk)))?;
-            }
-            if color_enabled {
-                if next {
-                    execute!(terminal_output, SetForegroundColor(Color::Yellow))?;
-                } else {
-                    execute!(terminal_output, ResetColor)?;
-                }
+            if next {
+                queue!(terminal_output, SetForegroundColor(Color::Yellow))?;
+            } else {
+                queue!(terminal_output, ResetColor)?;
             }
             highlighted = next;
         }
-        chunk.push(display_char);
+        terminal_output.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
     }
-    if !chunk.is_empty() {
-        execute!(terminal_output, Print(chunk))?;
-    }
-    if color_enabled {
-        execute!(terminal_output, ResetColor)?;
+    if highlighted {
+        queue!(terminal_output, ResetColor)?;
     }
     Ok(())
 }

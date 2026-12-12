@@ -231,6 +231,7 @@ fn run_event_loop<W: Write>(
         anyhow::bail!("index worker unavailable");
     }
     let mut filelist_worker: Option<ActiveFileListWorker> = None;
+    let mut display = DisplayCache::default();
     loop {
         match preset_worker.poll() {
             Ok(response) => apply_preset_response(&mut state, response),
@@ -387,7 +388,14 @@ fn run_event_loop<W: Write>(
         }
 
         if state.dirty {
-            draw(terminal_output, &mut state, options)?;
+            let (width, height) = terminal::size()?;
+            display.draw_at(
+                terminal_output,
+                &mut state,
+                options.color_enabled,
+                width,
+                height,
+            )?;
             state.dirty = false;
         }
         let poll_timeout = if worker_backlog {
@@ -576,7 +584,10 @@ fn run_event_loop<W: Write>(
                     }
                 }
                 Event::Paste(text) => insert_paste(&mut state, &text),
-                Event::Resize(_, _) => state.dirty = true,
+                Event::Resize(_, _) => {
+                    display.invalidate();
+                    state.dirty = true;
+                }
                 _ => {}
             }
         }
