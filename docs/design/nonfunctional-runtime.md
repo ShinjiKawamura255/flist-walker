@@ -15,6 +15,7 @@
 - interactive CLI の event loop は worker 応答を 1 iteration 最大 64 件だけ反映する。backlog 中は次回 poll timeout を 0 にするが、各 iteration の key polling は省略しない。
 - 検索要求は query を1回だけ `CompiledQuery` に変換し、各 path を1回だけ `PreparedCandidate` に変換する。rank-only 評価は match/score だけを返し、UI は query/options scope に保持した同じ compiled representation から可視行だけ span 付き評価する。
 - prefix cache は raw query の単調延長だけでなく、`ignore_case`、`prefer_relative`、正規化 root、live snapshot identity が一致する場合だけ候補 index を再利用する。
+- regex の照合と span 生成には大小文字を保持した同一の field 表現を渡す。大小文字の判定は regex engine に委ね、通常語とスコア用の正規化から分離する。
 - unknown-kind の `ext:` query は candidate を file/directory projection の両方で評価し、match/score が異なる候補だけ `is_dir` を解決する。同値の候補では filesystem probe を行わない。
 - 10万件検索は TC-156 の fixed fixture、release mode、5回以上の sample で compile/cold/warm/query-shape/unknown-kind-ext/evaluated-candidate を分離計測し、100ms median target と weekly CI の 250ms hard ceiling を別々に扱う。
 - 100万件検索は TC-185 として TC-156 の weekly release-mode entrypoint 内で続けて実行する。fixture は計測外で構築し、selective/dense の2 shapeを空 cacheで各7回測定して nearest-rank p50/p95/p99 と deterministic result signature を出力する。RSS は fixture 前後、検索中 peak、候補・結果・cache drop 後の最大1秒 quiescence後に samplingし、stable labelの観測値として保持するが閾値判定には使わない。

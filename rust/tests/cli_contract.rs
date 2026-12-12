@@ -1593,6 +1593,23 @@ fn tc_006_type_filter_distinguishes_files_and_folders() {
 }
 
 #[test]
+fn tc_155_cli_regex_inline_case_preserves_original_basename() {
+    let root = test_root("regex-inline");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("ABC.txt"), "").unwrap();
+    for (query, expected) in [("(?-i)ABC", "ABC.txt"), ("(?-i)abc", "")] {
+        let output = fw_command_with_settings("regex-inline")
+            .args(["--regex", query, "--root"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn tc_006_regex_and_case_sensitive_options_reach_shared_search() {
     let root = test_root("regex-case");
     fs::create_dir_all(&root).expect("create root");

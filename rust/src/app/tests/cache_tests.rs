@@ -457,6 +457,22 @@ fn tc_155_ignore_matcher_cache_compiles_once_per_terms_and_case_scope() {
 }
 
 #[test]
+fn tc_155_gui_inline_case_preserves_regex_highlight() {
+    let root = PathBuf::from("/tmp/inline-case");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, "name:(?-i)ABC".into());
+    app.shell.runtime.use_regex = true;
+    app.shell.runtime.ignore_case = true;
+    assert_eq!(
+        app.highlight_positions_for_path_cached(&root.join("ABC.txt"), true)
+            .len(),
+        3
+    );
+    assert!(app
+        .highlight_positions_for_path_cached(&root.join("abc.txt"), true)
+        .is_empty());
+}
+
+#[test]
 fn tc_155_regression_highlight_scope_compiles_once_for_multiple_rows() {
     let root = PathBuf::from("/tmp/highlight-scope");
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());

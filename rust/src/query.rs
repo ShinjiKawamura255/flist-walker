@@ -628,6 +628,28 @@ mod tests {
     }
 
     #[test]
+    fn tc_155_regex_inline_case_uses_original_text_for_match_and_spans() {
+        for relative in [true, false] {
+            for (field, expected) in [
+                ("", "ABC"),
+                ("name:", "ABC"),
+                ("dir:", "SRC"),
+                ("path:", "SRC/ABC"),
+                ("ext:", "TXT"),
+            ] {
+                let child = "SRC/ABC.TXT";
+                let query = format!("{field}(?-i){expected}");
+                let hit = alignment_evaluate(&query, true, relative, child).unwrap();
+                assert_eq!(hit.replace('\\', "/"), expected);
+                assert_eq!(
+                    alignment_evaluate(&query.to_lowercase(), true, relative, child),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
     fn alignment_regex_or_retains_exact_alternatives_and_discards_empty_ones() {
         for query in ["'foo|b.r", "b.r|'foo", "|'foo||b.r|"] {
             assert_eq!(
