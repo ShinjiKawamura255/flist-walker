@@ -25,7 +25,7 @@ fn settle_filelist_discovery_for_test(
     root: &Path,
     settlement: FileListDiscoverySettlement,
 ) -> Option<TuiExit> {
-    let (index_tx, _index_rx) = mpsc::channel();
+    let (index_tx, _index_rx) = latest_request();
     settle_filelist_discovery(
         state,
         request_id,
@@ -909,6 +909,21 @@ fn tc_162_candidate_batches_append_without_cloning_existing_paths() {
 
     assert_eq!(candidates.len(), 2);
     assert!(Arc::ptr_eq(&first_batch, &candidates.snapshot()[0].entries));
+}
+
+#[test]
+fn tc_162_superseded_requests_release_the_waiting_snapshot_before_worker_wakes() {
+    let (tx, rx) = latest_request();
+    let old = Arc::new(1);
+    tx.send(Arc::clone(&old)).unwrap();
+    for id in 2..=1000 {
+        tx.send(Arc::new(id)).unwrap();
+    }
+    assert_eq!(Arc::strong_count(&old), 1);
+    assert_eq!(*rx.recv_timeout(EVENT_POLL).unwrap(), 1000);
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    drop(rx);
+    assert!(tx.send(Arc::new(1001)).is_err());
 }
 
 #[test]
@@ -3023,7 +3038,7 @@ fn tc_166_f4_root_switch_intent_settles_discovery_once_for_all_outcomes_regressi
             "cancel" => FileListDiscoverySettlement::Canceled,
             _ => FileListDiscoverySettlement::Failed("injected failure".to_string()),
         };
-        let (index_tx, index_rx) = mpsc::channel();
+        let (index_tx, index_rx) = latest_request();
         let exit = settle_filelist_discovery(
             &mut state,
             discovery.request_id,
@@ -3090,7 +3105,7 @@ fn tc_166_select_output_intent_never_leaks_past_discovery_regression() {
         assert!(state.active_filelist.is_none());
         assert!(state.filelist_confirmation.is_none());
 
-        let (index_tx, _index_rx) = mpsc::channel::<IndexRequest>();
+        let (index_tx, _index_rx) = latest_request::<IndexRequest>();
         assert!(settle_filelist(
             &mut state,
             FileListSettlement::Canceled,
@@ -3133,7 +3148,7 @@ fn tc_166_stale_discovery_response_preserves_new_request_and_intent_regression()
         Some(PendingFileListIntent::SwitchRoot(next_root.clone()))
     );
 
-    let (index_tx, index_rx) = mpsc::channel();
+    let (index_tx, index_rx) = latest_request();
     assert!(settle_filelist_discovery(
         &mut state,
         current.request_id,
@@ -3214,7 +3229,7 @@ fn tc_166_failed_write_shows_recovery_and_dismisses_without_replay() {
 
 #[test]
 fn tc_166_failed_write_preserves_explicit_retry_and_never_replays_implicitly() {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = latest_request();
     let mut state = TuiState::new("draft");
     let root = PathBuf::from("next");
     for intent in [
@@ -3251,7 +3266,7 @@ fn tc_166_failed_write_preserves_explicit_retry_and_never_replays_implicitly() {
 
 #[test]
 fn tc_166_filelist_failure_does_not_resume_select_or_root_but_cancel_exits_one() {
-    let (index_tx, _index_rx) = mpsc::channel();
+    let (index_tx, _index_rx) = latest_request();
     let freshness = TuiIndexFreshness::new();
 
     let actions = TuiActionFreshness::new();
@@ -3356,7 +3371,7 @@ fn tc_166_filelist_missing_or_panicked_worker_never_resumes_success_intents() {
     ));
     worker.join();
 
-    let (index_tx, _index_rx) = mpsc::channel();
+    let (index_tx, _index_rx) = latest_request();
     let freshness = TuiIndexFreshness::new();
     let actions = TuiActionFreshness::new();
     let mut state = TuiState::new("");

@@ -17,6 +17,66 @@ use std::time::Duration;
 pub(super) const EVENT_POLL: Duration = Duration::from_millis(50);
 pub(super) const WORKER_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
+// A single pending request plus a coalesced wake-up. The worker never holds
+// the slot lock while processing a request, nor does the UI wait for capacity.
+pub(super) struct LatestSender<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+pub(super) struct LatestReceiver<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    wake: mpsc::Receiver<()>,
+}
+
+pub(super) fn latest_request<T>() -> (LatestSender<T>, LatestReceiver<T>) {
+    let slot = Arc::new(Mutex::new(None));
+    let (tx, rx) = mpsc::sync_channel(1);
+    (
+        LatestSender {
+            slot: Arc::clone(&slot),
+            wake: tx,
+        },
+        LatestReceiver { slot, wake: rx },
+    )
+}
+
+impl<T> LatestSender<T> {
+    pub(super) fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
+        let mut slot = self.slot.lock().expect("request slot");
+        match self.wake.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => {
+                let superseded = slot.replace(value);
+                drop(slot);
+                drop(superseded);
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Disconnected(())) => Err(mpsc::SendError(value)),
+        }
+    }
+}
+
+impl<T> LatestReceiver<T> {
+    fn take(&self) -> T {
+        let mut slot = self.slot.lock().expect("request slot");
+        // A producer may have replaced the value after we consumed the wake.
+        // Drain its redundant signal while further sends are excluded.
+        let _ = self.wake.try_recv();
+        slot.take().expect("wake has an associated request")
+    }
+
+    pub(super) fn recv_timeout(&self, timeout: Duration) -> Result<T, mpsc::RecvTimeoutError> {
+        self.wake.recv_timeout(timeout)?;
+        Ok(self.take())
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
+        self.wake.try_recv()?;
+        Ok(self.take())
+    }
+}
+
 pub(super) enum WorkerResponse {
     IndexedSharedBatch {
         request_id: u64,
@@ -384,11 +444,11 @@ impl AuthorizedActionBackend for TuiActionBackend {
 
 pub(super) struct EventLoopContext<'a> {
     pub(super) preset_worker: &'a super::presets::PresetWorker,
-    pub(super) index_tx: &'a mpsc::Sender<IndexRequest>,
+    pub(super) index_tx: &'a LatestSender<IndexRequest>,
     pub(super) index_freshness: Arc<TuiIndexFreshness>,
-    pub(super) search_tx: &'a mpsc::Sender<SearchRequest>,
-    pub(super) preview_tx: &'a mpsc::Sender<PreviewRequest>,
-    pub(super) action_tx: &'a mpsc::Sender<TuiActionRequest>,
+    pub(super) search_tx: &'a LatestSender<SearchRequest>,
+    pub(super) preview_tx: &'a LatestSender<PreviewRequest>,
+    pub(super) action_tx: &'a LatestSender<TuiActionRequest>,
     pub(super) rx: &'a mpsc::Receiver<WorkerResponse>,
     pub(super) root: PathBuf,
     pub(super) initial_filelist_discovery: FileListDiscoveryOwnership,
