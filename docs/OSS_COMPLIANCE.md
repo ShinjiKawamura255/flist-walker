@@ -61,6 +61,12 @@
 - PR、定期、リリースの監査jobで使用する `cargo-audit` は、[CI運用の固定版](CI_OPERATIONS.md#version-addressed-required-environment) に従って構築する。公開版 `0.22.2` と `0.23.0` のロックファイルは撤回済みの `pin-project-lite 0.2.17` を選択する。固定した上流コミットのロックファイルは `0.2.19` を選択する。
 - cargo-auditとその依存はCIランナー上の監査に使用する。配布物へ含める依存と通知ファイルは、FlistWalkerのロックファイルおよび上記の配布ターゲットを基準に確認する。
 
+## Serde 1.0.230 dependency review (2026-12-13)
+
+- The registry marked the locked `serde`, `serde_core` and `serde_derive` 1.0.229 packages as yanked. The lockfile moves these three packages to 1.0.230. No dependency names or feature selections change.
+- All three retain `MIT OR Apache-2.0`. Their packaged LICENSE-MIT and LICENSE-APACHE files match the previous versions byte for byte. The direct dependency version is recorded in the notice distributed with the archives, app bundles and standalone sidecars.
+- `cargo audit --deny yanked` failed on the three original packages and passed after the update. No audit exclusion was added.
+
 ## sha2 0.11.3 dependency review
 
 - The updater's direct SHA-256 dependency now uses the resolved `sha2 0.11.3` release already used by Ed25519. The updater continues to encode SHA-256 checksums and transaction hashes as 64 lowercase hexadecimal characters.
