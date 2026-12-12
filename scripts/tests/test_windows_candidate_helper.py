@@ -13,6 +13,11 @@ import types
 import unittest
 from unittest.mock import patch
 
+if __package__:
+    from .posix_case import posix_case
+else:
+    from posix_case import posix_case
+
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "docs/releases/evidence/v0.31.0/windows/verify-windows-candidate.py"
@@ -132,7 +137,7 @@ class WindowsCandidateHelperTests(unittest.TestCase):
         self.assertEqual(len(raw), 43)
         self.assertEqual(raw[-1]["stdout"], "WRONG\n")
 
-    @unittest.skipIf(os.name == "nt", "requires a non-Windows host")
+    @posix_case
     def test_non_windows_execution_is_refused(self):
         with patch("sys.argv", ["verify", "--bundle", "x", "--binding", "x", "--output", "x"]), \
              contextlib.redirect_stderr(io.StringIO()):

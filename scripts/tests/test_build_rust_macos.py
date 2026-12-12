@@ -7,11 +7,16 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .posix_case import posix_case
+else:
+    from posix_case import posix_case
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "POSIX bash build entrypoint")
+@unittest.skipUnless(os.name == "nt" or (os.name == "posix" and shutil.which("bash")), "POSIX bash build entrypoint")
 class MacosBuildToolchainTests(unittest.TestCase):
     def exercise(self, *, target=None, channel="1.97.1", rustup=True, exit_code=0):
         with tempfile.TemporaryDirectory() as temporary:
@@ -50,17 +55,20 @@ class MacosBuildToolchainTests(unittest.TestCase):
             calls = log.read_text().splitlines() if log.exists() else []
             return result, calls, str(root / "rust")
 
+    @posix_case
     def test_implicit_target_uses_project_pin_even_with_stable_environment(self):
         result, calls, rust = self.exercise()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [rust, "run", "1.97.1", "cargo", "build", "--release"])
 
+    @posix_case
     def test_explicit_target_and_pin_are_forwarded_from_project(self):
         result, calls, rust = self.exercise(target="x86_64-apple-darwin", channel="1.96.0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [rust, "run", "1.96.0", "cargo", "build", "--release",
                                  "--target", "x86_64-apple-darwin"])
 
+    @posix_case
     def test_mutable_or_missing_pin_fails_before_build(self):
         for channel in ("stable", "", "1.97"):
             with self.subTest(channel=channel):
@@ -68,11 +76,13 @@ class MacosBuildToolchainTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(calls, [])
 
+    @posix_case
     def test_missing_rustup_does_not_fall_back_to_unpinned_cargo(self):
         result, calls, _ = self.exercise(rustup=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])
 
+    @posix_case
     def test_failed_fixed_toolchain_does_not_fall_back(self):
         result, calls, _ = self.exercise(exit_code=42)
         self.assertEqual(result.returncode, 42)

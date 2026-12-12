@@ -16,6 +16,7 @@ from unittest import mock
 from scripts import indexing_perf as collector
 from scripts import indexing_perf_contract as contract
 from scripts import indexing_perf_gate as gate
+from scripts.tests.posix_case import posix_case
 from scripts.tests.test_indexing_perf import control_log, synthetic_receipt, mutate_record
 
 REFERENCE = gate.REFERENCE
@@ -643,6 +644,7 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertFalse((out/"summary.json").exists())
                 self.assertEqual(len(list(out.glob("reference-*.log"))), 4)
 
+    @posix_case
     def test_real_shallow_checkout_preflights_contract_without_building(self):
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
