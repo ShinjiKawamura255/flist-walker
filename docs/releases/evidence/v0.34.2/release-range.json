@@ -1,0 +1,177 @@
+{
+  "previous": "d0de5f02dad89c9b0b4369e95214bd7d03b41ae3",
+  "source": "9ef9b48e09f556311a2734c8dd018c9a3e1a3d08",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/d0de5f02dad89c9b0b4369e95214bd7d03b41ae3...9ef9b48e09f556311a2734c8dd018c9a3e1a3d08",
+  "commits": [
+    {
+      "sha": "533ce1780da05bca6aab6cb2efe2b21fb1a5da90",
+      "subject": "docs: record v0.34.1 release evidence",
+      "classification": "prior release record"
+    },
+    {
+      "sha": "7f7f659aa1ef1f135bfef578ec705fa0d0e57065",
+      "subject": "Fix Scheduled Security Audit dependency findings",
+      "classification": "dependency audit fixes"
+    },
+    {
+      "sha": "5ea9265a27bbf0fb0dfb5199174ee9c472c79743",
+      "subject": "Record scoped Guardian Actions policy recovery",
+      "classification": "CI recovery record"
+    },
+    {
+      "sha": "22e5fb821b45a1f1af4d747167bca86b4ca83005",
+      "subject": "chore(deps): bump ctrlc from 3.5.2 to 3.5.3 in /rust",
+      "classification": "dependency"
+    },
+    {
+      "sha": "a324266690466f621853f3d8021866e967b8780b",
+      "subject": "Pin cargo-audit to a warning-free RustSec revision",
+      "classification": "audit tooling"
+    },
+    {
+      "sha": "726159d0d582a6ef71ac6e2bc02eb9ce006fcccf",
+      "subject": "Document audit tool and project lockfile evidence",
+      "classification": "audit evidence"
+    },
+    {
+      "sha": "9cf50fcf31a30a1fd7dc2b4e29d859aaff8d02fa",
+      "subject": "Record cargo-audit policy rollout and master verification",
+      "classification": "CI rollout record"
+    },
+    {
+      "sha": "62563d659ed9815433c8b573398821b1ca3bc661",
+      "subject": "chore(deps): bump sha2 from 0.10.9 to 0.11.3 in /rust",
+      "classification": "dependency"
+    },
+    {
+      "sha": "68886e0dacb6982f75a903703b49a1242f735ee4",
+      "subject": "Preserve updater checksum formatting with sha2 0.11",
+      "classification": "updater checksum format"
+    },
+    {
+      "sha": "06aa34fc76f6cbda08752d018f0f98dbfcbd48c8",
+      "subject": "Improve light theme button affordance and contrast",
+      "classification": "GUI light theme"
+    },
+    {
+      "sha": "5882235c617543ad3d0ef8d5720ab4e93ce015d2",
+      "subject": "Update serde_json to 1.0.157",
+      "classification": "dependency"
+    },
+    {
+      "sha": "0d5a2ef517a2e7c6b146ae7570b9b8bb0909a1b3",
+      "subject": "Route split search, action, FileList and updater modules to their validation suites",
+      "classification": "validation routing"
+    },
+    {
+      "sha": "fa75f881ffec9f73c81e2d91a9506958d4e1ec67",
+      "subject": "Keep original candidate order for prefix-cache ties and avoid sorting cache entries",
+      "classification": "search order and cache"
+    },
+    {
+      "sha": "0b98feccb4503101374ac01e906c56495039a68a",
+      "subject": "Respect inline regex case flags in shared ranking and highlighting",
+      "classification": "regex ranking and highlights"
+    },
+    {
+      "sha": "4a34461e0220e2986a0b458fdabe1b92db785dd8",
+      "subject": "Drain FileList reports reliably and retain failed TUI operations for explicit retry",
+      "classification": "FileList reporting and retry"
+    },
+    {
+      "sha": "922414493f4b87510270a0095610f38d7e19e043",
+      "subject": "Enable release unwinding for FileList rollback and failure reports",
+      "classification": "panic recovery in release builds"
+    },
+    {
+      "sha": "0f67f7e3d1e2c6276411e6f6442db76582c6b331",
+      "subject": "Keep TUI entry kinds, cache highlights and index large result selections off the input loop",
+      "classification": "TUI input and selection"
+    },
+    {
+      "sha": "a9a2c33f853329513a95e50eef64db2e36c61525",
+      "subject": "Coalesce pending TUI requests and bound response backpressure through shutdown",
+      "classification": "TUI worker scheduling"
+    },
+    {
+      "sha": "f677ebf8402ee8fdcaa4910c68eb5d6cb686ee81",
+      "subject": "Cover CLI contract tests in both search and CLI validation while retaining the UI gate",
+      "classification": "validation routing"
+    },
+    {
+      "sha": "7aea622e789ae5b94ffe7ad0cb4d549285fd71a9",
+      "subject": "Resolve Windows build and inspection paths with the active Cargo target directory",
+      "classification": "Windows build and inspection"
+    },
+    {
+      "sha": "8a69c07dc7a77dbf0b24a3b560a332d30a652239",
+      "subject": "Group TC-207 resource and timing criteria by the tests that enforce them",
+      "classification": "test plan"
+    },
+    {
+      "sha": "0dce137443cbea0803d360d1a7c5af8ffed6d477",
+      "subject": "Require fresh confirmation after FileList failure and preserve recovery details",
+      "classification": "TUI FileList recovery"
+    },
+    {
+      "sha": "2a4cc05f08bbadb39e757d08cf4341189c6ba68b",
+      "subject": "Locate GUI staging and recovery test binaries under the actual Cargo output",
+      "classification": "GUI test staging"
+    },
+    {
+      "sha": "e5a8ec33f62dc263715e55e96dd62207c9da62aa",
+      "subject": "Stage exactly the GUI executable reported by Cargo for configured targets",
+      "classification": "GUI test staging"
+    },
+    {
+      "sha": "908ad6863c80cd99d76a2c6cea751f1504a8a2aa",
+      "subject": "Replace TUI full-screen redraws with synchronized changed lines and safe tail cleanup",
+      "classification": "TUI differential painting"
+    },
+    {
+      "sha": "a17bf6984efdbb9b633a5c933556153416751cbf",
+      "subject": "Update TUI results and preview independently and reuse the measured terminal size",
+      "classification": "TUI result and preview updates"
+    },
+    {
+      "sha": "8f71c598a941b070cd3f07c21778252a9b0d8c1d",
+      "subject": "Run POSIX-dependent unittest cases under WSL on Windows and require a matching test result",
+      "classification": "Windows test routing"
+    },
+    {
+      "sha": "79f19fcfb4aba1929621e4556fca1309bf92d587",
+      "subject": "Clip and clear TUI rows at grapheme boundaries without splitting emoji",
+      "classification": "TUI grapheme handling"
+    },
+    {
+      "sha": "df271520c82db539153350774d66afde401835a6",
+      "subject": "Verify the v0.34.1 updater against the exact v0.34.2 manifest inventory",
+      "classification": "predecessor validation"
+    },
+    {
+      "sha": "23fb5537e339936a3675e7f59673ae0004c2d7cd",
+      "subject": "Replace yanked Serde 1.0.229 packages and verify packaged licenses",
+      "classification": "dependency and licensing"
+    },
+    {
+      "sha": "f574834574d2f125e6cae019b1cc0f0a8bd93cff",
+      "subject": "Prepare FlistWalker v0.34.2 and document terminal, search and recovery fixes",
+      "classification": "release preparation"
+    },
+    {
+      "sha": "60bce8839ad78f55d2734daafcaa0eba08386576",
+      "subject": "Verify the exact RustSec tool lock after refreshing three yanked Serde packages",
+      "classification": "audit tool lock"
+    },
+    {
+      "sha": "ac40eff1ffa2c420b20c2e38810059c9d367e777",
+      "subject": "Record the v0.34.2 candidate held for audit-tool warnings",
+      "classification": "held run record"
+    },
+    {
+      "sha": "9ef9b48e09f556311a2734c8dd018c9a3e1a3d08",
+      "subject": "Document the verified audit rollout and immediate restoration of both required checks",
+      "classification": "CI rollout record"
+    }
+  ]
+}
