@@ -286,6 +286,61 @@ fn regression_regex_seed_never_narrows_a_plain_prefix_search() {
 }
 
 #[test]
+fn tc_155_warm_prefix_ties_keep_original_order_across_limit() {
+    let root = Path::new("root");
+    let entries = Arc::new(vec![
+        Entry::file(root.join("a-b-cd.txt")),
+        Entry::file(root.join("a_bc-d.txt")),
+        Entry::file(root.join("unrelated.txt")),
+    ]);
+    for limit in [1, 2] {
+        let run = |q: &str, cache: &mut SearchPrefixCache| {
+            rank_search_results(
+                &entries,
+                q,
+                root,
+                limit,
+                false,
+                true,
+                true,
+                cache,
+                SearchSortMode::Score,
+                SearchSortScope::AllMatches,
+            )
+            .0
+        };
+        let mut cache = SearchPrefixCache::default();
+        assert_eq!(run("abc", &mut cache).results[0].0, entries[1].path);
+        let warm = run("abcd", &mut cache);
+        let cold = run("abcd", &mut SearchPrefixCache::default());
+        assert_eq!(cold.results[0].0, entries[0].path);
+        assert_eq!(warm.evaluated_candidate_count, 2);
+        assert_eq!(warm.results, cold.results);
+    }
+    for mode in [
+        SearchExecutionMode::Sequential,
+        SearchExecutionMode::Parallel,
+    ] {
+        let matches = try_collect_entry_matches_with_mode_cancellable(
+            "abcd",
+            &entries,
+            SearchCollectOptions {
+                use_regex: false,
+                ignore_case: true,
+                root: Some(root),
+                prefer_relative: true,
+                candidate_indices: Some(&[1, 0]),
+                mode,
+            },
+            &never_cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(top_ranked_scores(matches.scored, 1)[0].index, 0);
+    }
+}
+
+#[test]
 fn regression_plain_prefix_cache_still_reduces_plain_candidate_evaluation() {
     let root = PathBuf::from("/tmp");
     let entries = Arc::new(

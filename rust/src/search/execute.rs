@@ -81,7 +81,7 @@ pub(super) fn collect_entries_sequential(
                     return None;
                 }
                 if let Some(item) = entries.get(index).and_then(|entry| {
-                    evaluate_entry_candidate(entry, index, ordinal, compiled, ctx, &matcher)
+                    evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
                 }) {
                     scored.push(item);
                 }
@@ -190,7 +190,7 @@ pub(super) fn collect_entries_parallel(
                         return Err(());
                     }
                     if let Some(item) = entries.get(index).and_then(|entry| {
-                        evaluate_entry_candidate(entry, index, ordinal, compiled, ctx, &matcher)
+                        evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
                     }) {
                         scored.push(item);
                     }
