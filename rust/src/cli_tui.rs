@@ -388,7 +388,6 @@ fn run_event_loop<W: Write>(
         }
 
         if state.dirty {
-            let (width, height) = terminal::size()?;
             display.draw_at(
                 terminal_output,
                 &mut state,

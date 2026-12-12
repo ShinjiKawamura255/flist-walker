@@ -106,17 +106,18 @@ impl Rows for Vec<u8> {
 
 #[derive(Default)]
 struct Frame {
-    lines: Vec<Line>,
+    lines: Vec<[Line; 2]>,
+    preview_x: Option<u16>,
     overlay: bool,
 }
 
 impl Rows for Frame {
     fn at(&mut self, x: u16, y: u16, columns: usize) -> io::Result<&mut Vec<u8>> {
-        let line = &mut self.lines[y as usize];
-        // The preview shares its physical row with the left column.
-        let gap = (x as usize).saturating_sub(line.columns);
-        line.data.resize(line.data.len() + gap, b' ');
-        line.columns = x as usize + columns;
+        if x != 0 {
+            self.preview_x = Some(x);
+        }
+        let line = &mut self.lines[y as usize][usize::from(x != 0)];
+        line.columns = columns;
         Ok(&mut line.data)
     }
 }
@@ -146,7 +147,10 @@ impl DisplayCache {
             self.invalidate();
             return Ok(());
         }
-        self.next.lines.resize_with(height as usize, Line::default);
+        self.next
+            .lines
+            .resize_with(height as usize, Default::default);
+        self.next.preview_x = None;
         self.next.overlay = state.filelist_failure.is_some()
             || state.preset_modal.is_some()
             || state.help.is_some()
@@ -155,13 +159,14 @@ impl DisplayCache {
             || state.root_picker.is_some()
             || state.filelist_confirmation.is_some()
             || state.history.is_some();
-        for line in &mut self.next.lines {
+        for line in self.next.lines.iter_mut().flatten() {
             line.data.clear();
             line.columns = 0;
         }
         render_at(&mut self.next, state, color, width, height)?;
-        let full =
-            self.size != Some((width, height)) || (self.next.overlay && !self.previous.overlay);
+        let full = self.size != Some((width, height))
+            || self.next.preview_x != self.previous.preview_x
+            || (self.next.overlay && !self.previous.overlay);
         self.payload.clear();
         queue!(self.payload, BeginSynchronizedUpdate)?;
         let start = self.payload.len();
@@ -169,19 +174,26 @@ impl DisplayCache {
             queue!(self.payload, Clear(ClearType::All))?;
         }
         let blank = Line::default();
-        for (y, line) in self.next.lines.iter().enumerate() {
-            let old = if full {
-                &blank
-            } else {
-                &self.previous.lines[y]
-            };
-            if line == old {
-                continue;
+        for (y, panes) in self.next.lines.iter().enumerate() {
+            for (pane, line) in panes.iter().enumerate() {
+                let old = if full {
+                    &blank
+                } else {
+                    &self.previous.lines[y][pane]
+                };
+                if line == old {
+                    continue;
+                }
+                let x = if pane == 0 {
+                    0
+                } else {
+                    self.next.preview_x.expect("preview origin")
+                };
+                queue!(self.payload, MoveTo(x, y as u16))?;
+                self.payload.extend_from_slice(&line.data);
+                let tail = old.columns.saturating_sub(line.columns);
+                self.payload.resize(self.payload.len() + tail, b' ');
             }
-            queue!(self.payload, MoveTo(0, y as u16))?;
-            self.payload.extend_from_slice(&line.data);
-            let tail = old.columns.saturating_sub(line.columns);
-            self.payload.resize(self.payload.len() + tail, b' ');
         }
         if self.payload.len() == start {
             return Ok(());

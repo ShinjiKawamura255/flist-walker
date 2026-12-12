@@ -2675,6 +2675,45 @@ fn tc_162_partial_write_ends_sync_and_invalidates_the_screen() {
 }
 
 #[test]
+fn tc_162_preview_and_result_changes_do_not_repaint_the_other_pane() {
+    let mut state = TuiState::new("");
+    state.preview_preferred = true;
+    state.preview = "1\n2\n3\nunchanged preview".into();
+    state.results = test_rows(vec![("left.txt".into(), 1.0)]);
+    let mut display = DisplayCache::default();
+    let mut output = Vec::new();
+    display
+        .draw_at(&mut output, &mut state, false, 120, 12)
+        .unwrap();
+    state.results = test_rows(vec![("new.txt".into(), 1.0)]);
+    output.clear();
+    display
+        .draw_at(&mut output, &mut state, false, 120, 12)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        // left.txt -> new.txt also clears the one trailing cell.
+        "\x1b[?2026h\x1b[5;1H> new.txt \x1b[?2026l"
+    );
+    state.preview = "1\n2\n3\n短".into();
+    output.clear();
+    display
+        .draw_at(&mut output, &mut state, false, 120, 12)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output),
+        "\x1b[?2026h\x1b[5;74H短               \x1b[?2026l"
+    );
+    state.preview_preferred = false;
+    output.clear();
+    display
+        .draw_at(&mut output, &mut state, false, 120, 12)
+        .unwrap();
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("new.txt") && !text.contains("Preview"));
+}
+
+#[test]
 fn tc_162_terminal_traffic_for_typing_progress_and_selection() {
     let mut state = TuiState::new("");
     state.preview_preferred = true;

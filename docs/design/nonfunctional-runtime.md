@@ -3,7 +3,7 @@
 ## Non-functional design
 - DES-007 / DES-009: active filter の大量候補は `active_filter.rs` の request-owned continuation として `TabBuildPayload` に保持し、1回のpollは4msを主予算、最大32,768候補を件数上限として候補cloneとincremental snapshot構築を進める。unknown-kind収集は1poll最大512件、backlog最大4096件を維持する。small-input同期処理と小規模scratchの同期退役の閾値も各512件に固定し、known候補の上限と連動させない。source/tab/root/index/kind/filterの同一性を確認してから公開し、完了までは旧表示を維持する。有効な増分membershipがあるlive filterでは、raw prefix長とfiltered subset長を別々に記録し、毎poll/公開再試行でidentityを検証する。subsetだけを検索snapshotへcloneし、除外再評価とincremental ownerの二重copy/swapを省く。kind/case/policyの失効時は再判定へ戻し、取消時は既存incremental allocationを保持する。処理中は対象indexの取込みを止め、supersessionとtab/root破棄を含むscratch/旧payloadは既存reclaimerへ移す。Full時は所有権を保持して再試行する。
 - DES-006 Performance
-- TUI の表示キャッシュは端末セッション単位で、最後に送信できた画面と次の描画用バッファだけを保持する。文字色を含む行のバイト列を比較し、短縮分は UTF-8 バイト数ではなく表示セル数の差だけ空白で埋める。変更行を同期更新の開始・終了と一緒に送信し、flush 成功時にだけ前回画面を更新する。全画面 overlay は背後の候補・プレビューの描画を省く。
+- TUI の表示キャッシュは端末セッション単位で、最後に送信できた画面と次の描画用バッファだけを保持する。結果とプレビューを分けて文字色を含む行のバイト列を比較し、短縮分は UTF-8 バイト数ではなく表示セル数の差だけ空白で埋める。変更行を同期更新の開始・終了と一緒に送信し、flush 成功時にだけ前回画面を更新する。全画面 overlay は背後の候補・プレビューの描画を省く。
 - directory previewは共有cancelable builderで4096件sample＋1 lookaheadまで列挙し、bounded sampleだけをsortする。新requestを受けたGUI/TUI workerはfilesystem呼出し間で旧要求を中断し、本文を返す前にもcancelを確認する。
 - Indexer と search を分離し、GUI ではワーカースレッドで非同期処理する。
 - action executor は固定 2 worker と待機 queue 8 件で構成し、受理済み要求の総量を running 2 + queued 8 = 10 件に制限する。要求ごとの detached thread は生成しない。
