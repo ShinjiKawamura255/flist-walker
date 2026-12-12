@@ -43,6 +43,8 @@ The trusted checker rejects removal/bypass of the collector, changes to the orig
 ### Regression Guard: locked cargo-audit source and explicit Rust selector
 
 - Scenario: PR・定期・リリース監査で使う公開版cargo-auditのlockfileに、crates.ioで撤回された `pin-project-lite 0.2.17` が固定されている。暗黙のRust選択も警告につながり、行末を一度に消費するparserは同じ行の後続installを見落とす。
+- 固定した RustSec コミットにも、取り下げ済みの `serde`、`serde_core`、`serde_derive` 1.0.229 が含まれる。3つの監査ジョブでは一時ディレクトリにそのコミットを取得し、Rust 1.97.1 の Cargo で `serde@1.0.229` を 1.0.230 に指定更新する。連動する2パッケージを含む3件の版とチェックサムだけが変わる。更新後の `Cargo.lock` 全体の SHA-256 が `706ae64be594c5e95979667dcf28b488fc1dfd3e659877682afb9b769ffa8d41` に一致しなければインストール前に停止する。
+- `cargo install` は照合済みの作業用コピーの `./cargo-audit` を使う。製品の `rust/Cargo.lock` は変更しない。上流版の切替時は、補正が不要になったかを確認し、必要な場合も差分とハッシュを再検証する。
 - Expected Behavior: 3つの監査jobは、明示したRust `1.97.1` で、下表のRustSecリポジトリと完全なcommit SHAを指定し `--locked` でインストールしてから `rust/` で `cargo audit` を実行する。checkerは別source、欠落・重複したpin、既定外のjob条件、条件付きstep、失敗を握りつぶすcommandを拒否する。Cargo toolの同一行の各installを独立に検査し、`;` / `&&` / `|` とtoolの順序で判定が変わらない。
 - Non-goals: auditのskip、warning filter、Actionのvendor patch、branch protectionの恒久的変更、release warning例外の一般化。
 - Related Tests: `test_audit_workflows_require_the_locked_upstream_install_and_audit`, `test_install_tool_pins_cover_explicit_rust_selector`, `test_install_tool_pins_inspect_each_adjacent_command`。
