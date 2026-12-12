@@ -317,6 +317,10 @@ pub(super) fn settle_filelist(
             if intent == Some(PendingFileListIntent::CancelExit) {
                 return Some(TuiExit::Failed(error));
             }
+            state.pending_filelist_intent = intent;
+            state.filelist_failure = Some(error);
+            // A replacement may have changed the target before rollback failed.
+            state.root_filelist_known = false;
         }
         FileListSettlement::Completed | FileListSettlement::Canceled => {
             let completed = matches!(settlement, FileListSettlement::Completed);

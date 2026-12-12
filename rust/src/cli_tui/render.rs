@@ -55,6 +55,9 @@ pub(super) fn render_frame<W: Write>(
     options: &CliTuiOptions,
 ) -> Result<()> {
     let (width, height) = terminal::size()?;
+    if let Some(error) = &state.filelist_failure {
+        return render_filelist_failure(terminal_output, state, error, width, height);
+    }
     let preview_visible = preview_visible_for_size(state.preview_preferred, width, height);
     state.preview_visible = preview_visible;
     if !preview_visible {
@@ -219,6 +222,52 @@ pub(super) fn render_frame<W: Write>(
             height,
             options.color_enabled,
         )?;
+    }
+    Ok(())
+}
+
+pub(super) fn render_filelist_failure<W: Write>(
+    output: &mut W,
+    state: &TuiState,
+    error: &str,
+    width: u16,
+    height: u16,
+) -> Result<()> {
+    use super::state::PendingFileListIntent;
+    let retry = match &state.pending_filelist_intent {
+        Some(PendingFileListIntent::SwitchRoot(path)) => {
+            format!("Enter: switch root to {}", tui_path_label(path))
+        }
+        Some(PendingFileListIntent::SelectOutput) if !state.pinned.is_empty() => {
+            format!("Enter: accept {} pinned paths", state.pinned.len())
+        }
+        Some(PendingFileListIntent::SelectOutput) => state
+            .current_path()
+            .map(|path| format!("Enter: accept {}", tui_path_label(path)))
+            .unwrap_or_else(|| "No selection".into()),
+        _ => "Enter: return to search".into(),
+    };
+    execute!(output, Clear(ClearType::All))?;
+    let mut row = 0;
+    for line in [
+        "FileList creation failed",
+        "Esc: discard | Ctrl+C: exit",
+        &retry,
+        error,
+    ] {
+        let mut rest = line;
+        while !rest.is_empty() && row < height {
+            let part = clip_to_width(rest, width as usize);
+            if part.is_empty() {
+                break;
+            }
+            execute!(output, MoveTo(0, row), Print(&part))?;
+            row += 1;
+            rest = rest
+                .char_indices()
+                .nth(part.chars().count())
+                .map_or("", |(i, _)| &rest[i..]);
+        }
     }
     Ok(())
 }

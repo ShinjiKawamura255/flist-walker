@@ -259,19 +259,9 @@ fn run_event_loop<W: Write>(
             state.update_notice = Some(format_tui_update_notice(&candidate.target_version));
             state.dirty = true;
         }
-        let filelist_result =
-            filelist_worker
-                .as_ref()
-                .and_then(|worker| match worker.result.try_recv() {
-                    Ok(result) => Some(Ok(result)),
-                    Err(mpsc::TryRecvError::Disconnected) if worker.is_finished() => {
-                        Some(Err("FileList worker disconnected".to_string()))
-                    }
-                    Err(mpsc::TryRecvError::Empty) if worker.is_finished() => {
-                        Some(Err("FileList worker finished without a result".to_string()))
-                    }
-                    Err(_) => None,
-                });
+        let filelist_result = filelist_worker
+            .as_ref()
+            .and_then(ActiveFileListWorker::poll_result);
         if let Some(filelist_result) = filelist_result {
             if let Some(worker) = filelist_worker.take() {
                 worker.join();
@@ -415,6 +405,10 @@ fn run_event_loop<W: Write>(
                             dispatch_preset(&mut state, preset_worker, operation)
                         }
                         KeyAction::Cancel => {
+                            if let Some(error) = state.filelist_failure.take() {
+                                cancellation.store(true, Ordering::Release);
+                                return Ok(TuiExit::Failed(error));
+                            }
                             if state.pending_preset.is_some() {
                                 state.cancel_preset_request();
                                 state.preset_exit_pending = Some(TuiExit::Cancelled);

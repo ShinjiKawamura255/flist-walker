@@ -71,6 +71,7 @@ pub(super) struct TuiState {
     pub(super) next_filelist_request_id: u64,
     pub(super) active_filelist: Option<ActiveFileList>,
     pub(super) pending_filelist_intent: Option<PendingFileListIntent>,
+    pub(super) filelist_failure: Option<String>,
     pub(super) next_action_request_id: u64,
     pub(super) active_action_request: Option<(u64, PathBuf)>,
 }
@@ -135,6 +136,19 @@ pub(super) struct ActiveFileListWorker {
 }
 
 impl ActiveFileListWorker {
+    pub(super) fn poll_result(&self) -> Option<Result<FileListWorkerResult, String>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(Ok(result)),
+            // Empty is never terminal: a send can precede is_finished() by a
+            // single instruction. Only Disconnected proves the queue is drained.
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) if self.is_finished() => {
+                Some(Err("FileList worker disconnected without a result".into()))
+            }
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        }
+    }
+
     pub(super) fn join(mut self) {
         let _ = self.done.recv();
         if let Some(handle) = self.handle.take() {
@@ -291,6 +305,7 @@ impl TuiState {
             next_filelist_request_id: 0,
             active_filelist: None,
             pending_filelist_intent: None,
+            filelist_failure: None,
             next_action_request_id: 0,
             active_action_request: None,
         }
