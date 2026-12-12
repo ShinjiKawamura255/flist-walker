@@ -291,9 +291,13 @@ fn rank_search_results_cancellable_with_cache(
             && SearchPrefixCache::is_cacheable_query(&query_trimmed)
             && scored_matches.scored.len() <= SearchPrefixCache::MAX_MATCHED_INDICES
         {
-            let mut ranked = scored_matches.scored.clone();
-            sort_scored_matches(&mut ranked);
-            let matched_indices = ranked.iter().map(|item| item.index).collect();
+            // A prefix supplies membership only. Its scores cannot break ties
+            // for a later query and need not be cloned or sorted.
+            let matched_indices = scored_matches
+                .scored
+                .iter()
+                .map(|item| item.index)
+                .collect();
             prefix_cache.maybe_store(
                 entries,
                 root,
