@@ -13,7 +13,8 @@ use crossterm::{execute, queue};
 use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub(super) struct HighlightCache {
@@ -92,7 +93,7 @@ pub(super) trait Rows {
 }
 
 fn cells(text: &str) -> usize {
-    text.chars().filter_map(UnicodeWidthChar::width).sum()
+    text.width()
 }
 
 // Standalone renderer tests inspect cursor coordinates and terminal styles.
@@ -747,8 +748,11 @@ pub(super) fn print_highlighted<W: Rows>(
         return Ok(());
     }
     let mut highlighted = false;
-    for (index, ch) in text.chars().enumerate() {
-        let next = positions.contains(&index);
+    let mut offset = 0;
+    for cluster in text.graphemes(true) {
+        let end = offset + cluster.chars().count();
+        let next = (offset..end).any(|i| positions.contains(&i));
+        offset = end;
         if next != highlighted {
             if next {
                 queue!(terminal_output, SetForegroundColor(Color::Yellow))?;
@@ -757,7 +761,7 @@ pub(super) fn print_highlighted<W: Rows>(
             }
             highlighted = next;
         }
-        terminal_output.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+        terminal_output.extend_from_slice(cluster.as_bytes());
     }
     if highlighted {
         queue!(terminal_output, ResetColor)?;
@@ -765,20 +769,37 @@ pub(super) fn print_highlighted<W: Rows>(
     Ok(())
 }
 
+// Count control replacements as printed cells, including both halves of CRLF.
+fn cluster_width(cluster: &str) -> usize {
+    if cluster.starts_with(char::is_control) {
+        cluster.chars().count()
+    } else {
+        cells(cluster)
+    }
+}
+
 pub(super) fn clip_to_width(text: &str, width: usize) -> String {
-    let mut used = 0;
-    text.chars()
-        .map(terminal_safe_char)
-        .take_while(|ch| {
-            let char_width = UnicodeWidthChar::width(*ch).unwrap_or(0);
-            if used + char_width > width {
-                false
-            } else {
-                used += char_width;
-                true
-            }
-        })
-        .collect()
+    // UTF-8 byte length bounds the printed width of control-free text.
+    // Most visible paths fit without scanning for grapheme boundaries.
+    if text.len() <= width && !text.chars().any(char::is_control) {
+        return text.to_owned();
+    }
+    if text.is_ascii() {
+        return text[..text.len().min(width)]
+            .chars()
+            .map(terminal_safe_char)
+            .collect();
+    }
+    let mut remaining = width;
+    let mut result = String::new();
+    for cluster in text.graphemes(true) {
+        let Some(rest) = remaining.checked_sub(cluster_width(cluster)) else {
+            break;
+        };
+        result.extend(cluster.chars().map(terminal_safe_char));
+        remaining = rest;
+    }
+    result
 }
 
 pub(super) fn terminal_safe_char(ch: char) -> char {
@@ -790,44 +811,22 @@ pub(super) fn terminal_safe_char(ch: char) -> char {
 }
 
 pub(super) fn query_line_for_width(state: &TuiState, width: usize) -> String {
-    let prefix = clip_to_width("> ", width);
-    let prefix_width = prefix
-        .chars()
-        .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
-        .sum::<usize>();
-    let available = width.saturating_sub(prefix_width);
-    if available == 0 {
-        return prefix;
-    }
-
-    let chars = state.query.chars().collect::<Vec<_>>();
-    let cursor = state.query_cursor.min(chars.len());
-    let left_budget = available.saturating_sub(1);
-    let mut left = Vec::new();
-    let mut left_width = 0;
-    for ch in chars[..cursor].iter().rev().copied() {
-        let safe = terminal_safe_char(ch);
-        let char_width = UnicodeWidthChar::width(safe).unwrap_or(0);
-        if left_width + char_width > left_budget {
+    let mut line = clip_to_width("> ", width);
+    let Some(mut budget) = width.checked_sub(cells(&line) + 1) else {
+        return line;
+    };
+    let cursor = crate::text_editing::char_to_byte_index(&state.query, state.query_cursor);
+    let (left, right) = state.query.split_at(cursor);
+    let mut start = left.len();
+    for (index, cluster) in left.grapheme_indices(true).rev() {
+        let Some(rest) = budget.checked_sub(cluster_width(cluster)) else {
             break;
-        }
-        left.push(safe);
-        left_width += char_width;
+        };
+        start = index;
+        budget = rest;
     }
-    left.reverse();
-
-    let mut line = prefix;
-    line.extend(left);
+    line.extend(left[start..].chars().map(terminal_safe_char));
     line.push('│');
-    let mut used = left_width + 1;
-    for ch in chars[cursor..].iter().copied() {
-        let safe = terminal_safe_char(ch);
-        let char_width = UnicodeWidthChar::width(safe).unwrap_or(0);
-        if used + char_width > available {
-            break;
-        }
-        line.push(safe);
-        used += char_width;
-    }
+    line.push_str(&clip_to_width(right, budget));
     line
 }
