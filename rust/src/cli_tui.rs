@@ -648,8 +648,7 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
             state.indexed = true;
             // Explicit Walker intentionally performs no discovery while indexing;
             // F6 owns the cancellable lazy existence check instead.
-            state.root_filelist_known = state.runtime_options.source != TuiSource::Walker;
-            state.root_filelist_exists = state.root_filelist_known && has_root_filelist;
+            state.apply_index_discovery(has_root_filelist);
             state.status = state
                 .index_truncated_limit
                 .map(walker_truncated_notice)
@@ -682,8 +681,7 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
             if state.active_index_request.as_ref() == Some(&(request_id, root)) {
                 state.active_index_request = None;
                 state.indexed = false;
-                state.root_filelist_known = state.runtime_options.source != TuiSource::Walker;
-                state.root_filelist_exists = state.root_filelist_known && has_root_filelist;
+                state.apply_index_discovery(has_root_filelist);
                 state.status = format!("Indexing failed: {error}. Adjust options in F2 and retry.");
                 state.dirty = true;
             }

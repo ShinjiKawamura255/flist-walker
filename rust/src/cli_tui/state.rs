@@ -35,6 +35,7 @@ pub(super) struct TuiState {
     pub(super) indexed: bool,
     pub(super) root_filelist_known: bool,
     pub(super) root_filelist_exists: bool,
+    pub(super) index_discovery_invalidated: bool,
     pub(super) entries: CandidateBatches,
     pub(super) root: PathBuf,
     pub(super) saved_roots: Vec<PathBuf>,
@@ -74,6 +75,7 @@ pub(super) struct TuiState {
     pub(super) active_filelist: Option<ActiveFileList>,
     pub(super) pending_filelist_intent: Option<PendingFileListIntent>,
     pub(super) filelist_failure: Option<String>,
+    pub(super) filelist_failure_scroll: usize,
     pub(super) next_action_request_id: u64,
     pub(super) active_action_request: Option<(u64, PathBuf)>,
 }
@@ -263,6 +265,7 @@ impl TuiState {
             indexed: false,
             root_filelist_known: false,
             root_filelist_exists: false,
+            index_discovery_invalidated: false,
             entries: CandidateBatches::default(),
             root: PathBuf::new(),
             saved_roots: Vec::new(),
@@ -309,6 +312,7 @@ impl TuiState {
             active_filelist: None,
             pending_filelist_intent: None,
             filelist_failure: None,
+            filelist_failure_scroll: 0,
             next_action_request_id: 0,
             active_action_request: None,
         }
@@ -381,6 +385,14 @@ impl TuiState {
         }
     }
 
+    pub(super) fn apply_index_discovery(&mut self, exists: bool) {
+        // F6 may have replaced the file or rediscovered it since this index began.
+        if !self.index_discovery_invalidated {
+            self.root_filelist_known = self.runtime_options.source != TuiSource::Walker;
+            self.root_filelist_exists = self.root_filelist_known && exists;
+        }
+    }
+
     pub(super) fn next_index_request(&mut self, root: PathBuf) -> IndexRequest {
         self.next_index_request_id = self.next_index_request_id.wrapping_add(1);
         let request_id = self.next_index_request_id;
@@ -389,6 +401,7 @@ impl TuiState {
         self.indexed = false;
         self.root_filelist_known = false;
         self.root_filelist_exists = false;
+        self.index_discovery_invalidated = false;
         self.entries.clear();
         self.results = Arc::default();
         self.selected = 0;

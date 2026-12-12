@@ -284,7 +284,21 @@ pub(super) fn filelist_settlement_from_report(
         FileListWriteStatus::Completed => FileListSettlement::Completed,
         FileListWriteStatus::Canceled if report.exit_code() == 130 => FileListSettlement::Canceled,
         FileListWriteStatus::Canceled | FileListWriteStatus::Failed => {
-            FileListSettlement::Failed(report.summary())
+            let mut errors = Vec::new();
+            for (label, failures) in [
+                ("Rollback failed", &report.rollback_failed),
+                ("Write failed", &report.failed),
+            ] {
+                for failure in failures {
+                    let path = super::tui_path_label(&failure.path);
+                    errors.push(format!("{label}: {path}: {}", failure.error));
+                }
+            }
+            FileListSettlement::Failed(if errors.is_empty() {
+                report.summary()
+            } else {
+                errors.join("\n")
+            })
         }
     })
 }
@@ -320,8 +334,11 @@ pub(super) fn settle_filelist(
             }
             state.pending_filelist_intent = intent;
             state.filelist_failure = Some(error);
+            state.filelist_failure_scroll = 0;
             // A replacement may have changed the target before rollback failed.
             state.root_filelist_known = false;
+            state.root_filelist_exists = false;
+            state.index_discovery_invalidated = true;
         }
         FileListSettlement::Completed | FileListSettlement::Canceled => {
             let completed = matches!(settlement, FileListSettlement::Completed);

@@ -499,7 +499,17 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
                 state.filelist_failure = None;
                 state.dirty = true;
             }
-            (KeyCode::Enter, KeyModifiers::NONE) => {
+            (KeyCode::Up, _) => {
+                state.filelist_failure_scroll = state.filelist_failure_scroll.saturating_sub(1);
+                state.dirty = true;
+            }
+            (KeyCode::Down, _) => {
+                state.filelist_failure_scroll = state.filelist_failure_scroll.saturating_add(1);
+                state.dirty = true;
+            }
+            (KeyCode::Enter, KeyModifiers::NONE)
+                if original_key.kind == crossterm::event::KeyEventKind::Press =>
+            {
                 state.dirty = true;
                 state.filelist_failure = None;
                 return match state.pending_filelist_intent.take() {

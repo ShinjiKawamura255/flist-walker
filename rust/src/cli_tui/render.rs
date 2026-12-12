@@ -91,7 +91,9 @@ pub(super) fn render_at<W: Write>(
     height: u16,
 ) -> Result<()> {
     if let Some(error) = &state.filelist_failure {
-        return render_filelist_failure(terminal_output, state, error, width, height);
+        state.filelist_failure_scroll =
+            render_filelist_failure(terminal_output, state, error, width, height)?;
+        return Ok(());
     }
     let preview_visible = preview_visible_for_size(state.preview_preferred, width, height);
     state.preview_visible = preview_visible;
@@ -267,7 +269,7 @@ pub(super) fn render_filelist_failure<W: Write>(
     error: &str,
     width: u16,
     height: u16,
-) -> Result<()> {
+) -> Result<usize> {
     use super::state::PendingFileListIntent;
     let retry = match &state.pending_filelist_intent {
         Some(PendingFileListIntent::SwitchRoot(path)) => {
@@ -283,28 +285,35 @@ pub(super) fn render_filelist_failure<W: Write>(
         _ => "Enter: return to search".into(),
     };
     execute!(output, Clear(ClearType::All))?;
-    let mut row = 0;
+    let mut rows = Vec::new();
     for line in [
         "FileList creation failed",
-        "Esc: discard | Ctrl+C: exit",
-        &retry,
-        error,
-    ] {
+        "Up/Down: scroll | Esc: discard | Ctrl+C: exit",
+    ]
+    .into_iter()
+    .chain(error.lines())
+    .chain([retry.as_str()])
+    {
         let mut rest = line;
-        while !rest.is_empty() && row < height {
+        while !rest.is_empty() {
             let part = clip_to_width(rest, width as usize);
             if part.is_empty() {
                 break;
             }
-            execute!(output, MoveTo(0, row), Print(&part))?;
-            row += 1;
             rest = rest
                 .char_indices()
                 .nth(part.chars().count())
                 .map_or("", |(i, _)| &rest[i..]);
+            rows.push(part);
         }
     }
-    Ok(())
+    let start = state
+        .filelist_failure_scroll
+        .min(rows.len().saturating_sub(height as usize));
+    for (row, text) in rows.iter().skip(start).take(height as usize).enumerate() {
+        execute!(output, MoveTo(0, row as u16), Print(text))?;
+    }
+    Ok(start)
 }
 
 pub(super) fn render_filelist_confirmation<W: Write>(
