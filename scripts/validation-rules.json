@@ -24,7 +24,7 @@
         "docs/testplan/validation-matrix.md#gui-orchestration-rendering-input-tabs-or-session-changes",
         "docs/testplan/validation-matrix.md#bounded-worker-scheduling-or-shutdown-changes"
       ],
-      "patterns": ["rust/src/app/**"]
+      "patterns": ["rust/src/app/**", "rust/tests/cli_contract.rs"]
     },
     {
       "id": "VM-003",
@@ -51,6 +51,7 @@
       "patterns": [
         "rust/src/query.rs",
         "rust/src/query/**",
+        "rust/tests/cli_contract.rs",
         "rust/src/actions.rs",
         "rust/src/actions/**",
         "rust/src/ignore_list.rs",
@@ -78,6 +79,7 @@
         "rust/src/command_exec.rs",
         "rust/src/update_security.rs",
         "rust/src/cli/**",
+        "rust/tests/cli_contract.rs",
         "rust/src/cli_tui.rs",
         "rust/src/cli_tui/**",
         "rust/src/updater.rs",
