@@ -224,6 +224,16 @@ function Get-FlistWalkerTargetDirectory {
     }
 }
 
+function Get-FlistWalkerDebugExecutable {
+    param(
+        [Parameter(Mandatory = $true)][string]$RustDir,
+        [string]$Cargo
+    )
+    $outputDir = Get-FlistWalkerTargetDirectory -RustDir $RustDir -Cargo $Cargo
+    if ($env:CARGO_BUILD_TARGET) { $outputDir = Join-Path $outputDir $env:CARGO_BUILD_TARGET }
+    Join-Path $outputDir 'debug\flistwalker.exe'
+}
+
 function Get-FlistWalkerWindowsReleaseDirectory {
     param(
         [string]$RustDir = (Join-Path $PSScriptRoot '..\rust'),

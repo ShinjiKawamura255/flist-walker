@@ -261,16 +261,18 @@ $BaseDir = (Resolve-Path $BaseDir).Path
 $FixtureDir = Join-Path $RepoRoot "rust\tests\fixtures\gui-smoke"
 $RootDir = Join-Path $BaseDir "root"
 $EvidenceDir = Join-Path $BaseDir "evidence"
-$DebugDir = Join-Path $RepoRoot "rust\target\debug"
+. (Join-Path $ScriptDir 'common-win-gnu.ps1')
+$RustDir = Join-Path $RepoRoot 'rust'
+$Cargo = Resolve-FlistWalkerCargo
 $ReportTemplate = Join-Path $RepoRoot "docs\GUI-TESTREPORT.template.md"
 
 Initialize-GuiFixture -FixtureDir $FixtureDir -DestinationBase $BaseDir `
     -EvidenceDir $EvidenceDir -ReportTemplate $ReportTemplate
 
 if (-not $NoBuild) {
-    Push-Location (Join-Path $RepoRoot "rust")
+    Push-Location -LiteralPath $RustDir
     try {
-        & cargo build --bin flistwalker
+        & $Cargo build --locked --bin flistwalker
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with code $LASTEXITCODE"
         }
@@ -280,7 +282,7 @@ if (-not $NoBuild) {
     }
 }
 
-$SourceAppPath = Join-Path $DebugDir "flistwalker.exe"
+$SourceAppPath = Get-FlistWalkerDebugExecutable -RustDir $RustDir -Cargo $Cargo
 if (-not (Test-Path -LiteralPath $SourceAppPath -PathType Leaf)) {
     throw "Missing executable: $SourceAppPath"
 }

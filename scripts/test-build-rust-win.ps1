@@ -38,6 +38,7 @@ $scripts = @(
     (Join-Path $PSScriptRoot 'test-prepare-release-archive.ps1')
     (Join-Path $PSScriptRoot 'prepare-release.ps1')
     (Join-Path $PSScriptRoot 'manual-self-update-test.ps1')
+    (Join-Path $PSScriptRoot 'gui-headful-smoke.ps1')
 )
 
 foreach ($script in $scripts) {
@@ -65,6 +66,7 @@ Assert-Throws { Get-FlistWalkerTargetDirectory -RustDir $rustDir -CargoArgs @('-
 Assert-Throws { Get-FlistWalkerTargetDirectory -RustDir $rustDir -CargoArgs @('--target-dir=') } 'Empty target directory must fail.'
 Assert-Throws { Get-FlistWalkerTargetDirectory -RustDir $rustDir -CargoArgs @('--target-dir=x', '--target-dir=y') } 'Duplicate target directories must fail.'
 $originalTarget = $env:CARGO_TARGET_DIR
+$originalBuildTarget = $env:CARGO_BUILD_TARGET
 $originalEncoding = [Console]::OutputEncoding
 try {
     [Console]::OutputEncoding = [Text.Encoding]::ASCII
@@ -72,10 +74,17 @@ try {
     $env:CARGO_TARGET_DIR = $expectedDir
     $release = Get-FlistWalkerWindowsReleaseDirectory -RustDir $rustDir
     Assert-Equal $release (Join-Path $expectedDir 'x86_64-pc-windows-gnu\release') 'TC-147 Cargo metadata target was lost.'
+    $env:CARGO_BUILD_TARGET = $null
+    $debug = Get-FlistWalkerDebugExecutable -RustDir $rustDir
+    Assert-Equal $debug (Join-Path $expectedDir 'debug\flistwalker.exe') 'GUI staging must use the same Cargo destination.'
+    $env:CARGO_BUILD_TARGET = 'x86_64-pc-windows-gnu'
+    $debug = Get-FlistWalkerDebugExecutable -RustDir $rustDir
+    Assert-Equal $debug (Join-Path $expectedDir 'x86_64-pc-windows-gnu\debug\flistwalker.exe') 'GUI staging lost the explicit build target.'
     Assert-Equal ([Console]::OutputEncoding.CodePage) 20127 'Metadata must restore the console encoding.'
 } finally {
     [Console]::OutputEncoding = $originalEncoding
     $env:CARGO_TARGET_DIR = $originalTarget
+    $env:CARGO_BUILD_TARGET = $originalBuildTarget
 }
 
 Assert-Equal (Get-FlistWalkerInstallMode -CheckOnly -NoInstall) 'CheckOnly' 'TC-145 check-only mode failed.'
