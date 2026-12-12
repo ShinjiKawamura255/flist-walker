@@ -8,6 +8,7 @@ GitHub Releases is authoritative for published releases. At this repository revi
 
 | Record | Role |
 | --- | --- |
+| [v0.34.2 candidate 48993658333](v0.34.2-candidate-48993658333.md) | Stopped before tagging on three yanked dependencies in the audit tool's lockfile |
 | [v0.34.1 Execution Packet](v0.34.1.md) | Published search, CLI and GUI improvements; signed candidate/tagged/public bytes, Windows TC193 reuse, one version-scoped macOS deviation, and exact warning decisions |
 | [v0.34.0 Execution Packet](v0.34.0.md) | Published GUI preset/settings changes and CLI configuration profiles; signed candidate/tagged/public assets, exact warning dispositions, native evidence reuse and TC216 recovery |
 | [v0.33.1 Execution Packet](v0.33.1.md) | Published timezone/Ctrl+A fixes; signed candidate/tagged/public bytes, retained infrastructure recovery, scoped native reuse/deviations and exact-run warning decisions |
