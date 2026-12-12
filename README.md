@@ -426,6 +426,8 @@ Artifacts:
 
 `rust/target/x86_64-pc-windows-gnu/release/FlistWalker.exe`
 
+The PowerShell build prints the actual paths for `FlistWalker.exe` and `fw.exe`. If you override Cargo's default target directory, use the same `CARGO_TARGET_DIR` when checking or packaging the binaries.
+
 ## macOS Build
 
 Normal build:

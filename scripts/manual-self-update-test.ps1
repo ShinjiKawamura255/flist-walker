@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('Universal', 'Fw')]
     [string]$Variant = 'Universal',
@@ -250,16 +250,15 @@ function Assert-OwnedSandboxForCleanup {
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoDir = Split-Path -Parent $ScriptDir
 $CargoTomlPath = Join-Path $RepoDir 'rust\Cargo.toml'
-$DefaultExeCandidates = if ($Variant -eq 'Fw') {
-    @((Join-Path $RepoDir 'rust\target\x86_64-pc-windows-gnu\release\fw.exe'))
-} else {
-    @(
-        (Join-Path $RepoDir 'rust\target\x86_64-pc-windows-gnu\release\flistwalker.exe'),
-        (Join-Path $RepoDir 'rust\target\x86_64-pc-windows-gnu\release\FlistWalker.exe')
-    )
-}
-
 if (-not $AppPath) {
+    . (Join-Path $ScriptDir 'common-win-gnu.ps1')
+    $releaseDir = Get-FlistWalkerWindowsReleaseDirectory
+    $DefaultExeCandidates = if ($Variant -eq 'Fw') {
+        Join-Path $releaseDir 'fw.exe'
+    } else {
+        Join-Path $releaseDir 'flistwalker.exe'
+        Join-Path $releaseDir 'FlistWalker.exe'
+    }
     $AppPath = $DefaultExeCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (-not $AppPath) {

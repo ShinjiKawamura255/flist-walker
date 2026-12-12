@@ -165,6 +165,75 @@ function Resolve-FlistWalkerCommand {
     return $null
 }
 
+function Resolve-FlistWalkerCargo {
+    $candidates = @()
+    if ($env:LOCALAPPDATA) {
+        $candidates += Join-Path $env:LOCALAPPDATA 'RustBuildCache\bin\cargo.exe'
+    }
+    $cargoHome = $env:CARGO_HOME
+    if (-not $cargoHome) { $cargoHome = Join-Path $env:USERPROFILE '.cargo' }
+    $candidates += Join-Path $cargoHome 'bin\cargo.exe'
+    Resolve-FlistWalkerCommand -Names @('cargo.exe', 'cargo') -AbsoluteCandidates $candidates
+}
+
+function Get-FlistWalkerTargetDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$RustDir,
+        [string[]]$CargoArgs = @(),
+        [string]$Cargo
+    )
+
+    $metadataArgs = @('metadata', '--format-version', '1', '--no-deps', '--locked')
+    $explicit = $null
+    for ($i = 0; $i -lt $CargoArgs.Count; $i++) {
+        if ($CargoArgs[$i] -ceq '--') { break }
+        if ($CargoArgs[$i] -cnotmatch '^(--target-dir|--config)(?:=(.*))?$') { continue }
+        $option = $Matches[1]
+        $value = if ($Matches.ContainsKey(2)) { $Matches[2] } else { $CargoArgs[++$i] }
+        if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith('-')) {
+            throw "Missing value for $option."
+        }
+        if ($option -eq '--config') {
+            $metadataArgs += @('--config', $value)
+        } else {
+            if ($explicit) { throw 'Duplicate --target-dir.' }
+            $explicit = $value
+        }
+    }
+    if ($explicit) {
+        if (-not [IO.Path]::IsPathRooted($explicit)) { $explicit = Join-Path $RustDir $explicit }
+        return [IO.Path]::GetFullPath($explicit)
+    }
+    if (-not $Cargo) { $Cargo = Resolve-FlistWalkerCargo }
+    if (-not $Cargo) { throw 'Cargo is required to resolve the build output directory.' }
+    $previousEncoding = [Console]::OutputEncoding
+    Push-Location -LiteralPath $RustDir
+    try {
+        # Cargo emits UTF-8 JSON even when Windows PowerShell uses an OEM code page.
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $json = & $Cargo @metadataArgs
+        if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
+        $directory = ($json | ConvertFrom-Json).target_directory
+        if (-not $directory -or -not [IO.Path]::IsPathRooted($directory)) {
+            throw 'cargo metadata returned no absolute target_directory.'
+        }
+        return $directory
+    } finally {
+        Pop-Location
+        [Console]::OutputEncoding = $previousEncoding
+    }
+}
+
+function Get-FlistWalkerWindowsReleaseDirectory {
+    param(
+        [string]$RustDir = (Join-Path $PSScriptRoot '..\rust'),
+        [string[]]$CargoArgs = @(),
+        [string]$Cargo
+    )
+    $outputDir = Get-FlistWalkerTargetDirectory -RustDir $RustDir -CargoArgs $CargoArgs -Cargo $Cargo
+    Join-Path $outputDir 'x86_64-pc-windows-gnu\release'
+}
+
 function Resolve-FlistWalkerGnuTool {
     param(
         [Parameter(Mandatory = $true)][string]$EnvName,
@@ -333,13 +402,13 @@ function Initialize-FlistWalkerWindowsGnu {
     }
     $cargoBin = Join-Path $cargoHome 'bin'
 
-    $cargo = Resolve-FlistWalkerCommand -Names @('cargo.exe', 'cargo') -AbsoluteCandidates @((Join-Path $cargoBin 'cargo.exe'))
+    $cargo = Resolve-FlistWalkerCargo
     $rustc = Resolve-FlistWalkerCommand -Names @('rustc.exe', 'rustc') -AbsoluteCandidates @((Join-Path $cargoBin 'rustc.exe'))
     $rustup = Resolve-FlistWalkerCommand -Names @('rustup.exe', 'rustup') -AbsoluteCandidates @((Join-Path $cargoBin 'rustup.exe'))
     if (-not $cargo -or -not $rustc -or -not $rustup) {
         $plan = Get-FlistWalkerDependencyInstallPlan -Dependency Rustup
         Install-FlistWalkerDependency -Plan $plan -Mode $Mode
-        $cargo = Resolve-FlistWalkerCommand -Names @('cargo.exe', 'cargo') -AbsoluteCandidates @((Join-Path $cargoBin 'cargo.exe'))
+        $cargo = Resolve-FlistWalkerCargo
         $rustc = Resolve-FlistWalkerCommand -Names @('rustc.exe', 'rustc') -AbsoluteCandidates @((Join-Path $cargoBin 'rustc.exe'))
         $rustup = Resolve-FlistWalkerCommand -Names @('rustup.exe', 'rustup') -AbsoluteCandidates @((Join-Path $cargoBin 'rustup.exe'))
     }

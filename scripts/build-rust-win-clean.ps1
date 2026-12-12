@@ -23,7 +23,8 @@ $rustDir = Join-Path $repoRoot 'rust'
 Push-Location $rustDir
 try {
     Write-Host '==> Cleaning Windows GNU target'
-    Invoke-FlistWalkerChecked -FilePath $environment.Cargo -ArgumentList @('clean', '--target', $environment.Target)
+    $outputDir = Get-FlistWalkerTargetDirectory -RustDir $rustDir -Cargo $environment.Cargo -CargoArgs $CargoArgs
+    Invoke-FlistWalkerChecked -FilePath $environment.Cargo -ArgumentList @('clean', '--target', $environment.Target, '--target-dir', $outputDir)
 } finally {
     Pop-Location
 }

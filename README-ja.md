@@ -429,6 +429,8 @@ PowerShell からは次を実行します:
 
 `rust/target/x86_64-pc-windows-gnu/release/FlistWalker.exe`
 
+PowerShell 版は `FlistWalker.exe` と `fw.exe` の実際の出力先を最後に表示します。Cargo の既定の出力先を変更した場合は、検査・配布準備でも同じ `CARGO_TARGET_DIR` を指定してください。
+
 ## macOS 向けビルド
 
 通常ビルド:
