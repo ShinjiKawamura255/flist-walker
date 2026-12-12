@@ -36,6 +36,8 @@
       ],
       "patterns": [
         "rust/src/indexer/**",
+        "rust/src/cli_tui/filelist.rs",
+        "rust/src/cli_tui/workers.rs",
         "rust/src/walker_runtime/**",
         "rust/src/app/index_*.rs",
         "rust/src/app/index*/**"
@@ -48,6 +50,10 @@
       "checklists": ["docs/testplan/validation-matrix.md#search-or-query-contract-changes"],
       "patterns": [
         "rust/src/query.rs",
+        "rust/src/query/**",
+        "rust/src/actions.rs",
+        "rust/src/actions/**",
+        "rust/src/ignore_list.rs",
         "rust/src/search/**",
         "rust/src/ui_model/**",
         "rust/src/app/cache.rs",
@@ -67,6 +73,10 @@
         "rust/src/gui_launch.rs",
         "rust/src/launch_path.rs",
         "rust/src/cli.rs",
+        "rust/src/actions.rs",
+        "rust/src/actions/**",
+        "rust/src/command_exec.rs",
+        "rust/src/update_security.rs",
         "rust/src/cli/**",
         "rust/src/cli_tui.rs",
         "rust/src/cli_tui/**",
