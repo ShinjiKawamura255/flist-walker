@@ -2,6 +2,15 @@
 
 Completed rollout records and point-in-time CI measurements. These records preserve the evidence and procedure used at the time; they are not current instructions or authorization. Use [CI Operations](../CI_OPERATIONS.md) for current policy and [Maintenance History](INDEX.md) for other records.
 
+## Locked audit tool Serde refresh
+
+[PR #287](https://github.com/ShinjiKawamura255/flist-walker/pull/287) corrected the tool installation after [candidate 48993658333](../releases/v0.34.2-candidate-48993658333.md) stopped on three yanked-package warnings. The pinned RustSec source, scanner policy and application lockfile remained unchanged. All three workflows verify the entire adjusted tool lock before compiling.
+
+- Base `f574834574d2f125e6cae019b1cc0f0a8bd93cff`, head `e57e37d99066877e55ceefb31aa300b823205e66`. The [audit job](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/48997843506/job/150707319202) updated exactly the three Serde packages, confirmed the lock digest and installed without warnings. It checked 452 dependencies against 1,641 advisories. [CI Gate](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/48997843506/job/150711918342) passed. The [existing Guardian](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/48997980096) rejected just the three audit workflows, checker and policy tests.
+- With explicit owner approval and independent review, the controller confirmed #287 was the only open PR targeting master, verified its head, base and check IDs, armed an independent watchdog and registered rebase auto-merge once. Strict CI Gate remained required throughout. The reviewed manifest SHA-256 was `0fcbbbfe61ec9c19f287866c5af5c9dc3f7d305e1cb725bc7b4567246b5b56f8` and the controller SHA-256 was `adae9d1fa59e46a70e74c83f53c2e0e6b68faec56ef14a24bef26b6697f64fcd`.
+- GitHub merged the single commit as `60bce8839ad78f55d2734daafcaa0eba08386576` at 2026-12-12 16:46:43 UTC. Its parent, tree, patch ID, author and message matched the reviewed change. GitHub deleted the source branch.
+- The controller immediately restored both strict required checks (CI Gate and CI Policy Guardian, GitHub Actions app 15368). The watchdog and subsequent independent API read confirmed the original complete branch protection, repository policy, rules and rulesets, Actions permissions and scoped policy 21336. The change and restoration checks took 5.48 seconds end to end. The two-commit documentation PR carrying these records is the separate protected-route proof.
+
 ## Locked cargo-audit source rollout (2026-12-05)
 
 - [PR #280](https://github.com/ShinjiKawamura255/flist-walker/pull/280) changed the three audit jobs to install cargo-audit from [RustSec commit `8fd04ff6`](https://github.com/rustsec/rustsec/commit/8fd04ff6ab0f95e3be8e30d819e54051d889da24) with `--locked`. Its exact base was `22e5fb82` and its head was `4fe59df3`. [CI Gate](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/47363389361/attempts/2) succeeded, and the [existing Guardian](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/47373477096) rejected the expected five paths after the PR was marked ready.
