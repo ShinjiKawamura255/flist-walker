@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'common-win-gnu.ps1')
 
 if (-not $ExePath) {
-    $ExePath = Join-Path $PSScriptRoot '..\rust\target\x86_64-pc-windows-gnu\release\FlistWalker.exe'
+    $ExePath = Join-Path (Get-FlistWalkerWindowsReleaseDirectory) 'FlistWalker.exe'
 }
 $exe = (Resolve-Path -LiteralPath $ExePath).Path
 $fwExe = Join-Path (Split-Path -Parent $exe) 'fw.exe'

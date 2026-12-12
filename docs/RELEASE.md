@@ -121,6 +121,7 @@
 2. リリースアセットを生成する。
 - WSL/Linux: `./scripts/prepare-release.sh v0.2.0`
 - PowerShell: `powershell -ExecutionPolicy Bypass -File .\scripts\prepare-release.ps1 -Version v0.2.0`
+- PowerShell の検査・配布準備はビルドと同じ Cargo の `metadata.target_directory` を使う。ビルド時だけ `--target-dir` や `--config` で出力先を変えた場合は、その絶対パスを `CARGO_TARGET_DIR` に設定してから実行する。
 - 自動更新対象として配布する場合は、ビルド時に `FLISTWALKER_UPDATE_PUBLIC_KEY_HEX` を設定して公開鍵を埋め込み、パッケージ時に `FLISTWALKER_UPDATE_SIGNING_KEY_HEX` を設定して `SHA256SUMS.sig` を生成する
 
 3. `dist/v0.2.0/`（例）内のファイルを GitHub Releases にアップロードする。

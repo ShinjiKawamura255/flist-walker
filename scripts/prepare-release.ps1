@@ -8,9 +8,10 @@ $ErrorActionPreference = 'Stop'
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoDir = Split-Path -Parent $ScriptDir
-$Target = 'x86_64-pc-windows-gnu'
-$SourceExe = Join-Path $RepoDir "rust\target\$Target\release\FlistWalker.exe"
-$SourceFwExe = Join-Path $RepoDir "rust\target\$Target\release\fw.exe"
+. (Join-Path $ScriptDir 'common-win-gnu.ps1')
+$releaseDir = Get-FlistWalkerWindowsReleaseDirectory
+$SourceExe = Join-Path $releaseDir 'FlistWalker.exe'
+$SourceFwExe = Join-Path $releaseDir 'fw.exe'
 $SafeVersion = if ($Version.StartsWith('v')) { $Version.Substring(1) } else { $Version }
 $AssetBaseName = "FlistWalker-$SafeVersion-windows-x86_64"
 $ExeName = "$AssetBaseName.exe"

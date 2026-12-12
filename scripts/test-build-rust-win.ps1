@@ -36,6 +36,8 @@ $scripts = @(
     (Join-Path $PSScriptRoot 'dev-check-windows.ps1')
     (Join-Path $PSScriptRoot 'test-windows-build-artifact.ps1')
     (Join-Path $PSScriptRoot 'test-prepare-release-archive.ps1')
+    (Join-Path $PSScriptRoot 'prepare-release.ps1')
+    (Join-Path $PSScriptRoot 'manual-self-update-test.ps1')
 )
 
 foreach ($script in $scripts) {
@@ -52,6 +54,29 @@ foreach ($script in $scripts) {
 }
 
 . (Join-Path $PSScriptRoot 'common-win-gnu.ps1')
+
+$rustDir = (Resolve-Path (Join-Path $PSScriptRoot '..\rust')).Path
+$expectedDir = Join-Path $rustDir 'alternate output'
+foreach ($arguments in @(@('--target-dir', 'alternate output'), @('--target-dir=alternate output'))) {
+    $resolved = Get-FlistWalkerTargetDirectory -RustDir $rustDir -CargoArgs $arguments
+    Assert-Equal $resolved $expectedDir 'TC-147 explicit target directory was lost.'
+}
+Assert-Throws { Get-FlistWalkerTargetDirectory -RustDir $rustDir -CargoArgs @('--target-dir') } 'Missing target directory must fail.'
+Assert-Throws { Get-FlistWalkerTargetDirectory -RustDir $rustDir -CargoArgs @('--target-dir=') } 'Empty target directory must fail.'
+Assert-Throws { Get-FlistWalkerTargetDirectory -RustDir $rustDir -CargoArgs @('--target-dir=x', '--target-dir=y') } 'Duplicate target directories must fail.'
+$originalTarget = $env:CARGO_TARGET_DIR
+$originalEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [Text.Encoding]::ASCII
+    $expectedDir += [char]0x691c
+    $env:CARGO_TARGET_DIR = $expectedDir
+    $release = Get-FlistWalkerWindowsReleaseDirectory -RustDir $rustDir
+    Assert-Equal $release (Join-Path $expectedDir 'x86_64-pc-windows-gnu\release') 'TC-147 Cargo metadata target was lost.'
+    Assert-Equal ([Console]::OutputEncoding.CodePage) 20127 'Metadata must restore the console encoding.'
+} finally {
+    [Console]::OutputEncoding = $originalEncoding
+    $env:CARGO_TARGET_DIR = $originalTarget
+}
 
 Assert-Equal (Get-FlistWalkerInstallMode -CheckOnly -NoInstall) 'CheckOnly' 'TC-145 check-only mode failed.'
 Assert-Equal (Get-FlistWalkerInstallMode -NoInstall) 'NoInstall' 'TC-145 no-install mode failed.'

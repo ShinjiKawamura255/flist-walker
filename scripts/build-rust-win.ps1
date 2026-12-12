@@ -20,7 +20,7 @@ $environment = Initialize-FlistWalkerWindowsGnu -Mode $mode
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot '..')
 $rustDir = Join-Path $repoRoot 'rust'
-$releaseDir = Join-Path $rustDir 'target\x86_64-pc-windows-gnu\release'
+$releaseDir = Get-FlistWalkerWindowsReleaseDirectory -RustDir $rustDir -Cargo $environment.Cargo -CargoArgs $CargoArgs
 $sourceExe = Join-Path $releaseDir 'flistwalker.exe'
 $displayExe = Join-Path $releaseDir 'FlistWalker.exe'
 $fwExe = Join-Path $releaseDir 'fw.exe'

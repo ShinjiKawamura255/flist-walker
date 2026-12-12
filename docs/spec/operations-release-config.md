@@ -218,7 +218,7 @@
 
 ## SP-018 PowerShell Windows GNU Build
 ### Requirements
-- MUST: `scripts/build-rust-win.ps1` は Windows PowerShell から `cargo build --release --locked --target x86_64-pc-windows-gnu` を実行し、`rust/target/x86_64-pc-windows-gnu/release/flistwalker.exe` と `FlistWalker.exe` を生成しなければならない。
+- MUST: `scripts/build-rust-win.ps1` は Windows PowerShell から `cargo build --release --locked --target x86_64-pc-windows-gnu` を実行し、Cargo 出力先（標準は `rust/target`）の `x86_64-pc-windows-gnu/release/` に `flistwalker.exe`、`FlistWalker.exe` と `fw.exe` を生成する。明示した `--target-dir` を優先し、未指定時は同じ Cargo の `metadata` が返す `target_directory` を使う。clean、検査、配布準備、更新テストでも同じ設定で同じ出力先を参照する。
 - MUST: `scripts/build-rust-win-clean.ps1` は同じ依存解決契約を使い、対象 target の clean 後に release build を実行しなければならない。
 - MUST: `-CheckOnly` は検出だけを行い、install、`rustup target add`、clean、build、copy、strip を実行してはならない。
 - MUST: `-NoInstall` は prompt を表示せず、不足項目と手動導入コマンドを表示して非ゼロ終了しなければならない。
