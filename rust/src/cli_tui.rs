@@ -757,7 +757,7 @@ fn apply_search_response(
     root: &Path,
     query: &str,
     options: SearchOptions,
-    results: impl Into<Arc<Vec<(PathBuf, f64)>>>,
+    results: Arc<SearchRows>,
     error: Option<String>,
 ) {
     if state.active_search_request_id == Some(request_id)

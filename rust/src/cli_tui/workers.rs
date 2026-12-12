@@ -129,7 +129,12 @@ impl TuiWorkerSet {
                     ) else {
                         continue;
                     };
-                    let results = Arc::new(result_set.results);
+                    let Some(results) = super::protocol::SearchRows::build(
+                        result_set.results,
+                        cancellation_requested,
+                    ) else {
+                        continue;
+                    };
                     if !search_retirement.retain(&results, cancellation_requested) {
                         continue;
                     }
@@ -297,7 +302,7 @@ impl TuiWorkerSet {
                         index_cancelled.load(Ordering::Relaxed)
                             || !worker_index_freshness.is_current(request_id)
                     };
-                    let owner = Arc::new(Mutex::new(Vec::<Arc<[PathBuf]>>::new()));
+                    let owner = Arc::new(Mutex::new(Vec::<Arc<[Entry]>>::new()));
                     if !index_retirement.retain(&owner, should_cancel) {
                         continue;
                     }
@@ -308,7 +313,7 @@ impl TuiWorkerSet {
                                 root,
                                 entries,
                             } => {
-                                let entries: Arc<[PathBuf]> = Arc::from(entries);
+                                let entries: Arc<[Entry]> = Arc::from(entries);
                                 owner
                                     .lock()
                                     .expect("private index owner")
@@ -519,16 +524,11 @@ pub(super) fn process_index_request_with_config<C, S>(
             should_cancel,
         ) {
             Ok(result) => {
-                let paths = result
-                    .entries
-                    .into_iter()
-                    .map(|entry| entry.path)
-                    .collect::<Vec<_>>();
-                if !paths.is_empty() && !should_cancel() {
+                if !result.entries.is_empty() && !should_cancel() {
                     send(WorkerResponse::IndexedBatch {
                         request_id: request.request_id,
                         root: request.root.clone(),
-                        entries: paths,
+                        entries: result.entries,
                     });
                 }
             }
@@ -565,21 +565,19 @@ pub(super) fn process_index_request_with_config<C, S>(
                 if should_cancel() {
                     return false;
                 }
-                if classify_walker_entry(
+                let Some((kind, _)) = classify_walker_entry(
                     &entry.path,
                     entry.file_type,
                     request.include_files,
                     request.include_dirs,
-                )
-                .is_none()
-                {
+                ) else {
                     return true;
-                }
+                };
                 if emitted_entries >= max_entries {
                     truncated = true;
                     return false;
                 }
-                batch.push(entry.path);
+                batch.push(Entry::new(entry.path, Some(kind)));
                 emitted_entries = emitted_entries.saturating_add(1);
                 if batch.len() >= 256 && !should_cancel() {
                     send(WorkerResponse::IndexedBatch {
@@ -714,7 +712,7 @@ impl TuiSearchSnapshotCache {
             CompiledIgnoreTerms::compile(&request.ignore_terms, request.options.ignore_case)
         });
         let mut projected = Vec::new();
-        for (ordinal, path) in request
+        for (ordinal, entry) in request
             .entries
             .iter()
             .flat_map(|batch| batch.iter())
@@ -725,7 +723,7 @@ impl TuiSearchSnapshotCache {
             }
             let ignored = compiled_ignore.as_ref().is_some_and(|compiled| {
                 compiled.matches_path(
-                    path,
+                    entry.path(),
                     QueryScope {
                         root: Some(&request.root),
                         prefer_relative: true,
@@ -734,7 +732,7 @@ impl TuiSearchSnapshotCache {
                 )
             });
             if !ignored {
-                projected.push(Entry::from(path.clone()));
+                projected.push(entry.clone());
             }
         }
         let projected_entries = Arc::new(projected);

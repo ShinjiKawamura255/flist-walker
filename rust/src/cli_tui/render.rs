@@ -15,6 +15,31 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use unicode_width::UnicodeWidthChar;
 
+#[derive(Default)]
+pub(super) struct HighlightCache {
+    scope: Option<(String, QueryOptions, Option<CompiledQuery>)>,
+}
+
+impl HighlightCache {
+    fn get(&mut self, query: &str, options: QueryOptions) -> Option<&CompiledQuery> {
+        if query.trim().is_empty() {
+            return None;
+        }
+        if self
+            .scope
+            .as_ref()
+            .is_none_or(|(text, flags, _)| text != query || *flags != options)
+        {
+            self.scope = Some((
+                query.to_owned(),
+                options,
+                CompiledQuery::compile(query, options).ok(),
+            ));
+        }
+        self.scope.as_ref()?.2.as_ref()
+    }
+}
+
 pub(super) fn normal_help_line(sort: crate::search::SearchSortMode, width: usize) -> String {
     clip_to_width(
         &format!(
@@ -55,6 +80,16 @@ pub(super) fn render_frame<W: Write>(
     options: &CliTuiOptions,
 ) -> Result<()> {
     let (width, height) = terminal::size()?;
+    render_at(terminal_output, state, options.color_enabled, width, height)
+}
+
+pub(super) fn render_at<W: Write>(
+    terminal_output: &mut W,
+    state: &mut TuiState,
+    color_enabled: bool,
+    width: u16,
+    height: u16,
+) -> Result<()> {
     if let Some(error) = &state.filelist_failure {
         return render_filelist_failure(terminal_output, state, error, width, height);
     }
@@ -93,7 +128,7 @@ pub(super) fn render_frame<W: Write>(
     }
     if height > 2 {
         let status = clip_to_width(&state.status_line(), list_width as usize);
-        if options.color_enabled {
+        if color_enabled {
             execute!(
                 terminal_output,
                 MoveTo(0, 2),
@@ -107,7 +142,7 @@ pub(super) fn render_frame<W: Write>(
     }
     if height > 3 {
         let help = normal_help_line(state.sort_mode, list_width as usize);
-        if options.color_enabled {
+        if color_enabled {
             execute!(
                 terminal_output,
                 MoveTo(0, 3),
@@ -119,15 +154,17 @@ pub(super) fn render_frame<W: Write>(
             execute!(terminal_output, MoveTo(0, 3), Print(help))?;
         }
     }
-    let compiled = (!state.query.trim().is_empty()).then(|| {
-        CompiledQuery::compile(
+    let compiled = if color_enabled {
+        state.highlight.get(
             &state.query,
             QueryOptions {
                 use_regex: state.runtime_options.regex,
                 ignore_case: state.runtime_options.ignore_case,
             },
         )
-    });
+    } else {
+        None
+    };
     for (row, (path, _score)) in state.results.iter().skip(start).take(visible).enumerate() {
         let is_selected = start + row == state.selected;
         let is_pinned = state.pinned.contains(path);
@@ -139,8 +176,6 @@ pub(super) fn render_frame<W: Write>(
         };
         let display = display_path_with_mode(path, &state.root, true);
         let positions = compiled
-            .as_ref()
-            .and_then(|query| query.as_ref().ok())
             .map(|query| {
                 crate::ui_model::match_positions_for_path_with_compiled(
                     path,
@@ -157,7 +192,7 @@ pub(super) fn render_frame<W: Write>(
             &display,
             &positions,
             list_width,
-            options.color_enabled,
+            color_enabled,
         )?;
     }
     if preview_visible {
@@ -220,7 +255,7 @@ pub(super) fn render_frame<W: Write>(
             state.emacs_keybindings_enabled,
             width,
             height,
-            options.color_enabled,
+            color_enabled,
         )?;
     }
     Ok(())

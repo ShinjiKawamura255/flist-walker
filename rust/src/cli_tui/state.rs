@@ -23,7 +23,8 @@ pub(super) struct TuiState {
     pub(super) preset_exit_pending: Option<super::protocol::TuiExit>,
     pub(super) query: String,
     pub(super) query_cursor: usize,
-    pub(super) results: Arc<Vec<(PathBuf, f64)>>,
+    pub(super) results: Arc<super::protocol::SearchRows>,
+    pub(super) highlight: super::render::HighlightCache,
     pub(super) selected: usize,
     pub(super) offset: usize,
     pub(super) status: String,
@@ -250,7 +251,8 @@ impl TuiState {
             preset_exit_pending: None,
             query: query.to_string(),
             query_cursor: query.chars().count(),
-            results: Arc::new(Vec::new()),
+            results: Arc::default(),
+            highlight: Default::default(),
             selected: 0,
             offset: 0,
             status: "Indexing...".to_string(),
@@ -320,18 +322,14 @@ impl TuiState {
 
     pub(super) fn set_results(
         &mut self,
-        results: impl Into<Arc<Vec<(PathBuf, f64)>>>,
+        results: Arc<super::protocol::SearchRows>,
         error: Option<String>,
     ) {
-        let selected_path = self
-            .results
-            .get(self.selected)
-            .map(|(path, _)| path.clone());
-        self.results = results.into();
-        self.selected = selected_path
-            .as_ref()
-            .and_then(|selected| self.results.iter().position(|(path, _)| path == selected))
+        self.selected = self
+            .current_path()
+            .and_then(|path| results.position(path))
             .unwrap_or(0);
+        self.results = results;
         self.ensure_selection_visible();
         self.status = error.unwrap_or_else(|| {
             let result_status = format!(
@@ -391,7 +389,7 @@ impl TuiState {
         self.root_filelist_known = false;
         self.root_filelist_exists = false;
         self.entries.clear();
-        self.results = Arc::new(Vec::new());
+        self.results = Arc::default();
         self.selected = 0;
         self.offset = 0;
         self.clear_preview();
