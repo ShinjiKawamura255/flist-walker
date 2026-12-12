@@ -3247,6 +3247,19 @@ fn tc_166_failed_write_preserves_explicit_retry_and_never_replays_implicitly() {
         )
         .is_none());
         assert_eq!(state.pending_filelist_intent, Some(intent.clone()));
+        for (code, modifiers) in [
+            (KeyCode::Enter, KeyModifiers::NONE),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL),
+            (KeyCode::Char('m'), KeyModifiers::CONTROL),
+        ] {
+            let repeat = KeyEvent::new_with_kind(code, modifiers, KeyEventKind::Repeat);
+            assert!(matches!(
+                handle_key(&mut state, repeat),
+                KeyAction::Continue
+            ));
+            assert!(state.filelist_failure.is_some());
+            assert_eq!(state.pending_filelist_intent, Some(intent.clone()));
+        }
         insert_paste(&mut state, "ignored");
         assert_eq!(state.query, "draft");
         assert!(rx.try_recv().is_err());
@@ -3261,6 +3274,72 @@ fn tc_166_failed_write_preserves_explicit_retry_and_never_replays_implicitly() {
             _ => assert!(matches!(action, KeyAction::Select)),
         }
         assert!(state.pending_filelist_intent.is_none());
+    }
+}
+
+#[test]
+fn tc_166_recovery_targets_are_prioritized_and_scrollable() {
+    let mut state = TuiState::new("");
+    let request = state.open_filelist_if_ready().unwrap();
+    let mut report = canceled_filelist_report(&request.root);
+    let failure = |path: &str| crate::indexer::FileListWriteFailure {
+        path: path.into(),
+        error: "cannot replace".into(),
+    };
+    report.failed.push(failure("primary"));
+    report.rollback_failed.push(failure("first"));
+    report.rollback_failed.push(failure("last"));
+    let Some(FileListSettlement::Failed(message)) =
+        filelist_settlement_from_report(&mut state, request.request_id, &request.root, report)
+    else {
+        panic!("rollback errors must be visible");
+    };
+    assert!(message.starts_with("Rollback failed"));
+    assert!(message.find("last").unwrap() < message.find("primary").unwrap());
+    state.filelist_failure = Some(message);
+    state.pending_filelist_intent =
+        Some(PendingFileListIntent::SwitchRoot("長い".repeat(20).into()));
+    let mut output = Vec::new();
+    for _ in 0..24 {
+        render_at(&mut output, &mut state, false, 24, 3).unwrap();
+        handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let frames = String::from_utf8(output).unwrap();
+    assert!(frames.contains("last") && frames.contains("primary"));
+    assert!(state.pending_filelist_intent.is_some());
+}
+
+#[test]
+fn tc_166_late_index_does_not_restore_discovery_after_write_failure() {
+    for failed in [true, false] {
+        let (tx, _rx) = latest_request();
+        let mut state = TuiState::new("");
+        let root = state.root.clone();
+        let request_id = state.next_index_request(root.clone()).request_id;
+        settle_filelist(
+            &mut state,
+            FileListSettlement::Failed("rollback failed".into()),
+            &tx,
+            &TuiIndexFreshness::new(),
+            &TuiActionFreshness::new(),
+        );
+        let response = if failed {
+            WorkerResponse::IndexFailed {
+                request_id,
+                root,
+                has_root_filelist: false,
+                error: "read failed".into(),
+            }
+        } else {
+            WorkerResponse::IndexedFinished {
+                request_id,
+                root,
+                has_root_filelist: false,
+            }
+        };
+        apply_worker_response(&mut state, response).unwrap();
+        handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(state.open_filelist_if_ready().is_some());
     }
 }
 
