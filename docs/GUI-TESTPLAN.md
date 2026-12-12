@@ -63,6 +63,9 @@ or full native matrix is required for a local layout change.
    candidate's ignored `rust/target/gui-smoke/` for identical fixture paths; run
    the two versions sequentially. On Windows use the existing
    `gui-headful-smoke.ps1 -NoBuild -DurationSeconds 120 -BaseDir <path>`.
+   The PowerShell wrapper resolves the debug executable from Cargo metadata.
+   Keep the build's `CARGO_TARGET_DIR` and, if set, `CARGO_BUILD_TARGET` for
+   `-NoBuild`. The staging directory and reports stay under `-BaseDir`.
    The wrappers stage an owned executable, isolate settings, disable self-update
    and stop their process. Resize and capture the selected cases during that
    window using the available native capture tool. Record the actual client

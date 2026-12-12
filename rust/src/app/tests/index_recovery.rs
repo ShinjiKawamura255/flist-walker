@@ -660,6 +660,23 @@ fn tc_236_background_failure_suspends_only_its_tab() {
     assert!(app.shell.indexing.index_admitted(first));
 }
 
+fn recovery_executable(test_binary: &Path) -> PathBuf {
+    // The test harness lives in <profile>/deps alongside the built binaries.
+    let deps = test_binary.parent().expect("test binary directory");
+    assert_eq!(deps.file_name().unwrap(), "deps");
+    deps.parent()
+        .expect("Cargo profile directory")
+        .join(format!("flistwalker{}", std::env::consts::EXE_SUFFIX))
+}
+
+#[test]
+fn tc_235_recovery_uses_the_current_cargo_profile_directory() {
+    let profile = Path::new("alternate output/target-triple/release");
+    let binary = recovery_executable(&profile.join("deps/test-runner"));
+    assert_eq!(binary.parent(), Some(profile));
+    assert_eq!(binary.file_stem().unwrap(), "flistwalker");
+}
+
 /// Runs the production supervisor, IPC and actual executable through the GUI
 /// coordinator. Build both binaries first; this is separate from algorithm hooks.
 #[test]
@@ -672,13 +689,7 @@ fn tc_235_real_process_gui_recovery() {
         .map(|i| format!("item-{i}.txt\n"))
         .collect::<String>();
     fs::write(root.join("FileList.txt"), listing).unwrap();
-    let executable = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/debug")
-        .join(if cfg!(windows) {
-            "flistwalker.exe"
-        } else {
-            "flistwalker"
-        });
+    let executable = recovery_executable(&std::env::current_exe().unwrap());
     assert!(
         executable.is_file(),
         "build production executable first: {executable:?}"
