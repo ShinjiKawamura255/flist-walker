@@ -27,7 +27,7 @@
 
 ## Documentation and trace
 
-- FR/NFR/CON → SP → DES → TC impact, or why none:
+- Behavior and test link, critical contract IDs if affected, or why no contract changed:
 - README/release/OSS/GUI evidence impact, or why none:
 
 ## Independent review

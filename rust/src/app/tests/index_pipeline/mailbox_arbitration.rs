@@ -195,15 +195,11 @@ fn tc_207_one_frame_full_finalizers_retain_latest_terminal_but_admit_stale_termi
 
 #[test]
 fn tc_207_poll_loop_delegates_response_mutation_to_typed_owner() {
-    let source = include_str!("../../pipeline.rs");
-    let start = source
-        .find("fn poll_index_response_with_budget(&mut self")
+    // Use the rustfmt method boundary, independent of the next helper's name.
+    let (_, method) = include_str!("../../pipeline.rs")
+        .split_once("fn poll_index_response_with_budget(")
         .expect("poll function");
-    let end = source[start..]
-        .find("\n    fn ensure_entry_filters")
-        .map(|offset| start + offset)
-        .expect("next pipeline function");
-    let body = &source[start..end];
+    let (body, _) = method.split_once("\n    }").expect("end of poll function");
 
     assert!(body.contains("IndexResponseApplicationOwner"));
     for forbidden in [

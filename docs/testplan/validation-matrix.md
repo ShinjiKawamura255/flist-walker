@@ -15,7 +15,7 @@ The `Typical Targets` in each VM detail are human guidance, not an exhaustive pa
 
 ### Docs-only or SDD/TDD Document Updates
 - Apply: VM-001.
-- Check that the touched docs keep `FR/NFR/CON -> SP -> DES -> TC` references intact when IDs are mentioned.
+- Follow [the documentation rules](../INDEX.md#what-to-update). Check existing references, changed contract-to-test links, and full FR/NFR/CON → SP → DES → TC paths for critical contracts in the [contract map](../requirements/traceability.md).
 - Review the affected diff for obsolete assumptions, duplicated instructions, and local Markdown links.
 - Run focused `rg` checks for renamed headings, IDs, and file references.
 - Do not run `cargo test` when the diff is limited to docs and `AGENTS.md`; confirm that with `git diff --stat`.

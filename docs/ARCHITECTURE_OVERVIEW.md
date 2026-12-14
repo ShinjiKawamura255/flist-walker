@@ -3,15 +3,9 @@
 This document is a short, non-normative orientation to FlistWalker runtime flow and code ownership. Use it to select initial files, then follow [ARCHITECTURE.md](ARCHITECTURE.md) for current module boundaries, [DESIGN.md](DESIGN.md) for normative DES content, or [DETAILED_DESIGN.md](DETAILED_DESIGN.md) for implementation mechanics.
 
 ## Product Shape
-FlistWalker is a Rust GUI/CLI tool for fast file and folder search. It aims to provide an `fzf --walker`-like experience with FileList-first indexing, walker fallback, fzf-compatible query operators, highlighting, multi-select operations, and Windows-focused release workflows.
+FlistWalker is a Rust GUI/CLI/TUI tool for fast file and folder search. It aims to provide an `fzf --walker`-like experience with FileList-first indexing, walker fallback, fzf-compatible query operators, highlighting, multi-select operations, and Windows-focused release workflows.
 
-Primary docs:
-- [REQUIREMENTS.md](REQUIREMENTS.md): product scope, FR/NFR/CON, acceptance criteria.
-- [SPEC.md](SPEC.md): normative behavior contracts.
-- [DESIGN.md](DESIGN.md): DES-### implementation design and trace.
-- [ARCHITECTURE.md](ARCHITECTURE.md): detailed module ownership map.
-- [TESTPLAN.md](TESTPLAN.md): validation matrix and TC trace.
-- [RELEASE.md](RELEASE.md): release operations.
+See [the documentation index](INDEX.md#what-to-update) for contract and validation owners.
 
 ## Main Runtime Flow
 1. `rust/src/main.rs` preserves startup ordering and routes to the private CLI or GUI launch owners. `rust/src/cli/args.rs` parses and validates arguments, `rust/src/cli/batch.rs` owns batch/TUI/FileList/reporting behavior, and `rust/src/gui_launch.rs` owns native GUI bootstrap.
@@ -48,18 +42,12 @@ Primary docs:
 - Release asset and OSS notice changes must update release docs and notice packaging together.
 
 ## Where To Start By Change Type
-- Docs-only change: read [TESTPLAN.md](TESTPLAN.md) and apply VM-001.
-- Search behavior: start with [SPEC.md](SPEC.md), `rust/src/query.rs`, `rust/src/search/`, and query-related tests.
-- FileList or walker behavior: start with [SPEC.md](SPEC.md), `rust/src/indexer/`, `rust/src/app/index_worker.rs`, and VM-003.
-- GUI responsiveness or state routing: start with [ARCHITECTURE.md](ARCHITECTURE.md), `rust/src/app/mod.rs`, `app/pipeline.rs`, `app/response_flow.rs`, and VM-002.
-- Runtime config: start with `rust/src/runtime_config.rs`, [docs/spec/operations-release-config.md](spec/operations-release-config.md), and VM-008.
-- Release/update work: run the project-local release preflight skill first, then follow [RELEASE.md](RELEASE.md), [OSS_COMPLIANCE.md](OSS_COMPLIANCE.md), and VM-005.
+
+Choose the [affected feature](INDEX.md#choose-by-change-type) to find its specification, owner and verification route.
 
 ## Test Entry Points
-- General Rust validation: `cd rust && cargo test`.
-- Indexing path validation: use VM-003, including the ignored perf tests listed in [docs/testplan/validation-matrix.md](testplan/validation-matrix.md).
-- GUI structural smoke: use [GUI-TESTPLAN.md](GUI-TESTPLAN.md) and the `scripts/gui-smoke-*` helpers when rendering, focus, tabs, dialogs, or responsiveness change.
-- Docs-only validation: review the doc diff, check local Markdown links, and use `rg` to verify IDs and references.
+
+[Validation matrix](testplan/validation-matrix.md) lists commands and exceptions. Use the [GUI test plan](GUI-TESTPLAN.md) for affected interaction paths.
 
 ## Deeper References
 - [docs/design/architecture-overview.md](design/architecture-overview.md): DES-level architecture entries.
