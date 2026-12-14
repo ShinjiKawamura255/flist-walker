@@ -263,7 +263,7 @@ OS ごとの差異や表示用正規化のような cross-cutting helper は app
 - `ARCHITECTURE.md`
   - 現在の module ownership、threading boundary、主要 runtime flow、構造上の regression guard を保持する。
 - `DESIGN.md`
-  - 規範的な DES 項目、実現方式、FR/SP/TC との traceability を保持する。
+  - 規範的な DES 項目と実現方式を保持する。要求・仕様・検証との対応は[契約対応表](requirements/traceability.md)で管理する。
 - `DETAILED_DESIGN.md`
   - module、data、sequence、resilience、operations の実装詳細への入口を保持する。
 - `TESTPLAN.md`

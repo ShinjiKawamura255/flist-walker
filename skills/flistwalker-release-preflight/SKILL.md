@@ -1,89 +1,38 @@
 ---
 name: flistwalker-release-preflight
-description: FlistWalker の release/tag/publish 前に使う。version 更新漏れ、docs 追従、文書間整合、OSS notice、asset 名、GUI 証跡、CI gate の release readiness を確認する。
+description: FlistWalker の候補作成、tag、公開の前に、版数、差分別の検証、CI、配布物、署名、N-1 互換性と停止条件を確認する。
 ---
 
 # FlistWalker Release Preflight
 
-## 参照元
-- `rust/Cargo.toml`
-- `rust/Cargo.lock`
-- `CHANGELOG.md`
-- `README.md`
-- `README-ja.md`
-- `.github/release-template.md`
-- `.github/workflows/release-tagged.yml`
-- `docs/RELEASE.md`
-- `docs/TESTPLAN.md`
-- `docs/OSS_COMPLIANCE.md`
-- `AGENTS.md`
+確認依頼では状態と不足証跡を報告する。[操作権限](../../docs/AI_DEVELOPMENT.md#authority-matrix)を守り、準備の編集、候補実行、tag 作成・push、draft 編集、公開は依頼された範囲に限る。各段階の必須条件が未確認または不合格ならそこで止める。
 
-## この skill の主目的
-- release 前に `rust/Cargo.toml` と `rust/Cargo.lock` の version 更新漏れを防ぐ。
-- 配布物の版数と changelog / tag / release note の不整合を出さない。
-- 変更内容に対して docs / tests / release asset / OSS notice が追従しているか確認する。
-- release 前の手動確認を `docs/TESTPLAN.md` の Validation Matrix と一致させる。
-- ID 付きの表・規範セクションが `docs/TESTPLAN.md` の ID Ordering ルールに従い、後続メンテナンスを妨げる順序崩れを残さないようにする。
-- 更新手順を毎回同じ順序で実施する。
+## 候補作成前
 
-## 手順
-1. 対象versionを確定し、[Release Validation Selection](../../docs/testplan/release-validation.md) に従って直前公開tag→候補全差分のRUN/REUSE/NOT REQUIRED/DEVIATION表を既存packetへ記録する。毎回の配布identity/署名/N-1/current CIと、変更時の機能/GUI/性能検証を分ける。
-2. tag をまだ作っていないことを確認する。tag 済みなら、version 不一致を黙認せずユーザへ明示する。
-2a. 候補 dispatch 前に GitHub の最新公開 release version を読み戻し、その版が `SHIPPED_FAMILY_CAPABILITIES` に登録され、直前公開版から候補版への exact 26-entry self-test ケースが存在することを確認する。self-testの有効なPASSを照合し、checker/capability/case変更時に実行する。登録・case・有効PASSのいずれかが欠ければ候補作成を止める。生成後の実物 manifest に対する手順 13a は省略しない。
-3. 前回 release tag を確認し、`git diff --name-only <前回tag>..HEAD` と `git diff --stat <前回tag>..HEAD` で release 対象差分を分類する。
-4. 全release差分を現行Validation Matrixと `validate_change.py --base <前回公開tag> --plan` に対応付け、選択された全VMの適用分岐を確認する。固定ID範囲でVM-009/010などを落とさない。
-5. `rust/Cargo.toml` の `[package].version` を `X.Y.Z` へ更新する。
-6. `rust/Cargo.lock` 内の `name = "flist-walker"` 節の `version = "X.Y.Z"` を確認し、不一致なら更新する。
-7. `CHANGELOG.md` に対象 version の節と日付、主要変更を反映する。
-8. 仕様・設計・ユーザ挙動・検証条件が変わった差分では、`docs/REQUIREMENTS.md` / `docs/SPEC.md` / `docs/DESIGN.md` / `docs/TESTPLAN.md` の該当 FR/NFR/CON、SP、DES、TC と trace 抜粋が追従しているか確認する。更新不要なら理由を作業報告に残す。
-9. `docs/TESTPLAN.md` の ID Ordering ルールに従い、少なくとも `docs/testplan/test-cases.md`、`docs/testplan/manual-regression-traceability.md`、`docs/testplan/validation-matrix.md`、`docs/spec/gui-behavior.md`、`docs/spec/operations-release-config.md` の ID 付き表・規範セクションが昇順であることを確認する。時系列・リスク順・トピック順を意図する文書は例外としてよいが、理由を作業報告に残す。
-10. release / updater / asset / workflow / packaging を変えた差分では、`docs/RELEASE.md`、`.github/release-template.md`、`.github/workflows/release-tagged.yml`、`scripts/prepare-release*.sh|ps1` の asset 名、対象 OS、sidecar、`SHA256SUMS` / `SHA256SUMS.sig` の記述が一致しているか確認する。
-11. 依存関係、release script、workflow、updater、sidecar、archive 同梱物を変えた差分では、`docs/OSS_COMPLIANCE.md` に従い `THIRD_PARTY_NOTICES.txt` と配布導線を確認する。
-12. 公開向け文書へ開発・手動試験専用 update override 名が混入していないことを確認する。
-13. checker self-testの有効なPASSを確認し、checker/capability表/fixture変更・新predecessor-case追加時に再実行する。直前公開版をcheckerの明示的なshipped capability表へ登録し、未知versionの能力を大小比較で推測しない。互換性例外や acknowledgement は禁止し、非互換は常に release blocker とする。
-13a. candidate asset を生成した後、tag push 前に `python scripts/check-updater-n-minus-one-compatibility.py --previous-version <latest-public-version> --candidate-version <candidate-version> --manifest <candidate-SHA256SUMS>` を実行する。self-testだけをcandidate manifest検証の代用にしない。
-14. `cargo test --locked` のrequired CI/候補run結果を確認する。同一ソース/build条件で成功済みならlocalで重複実行しない。Rust変更対応時はselected VMの回帰を実行する。
-15. locked clippy all-targets -D warningsのcurrent CI/候補結果を確認し、成功済みのlocal再実行を省く。tag workflowのLinux/macOS/Windows native全preflightでlocked clippy実行を確認する。
-16. `cargo audit` を実行し、accepted transitive warning が出る場合は `docs/OSS_COMPLIANCE.md` の owner / review cadence / re-evaluation trigger と一致しているか確認する。
-17. current CI coverage結果と選択されたGUI/headful/性能のRUN/REUSEを確認する。対象外residualはgate化せず、full matrixや全wrapperを毎candidateで反復しない。三軸の元PASS/FAIL/SKIPPED/NOT RUN、元identity、再利用根拠を残す。known defectの修正native確認はheadlessで代用しない。
-17a. native GUI が FAIL なら、`docs/RELEASE.md` の「候補の停止要因と GUI 失敗の記録」に従い、正確なバイナリ・fixture・操作・時刻と、クリック dispatch / request / worker 応答の観測有無を dated addendum に残す。未観測の因果は unknown とし、headless PASS で FAIL を上書きしない。
-18. 完了したrelease runの全build/test/clippy/audit/job logsとcheck annotationsを確認する。外部Action警告は [`docs/RELEASE.md` の判定手順](../../docs/RELEASE.md#external-action-warning-disposition)を正本とし、公式最新stable/full SHA/runtime互換性・実実行・出所/呼び出し方/影響・全必須gate・独立reviewが揃う軽微ケースだけ、ユーザー承認済みのリポジトリ運用としてexact version/source/run/attemptごとの例外を記録できる。最新版やgreen、deprecationという名前だけでは許可しない。
-    重大・不明・未検証・対象外の警告は停止し、具体的な対策を記録する。診断の再現/推論をhosted観測と区別し、過去runの例外を後続candidate/taggedへ継承せず毎回再判定する。warning抑制や安全gateの弱化は禁止する。この手順はプラットフォームの保存済み承認設定やツール実行権限を変更しない。
-19. tag 名 `vX.Y.Z`、`CHANGELOG.md`、`rust/Cargo.toml`、`rust/Cargo.lock` の version が一致していることを確認する。
-20. この確認が終わるまで tag 作成・push・draft release publish を行わない。
-21. release 本文が必要なら `skills/flistwalker-release-notes/SKILL.md` を続けて使う。
+1. GitHub で最新公開版を読み戻し、対象の `vX.Y.Z` がそれより新しいこと、同名 tag・release がないことを確認する。既存なら状態と不一致を報告し、上書きしない。[Release 前チェック](../../docs/RELEASE.md#release-前チェック) に従い `rust/Cargo.toml` の package、`rust/Cargo.lock` の `flist-walker`、CHANGELOG の版と日付、tag、[リリース本文](../flistwalker-release-notes/SKILL.md)を 1 版分だけ照合する。
+2. 直前公開 tag から対象 SHA までの `git log --oneline`、`git diff --name-only`、`git diff --stat` と `python3 scripts/validate_change.py --base <previous-public-tag> --plan` で全差分を分類する。対象 SHA で全選択 VM の条件を読み、[検証選択](../../docs/testplan/release-validation.md)に従い既存 packet に RUN / REUSE / NOT REQUIRED / DEVIATION、根拠と元証跡を残す。
+3. [変更別の更新先](../../docs/INDEX.md#what-to-update)で仕様・実テストと必要な設計・追跡を確認する。[ID 順](../../docs/TESTPLAN.md#id-ordering)の例外や更新不要の理由を記録する。依存、配布、workflow、updater の変更は [OSS 手順](../../docs/OSS_COMPLIANCE.md)に沿って `THIRD_PARTY_NOTICES.txt` と配布経路を照合する。下記の公開範囲も確認する。
+4. [候補作成手順](../../docs/RELEASE.md#github-actions-自動リリース)に従い、直前公開版の `SHIPPED_FAMILY_CAPABILITIES` 明示登録、候補への exact 26-entry 回帰ケース、有効な self-test PASS を確認する。checker、能力表、fixture、ケース変更時は再実行する。版数から能力を推測しない。
+5. protected PR 反映後の clean な `master == origin/master` の SHA を固定する。現行 CI の必須チェック、coverage、Windows GNU cross build、選択した GUI・性能等を確認する。等価な成功済み検証は再利用条件に従う。GUI は各軸の元結果と identity を残し、native 失敗を headless 成功で上書きしない。[失敗記録](../../docs/RELEASE.md#候補の停止要因と-gui-失敗の記録)に従い日付、実物、操作、観測と未確認点を残す。
 
-## 必須 grep
-- 公開向け文書の禁止 update override 名:
-  - `rg -n "FLISTWALKER_UPDATE_FEED_URL|FLISTWALKER_UPDATE_ALLOW_SAME_VERSION|FLISTWALKER_UPDATE_ALLOW_DOWNGRADE" README.md README-ja.md docs/RELEASE.md .github/release-template.md`
-- release asset / sidecar 名の照合:
-  - `rg -n "FlistWalker-|README|LICENSE|THIRD_PARTY_NOTICES|SHA256SUMS|app\\.zip|tar\\.gz|zip" docs/RELEASE.md .github/release-template.md .github/workflows/release-tagged.yml scripts/prepare-release.sh scripts/prepare-release-linux.sh scripts/prepare-release-macos.sh scripts/prepare-release.ps1`
-- SDD / TDD ID 参照確認:
-  - `rg -n "\\b(FR|NFR|CON|AC|SP|DES|TC)-[0-9]+[A-Z]?\\b" docs/REQUIREMENTS.md docs/SPEC.md docs/DESIGN.md docs/TESTPLAN.md`
-- ID Ordering 対象の入口確認:
-  - `rg -n "^\\| TC-|^- TC-|^\\| VM-|^## SP-" docs/testplan/test-cases.md docs/testplan/manual-regression-traceability.md docs/testplan/validation-matrix.md docs/spec/gui-behavior.md docs/spec/operations-release-config.md`
+## tag 前と公開前
 
-## チェック
-- `rust/Cargo.toml` の version が対象 release と一致しているか。
-- `rust/Cargo.lock` の root package `flist-walker` version が一致しているか。
-- `CHANGELOG.md` の対象節が同じ version になっているか。
-- tag 作成前か。すでに tag があるなら不一致のまま進めていないか。
-- release 対象差分に対して Validation Matrix の VM が選択され、実行結果または未実行理由が残っているか。
-- 仕様・設計・ユーザ挙動・検証条件の変更に docs 4文書と trace が追従しているか。
-- `docs/TESTPLAN.md` の ID Ordering ルールに反して、ID 付きの表・規範セクションが後続メンテナンスを妨げる順序崩れになっていないか。
-- release asset 名、対象 OS、sidecar、checksum / signature、notarization の扱いが release docs / template / workflow / scripts 間で一致しているか。
-- 公開向け文書に開発・手動試験専用 update override 名が混入していないか。
-- `THIRD_PARTY_NOTICES.txt` と `docs/OSS_COMPLIANCE.md` が依存・配布導線の変更に追従しているか。
-- `cargo test --locked` が成功する状態か。
-- `cargo clippy --all-targets -- -D warnings` が成功し、全release logs/annotationsのwarningが正本の条件で分類・記録され、重大/不明/未検証の停止条件が残っていないか。
-- `cargo audit` が成功するか。accepted warning がある場合は `docs/OSS_COMPLIANCE.md` の記録と一致しているか。
-- GUI-adjacent 変更または release candidate で `GSM-*` 証跡が必要な場合、証跡パスが作業報告に残っているか。
+1. tag 前は default branch の manual candidate の `headSha` 一致、成功、draft job が `skipped` であることを確認する。公開前は同じ source の tagged run と draft を独立に確認する。以下の検証を各 run に適用する。
+2. Linux / macOS / Windows native の `cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings` と `cargo audit` の成功を確認する。監査例外は OSS 手順の owner・期限・再評価条件に照合する。
+3. 実物に `bash scripts/validate-release-bundle.sh vX.Y.Z <bundle-dir>` を実行し、28 assets、26 entries、archive 内容、sidecar、notice、digest、埋め込み鍵・署名鍵・検証鍵の対応と署名を検証する。最新公開版を再確認し、生成した manifest に次を実行する。版の非増加・非互換・実物未検証は例外なく停止する。
 
-## 禁止事項
-- `Cargo.toml` だけ更新して `Cargo.lock` を未確認のまま release しない。
-- `CHANGELOG.md` の版数と tag をずらしたまま release しない。
-- 複数 version の変更を 1 回の release 用更新に混在させない。
-- version 整合確認前に tag を作成したり publish しない。
-- `docs/TESTPLAN.md` の Validation Matrix を見ずに、手癖で `cargo test` だけを release 前確認として完了扱いしない。
-- 公開向け文書や GitHub Release 本文へ、開発・手動試験専用 update override 名を記載しない。
-- release / updater / asset 変更時に、release docs、template、workflow、scripts の一部だけを更新しない。
+   `python3 scripts/check-updater-n-minus-one-compatibility.py --previous-version <latest-public-version> --candidate-version <candidate-version> --manifest <candidate-SHA256SUMS>`
+
+4. 全 job のログと check annotations を確認する。警告は[外部 Action](../../docs/RELEASE.md#external-action-warning-disposition)または [hosted runner の取得警告](../../docs/RELEASE.md#github-hosted-runner-の-action-archive-取得警告)の該当規則の全条件・独立レビューを満たす場合だけ、version/source/run/attempt ごとに区別して記録する。重大・不明・未検証・対象外は具体策を示して停止する。例外の継承、抑制、警告を消す再試行は禁止。
+5. [実行記録](../../docs/RELEASE.md#release-execution-packet)に SHA、run、artifact、各判定と残件を残す。全条件成立と SHA 不変を再確認してから承認済みの次の操作に進む。draft の ID・tag・source・全 asset、本文と notarization 表示を照合し、公開後は固定 URL、Latest、実 download、hash・署名・N-1 を公開手順どおり再検証する。
+
+## 公開範囲の照合
+
+リポジトリ直下で実行する。最初の検索は該当ゼロを確認し、同じ禁止名を公開本文と CLI/GUI help でも確認する。残りは OS・配布物・署名の一致と規範表の ID・順序を照合する。
+
+```sh
+rg -n 'FLISTWALKER_UPDATE_FEED_URL|FLISTWALKER_UPDATE_ALLOW_SAME_VERSION|FLISTWALKER_UPDATE_ALLOW_DOWNGRADE' README.md README-ja.md docs/RELEASE.md .github/release-template.md CHANGELOG.md
+rg -n 'FlistWalker-|fw-|README|LICENSE|THIRD_PARTY_NOTICES|SHA256SUMS|app\.zip|tar\.gz|zip' docs/RELEASE.md .github/release-template.md .github/workflows/release-tagged.yml scripts/prepare-release.sh scripts/prepare-release-linux.sh scripts/prepare-release-macos.sh scripts/prepare-release.ps1
+rg -n '\b(FR|NFR|CON|AC|SP|DES|TC)-[0-9]+[A-Z]?\b' docs/requirements docs/spec docs/design docs/testplan
+rg -n '^\| TC-|^- TC-|^\| VM-|^## SP-' docs/testplan/test-cases.md docs/testplan/manual-regression-traceability.md docs/testplan/validation-matrix.md docs/spec/gui-behavior.md docs/spec/operations-release-config.md
+```

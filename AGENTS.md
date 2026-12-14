@@ -44,7 +44,7 @@ Use these preferences for relevant choices within the requested change. The runt
 ## 3. Documentation And Validation
 
 - Start at `docs/INDEX.md`. Use `docs/CURRENT_STATUS.md` for durable posture and `docs/AI_DEVELOPMENT.md` for worktree, evidence, authority, PR handoff, and independent-review policy.
-- REQUIREMENTS owns FR/NFR/CON and acceptance criteria; SPEC owns SP; DESIGN owns DES; TESTPLAN owns TC and validation selection. Preserve `FR/NFR/CON → SP → DES → TC` traceability.
+- Follow [What to update](docs/INDEX.md#what-to-update). For ordinary behavior, link the specification to a test or manual check. Preserve existing IDs and keep full FR/NFR/CON → SP → DES → TC tracing for critical contracts in the [contract map](docs/requirements/traceability.md). Update only affected documents.
 - Use TDD for behavior changes: focused failing test, implementation, green, refactor, then required regressions. Document why TDD is inapplicable for docs-only or mechanical changes.
 - Before completion, run `python3 scripts/validate_change.py --base <base> --plan` and follow every selected intent checklist and VM detail. Rust implementation changes require at least `cargo test` unless the VM requires a stronger command.
 - Point-in-time evidence belongs in the PR, exact CI run, versioned release evidence, or retained history. Do not treat ignored `rust/target/`, `dist/`, temporary, or `.local.*` files as durable current truth.

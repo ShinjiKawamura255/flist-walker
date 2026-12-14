@@ -8,57 +8,19 @@
 
 Responsibility: [main.rs](../../rust/src/main.rs) owns startup ordering and top-level routing. [cli/args.rs](../../rust/src/cli/args.rs) owns typed clap arguments and validation, [cli/batch.rs](../../rust/src/cli/batch.rs) owns batch/TUI/FileList/action/exec/reporting, [gui_launch.rs](../../rust/src/gui_launch.rs) owns GUI signal/DPI/window/icon bootstrap, and [launch_path.rs](../../rust/src/launch_path.rs) owns shared root canonicalization.
 
-Public interface:
+Batch and GUI startup reject invalid roots. GUI bootstrap also propagates eframe errors. In the TUI, an in-session invalid root produces a recoverable `IndexFailed` response. Returning a successful empty index would hide that failure.
 
-- `flistwalker [query] [--root PATH|--use-default-root|--saved-root INDEX] [--limit N] [--cli [--interactive]]`
-- `cli::run(args)` routes CLI special paths, batch, and interactive modes; the batch owner builds an index, searches/sorts, then prints path-only records or dispatches an explicitly authorized action.
-- `cli_tui::run_cli_tui(root, options)` is the public terminal facade; private protocol/state/worker/FileList/input/render/terminal modules preserve terminal setup/restore and bounded request processing.
-- `gui_launch::run(root, query, limit)` creates `eframe::NativeOptions` and launches `FlistWalkerApp::from_launch`.
-
-Inputs and outputs:
-
-- Input: CLI args, process environment, filesystem root.
-- Output: stdout/stderr in CLI mode, eframe native window in GUI mode.
-
-Failure modes:
-
-- Batch/GUI startup root canonicalization failure or non-directory root returns an `anyhow` error. An in-session TUI root failure is a recoverable `IndexFailed` worker response and must not become an empty successful index.
-- GUI startup maps eframe errors into `anyhow`.
-- CLI `print` writes path-only records. `open` / `reveal` dispatch only after whole-request authorization; TUI side-effect actions target the current row only and run after terminal ownership rules are satisfied.
+CLI print emits path-only records. Open and reveal require whole-request authorization. TUI actions target the current row and respect terminal setup and restoration. See the [CLI contract](../SPEC.md) and [entrypoint design](../design/flows-data-api.md#des-024-dual-executable-entrypoints-and-one-shot-fast-path).
 
 ### 6.2 Candidate and Entry Model
 
-Responsibility: [entry.rs](../../rust/src/entry.rs) defines `Entry { path, kind }`, `EntryKind`, and `EntryDisplayKind`.
-
-Important constraints:
-
-- `Entry.kind` is optional because FileList and walker fast paths may initially avoid metadata calls.
-- `Entry::is_visible_for_flags(include_files, include_dirs)` treats unknown kind as visible only when both files and dirs are enabled.
-- `EntryKind::link(is_dir)` records both display type and directory behavior.
-
-Rationale: separating path identity from kind resolution allows large FileList/walker streams to reach the UI quickly while slower metadata refinement happens later.
+[Entry](../../rust/src/entry.rs) separates path identity from kind so the first batch can arrive before metadata resolution. Unknown kinds are visible only when both filters are enabled. Links retain both their display type and whether they behave as directories.
 
 ### 6.3 Indexing Domain
 
 Responsibility: [indexer/mod.rs](../../rust/src/indexer/mod.rs) exposes synchronous index APIs and coordinates FileList-vs-walker selection. Nested FileList hierarchy override ownership lives in [indexer/filelist_hierarchy.rs](../../rust/src/indexer/filelist_hierarchy.rs).
 
-Public interfaces:
-
-- `build_index_with_metadata(root, use_filelist, include_files, include_dirs) -> IndexBuildResult`
-- `build_index(...) -> Vec<PathBuf>`
-- Re-exported FileList functions such as `find_filelist`, `parse_filelist_stream`, and `write_filelist_cancellable`.
-
-Internal logic:
-
-- If both include flags are false, return `IndexSource::None`.
-- If FileList mode is enabled and a first-level FileList exists, parse FileList hierarchy.
-- Otherwise fall back to walker.
-- Nested FileList override only considers FileList entries already present in the loaded candidate set.
-
-Failure modes:
-
-- FileList read/parse errors propagate as `anyhow::Result`.
-- Nested FileList supersede is represented as an error string in GUI worker paths and as an error in synchronous paths.
+With both filters disabled, indexing returns `IndexSource::None`. When FileList is enabled, a root list takes priority over the walker. Only nested lists already present in the candidate set can override a subtree. Read and parse failures propagate. Superseded work returns an error through the synchronous API or an error string through the GUI worker.
 
 ### 6.4 GUI Index Worker
 
@@ -89,13 +51,6 @@ Rationale: GUI indexing is latency-sensitive. Streaming batches and request supe
 ### 6.5 Search Domain
 
 Responsibility: [query.rs](../../rust/src/query.rs) parses user query syntax, [search/mod.rs](../../rust/src/search/mod.rs) exposes the public search facade, and [search/match_eval.rs](../../rust/src/search/match_eval.rs) compiles/evaluates private query matchers.
-
-Public APIs include:
-
-- `search_entries_with_scope(query, entries, limit, use_regex, ignore_case, root, prefer_relative)`
-- `rank_search_results(entries, query, root, limit, use_regex, ignore_case, prefer_relative, prefix_cache)`
-
-Design facts:
 
 - Plain include tokens remain fuzzy/literal matchers even when regex mode is enabled.
 - Regex compilation happens once per query for tokens that use regex syntax.

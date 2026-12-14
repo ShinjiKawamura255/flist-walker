@@ -1,14 +1,14 @@
 ﻿# Product Scope and Acceptance Criteria
 
 ## Background / KPI
-- CLI/GUI で `fzf --walker` 相当の高速検索体験を提供する。
+- GUI/CLI/TUI で `fzf --walker` 相当の高速検索体験を提供する。
 - `FileList.txt`（`filelist.txt` 含む）を既存資産として利用し、対象集合を明示的に管理できるようにする。
 - KPI-001: 10万件規模の候補に対して、インデックス構築後の検索応答を 100ms 未満（目標）にする。
 - KPI-002: Windows/macOS/Linux で同等の検索・オープン体験を提供する。
 
 ## Scope
 ### In
-- Rust での CLI/GUI 実装。
+- Rust での GUI/CLI/TUI 実装。
 - ファイル/フォルダの収集（walker / FileList 両対応）。
 - fzf 互換クエリでの検索。
 - 検索結果からの実行/オープン。

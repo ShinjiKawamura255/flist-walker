@@ -1,5 +1,7 @@
 ﻿# Flows, Data Model, and API Contract
 
+See the [contract map](../requirements/traceability.md) for the requirements and cases associated with each design ID.
+
 ## Main flows
 - Flow-001: 起動 -> （FileList 優先モード有効時）FileList 検出 -> 読み込み -> 検索 -> 選択 -> アクション。
 - Flow-002: 起動 -> FileList なし -> walker 走査 -> 検索 -> 選択 -> アクション。
@@ -106,14 +108,13 @@
 - Spelling advice and settled query errors render independently below the query; input-pending for an empty known field suppresses the redundant empty-field error. GUI contract tests drive pointer/key events through normal rendering into captured action/search channels, without intercepting the callback under test.
 - `PipelineOwner` distinguishes empty and disconnected search response channels, drains completed responses before failure settlement, and handles send failure through the same terminal path. `SearchCoordinator` owns process-local worker health separately from query/tab state, cancels outstanding tokens, and clears routing/pending ownership. Active and background tab request snapshots are cleared without replacing committed results, selection, PINs, or queries. Failure settlement is idempotent; subsequent dispatch is rejected locally. The GUI paints a persistent restart instruction independently of query advice and notices. A new application runtime recreates the worker; no automatic replay or new thread/join/lock is introduced.
 - Empty-result guidance waits for idle input and settled workers. Relaxation delegates to ordinary filter transitions; a context-bound single undo stores only the affected condition. Esc keeps filter state; subsequent edits of that condition and root/tab/preset changes invalidate undo. No filesystem probes run during rendering.
-- Trace: FR-046/047 → SP-010/SP-013 → DES-027 → TC-223/224/225/226.
 
 ## DES-028 Snapshot freshnessとbounded FileList checker
 - Source表示はcommitted freshnessを優先する。未取得時だけactive index要求の進行状態とbuild sourceを参照し、Started前の `Detecting…` からFileList/Walkerの `Indexing…` へ切り替える。worker完了後もfinalization中は処理中表示を維持し、取得時刻は成功commitまで公開しない。描画でfilesystem I/Oは行わない。
 - `TabCommittedPayload::freshness`が小さな取得情報を所有し、active/inactive移動に追従する。index workerのrequest mailboxに開始時fingerprintと完了時比較を記録し、成功したcommitだけが取得情報を公開する。root FileListの取得metadata pathは要求されたlexical rootへ投影し、resolved root aliasの違いで監視を拒否しない。UI threadはmetadataを読まない。
 - `FreshnessMonitor`は1本のworkerとbounded request/result channelを所有する。tab/root/snapshot request ID/source path/check IDで照合し、focus・active・index settlementを確認して応答を採用する。Changedは次の取得まで保持し、通常のUnavailableは再試行できる。timeoutはそのsnapshotを停止し、物理pendingを完了まで保持する。shutdownは既存WorkerRuntimeへ登録する。
 - 変更通知のrefreshはPreserveSortと既存selected-path復元intentを利用し、query/filter/PINは維持する。取得情報はsession保存schemaに含めない。追加依存はない。
-- Trace: FR-048 → SP-026 → DES-028 → TC-227. rollbackは監視・設定と取得情報接続を独立して戻せる。
+- rollbackは監視・設定と取得情報接続を独立して戻せる。
 
 ## DES-029 Index process supervision and recovery controls
 - `index_worker` の既存 source/stream algorithm を自己 executable の内部子 entrypoint で共有する。公開 CLI/TUI、FileList root-only/encoding/hierarchy、Walker 上限、root projection は維持する。内部 entrypoint は tracing/updater/bootstrap より前に分岐し、stdout を versioned IPC 専用とする。有効設定の snapshot と native root 引数を引き継ぎ、Unix bytes / Windows UTF-16 の path を損失なく転送する。
@@ -121,7 +122,7 @@
 - physical lease は spawn 前に予約し、exit 確認後だけ解放する。稼働中と回収待ちを含む子の合計上限4、同時 indexing は2とし、固定 reaper へ終了待ち ownership を移す。キャンセルは論理終端を先行し、kill/try_wait と bounded polling で回収する。空き枯渇は明示失敗とし、要求ごとの reader/join/reaper thread を追加しない。
 - `index_recovery` と coordinator が停止対象と admission を所有し、明示更新だけで対象タブを再開する。停止時は最新世代、待機 queue、遅延 finish/refresh、index 待ちの FileList intent を失効する。build/mailbox/finalization payload は既存 bounded reclaimer を利用し、Full 時も所有権を保持する。確定 snapshot と write transaction は別責務として保護する。
 - render の共通有効条件が、admission、queue/inflight、active shell または inactive tab の要求・完了確定・遅延更新を参照する。active tab の保存 slot や停止後の資源回収待ちは停止対象に数えない。停止ボタンのグレーアウトと command dispatch の再確認に同じ条件を使い、surface snapshot に無効な action を記録する。
-- Trace: FR-049 / NFR-008 / NFR-015 → SP-027 → DES-029 → TC-235, TC-236。rollback は task commit 全体の revert、永続形式の移行なし。
+- rollback は task commit 全体の revert、永続形式の移行なし。
 
 ### DES-026: Preview revalidation on result replacement
 
