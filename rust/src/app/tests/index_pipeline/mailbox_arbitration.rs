@@ -45,6 +45,95 @@ fn register_background_request(app: &mut FlistWalkerApp, tab_index: usize) -> u6
 }
 
 #[test]
+fn tc_229_ignore_refresh_revokes_the_producer_before_closing_its_mailbox() {
+    let root = test_root("tc-229-ignore-refresh-close");
+    let mut app = FlistWalkerApp::new(root, 50, String::new());
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    reset_index_request_state_for_test(&mut app);
+    app.shell.indexing.perf_observe_requests = true;
+    app.request_index_refresh();
+    let old = rx.try_recv().expect("original request");
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&old.request_id].clone();
+    publish_batches(&mailbox, old.request_id, &old.root, 1);
+
+    // Reproduce the worker's next send at the very first observable close.
+    let latest = Arc::clone(&app.shell.indexing.latest_request_ids);
+    let weak = Arc::downgrade(&mailbox);
+    let tab = old.tab_id;
+    let id = old.request_id;
+    assert!(mailbox
+        .after_close
+        .set(Box::new(move || {
+            let send = crate::app::index_worker::mailbox_response_sink_for_test(
+                &old,
+                weak.upgrade().unwrap(),
+                Arc::clone(&latest),
+                Arc::new(false.into()),
+            );
+            assert!(send(IndexResponse::Batch {
+                request_id: id,
+                entries: vec![]
+            })
+            .is_err());
+            assert!(send(IndexResponse::Failed {
+                request_id: id,
+                error: "index receiver closed".into(),
+            })
+            .is_err());
+        }))
+        .is_ok());
+    app.shell.ui.ignore_list_enabled = true;
+    app.maybe_reindex_from_filter_toggles(false, false, false, true);
+
+    let observed = mailbox.perf_observation();
+    assert_eq!(observed.terminal_offer_kind, Some("failed"));
+    assert_eq!(observed.terminal_offer_current, Some(false));
+    assert!(observed.terminal_published.is_none());
+    let next = rx.try_recv().expect("replacement request");
+    assert_eq!(next.tab_id, tab);
+    assert!(next.request_id > id);
+    assert_eq!(
+        app.shell.indexing.latest_request_for_tab(tab),
+        Some(next.request_id)
+    );
+}
+
+#[test]
+fn tc_229_background_retirement_revokes_only_its_own_request_before_close() {
+    let root = test_root("tc-229-background-close");
+    let mut app = FlistWalkerApp::new(root, 50, String::new());
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    // Keep the startup worker out of this deterministic lock-order check.
+    app.shell.indexing.latest_request_ids = Default::default();
+    let active = app.current_tab_id().unwrap();
+    let live = app.shell.indexing.allocate_request_id(Some(active));
+    let background = app.shell.tabs.get(0).unwrap().id;
+    let old = register_background_request(&mut app, 0);
+    let mailbox = install_mailbox(&mut app, old, 1);
+    mailbox.enable_perf_observation();
+    let latest = Arc::clone(&app.shell.indexing.latest_request_ids);
+    assert!(mailbox
+        .after_close
+        .set(Box::new(move || {
+            let latest = latest
+                .try_lock()
+                .expect("close must not hold the generation lock");
+            assert_eq!(latest.get(&background), None);
+            assert_eq!(latest.get(&active), Some(&live));
+        }))
+        .is_ok());
+
+    assert!(app.try_retire_tab_index_build_resources(0));
+    assert!(mailbox.perf_observation().mailbox_closed);
+    assert_eq!(
+        app.shell.indexing.latest_request_for_tab(active),
+        Some(live)
+    );
+}
+
+#[test]
 fn tc_207_one_frame_mailbox_arbitration_is_active_then_warm_then_sorted_and_retains_tail() {
     let root = test_root("tc-207-one-frame-mailbox-order");
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());

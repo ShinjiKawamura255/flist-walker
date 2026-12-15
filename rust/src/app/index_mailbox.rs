@@ -95,6 +95,8 @@ pub(super) struct IndexResponseMailbox {
     full_observed: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     perf_state: std::sync::OnceLock<IndexPerfHandle>,
+    #[cfg(test)]
+    pub(super) after_close: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl IndexResponseMailbox {
@@ -112,6 +114,8 @@ impl IndexResponseMailbox {
             full_observed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             perf_state: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_close: std::sync::OnceLock::new(),
         }
     }
 
@@ -450,6 +454,11 @@ impl IndexResponseMailbox {
                         .get_or_insert_with(std::time::Instant::now);
                 });
             }
+        }
+        // Replay a producer at the close boundary without holding the mailbox lock.
+        #[cfg(test)]
+        if let Some(probe) = self.after_close.get() {
+            probe();
         }
     }
 
