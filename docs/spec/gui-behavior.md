@@ -216,7 +216,7 @@
 
 ## SP-025 段階的テキストプレビューと色分け
 ### Requirements
-- MUST: GUIのファイル情報は初回本文成否と独立し、binary・empty・本文権限エラー・削除・リンク切れでも取得可能な `Size:` / `Created:` / `Updated:` と本文の理由を表示する。取得不能は `<unavailable>` とし、作成日時へ ctime を代用しない。リンクには既存の `Target ` 接頭辞と `Target:` を維持する。日時は SP-010 のシステムタイムゾーン表示を共用する。初回失敗にも明示Reloadを提供し、情報を再取得する。メタデータだけを既存preview workerで取得し、本文と同じrequest/tab/path identityで反映する。情報表示のためにon-demand本文を開かず、UI I/O・再帰サイズ計算・独立cacheを追加しない。
+- MUST: GUIのファイル情報は初回本文成否と独立し、binary・empty・本文権限エラー・削除・リンク切れでも取得可能な `Size:` / `Created:` / `Updated:` と本文の理由を表示する。取得不能は `<unavailable>` とし、作成日時へ ctime を代用しない。リンクには既存の `Target ` 接頭辞と `Target:` を維持する。日時は SP-010 のシステムタイムゾーン表示を共用する。初回失敗にも明示Reloadを提供し、情報を再取得する。同じタブ・パスの初回失敗表示を自動で再確認する間は、[Reload を同じ位置に表示したまま無効にする](../../rust/src/app/tests/paged_preview.rs)（`initial_error_reload_stays_visible_but_disabled_during_same_path_refresh`）。メタデータだけを既存preview workerで取得し、本文と同じrequest/tab/path identityで反映する。情報表示のためにon-demand本文を開かず、UI I/O・再帰サイズ計算・独立cacheを追加しない。
 - MUST: GUI のファイルプレビューは最初に100論理行または64 KiBの先着上限まで読み、利用者が `Load more` を選ぶたびに最大500追加行または256 KiBを読み込む。累計は5,000行または1 MiBの先着上限とし、終端と上限を区別する。全体行数の事前走査は行わない。
 - MUST: 本文、行番号、ファイル情報、追加操作を別の表示要素とする。本文は読み取り専用で選択可能とし、コピーに行番号・色分け・省略記号を含めない。長い行の画面表示は先頭4,096文字で省略を明示し、元データの表示範囲を誤認させない。
 - MUST: Index/search/sortの結果再適用で同じtab/pathに留まる場合は、確定済みPreviewと既読ページ・scroll identityを維持して既存workerで再確認する。同じfile ID・size・mtimeと表示メタデータなら文書を再構築しない。実変更・削除は反映し、directory/error表示も更新確認する。対象変更・空結果・preview非表示で旧応答を採用せず、読込中の再確認は最後の要求を読込完了後に1回へまとめる。UI threadでfilesystem確認しない。

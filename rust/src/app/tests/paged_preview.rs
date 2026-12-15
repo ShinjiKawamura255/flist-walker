@@ -1732,15 +1732,78 @@ fn initial_error_header_is_request_path_and_tab_scoped() {
     fs::remove_dir_all(root).expect("cleanup root");
 }
 
+fn text_shape<'a>(shape: &'a egui::Shape, label: &str) -> Option<&'a egui::epaint::TextShape> {
+    match shape {
+        egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+        egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_shape(shape, label)),
+        _ => None,
+    }
+}
+
+#[test]
+fn initial_error_reload_stays_visible_but_disabled_during_same_path_refresh() {
+    let root = test_root("preview-stable-error-reload");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("sample.bin");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    app.shell.ui.show_preview = true;
+    app.set_entry_kind(&path, EntryKind::file());
+    let results = vec![(path.clone(), 0.0)];
+    for (body, size) in [
+        (&b"\0binary"[..], [1200.0, 800.0]),
+        (&b""[..], [640.0, 400.0]),
+    ] {
+        fs::write(&path, body).unwrap();
+        app.replace_results_snapshot(results.clone(), true);
+        settle_preview(&mut app);
+        let ctx = egui::Context::default();
+        // Render without polling the worker so even fast disks exercise the waiting frames.
+        let frame = |app: &mut FlistWalkerApp| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size.into())),
+                    ..Default::default()
+                },
+                |ui| crate::app::render_panels::render_results_and_preview(app, ui),
+            );
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| text_shape(&shape.shape, "Reload"))
+                .map(|text| (text.pos, text.fallback_color.a()))
+        };
+        frame(&mut app);
+        let (pos, opacity) = frame(&mut app).expect("settled Reload");
+        let preview = app.shell.runtime.preview.clone();
+        app.replace_results_snapshot(results.clone(), true);
+        let request = app.shell.worker_bus.preview.pending_request_id.unwrap();
+        for _ in 0..3 {
+            app.replace_results_snapshot(results.clone(), true);
+            let (waiting_pos, waiting_opacity) = frame(&mut app).expect("Reload during refresh");
+            assert_eq!(waiting_pos, pos);
+            assert!(waiting_opacity > 0 && waiting_opacity < opacity);
+            assert!(!app.initial_preview_reload_available());
+            app.apply_preview_action(PreviewAction::Reload);
+            assert_eq!(
+                app.shell.worker_bus.preview.pending_request_id,
+                Some(request)
+            );
+            assert_eq!(app.shell.runtime.preview, preview);
+        }
+        settle_preview(&mut app);
+        assert_eq!(frame(&mut app), Some((pos, opacity)));
+        assert!(app.initial_preview_reload_available());
+        fs::write(&path, "readable again").unwrap();
+        app.replace_results_snapshot(results.clone(), true);
+        settle_preview(&mut app);
+        assert!(app.paged_preview_for_current().is_some());
+        assert_eq!(frame(&mut app), None);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn initial_error_reload_button_dispatches_and_rapid_selection_keeps_latest_information() {
-    fn text_shape<'a>(shape: &'a egui::Shape, label: &str) -> Option<&'a egui::epaint::TextShape> {
-        match shape {
-            egui::Shape::Text(text) if text.galley.text() == label => Some(text),
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_shape(shape, label)),
-            _ => None,
-        }
-    }
     let root = test_root("preview-header-pointer-reload");
     fs::create_dir_all(&root).expect("create root");
     let paths = [
