@@ -923,6 +923,17 @@ fn tc_154_reclaimer_full_restores_complete_tab_mailbox_and_finalizer_ownership()
         .cloned()
         .expect("restored request mailbox");
     assert!(Arc::ptr_eq(&restored_mailbox, &mailbox));
+    assert_eq!(
+        app.shell.indexing.latest_request_for_tab(active_tab_id),
+        Some(request_id),
+        "a refused retirement must keep the original producer current"
+    );
+    assert!(restored_mailbox
+        .try_publish(IndexResponse::Batch {
+            request_id,
+            entries: Vec::new(),
+        })
+        .is_ok());
     let restored_background = app
         .shell
         .indexing

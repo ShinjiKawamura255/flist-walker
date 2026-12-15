@@ -481,6 +481,21 @@ fn reclaim_received(
 }
 
 impl FlistWalkerApp {
+    fn finish_index_build_retirement(
+        &mut self,
+        request_ids: Vec<u64>,
+        mailboxes: Vec<Arc<super::index_mailbox::IndexResponseMailbox>>,
+    ) {
+        // Only after reclaim admission: a producer observing a closed mailbox
+        // must no longer see its retired request as the tab's latest generation.
+        for request_id in request_ids {
+            self.shell.indexing.cleanup_request(request_id);
+        }
+        for mailbox in mailboxes {
+            mailbox.close();
+        }
+    }
+
     pub(super) fn try_retire_active_index_build_resources(&mut self) -> bool {
         self.try_retire_active_index_build_resources_with_scope(false)
     }
@@ -526,17 +541,12 @@ impl FlistWalkerApp {
         resources.set_mailboxes(mailboxes);
         match self.shell.tabs.try_retire_index_build_resources(resources) {
             Ok(()) => {
-                for mailbox in mailboxes_to_close {
-                    mailbox.close();
-                }
                 if !request_ids.is_empty() {
                     self.shell.indexing.settle_active_terminal_state();
                 }
                 self.shell.indexing.build_reclaim_pending = false;
                 self.shell.indexing.build_reclaim_request_id = None;
-                for request_id in request_ids {
-                    self.shell.indexing.cleanup_request(request_id);
-                }
+                self.finish_index_build_retirement(request_ids, mailboxes_to_close);
                 true
             }
             Err(resources) => {
@@ -629,24 +639,17 @@ impl FlistWalkerApp {
         resources.set_mailboxes(mailboxes);
         match self.shell.tabs.try_retire_index_build_resources(resources) {
             Ok(()) => {
-                for mailbox in mailboxes_to_close {
-                    mailbox.close();
+                let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
+                tab.index_state.build_reclaim_pending = false;
+                tab.index_state.build_reclaim_request_id = None;
+                if !request_ids.is_empty() {
+                    tab.index_state.clear_index_request_state();
                 }
-                {
-                    let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
-                    tab.index_state.build_reclaim_pending = false;
-                    tab.index_state.build_reclaim_request_id = None;
-                    if !request_ids.is_empty() {
-                        tab.index_state.clear_index_request_state();
-                    }
-                    if retires_superseded_generation {
-                        tab.index_state
-                            .apply_resource_transition(TabResourceTransition::Cancel);
-                    }
+                if retires_superseded_generation {
+                    tab.index_state
+                        .apply_resource_transition(TabResourceTransition::Cancel);
                 }
-                for request_id in request_ids {
-                    self.shell.indexing.cleanup_request(request_id);
-                }
+                self.finish_index_build_retirement(request_ids, mailboxes_to_close);
                 true
             }
             Err(resources) => {
