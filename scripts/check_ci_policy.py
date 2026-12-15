@@ -30,6 +30,7 @@ REQUIRED_WORKFLOWS = {
     "release-tagged.yml",
 }
 REQUIRED_FILES = {".github/dependabot.yml"}
+MACOS_POLICY_FILES = {"scripts/verify_macos.py", "scripts/tests/test_verify_macos.py"}
 COVERAGE_POLICY_FILES = {
     "scripts/linux_coverage_diagnostics.py",
     "scripts/linux_coverage_runner.py",
@@ -280,9 +281,8 @@ def trusted_policy_paths(root: Path) -> set[str]:
             "scripts/tests/test_check_ci_policy.py",
         }
     )
-    # These helpers own the original coverage invocation and sanitized output.
-    # Protect their bytes as well as the workflow that invokes them.
-    paths.update(COVERAGE_POLICY_FILES)
+    # Keep both hosted coverage and local macOS checks byte-for-byte immutable.
+    paths.update(COVERAGE_POLICY_FILES, MACOS_POLICY_FILES)
     return paths
 
 
@@ -315,7 +315,7 @@ def validate_trusted_policy_update(trusted_root: Path, proposed_root: Path) -> l
         if not trusted.is_file() or not proposed.is_file():
             violations.append(f"{relative}: immutable trusted policy file is missing")
             continue
-        if relative in COVERAGE_POLICY_FILES:
+        if relative in COVERAGE_POLICY_FILES or relative in MACOS_POLICY_FILES:
             changed = trusted.read_bytes() != proposed.read_bytes()
         else:
             trusted_text = normalize_trusted_policy(relative, trusted.read_text(encoding="utf-8"))
@@ -473,6 +473,8 @@ def validate_guardian_contract(text: str) -> list[str]:
     }
     required_tokens.update({f"coverage helper data path {relative}": f'or .path == "{relative}"'
                             for relative in sorted(COVERAGE_POLICY_FILES)})
+    required_tokens.update({f"macOS verification data path {relative}": f'or .path == "{relative}"'
+                            for relative in sorted(MACOS_POLICY_FILES)})
     for label, token in required_tokens.items():
         if token not in text:
             violations.append(f"ci-policy-guardian.yml: missing {label}")
@@ -636,6 +638,27 @@ def validate_ci_contract(text: str) -> list[str]:
         )
     )
     detect_block = blocks.get("detect-changes", "")
+    native = blocks.get("rust-test-build", "")
+    selectors = _named_step_blocks(detect_block, "Select native runners")
+    routing = (
+        'event == "pull_request" and owner.get("type") == author.get("type") == "User"',
+        'and owner.get("id") and author.get("id") == owner["id"]',
+        'and repo.get("id") and source.get("id") == repo["id"]',
+        'master_push = event == "push" and payload.get("ref") == "refs/heads/master"',
+        'if not (owner_pr or master_push):',
+    )
+    if (len(selectors) != 1
+            or any(line not in selectors[0] for line in routing)
+            or "      native_matrix: ${{ steps.runners.outputs.native_matrix }}" not in detect_block
+            or "      matrix: ${{ fromJSON(needs.detect-changes.outputs.native_matrix) }}" not in native
+            or "    runs-on: ${{ matrix.os }}" not in native):
+        violations.append("ci-cross-platform.yml: missing owner-only native matrix routing")
+    for step, command in (("Run tests", "test --locked"), ("Build release", "build --release --locked")):
+        matches = _named_step_blocks(native, step)
+        expected = [f"      - name: {step}", "        working-directory: ${{ matrix.workdir }}",
+                    f"        run: cargo {command}"]
+        if len(matches) != 1 or matches[0].rstrip().splitlines() != expected:
+            violations.append(f"ci-cross-platform.yml: missing blocking native {step}")
     if "fetch-depth: 0" not in detect_block:
         violations.append(
             "ci-cross-platform.yml: change detection must fetch the event base commit"

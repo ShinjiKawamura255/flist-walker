@@ -26,7 +26,38 @@ jobs:
     outputs:
       cargo_changed: ${{ steps.changes.outputs.cargo_changed }}
       heavy_ci_required: ${{ steps.changes.outputs.heavy_ci_required }}
+      native_matrix: ${{ steps.runners.outputs.native_matrix }}
     steps:
+      - name: Select native runners
+        id: runners
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+
+          event = os.environ["GITHUB_EVENT_NAME"]
+          payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          repo = payload.get("repository") or {}
+          owner = repo.get("owner") or {}
+          pr = payload.get("pull_request") or {}
+          author = pr.get("user") or {}
+          source = (pr.get("head") or {}).get("repo") or {}
+          # Only the personal repository owner's same-repository PR uses local evidence.
+          owner_pr = (
+              event == "pull_request" and owner.get("type") == author.get("type") == "User"
+              and owner.get("id") and author.get("id") == owner["id"]
+              and repo.get("id") and source.get("id") == repo["id"]
+          )
+          master_push = event == "push" and payload.get("ref") == "refs/heads/master"
+          runners = [
+              {"os": "ubuntu-24.04", "label": "linux-native", "workdir": "rust"},
+              {"os": "windows-2025-vs2026", "label": "windows-native", "workdir": "rust"},
+          ]
+          if not (owner_pr or master_push):
+              runners.append({"os": "macos-26", "label": "macos-native", "workdir": "rust"})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("native_matrix=" + json.dumps({"include": runners}), file=output)
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -117,23 +148,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            label: linux-native
-            workdir: rust
-            run_tests: true
-            build_cmd: cargo build --release --locked
-          - os: macos-26
-            label: macos-native
-            workdir: rust
-            run_tests: true
-            build_cmd: cargo build --release --locked
-          - os: windows-2025-vs2026
-            label: windows-native
-            workdir: rust
-            run_tests: true
-            build_cmd: cargo build --release --locked
+      matrix: ${{ fromJSON(needs.detect-changes.outputs.native_matrix) }}
 
     steps:
       - name: Checkout
@@ -161,7 +176,6 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ matrix.label }}-rust-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml') }}
 
       - name: Run tests
-        if: ${{ matrix.run_tests }}
         working-directory: ${{ matrix.workdir }}
         run: cargo test --locked
 
@@ -178,7 +192,7 @@ jobs:
 
       - name: Build release
         working-directory: ${{ matrix.workdir }}
-        run: ${{ matrix.build_cmd }}
+        run: cargo build --release --locked
 
   windows-gnu-updater-build:
     name: Windows GNU Updater Build

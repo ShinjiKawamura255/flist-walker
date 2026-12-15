@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -20,6 +23,55 @@ SPEC.loader.exec_module(POLICY)
 
 
 class CiPolicyTests(unittest.TestCase):
+    def test_native_matrix_routes_only_owner_pr_and_master_push_off_hosted_mac(self):
+        text = (ROOT / ".github/workflows/ci-cross-platform.yml").read_text()
+        detect = dict(POLICY._job_blocks(text))["detect-changes"]
+        steps = POLICY._named_step_blocks(detect, "Select native runners")
+        self.assertEqual(len(steps), 1)
+        code = textwrap.dedent(steps[0].split("        run: |\n")[1])
+        repo = {"id": 10, "owner": {"id": 20, "type": "User"}}
+        def pr(author, source, kind="User"):
+            return {"user": {"id": author, "type": kind}, "head": {"repo": source}}
+
+        for event, payload, hosted in (
+            ("push", {"ref": "refs/heads/master"}, False),
+            ("push", {}, True),
+            ("pull_request", {"pull_request": pr(20, repo)}, False),
+            ("pull_request", {"pull_request": pr(30, repo, "Bot")}, True),
+            ("pull_request", {"pull_request": pr(30, repo)}, True),
+            ("pull_request", {"pull_request": pr(20, {"id": 11})}, True),
+            ("pull_request", {"pull_request": pr(20, None)}, True),
+            ("pull_request", {"pull_request": pr(None, repo)}, True),
+            ("pull_request", {}, True),
+        ):
+            with self.subTest(event=event, payload=payload), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "event.json"
+                path.write_text(json.dumps({"repository": repo, **payload}))
+                output = Path(tmp) / "output"
+                subprocess.run([sys.executable, "-c", code], check=True, env={
+                    **os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_EVENT_PATH": str(path),
+                    "GITHUB_OUTPUT": str(output),
+                })
+                key, value = output.read_text().strip().split("=", 1)
+                self.assertEqual(key, "native_matrix")
+                matrix = json.loads(value)["include"]
+                families = {"linux-native": "ubuntu", "windows-native": "windows"}
+                if hosted:
+                    families["macos-native"] = "macos"
+                self.assertCountEqual([row["label"] for row in matrix], families.keys())
+                for row in matrix:
+                    self.assertEqual(row["workdir"], "rust")
+                    self.assertRegex(row["os"], "^" + families[row["label"]] + r"-\d")
+
+    def test_native_matrix_contract_rejects_disconnected_or_disabled_routing(self):
+        text = (ROOT / ".github/workflows/ci-cross-platform.yml").read_text()
+        for token in ("steps.runners.outputs.native_matrix", "needs.detect-changes.outputs.native_matrix",
+                      'author.get("id") == owner["id"]', 'source.get("id") == repo["id"]',
+                      'if not (owner_pr or master_push):', 'run: cargo build --release --locked'):
+            with self.subTest(token=token):
+                self.assertIn(token, text)
+                self.assertTrue(POLICY.validate_ci_contract(text.replace(token, "disabled", 1)))
+
     def test_canary_requires_explicit_latest_stable_blocking_commands(self) -> None:
         text = (ROOT / ".github/workflows/ci-canary.yml").read_text()
         self.assertEqual([], POLICY.validate_workflow("ci-canary.yml", text))
@@ -53,7 +105,8 @@ class CiPolicyTests(unittest.TestCase):
 
     def test_coverage_helpers_cannot_replace_or_remove_the_protected_gate(self) -> None:
         helpers = {"scripts/linux_coverage_diagnostics.py", "scripts/linux_coverage_runner.py",
-                   "scripts/linux_coverage_gdb.py"}
+                   "scripts/linux_coverage_gdb.py", "scripts/verify_macos.py",
+                   "scripts/tests/test_verify_macos.py"}
         with tempfile.TemporaryDirectory() as tmp:
             proposed = Path(tmp)
             for relative in POLICY.trusted_policy_paths(ROOT) | helpers:
@@ -95,6 +148,15 @@ class CiPolicyTests(unittest.TestCase):
                 candidate = text.replace(token, "")
                 self.assertNotEqual(text, candidate)
                 self.assertTrue(any("coverage helper" in issue for issue in POLICY.validate_guardian_contract(candidate)))
+
+    def test_guardian_requires_mac_verification_and_tests_as_data(self):
+        text = (ROOT / ".github/workflows/ci-policy-guardian.yml").read_text()
+        for path in ("scripts/verify_macos.py", "scripts/tests/test_verify_macos.py"):
+            with self.subTest(path=path):
+                self.assertIn(path, POLICY.trusted_policy_paths(ROOT))
+                candidate = text.replace(f'or .path == "{path}"', "")
+                self.assertNotEqual(text, candidate)
+                self.assertTrue(any(path in issue for issue in POLICY.validate_guardian_contract(candidate)))
 
     def test_linux_coverage_requires_collector_and_sanitized_failure_artifact(self) -> None:
         text = (ROOT / ".github/workflows/ci-cross-platform.yml").read_text()
