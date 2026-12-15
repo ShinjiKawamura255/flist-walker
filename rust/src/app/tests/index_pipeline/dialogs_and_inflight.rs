@@ -1378,6 +1378,37 @@ fn pending_queue_eviction_restores_background_tab_refresh_on_reactivation() {
 }
 
 #[test]
+fn tc_229_index_admission_precedes_started_even_when_the_worker_runs_first() {
+    let root = test_root("tc-229-index-admission");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(1);
+    app.shell.indexing.tx = tx;
+    app.shell.indexing.perf_observe_history = true;
+    let mailboxes = Arc::clone(&app.shell.indexing.response_mailboxes);
+    // The worker can receive and publish Started before dispatch resumes.
+    app.shell.indexing.after_index_send = Some(Box::new(move || {
+        let req = rx.try_recv().expect("accepted request");
+        let mailbox = mailboxes.lock().unwrap()[&req.request_id].clone();
+        mailbox
+            .try_publish(IndexResponse::Started {
+                request_id: req.request_id,
+                source: IndexSource::Walker,
+            })
+            .unwrap();
+    }));
+
+    app.request_index_refresh();
+
+    let allocation = app.shell.indexing.perf_allocations.last().unwrap();
+    let observed = allocation.observation.lock().unwrap();
+    let admitted = observed.admitted_at.expect("accepted");
+    assert_eq!(observed.admitted_root.as_ref(), Some(&root));
+    assert!(allocation.at <= admitted);
+    assert!(admitted <= observed.started_published.expect("Started"));
+}
+
+#[test]
 fn tc_152_full_index_worker_queue_requeues_without_marking_inflight() {
     let root = test_root("tc-152-index-full-requeue");
     fs::create_dir_all(&root).expect("create root");
@@ -1473,7 +1504,7 @@ fn tc_152_full_index_queue_retries_after_capacity_returns_regression() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     let tab_id = app.current_tab_id().expect("active tab");
     let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
-    for request_id in 1..=2 {
+    for request_id in 90..=91 {
         tx.send(IndexRequest {
             request_id,
             tab_id,
@@ -1491,8 +1522,10 @@ fn tc_152_full_index_queue_retries_after_capacity_returns_regression() {
     app.shell.indexing.pending_queue.clear();
     app.shell.indexing.inflight_requests.clear();
     app.shell.indexing.request_tabs.clear();
+    app.shell.indexing.perf_observe_history = true;
+    let request_id = app.shell.indexing.allocate_request_id(Some(tab_id));
     app.shell.indexing.pending_queue.push_back(IndexRequest {
-        request_id: 3,
+        request_id,
         tab_id,
         root: root.clone(),
         use_filelist: false,
@@ -1505,13 +1538,33 @@ fn tc_152_full_index_queue_retries_after_capacity_returns_regression() {
 
     app.dispatch_index_queue();
     assert_eq!(app.shell.indexing.pending_queue.len(), 1);
+    let handle = Arc::clone(
+        &app.shell
+            .indexing
+            .perf_allocations
+            .last()
+            .unwrap()
+            .observation,
+    );
+    {
+        let observed = handle.lock().unwrap();
+        assert!(observed.admitted_at.is_none());
+        assert!(observed.admitted_root.is_none());
+    }
     let _ = rx.try_recv().expect("free one worker slot");
+    let retry = Instant::now();
     app.dispatch_index_queue();
 
     assert!(app.shell.indexing.pending_queue.is_empty());
     let _ = rx.try_recv().expect("remaining filler request");
-    assert_eq!(rx.try_recv().expect("retried request").request_id, 3);
-    assert!(app.shell.indexing.inflight_requests.contains(&3));
+    assert_eq!(
+        rx.try_recv().expect("retried request").request_id,
+        request_id
+    );
+    assert!(app.shell.indexing.inflight_requests.contains(&request_id));
+    let observed = handle.lock().unwrap();
+    assert!(observed.admitted_at.unwrap() >= retry);
+    assert_eq!(observed.admitted_root.as_ref(), Some(&root));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1524,9 +1577,14 @@ fn tc_152_disconnected_index_dispatch_settles_active_request_regression() {
     drop(rx);
     app.shell.indexing.tx = tx;
     reset_index_request_state_for_test(&mut app);
+    app.shell.indexing.perf_observe_history = true;
 
     app.request_index_refresh();
 
+    let allocation = app.shell.indexing.perf_allocations.last().unwrap();
+    let observed = allocation.observation.lock().unwrap();
+    assert!(observed.admitted_at.is_none());
+    assert!(observed.admitted_root.is_none());
     assert_eq!(app.shell.indexing.pending_request_id, None);
     assert!(!app.shell.indexing.in_progress);
     assert!(app.shell.indexing.pending_queue.is_empty());
