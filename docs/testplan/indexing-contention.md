@@ -54,6 +54,8 @@ Retain compiler/features/locked dependency identity, OS/architecture/CPU and wor
 
 Report per-comparison B0 and case median/maximum, all raw paired ratios, and median paired ratio; ratio(case/B0) is feature cost observation, while identical case/settings historical comparisons detect baseline degradation. t1 includes synchronous backpressure and nested work; t2 includes GUI index debt; t3 includes latest results. Producer and GUI overlap are distinct. Stall guards count constructive progress, not retry attempts. Reclaimer-induced pauses and actual search phase counters remain visible.
 
+For TC-152 and TC-229, `admitted_ms` marks the start of the successful nonblocking send attempt. A worker can publish `Started` before the dispatcher resumes. The observer records the sampled time and request root only on success. A full queue leaves both unset until a successful retry, and a disconnected queue leaves both unset. The [dispatch tests](../../rust/src/app/tests/index_pipeline/dialogs_and_inflight.rs) cover all three orderings.
+
 Basic and truncated t2 report GUI snapshot/debt settlement. The extension driver also requires admitted request bodies and sender load to quiesce, including intentionally revoked work; planned allocations discarded before admission have no worker body and must instead prove their enumerated permission, close and release; compare historical times only within the same identified profile. Worker-only parser timings use their separate consumer-terminal boundary.
 
 Observer on/off uses the same driver, source, cadence and oracle; disabled mode cannot claim t1. RSS and timing ceilings require host-specific calibration before becoming hard gates. Native input and Windows/Linux measurements remain separate evidence axes.

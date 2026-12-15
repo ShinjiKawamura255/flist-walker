@@ -174,6 +174,8 @@ pub(super) struct IndexCoordinator {
     #[cfg(test)]
     pub(super) perf_observe_history: bool,
     #[cfg(test)]
+    pub(super) after_index_send: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
     pub(super) perf_allocations: Vec<IndexPerfAllocation>,
     #[cfg(test)]
     pub(super) perf_preemptions: Vec<IndexPerfPreemption>,
@@ -401,6 +403,8 @@ impl IndexCoordinator {
             perf_observe_requests: false,
             #[cfg(test)]
             perf_observe_history: false,
+            #[cfg(test)]
+            after_index_send: None,
             #[cfg(test)]
             perf_allocations: Vec::new(),
             #[cfg(test)]

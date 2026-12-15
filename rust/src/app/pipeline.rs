@@ -661,25 +661,28 @@ impl FlistWalkerApp {
             }
             let req_id = req.request_id;
             let req_tab_id = req.tab_id;
+            // A worker can publish Started before try_send returns. Timestamp the
+            // successful attempt at its start and discard the sample on failure.
             #[cfg(test)]
-            let perf_root = if self.shell.indexing.perf_observe_history {
-                Some(req.root.clone())
-            } else {
-                None
-            };
+            let admission = self
+                .shell
+                .indexing
+                .perf_allocations
+                .iter()
+                .find(|a| a.id == req_id)
+                .filter(|_| self.shell.indexing.perf_observe_history)
+                .map(|a| (&a.observation, req.root.clone(), Instant::now()));
             match self.shell.indexing.tx.try_send(req) {
                 Ok(()) => {
                     #[cfg(test)]
-                    if let Some(allocation) = self
-                        .shell
-                        .indexing
-                        .perf_allocations
-                        .iter()
-                        .find(|a| a.id == req_id)
-                    {
-                        let mut o = allocation.observation.lock().expect("index observation");
-                        o.admitted_at = Some(std::time::Instant::now());
-                        o.admitted_root = perf_root;
+                    if let Some(after_send) = self.shell.indexing.after_index_send.take() {
+                        after_send();
+                    }
+                    #[cfg(test)]
+                    if let Some((observation, root, attempted_at)) = admission {
+                        let mut o = observation.lock().expect("index observation");
+                        o.admitted_at = Some(attempted_at);
+                        o.admitted_root = Some(root);
                     }
                     super::worker::channel::trace_worker_load(
                         &self.shell.indexing.tx,
