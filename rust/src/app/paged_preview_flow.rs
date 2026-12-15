@@ -136,13 +136,16 @@ impl FlistWalkerApp {
         }
     }
 
-    pub(super) fn initial_preview_reload_available(&self) -> bool {
+    pub(super) fn initial_preview_reload_visible(&self) -> bool {
         self.shell.ui.show_preview()
             && !self.shell.runtime.preview_stale
             && self.shell.runtime.preview_document.is_none()
             && self.shell.runtime.preview_page_error.is_some()
-            && !self.shell.worker_bus.preview.in_progress
             && self.shell.runtime.current_row.is_some()
+    }
+
+    pub(super) fn initial_preview_reload_available(&self) -> bool {
+        self.initial_preview_reload_visible() && !self.shell.worker_bus.preview.in_progress
     }
 
     pub(super) fn enforce_preview_payload_budget(

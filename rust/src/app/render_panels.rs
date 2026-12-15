@@ -503,8 +503,13 @@ pub(super) fn render_results_and_preview(app: &mut FlistWalkerApp, ui: &mut egui
                                     );
                                 });
                         } else {
-                            if app.initial_preview_reload_available()
-                                && ui.add(action_button("Reload")).clicked()
+                            if app.initial_preview_reload_visible()
+                                && ui
+                                    .add_enabled(
+                                        app.initial_preview_reload_available(),
+                                        action_button("Reload"),
+                                    )
+                                    .clicked()
                             {
                                 preview_action = Some(PreviewAction::Reload);
                             }
