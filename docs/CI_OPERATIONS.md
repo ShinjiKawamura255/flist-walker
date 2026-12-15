@@ -5,18 +5,37 @@ FlistWalker は AI agent と dependency automation による機械 PR を標準�
 ## Merge contract
 
 - すべての変更は PR にし、required check は `CI Gate` と `CI Policy Guardian` とする。
-- required approving review は 0 件とする。PR を作成した agent は `gh pr merge --auto --rebase --delete-branch` 相当を1回だけ登録する。merge commit と squash merge は許可せず、`master` は linear history を維持する。
-- `CI Gate` は change detection、CI policy、Windows/macOS/Linux test/build、Windows GNU test-channel artifact の Windows 上 headless sandbox self-update、clippy/coverage、および条件付き Cargo audit を集約する。heavy CIをskipできるのは、追加・変更（`A`/`M`）された全pathが`docs/**`、指定top-level文書、issue/release templateのallowlist内にある場合だけとする。rename/delete、unknown path、base SHA不明、diff失敗はheavy CI実行へfail closedする。GNU updater buildはnative matrixから独立させ、E2Eはそのproducerだけを待つ。GNU updater E2E は loopback feed、test-only key、使い捨て sentinel-owned sandbox に限定し、production release workflow/鍵へ混入させない。Cargo 関連変更で audit が skipped の場合は gate を失敗させ、非 Cargo 変更での skipped だけを正常とする。
-- heavy PR CIはLinuxのclippy/coverageに加えてmacOS/Windows native jobでlocked clippyを実行し、platform cfg固有warningをtag作成前にblockする。tag release preflightはLinux/macOS/Windows nativeの各jobでlocked test/clippyを再実行し、release policy checker/testはclippy stepを特定platformへ限定するconditionを拒否する。
+- required approving review は 0 件とする。PR を作成した agent は検証済みの head ごとに `gh pr merge --auto --rebase --delete-branch --match-head-commit <verified-head-sha>` 相当を1回だけ登録する。merge commit と squash merge は許可せず、`master` は linear history を維持する。
+- `CI Gate` は change detection、CI policy、Windows/Linux と対象 PR の macOS test/build、Windows GNU test-channel artifact の Windows 上 headless sandbox self-update、clippy/coverage、および条件付き Cargo audit を集約する。heavy CIをskipできるのは、追加・変更（`A`/`M`）された全pathが`docs/**`、指定top-level文書、issue/release templateのallowlist内にある場合だけとする。rename/delete、unknown path、base SHA不明、diff失敗はheavy CI実行へfail closedする。GNU updater buildはnative matrixから独立させ、E2Eはそのproducerだけを待つ。GNU updater E2E は loopback feed、test-only key、使い捨て sentinel-owned sandbox に限定し、production release workflow/鍵へ混入させない。Cargo 関連変更で audit が skipped の場合は gate を失敗させ、非 Cargo 変更での skipped だけを正常とする。
+- heavy PR は Linux の clippy/coverage に加えて Windows と macOS でlocked clippyを実行し、platform cfg固有warningをtag作成前にblockする。tag release preflightはLinux/macOS/Windows nativeの各jobでlocked test/clippyを再実行し、release policy checker/testはclippy stepを特定platformへ限定するconditionを拒否する。
 - `Release Tagged Build` の manual candidate は default branch の明示versionだけを受理し、read-only jobでtag pushと同じnative preflight、audit、4 platform asset build、bundle/signature/inventory/N-1検証を実行してvalidated artifactを14日保持する。`contents: write`と`gh release create`はtag push専用jobだけに置き、manual runでは必ずskipする。これによりtag作成前に実物bundleを検証しつつ、candidate modeからreleaseを公開できないようにする。
 - `CI Policy Guardian` は `pull_request_target` で default branch の trusted checker を checkoutし、PR head の workflow/pin/Dependabot policy blob だけを GitHub API から一時領域へ取得して data として検査する。PR head の checkout/実行、secret、cache、artifact、write permission は使用しない。
 - `CI Policy` job は候補 branch 上で `scripts/tests/` の全 Python unit test を discovery 実行し、続けて repository contract を CLI として実行する。trusted checker は両コマンドを必須 token とし、CI policy test は片方でも削除された workflow を拒否する。
-- workflow一式、Dependabot設定、toolchain定義、audit exception設定、checker本体とtestはfail-closedなtrusted policy setとし、通常PRではrunner世代、Rust/Cargo tool version、full-SHA Action pinだけを変更できる。構造変更やaccepted advisory変更は設定snapshot、独立agent review、一時的required-check変更、即時復元、protected-route再検証を一体で行う専用rolloutとする。
+- workflow一式、Dependabot設定、toolchain定義、audit exception設定、checker本体とtest、ローカル macOS 検証スクリプトとそのテストはfail-closedなtrusted policy setとし、通常PRではrunner世代、Rust/Cargo tool version、full-SHA Action pinだけを変更できる。構造変更やaccepted advisory変更は設定snapshot、独立agent review、一時的required-check変更、即時復元、protected-route再検証を一体で行う専用rolloutとする。
 - ローカルの意味あるコミット境界・順序・message・author は rebase merge で保持する。GitHub が新しい commit SHA と committer metadata を生成することは許容する。
 - feature branch は任意のタイミングで push してよい。履歴整理が必要な場合の force-with-lease は非保護 feature branch に限り、`master` の force push、branch deletion、直接 push、admin bypass で gate を回避してはならない。merge 済み remote feature branch は GitHub が自動削除する。
 - ローカル変更は、clean な `master` で `git fetch origin --prune`、`git pull --ff-only origin master`、現在 branch が `master`、かつ `master == origin/master` を確認してから、最初の commit 前に feature branch を作成して開始する。この事前同期に失敗した場合は branch 作成も停止し、既存の分岐した `master` は別の明示的回復手順へ委ねる。auto-merge の実完了を確認した active task は [`skills/flistwalker-pr-lifecycle/SKILL.md`](../skills/flistwalker-pr-lifecycle/SKILL.md) に従い、clean worktree のみ `git fetch origin --prune`、`git switch master`、`git pull --ff-only origin master` を実行する。現在 branch が `master` で `master == origin/master` を再確認できた場合に限る。PR の head branch は通常、`master` に到達可能で他 worktree に使用されていない場合だけ `git branch -d` でローカルから削除する。GitHub rebase が SHA を書き換えて通常削除だけが拒否された場合に限り、PR 番号で再照会した `MERGED` / `mergedAt` / base `master` / exact head branch、一致した同期済み `master`、対象が `master` 以外、対象 branch を使用する worktree がないこと、`git rev-list --merges origin/master..refs/heads/<head-branch>` が空であること、`git log --cherry-pick --right-only --no-merges origin/master...refs/heads/<head-branch>` が空であることを全て確認してから、local branch に限り `git branch -D -- <head-branch>` を実行してよい。任意の確認コマンドの失敗または非空出力では同期・削除を行わず状態を報告する。`git reset --hard`、`master` への rebase/merge、remote branch の手動削除はこの後処理で使わない。
 - Dependabot PR は CI 成功後に `.github/workflows/dependabot-auto-merge.yml` が同じ rebase auto-merge を1回だけ登録する。
 - 失敗を再実行だけで消してはならない。runner/network/cache など外部一時障害と判断できる証跡がある場合に限り、run URL と判断を残して再実行する。
+
+### macOS PR validation
+
+変更検出で heavy CI が必要な場合、次の配置で `cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo build --release --locked` を実行する。Linux と Windows は GitHub で検証する。
+
+| 対象 | macOS の検証先 |
+| --- | --- |
+| 個人所有リポジトリで、PR 作成者と所有者のユーザー ID が一致し、head のリポジトリ ID も同じ | 自動マージ登録前にローカルの Apple Silicon Mac |
+| Dependabot、外部 PR、所有者や head の情報が不明な PR | GitHub の番号付き macOS runner |
+| `master` push | PR で検証済みのため再実行しない |
+
+再実行者やブランチ名で検証先を変えない。既存の文書限定の省略条件、定期 canary、リリース候補とタグの全 OS 検証は維持する。
+
+1. PR の作成者、head リポジトリと完全な head SHA を GitHub で確認する。信頼できる本人のコードだけをローカルで実行する。外部コードを開発機に自動転送しない。
+2. 対象の Mac で、同じ SHA のクリーンな作業ツリーを用意する。別端末から依頼するときは共有済みのコミットを指定し、開発中の checkout を切り替えず、独立した作業ツリーを使う。検証担当は再委譲・編集・push・マージを行わない。
+3. リポジトリ直下で `python3 -B scripts/verify_macos.py --head <full-sha>` を実行する。Rust の固定版と ARM64 host、実行前後の HEAD と作業ツリーを確認する。PR の検証欄には SHA、macOS と Rust の版、target、各結果を残し、端末名や個人のパスは載せない。
+4. 開発担当が登録直前に PR head と成功した SHA を再照合する。未実行・失敗・不一致では自動マージを登録しない。登録済みのブランチを更新する場合は先に自動マージの解除を確認してから更新し、新しい head で再検証して登録する。
+
+この確認は PR 作成者の責務であり、GitHub の `CI Gate` はローカル結果を判定しない。両 required check は引き続き必須とする。
 
 ### Linux coverage fault evidence
 

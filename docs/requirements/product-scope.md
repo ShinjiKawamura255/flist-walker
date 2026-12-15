@@ -42,7 +42,7 @@
 - AC-010A: runtime config の `emacs_keybindings_enabled` が `false` のときは Emacs 風ショートカットをアプリ操作として消費せず、`true` または未指定時は既存どおり有効にする。GUI では `ctrl_w_deletes_word_in_query=true` と併用し、検索欄または履歴検索フィルターへフォーカス中の場合だけ `Ctrl+W` を直前単語の削除へ割り当て、タブ終了より優先する。単語間の `:`、`\\`、`/` などの区切り文字へ到達しても削除が停止せず、繰り返し操作で query 全体を削除できる。新規オプションの既定値は `false` とし、検索欄外、Emacs 無効時、または新規オプション無効時は従来の primary modifier + `W` によるタブ終了を維持する。IME 合成中はこの切替による単語削除もタブ終了も起動しない。
 - AC-010B: GUI/TUI は runtime config の `tab_pin_moves_to_next_row` が `true` のとき、`Tab` / `Shift+Tab` / `Ctrl+I` による PIN 固定/解除後に選択行を次行へ進める。未指定または `false` のときは既存どおり現在行に留まる。`Ctrl+I` を含む Emacs 風操作は `emacs_keybindings_enabled` が `true` のときだけ有効にする。
 - AC-010C: GUIは既定ONの修飾クリック設定によりWindows/Linux Ctrl、macOS Commandでクリック行の既存PINを切り替え、OFFを保存・再起動後も維持する。修飾double clickは1回だけ切り替え、Index更新で押下対象が入れ替わった場合に別項目をPINしない。Shift操作とTab/Emacs操作は維持する。
-- AC-011: CI は Linux/macOS/Windows でテストを実行し、依存脆弱性検査を通過する。
+- AC-011: 通常のコード変更は Linux/macOS/Windows でテストし、依存脆弱性検査を通過する。所有者本人の同一リポジトリ PR は、macOS 検証を自動マージ登録前にローカルで行う。
 - AC-012: GUI の結果ペインから `Score` / `Name` / `Path` / `Modified` / `Created` / `Size` を選択できる。
 - AC-013: `Name` / `Path` ソートは即時に並び替わり、`Modified` / `Created` / `Size` ソートは UI を固めずに完了する。`Path` は完全な正規化済み path、`Size` は通常ファイルの byte size を使い、フォルダや取得不可項目は末尾へ送る。
 - AC-014: query 変更後はソート結果が維持されず、検索スコア順へ戻る。

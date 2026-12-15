@@ -22,7 +22,8 @@ Stop at the requested local deliverable unless the user requested the PR workflo
 
 1. Use the [PR template](../../.github/pull_request_template.md) to record objective, non-goals, acceptance, exact range, selected VM IDs, evidence, review, risks, and external mutations.
 2. Commit and push only task-owned changes. Confirm the PR base is `master` and the head name is the recorded branch.
-3. Register `gh pr merge <number> --auto --rebase --delete-branch` exactly once and read back the result. This prescribed flag and the repository auto-delete setting are the allowed server-side post-merge cleanup path; do not use manual `git push --delete`. Do not use merge, squash, admin bypass, or direct `master` push.
+3. Follow [macOS PR validation](../../docs/CI_OPERATIONS.md#macos-pr-validation) before registration. For a heavy same-repository owner PR, require a clean local Mac PASS for the current full PR head. Record the result in the PR. Stop on missing, failed or stale evidence. Disable existing auto-merge before updating a registered head.
+4. Recheck the current PR head and register `gh pr merge <number> --auto --rebase --delete-branch --match-head-commit <verified-head-sha>` exactly once per verified head and read back the result. This prescribed flag and the repository auto-delete setting are the allowed server-side post-merge cleanup path; do not use manual `git push --delete`. Do not use merge, squash, admin bypass, or direct `master` push.
 
 ## Confirm Merge And Clean Up
 1. Treat `gh pr view <number> --json state,mergedAt,baseRefName,headRefName,url` as authoritative. Require `MERGED`, a non-null `mergedAt`, base `master`, and exact head identity.
