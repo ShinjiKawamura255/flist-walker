@@ -37,6 +37,8 @@ FlistWalker は AI agent と dependency automation による機械 PR を標準�
 
 この確認は PR 作成者の責務であり、GitHub の `CI Gate` はローカル結果を判定しない。両 required check は引き続き必須とする。
 
+[導入時の実機検証と保護設定の復元記録](history/ci-rollouts.md#owner-pr-macos-validation-2026-12-15)
+
 ### Linux coverage fault evidence
 
 The Linux coverage entrypoint is `python3 ../scripts/linux_coverage_diagnostics.py -- cargo llvm-cov --locked --workspace --lcov --output-path target/llvm-cov/lcov.info --fail-under-lines 75`, from `rust/`. It runs the original coverage command once, with its original test parallelism and threshold. This is an observation path, not an automatic retry or a claim that the unresolved SIGSEGV has been repaired. Workflow/checker activation follows the controlled rollout below.

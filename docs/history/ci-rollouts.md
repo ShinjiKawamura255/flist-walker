@@ -2,6 +2,15 @@
 
 Completed rollout records and point-in-time CI measurements. These records preserve the evidence and procedure used at the time; they are not current instructions or authorization. Use [CI Operations](../CI_OPERATIONS.md) for current policy and [Maintenance History](INDEX.md) for other records.
 
+## Owner PR macOS validation (2026-12-15)
+
+[PR #291](https://github.com/ShinjiKawamura255/flist-walker/pull/291) moved macOS validation for the owner's same-repository PRs to the [pre-merge procedure](../CI_OPERATIONS.md#macos-pr-validation). Its base was `bf44ece8b6f59be36a56b48b0e126714e5f8df9b` and its head was `2177c744a970d4423e2bda358c71dda0f125c7e2`.
+
+- The clean PR head passed locked tests, Clippy and a release build on macOS 27.2.1 with Rust 1.97.1 for `aarch64-apple-darwin`. The returned result matched the request, commit and tree. The [PR run](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/49426330720) passed all nine jobs including CI Gate. Both that run and the [subsequent master push](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/49549769150) selected Linux and Windows as the native jobs. Regression tests covered hosted macOS selection for bots, external PRs and missing identity data.
+- The [trusted Guardian after review readiness](https://github.com/ShinjiKawamura255/flist-walker/actions/runs/49548765889/job/152557005146) rejected exactly the two changed workflows, policy checker and policy test. With explicit approval and independent review, the controller verified the sole open PR, unchanged base and head, and check identities. It armed a separate watchdog and registered rebase auto-merge once. The only temporary change to `master` protection removed Guardian from the required checks. Strict CI Gate remained required.
+- GitHub merged the commit as `f88cec621a7e188b61e7cca246b84b6cc517d5f1` at 13:21:02 UTC and deleted the source branch. Parent, author, message, tree and stable patch ID matched. The controller restored both strict checks (CI Gate and CI Policy Guardian, GitHub Actions app 15368) through `branches/master/protection/required_status_checks`. The watchdog and a fresh read verified the full branch protection, repository settings including enabled auto-merge, applied rules and rulesets, Actions permissions and policy 21336.
+- The reviewed manifest SHA-256 was `7fba957848d3c87da8027ee9c9cf481abff76d911aae62f7c2e063e6a9a18159` and the controller SHA-256 was `1a1f1bcffd0c50cb2b4b7c0957f2806cd96fab00960dbeabba6948d5fce8a3d1`. The two-commit documentation PR carrying this record supplies the protected rebase proof.
+
 ## Locked audit tool Serde refresh
 
 [PR #287](https://github.com/ShinjiKawamura255/flist-walker/pull/287) corrected the tool installation after [candidate 48993658333](../releases/v0.34.2-candidate-48993658333.md) stopped on three yanked-package warnings. The pinned RustSec source, scanner policy and application lockfile remained unchanged. All three workflows verify the entire adjusted tool lock before compiling.
