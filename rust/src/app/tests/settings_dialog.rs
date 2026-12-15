@@ -58,14 +58,6 @@ fn settings_wait_diagnostics(app: &FlistWalkerApp, deadline: Instant) -> String 
     )
 }
 
-const SETTINGS_WATCHDOG: Duration = Duration::from_secs(2);
-
-// The real MAX Save may spend five seconds acquiring the sidecar lock before
-// even attempting the write. Retain the ordinary two-second allowance for
-// worker scheduling and atomic filesystem I/O, on top of that lock budget.
-// This is a test hang watchdog, not a product latency requirement.
-const TC_216_MAX_SAVE_WATCHDOG: Duration = Duration::from_secs(7);
-
 fn wait_for_settings_settlement(
     deadline: Instant,
     mut poll_pending: impl FnMut() -> bool,
@@ -85,12 +77,24 @@ fn wait_for_settings_settlement(
     }
 }
 
-fn settle_settings_dialog(app: &mut FlistWalkerApp) {
-    settle_settings_dialog_with_watchdog(app, SETTINGS_WATCHDOG);
+fn settings_watchdog(app: &FlistWalkerApp) -> Duration {
+    // All saves can spend five seconds acquiring the sidecar lock in
+    // save_editable_settings_with_writer. Loads skip that lock. This test
+    // watchdog also allows two seconds for scheduling and filesystem I/O.
+    let io_budget = Duration::from_secs(2);
+    match app
+        .shell
+        .worker_bus
+        .config_settings
+        .pending_operation_for_test()
+    {
+        Some((_, true)) => io_budget + Duration::from_secs(5),
+        _ => io_budget,
+    }
 }
 
-fn settle_settings_dialog_with_watchdog(app: &mut FlistWalkerApp, watchdog: Duration) {
-    let deadline = Instant::now() + watchdog;
+fn settle_settings_dialog(app: &mut FlistWalkerApp) {
+    let deadline = Instant::now() + settings_watchdog(app);
     let settled = wait_for_settings_settlement(
         deadline,
         || {
@@ -630,7 +634,7 @@ fn tc_216_gui_settings_rejects_every_invalid_limit_boundary_without_writing() {
     };
     *limit_text = usize::MAX.to_string();
     app.request_settings_save();
-    settle_settings_dialog_with_watchdog(&mut app, TC_216_MAX_SAVE_WATCHDOG);
+    settle_settings_dialog(&mut app);
     assert!(matches!(app.settings_dialog.view, SettingsView::Closed));
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).expect("saved config")).expect("valid JSON");
@@ -967,6 +971,7 @@ fn tc_216_settings_wait_diagnostic_identifies_owned_operations_and_completion() 
             .pending_operation_for_test(),
         Some((generation, false))
     );
+    assert_eq!(settings_watchdog(&app), Duration::from_secs(2));
     let diagnostic = settings_wait_diagnostics(&app, deadline);
     assert!(diagnostic.contains("ui_phase=loading"), "{diagnostic}");
     assert!(
@@ -1012,6 +1017,8 @@ fn tc_216_settings_wait_diagnostic_identifies_owned_operations_and_completion() 
             .pending_operation_for_test(),
         Some((generation, true))
     );
+    // Ordinary saves use the same sidecar lock as a save at the MAX boundary.
+    assert_eq!(settings_watchdog(&app), Duration::from_secs(7));
     let diagnostic = settings_wait_diagnostics(&app, deadline);
     assert!(diagnostic.contains("ui_phase=saving"), "{diagnostic}");
     assert!(
