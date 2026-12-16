@@ -1,6 +1,9 @@
 //! One worker and one in-flight operation. All path access and ownership
 //! checks are on the worker, even when the server is unreachable.
-use crate::app::{freshness::FileListChange, FlistWalkerApp, TabResourceLifecycle};
+use crate::app::{
+    freshness::{FileListChange, FileObservation},
+    FlistWalkerApp, TabResourceLifecycle,
+};
 use crate::indexer::{
     auto::{self, Action, Info, Outcome},
     IndexSource,
@@ -44,7 +47,8 @@ pub(in crate::app) struct Maintenance {
     info: Option<Info>,
     last_input: Option<Instant>,
     next: Option<Instant>,
-    changed: bool,
+    observed: Option<FileObservation>,
+    interval_draft: u64,
     message: String,
     create: Option<(u64, PathBuf)>,
 }
@@ -135,10 +139,20 @@ impl FlistWalkerApp {
         })
     }
 
+    fn shared_observation(&self) -> Option<FileObservation> {
+        self.shell
+            .runtime
+            .freshness
+            .as_ref()
+            .filter(|s| s.change == FileListChange::Changed)
+            .map(|s| s.latest.clone())
+    }
+
     fn start_shared(&mut self, action: Action) {
         let Some(owner) = self.shared_owner() else {
             return;
         };
+        let observation = self.shared_observation();
         let shared = &mut self.shell.features.filelist.shared;
         if shared.pending.is_some() || shared.owner.as_ref() != Some(&owner) {
             return;
@@ -182,6 +196,9 @@ impl FlistWalkerApp {
             shared.message = "FileList worker unavailable".into();
             return;
         }
+        // One in-flight request. Freeze its starting observation even for a
+        // manual check on a tab where automatic checks are disabled.
+        shared.observed = observation;
         shared.pending = Some(Pending {
             owner,
             cancel,
@@ -193,12 +210,8 @@ impl FlistWalkerApp {
     pub(in crate::app) fn tick_shared_filelist(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let owner = self.shared_owner();
-        let changed = self
-            .shell
-            .runtime
-            .freshness
-            .as_ref()
-            .is_some_and(|s| s.change == FileListChange::Changed);
+        let observation = self.shared_observation();
+        let changed = observation.is_some();
         let active = ctx.input(|i| i.focused && !i.viewport().close_requested());
         let busy = self.shell.search.in_progress();
         let shared = &mut self.shell.features.filelist.shared;
@@ -211,8 +224,9 @@ impl FlistWalkerApp {
             shared.message.clear();
             shared.last_input = Some(now);
             shared.next = Some(now);
-            shared.changed = false;
+            shared.observed = None;
         }
+        let new_edit = observation != shared.observed;
         if ctx.input(|i| !i.events.is_empty()) || busy {
             shared.last_input = Some(now);
         }
@@ -227,6 +241,12 @@ impl FlistWalkerApp {
             if Some(p.owner) != owner || p.cancel.load(Ordering::Acquire) {
                 return;
             }
+            if new_edit && !reply.as_ref().is_ok_and(|out| out.refresh) {
+                shared.info = None;
+                shared.next = Some(now);
+                ctx.request_repaint();
+                return;
+            }
             match reply {
                 Err(error) => {
                     shared.message = format!("Automatic update paused — {error}");
@@ -234,6 +254,7 @@ impl FlistWalkerApp {
                 }
                 Ok(out) => {
                     let reload = out.refresh || (changed && out.info.enabled && !out.info.paused);
+                    shared.interval_draft = out.info.hours;
                     shared.info = Some(out.info);
                     shared.message = out.message;
                     shared.next = Some(if p.updating {
@@ -242,6 +263,7 @@ impl FlistWalkerApp {
                         now
                     });
                     if reload {
+                        shared.info = None;
                         let notice = std::mem::take(&mut shared.message);
                         self.refresh_changed_filelist();
                         if !notice.is_empty() {
@@ -255,11 +277,12 @@ impl FlistWalkerApp {
         if owner.is_none() || !active || busy || !self.filelist_auto_check_enabled {
             return;
         }
-        if changed && !shared.changed {
+        if new_edit {
             shared.next = Some(now);
             shared.info = None;
+            shared.message.clear();
+            shared.observed = observation;
         }
-        shared.changed = changed;
         let Some(next) = shared.next else {
             return;
         };
@@ -305,21 +328,25 @@ impl FlistWalkerApp {
             state.create = enabled.then(|| (tab, root.clone()));
         }
         if enabled {
-            ui.label("Default interval: 24 h. Allow this PC separately after creation.");
+            ui.label("Default: 1 h locally, 24 h on remote or unknown storage. Allow this PC separately.");
         }
     }
 
     pub(in crate::app) fn shared_filelist_menu(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
-        ui.menu_button("Auto-update…", |ui| {
+        let button = ui.button("Auto-update…");
+        let menu = egui::Popup::menu(&button)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        menu.show(|ui| {
             ui.set_max_width(340.0);
             self.shared_creation_toggle(ui);
             ui.separator();
             if !self.filelist_auto_check_enabled {
                 ui.label("Enable FileList change checks in Settings → Search to run scheduled updates.");
             }
-            let state = &self.shell.features.filelist.shared;
-            let Some(owner) = self.shared_owner().filter(|o| Some(o) == state.owner.as_ref()) else {
+            let owner = self.shared_owner();
+            let state = &mut self.shell.features.filelist.shared;
+            let Some(owner) = owner.filter(|o| Some(o) == state.owner.as_ref()) else {
                 ui.label("Load a FileList to manage shared updates.");
                 return;
             };
@@ -329,14 +356,33 @@ impl FlistWalkerApp {
                 return;
             }
             if let Some(info) = &state.info {
-                ui.label(format!("Interval: {} h", info.hours));
+                if info.enabled && !info.paused {
+                    ui.horizontal(|ui| {
+                        ui.label("Interval");
+                        let interval = egui::DragValue::new(&mut state.interval_draft)
+                            .range(1..=8760)
+                            .suffix(" h");
+                        ui.add(interval);
+                        let dirty = state.interval_draft != info.hours;
+                        if ui.add_enabled(dirty, egui::Button::new("Apply")).clicked() {
+                            action = Some(Action::SetInterval {
+                                hours: state.interval_draft,
+                                expected: info.clone(),
+                            });
+                        }
+                    });
+                } else if !info.paused {
+                    ui.label(format!("Interval: {} h", info.hours));
+                }
                 let mut enabled = info.enabled;
-                if !enabled && info.reviewed.is_none() {
+                if !enabled && info.paused {
+                    ui.label("Fix the FileList settings before enabling updates.");
+                } else if !enabled && info.reviewed.is_none() {
                     if ui.button("Review FileList before enabling updates").clicked() {
                         action = Some(Action::Review);
                     }
                 } else if ui.checkbox(&mut enabled, "Enable automatic updates for everyone").changed() {
-                    action = Some(Action::Configure {enable: enabled, reviewed: info.reviewed});
+                    action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
                 }
                 ui.label("Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
                 let mut approved = info.approved;
@@ -344,9 +390,9 @@ impl FlistWalkerApp {
                     action = Some(Action::Permit(approved));
                 }
                 if info.paused {
-                    ui.label("External edit or invalid header. Review the text before resuming.");
-                    if info.enabled && ui.button("Accept edits and resume").clicked() {
-                        action = Some(Action::Configure {enable:true, reviewed: info.reviewed});
+                    ui.label("Select the icon beside Source for details.");
+                    if info.enabled && info.reviewed.is_some() && ui.button("Accept edits and resume").clicked() {
+                        action = Some(Action::Configure { enable: true, reviewed: info.reviewed });
                     }
                 }
                 let ready = info.enabled && approved && !info.paused;
@@ -366,6 +412,28 @@ impl FlistWalkerApp {
             ui.ctx().request_repaint();
         }
     }
+
+    pub(in crate::app) fn shared_settings_problem(&mut self, ui: &mut egui::Ui) -> bool {
+        let state = &self.shell.features.filelist.shared;
+        let (Some(owner), Some(info)) = (state.owner.as_ref(), state.info.as_ref()) else {
+            return false;
+        };
+        let changed = self
+            .shell
+            .runtime
+            .freshness
+            .as_ref()
+            .is_some_and(|s| s.change == FileListChange::Changed);
+        let paused = info.paused;
+        let id = egui::Id::new(("filelist-settings-issues", owner.tab, owner.generation));
+        match super::issues::show(ui, id, &owner.path, info, changed) {
+            Some(super::issues::Choice::Recheck) => self.start_shared(Action::Inspect),
+            Some(super::issues::Choice::Refresh) => self.refresh_changed_filelist(),
+            None => (),
+        }
+        paused
+    }
+
     pub(in crate::app) fn shared_filelist_status(&self, ui: &mut egui::Ui) {
         let state = &self.shell.features.filelist.shared;
         if let Some(job) = &state.pending {
@@ -382,9 +450,7 @@ impl FlistWalkerApp {
         } else if !state.message.is_empty() {
             ui.label(&state.message);
         } else if let Some(info) = &state.info {
-            if info.paused {
-                ui.label("Auto-update paused — review edits in Auto-update…");
-            } else if info.enabled {
+            if info.enabled && !info.paused {
                 ui.label(format!(
                     "Shared auto-update · {} h · {}",
                     info.hours,
@@ -499,6 +565,190 @@ mod tests {
         }
         assert!(app.shell.features.filelist.shared.info.is_none());
         assert!(app.shared_owner().is_none());
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tc_239_active_tab_observes_repeated_header_edits_and_fix() {
+        let scope = test_settings_scope("shared-live-policy");
+        let root = test_root("shared-live-list");
+        fs::create_dir(&root).unwrap();
+        let list = root.join("FileList.txt");
+        fs::write(&list, "資料.txt\n").unwrap();
+        fs::write(root.join("資料.txt"), []).unwrap();
+        let settings = scope.saved_roots_path();
+        let profile = settings.parent().unwrap();
+        let reviewed = auto::run(&list, profile, Action::Review, &|| false)
+            .unwrap()
+            .info
+            .reviewed;
+        auto::run(
+            &list,
+            profile,
+            Action::Configure {
+                enable: true,
+                reviewed,
+            },
+            &|| false,
+        )
+        .unwrap();
+        let good = fs::read_to_string(&list).unwrap();
+        let mut app = scope.app(root.clone(), 50, String::new());
+        app.filelist_auto_check_enabled = true;
+        let ctx = egui::Context::default();
+        let until = |app: &mut FlistWalkerApp, predicate: fn(&Info) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                app.poll_index_response();
+                app.poll_search_response();
+                app.shell.features.filelist.shared.last_input =
+                    Some(Instant::now() - Duration::from_secs(4));
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |_| {
+                        app.tick_freshness(&ctx);
+                        app.tick_shared_filelist(&ctx);
+                    },
+                );
+                let shared = &app.shell.features.filelist.shared;
+                if app.shared_owner().is_some()
+                    && shared.pending.is_none()
+                    && shared.info.as_ref().is_some_and(predicate)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{:?} {:?} {}",
+                    app.shared_owner(),
+                    shared.info,
+                    shared.message
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        until(&mut app, |i| i.enabled && !i.approved && !i.paused);
+        let generation = app.shared_owner().unwrap().generation;
+        let edit = |app: &mut FlistWalkerApp, text: String| {
+            crate::fs_atomic::write_bytes_atomic(&list, text.as_bytes()).unwrap();
+            app.shell
+                .runtime
+                .snapshot_freshness_mut()
+                .unwrap()
+                .last_checked_at = Instant::now() - Duration::from_secs(6);
+        };
+        edit(
+            &mut app,
+            good.replace("AutoUpdate=true", "AutoUpdate=false"),
+        );
+        until(&mut app, |i| !i.enabled && i.problems.is_empty());
+        edit(
+            &mut app,
+            good.replace("UpdateInterval=1h", "UpdateInterval=0h"),
+        );
+        until(&mut app, |i| i.paused && i.problems[0].line == Some(2));
+        // Return to a tab with a latched change notice. Manual inspection must
+        // still work when no automatic checks are scheduled.
+        app.filelist_auto_check_enabled = false;
+        app.create_new_tab();
+        let _ = ctx.run_ui(Default::default(), |_| app.tick_shared_filelist(&ctx));
+        app.switch_to_tab_index(0);
+        let _ = ctx.run_ui(Default::default(), |_| app.tick_shared_filelist(&ctx));
+        assert_eq!(
+            app.shell.runtime.freshness.as_ref().unwrap().change,
+            FileListChange::Changed
+        );
+        assert!(app.shell.features.filelist.shared.info.is_none());
+        app.start_shared(Action::Inspect);
+        assert!(app.shell.features.filelist.shared.pending.is_some());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.shell.features.filelist.shared.pending.is_some() {
+            let _ = ctx.run_ui(Default::default(), |_| app.tick_shared_filelist(&ctx));
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(app
+            .shell
+            .features
+            .filelist
+            .shared
+            .info
+            .as_ref()
+            .is_some_and(|i| i.paused && i.problems[0].line == Some(2)));
+        app.filelist_auto_check_enabled = true;
+        edit(&mut app, good.replace("資料.txt", "編集.txt"));
+        until(&mut app, |i| {
+            i.enabled && i.paused && i.problems[0].line.is_none()
+        });
+        assert_eq!(app.shared_owner().unwrap().generation, generation);
+        edit(
+            &mut app,
+            good.replace("UpdateInterval=1h", "UpdateInterval = 6H"),
+        );
+        until(&mut app, |i| {
+            i.enabled && i.hours == 6 && !i.approved && i.problems.is_empty()
+        });
+        assert_ne!(app.shared_owner().unwrap().generation, generation);
+        assert!(fs::read_to_string(&list)
+            .unwrap()
+            .contains("UpdateInterval = 6H"));
+        // Exercise the actual menu and its asynchronous save after the edit.
+        use super::super::issues::tests::{click, text_rect};
+        let menu = |app: &mut FlistWalkerApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| app.shared_filelist_menu(ui),
+            )
+            .shapes
+        };
+        assert_eq!(app.shell.features.filelist.shared.interval_draft, 6);
+        let button = text_rect(&menu(&mut app, vec![]), "Auto-update")
+            .unwrap()
+            .center();
+        menu(&mut app, vec![egui::Event::PointerMoved(button)]);
+        menu(&mut app, click(button));
+        menu(&mut app, vec![]);
+        let shown = menu(&mut app, vec![]);
+        let value = shown
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "6" => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap();
+        menu(&mut app, vec![egui::Event::PointerMoved(value)]);
+        menu(&mut app, click(value));
+        menu(&mut app, vec![egui::Event::Text("8".into())]);
+        menu(
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert_eq!(app.shell.features.filelist.shared.interval_draft, 8);
+        let apply = text_rect(&menu(&mut app, vec![]), "Apply")
+            .unwrap()
+            .center();
+        menu(&mut app, vec![egui::Event::PointerMoved(apply)]);
+        menu(&mut app, click(apply));
+        assert!(app.shell.features.filelist.shared.pending.is_some());
+        until(&mut app, |i| i.hours == 8 && !i.paused && !i.approved);
+        let written = fs::read_to_string(&list).unwrap();
+        assert!(written.contains("UpdateInterval=8h") && written.ends_with("資料.txt\n"));
         drop(app);
         fs::remove_dir_all(root).unwrap();
     }

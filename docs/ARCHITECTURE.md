@@ -24,7 +24,7 @@ FlistWalker は Rust 製の GUI/CLI ハイブリッド検索ツールで、FileL
   - public indexer facade、`IndexSource` / `IndexBuildResult`、index build orchestration を担当する。
 - [indexer/filelist_reader.rs](../rust/src/indexer/filelist_reader.rs)
   - FileList 検出、stream parse、hierarchy 読み込みを担当する。
-- [共有更新の GUI](../rust/src/app/filelist/shared.rs) は実行時期・取消と表示対象を管理する。[共有更新の writer](../rust/src/indexer/filelist_writer/auto.rs) は共有設定とローカル許可の照合、排他、全件走査、確認記録と正本の確定を担当する。
+- [共有更新の GUI](../rust/src/app/filelist/shared.rs) は実行時期・取消と表示対象を管理する。[診断表示](../rust/src/app/filelist/issues.rs) は [設定解析](../rust/src/indexer/filelist_writer/auto/policy.rs) の結果を使い、[保存先の判定](../rust/src/indexer/filelist_writer/auto/location.rs) は worker が行う。[共有更新の writer](../rust/src/indexer/filelist_writer/auto.rs) は共有設定とローカル許可の照合、排他、全件走査、確認記録と正本の確定を担当する。
 - [indexer/filelist_cache](../rust/src/indexer/filelist_cache/mod.rs)
   - 作成後の圧縮キャッシュ保存と照合、単発検索用の候補抽出を担当する。出現区間の判定は [path_bitmap.rs](../rust/src/path_bitmap.rs) を対話検索と共有する。
 - [indexer/filelist_hierarchy.rs](../rust/src/indexer/filelist_hierarchy.rs)

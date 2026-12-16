@@ -33,7 +33,9 @@ GUIの `Refresh Index` は現在のタブを再試行します。応答待ちの
 
 ### 共有する FileList の自動更新
 
-既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable automatic updates for everyone` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。新規作成時は同じメニューで次の `Create File List` に設定できます。全項目を読める更新担当の PC でだけ `Allow this PC to update this folder` を選びます。起動中の GUI で対象タブを表示している間、既定で **24 時間**ごとに更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
+既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable automatic updates for everyone` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。新規作成時は同じメニューで次の `Create File List` に設定できます。全項目を読める更新担当の PC でだけ `Allow this PC to update this folder` を選びます。GUI で対象タブを表示している間に更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
+
+自動更新付きで一覧を作成するときや自動更新を有効にするとき、未指定の `UpdateInterval` には **ローカルなら 1 時間、リモートまたは判定できない場所なら 24 時間**を記録します。既存の `24h` を含め、保存済みの値を全 PC で優先します。変更するには `Auto-update…` の `Interval` を編集して `Apply` を選ぶか、ファイルを直接編集します。
 
 共有設定は `FileList.txt` 先頭のコメントです。間隔は 1〜8760 時間の整数で変更できます。本文の手編集後や設定行だけを手で追加したときは自動更新を一時停止します。内容を確認し、次回から全件走査で置き換えてよい場合だけ `Accept edits and resume` を選びます。選別したリストや階層リストには手動管理を使ってください。
 
@@ -41,6 +43,8 @@ GUIの `Refresh Index` は現在のタブを再試行します。応答待ちの
 #@FlistWalker AutoUpdate=true
 #@FlistWalker UpdateInterval=24h
 ```
+
+変更確認が有効なら、表示中のタブに保存した設定が自動で反映されます。`UpdateInterval = 6H` のように大文字・小文字や `=` 前後の空白は問いません。`Source` 横の黄色い三角は、未知の設定を保持したまま読み飛ばしたことを示します。赤い × は、値の不正や設定の重複などで自動更新が停止している印です。マウスを合わせると原因が、クリックすると詳細と修正方法が表示されます。修正して保存したら `Recheck` ですぐに再確認できます。
 
 走査中は約 1 分ごとに `.flistwalker-auto.lock` を更新します。最終更新から **15 分**経つと、別の許可済み PC が次の更新機会に引き継げます。書き込みの確定中は排他が解けるまで待ちます。変更なしの確認時刻は `.flistwalker-auto.checked` で共有します。
 

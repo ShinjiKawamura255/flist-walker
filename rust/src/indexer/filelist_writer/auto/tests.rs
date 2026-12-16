@@ -7,7 +7,7 @@ fn tc_238_directive_defaults_and_opt_in() {
         "",
         "# ordinary comment\n",
         "#@FlistWalker AutoUpdate=false\n",
-        "#@FlistWalker AutoUpdate=True\n",
+        "#@FlistWalker AutoUpdate=1\n",
         "#@FlistWalker AutoUpdate=true\n#@FlistWalker AutoUpdate=false\n",
         "#@FlistWalker AutoUpdate=true\n#@FlistWalker UpdateInterval=0h\n",
         "file\n#@FlistWalker AutoUpdate=true\n",
@@ -16,12 +16,10 @@ fn tc_238_directive_defaults_and_opt_in() {
     }
     let p = Policy::parse(b"\xef\xbb\xbf#@FlistWalker AutoUpdate=true\r\nfile\r\n");
     assert!(p.enabled);
-    assert_eq!(p.interval.as_secs(), 86400);
+    assert_eq!(p.interval, None);
     assert_eq!(
-        Policy::parse(b"#@FlistWalker AutoUpdate=true\n#@FlistWalker UpdateInterval=6h\n")
-            .interval
-            .as_secs(),
-        21600
+        Policy::parse(b"#@FlistWalker AutoUpdate=true\n#@FlistWalker UpdateInterval=6h\n").interval,
+        Some(6)
     );
 }
 
@@ -275,7 +273,9 @@ fn tc_238_manual_rebuild_observes_lock_and_preserves_shared_policy() {
     let tmp = TempDir::new("shared-rebuild");
     let (file, _) = fixture(&tmp);
     let root = file.parent().unwrap();
-    let prior = fs::read_to_string(&file).unwrap().replace("24h", "12h");
+    let prior = fs::read_to_string(&file)
+        .unwrap()
+        .replace("UpdateInterval=1h", "UpdateInterval=12h");
     fs::write(&file, &prior).unwrap();
     let entries = [
         root.join("two"),
@@ -307,7 +307,7 @@ fn tc_238_manual_rebuild_observes_lock_and_preserves_shared_policy() {
     let bytes = fs::read(&file).unwrap();
     let policy = Policy::parse(&bytes);
     assert!(policy.matches(&bytes));
-    assert_eq!(policy.interval, Duration::from_secs(43200));
+    assert_eq!(policy.interval, Some(12));
     assert_eq!(&bytes[policy.offset..], b"two\n");
 }
 
@@ -583,4 +583,128 @@ fn tc_238_recovery_ignores_only_root_management_temps_without_removing_them() {
         FileListWriteStatus::Completed
     );
     verify();
+}
+
+#[test]
+fn tc_239_local_default_and_flexible_manual_interval() {
+    let tmp = TempDir::new("interval");
+    let (file, pc) = fixture(&tmp);
+    let original = fs::read_to_string(&file).unwrap();
+    assert!(original.contains("UpdateInterval=1h"));
+    let edited = original
+        .replace("AutoUpdate=true", "autoupdate = TRUE")
+        .replace("UpdateInterval=1h", "UPDATEINTERVAL = 6H ");
+    fs::write(&file, &edited).unwrap();
+    let info = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+    assert!(info.enabled && !info.paused && info.approved);
+    assert_eq!(info.hours, 6);
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+}
+
+#[test]
+fn tc_239_malformed_settings_report_line_and_block_publication_but_keep_search() {
+    let tmp = TempDir::new("policy-issues");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let good = fs::read_to_string(&file).unwrap();
+    for invalid in [
+        "UpdateInterval=0h",
+        "UpdateInterval=8761h",
+        "UpdateInterval=2m",
+        "UpdateInterval=+2h",
+        "UpdateInterval=3",
+        "UpdateInterval 6h",
+        "AutoUpdate=maybe",
+        "autoupdate=true",
+        "=1h",
+    ] {
+        let bad = good.replace("UpdateInterval=1h", invalid);
+        fs::write(&file, &bad).unwrap();
+        let info = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+        assert!(info.paused && !info.enabled && !info.due(), "{invalid}");
+        assert_eq!(info.problems[0].line, Some(2));
+        assert!(info.problems[0].error && !info.problems[0].fix.is_empty());
+        assert!(info.problems[0].text.contains(invalid));
+        assert_eq!(
+            crate::indexer::parse_filelist(&file, root, true, true).unwrap(),
+            vec![root.join("one")]
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), bad);
+    }
+}
+
+#[test]
+fn tc_239_interval_save_preserves_body_unknown_keys_and_rejects_stale_edits() {
+    let tmp = TempDir::new("policy-save");
+    let (file, pc) = fixture(&tmp);
+    let good = fs::read_to_string(&file).unwrap();
+    let edited = good.replace(
+        "UpdateInterval=1h",
+        "UpdateInterval=24h\n  #@FlistWalker UpdateIntervel=6h  \r",
+    );
+    fs::write(&file, &edited).unwrap();
+    let inspect = || run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+    let expected = inspect();
+    assert!(expected.enabled && !expected.paused && expected.approved);
+    assert_eq!(expected.hours, 24);
+    assert_eq!(expected.problems.len(), 1);
+    assert!(!expected.problems[0].error);
+    assert_eq!(expected.problems[0].line, Some(3));
+    assert_eq!(
+        expected.problems[0].text,
+        "  #@FlistWalker UpdateIntervel=6h  "
+    );
+    let save = || {
+        run(
+            &file,
+            &pc,
+            Action::SetInterval {
+                hours: 12,
+                expected: expected.clone(),
+            },
+            &|| false,
+        )
+    };
+    let saved = save().unwrap();
+    assert_eq!(saved.info.hours, 12);
+    assert!(saved.refresh);
+    let new_text = fs::read_to_string(&file).unwrap();
+    assert!(
+        new_text.contains("  #@FlistWalker UpdateIntervel=6h  \r\n") && new_text.ends_with("one\n")
+    );
+    assert!(new_text.contains("UpdateInterval=12h"));
+    assert_eq!(saved.info.digest, expected.digest);
+    assert!(save().is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), new_text);
+    let manual = new_text.replace("UpdateInterval=12h", "UpdateInterval=7h");
+    fs::write(&file, &manual).unwrap();
+    assert!(run(
+        &file,
+        &pc,
+        Action::SetInterval {
+            hours: 4,
+            expected: saved.info
+        },
+        &|| false
+    )
+    .is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), manual);
+    let expected = inspect();
+    fs::write(file.parent().unwrap().join("new"), []).unwrap();
+    let after = run(
+        &file,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(after.info.hours, 7);
+    assert_eq!(after.info.problems.len(), 1);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("  #@FlistWalker UpdateIntervel=6h  \r\n") && text.ends_with("one\nnew\n")
+    );
 }

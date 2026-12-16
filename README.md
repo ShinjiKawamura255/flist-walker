@@ -34,7 +34,9 @@ Use `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexi
 
 ### Automatic updates for shared FileLists
 
-Existing lists stay manual. For a folder whose entire contents may be listed, select `Auto-update…` → `Enable automatic updates for everyone` in the GUI. For large lists, select `Review FileList before enabling updates` if shown, then reopen the menu. You can also enable it for the next `Create File List`. Select `Allow this PC to update this folder` only on computers with access to every entry. While the GUI and tab are active, updates are due every **24 hours** by default. Use `Update Now` to scan sooner.
+Existing lists stay manual. For a folder whose entire contents may be listed, select `Auto-update…` → `Enable automatic updates for everyone` in the GUI. For large lists, select `Review FileList before enabling updates` if shown, then reopen the menu. You can also enable it for the next `Create File List`. Select `Allow this PC to update this folder` only on computers with access to every entry. Keep the GUI and tab active for scheduled updates. Use `Update Now` to scan sooner.
+
+When you create or enable a managed list, FlistWalker fills in a missing `UpdateInterval` with **1 hour on local storage** or **24 hours on remote or unidentified storage**. All PCs use the saved value, including an existing `24h`. To change it, edit `Interval` in `Auto-update…` and select `Apply`, or edit the file directly.
 
 The settings are leading comments in `FileList.txt`. Set an integer interval of 1–8760 hours. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.
 
@@ -42,6 +44,8 @@ The settings are leading comments in `FileList.txt`. Set an integer interval of 
 #@FlistWalker AutoUpdate=true
 #@FlistWalker UpdateInterval=24h
 ```
+
+With change checks enabled, the active tab picks up saved settings automatically. Names and values ignore case and allow spaces around `=` (for example, `UpdateInterval = 6H`). A yellow triangle beside `Source` indicates an unknown setting, which is preserved and ignored. A red × indicates that updates are paused, for example due to an invalid value or duplicate setting. Hover for the reason or click for details and suggested fixes. After saving a correction, select `Recheck` to check immediately.
 
 During a scan the writer renews `.flistwalker-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A check without changes records `.flistwalker-auto.checked`.
 
