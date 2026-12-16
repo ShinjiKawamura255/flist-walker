@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use super::filelist_reader::{
-    compare_filelist_path_precedence, looks_like_windows_absolute_path, read_filelist_text_strict,
+    compare_filelist_path_precedence, looks_like_windows_absolute_path, read_filelist_snapshot,
     strip_wrapping_quotes,
 };
 
@@ -323,6 +323,21 @@ fn preferred_root_filelist_write_target(root: &Path) -> std::io::Result<PathBuf>
         .unwrap_or_else(|| root.join("FileList.txt")))
 }
 
+// Only an existing highest-priority list cannot be displaced by a sibling.
+// An absent default target must yield to any newly created spelling.
+fn check_root_selection(target: &FileListWriteTarget) -> std::io::Result<()> {
+    let path = &target.path;
+    let root = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Missing FileList root"))?;
+    if (target.prior.bytes.is_some() && path.file_name().is_some_and(|s| s == "FileList.txt"))
+        || preferred_root_filelist_write_target(root)? == *path
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::other("FileList selection changed"))
+}
+
 #[derive(Debug)]
 pub(crate) struct AncestorFileListDiscovery {
     pub(crate) candidates: Vec<PathBuf>,
@@ -461,11 +476,12 @@ fn parent_filelist_contains_child_reference(
     parent_filelist: &Path,
     child_filelist: &Path,
 ) -> std::io::Result<bool> {
-    let content = read_filelist_text_strict(parent_filelist)?;
+    let content =
+        read_filelist_snapshot(parent_filelist, fs::File::open(parent_filelist)?, &|| false)?;
     Ok(parent_filelist_content_contains_child_reference(
         parent_filelist,
         child_filelist,
-        &content,
+        content.strip_prefix('\u{feff}').unwrap_or(&content),
     ))
 }
 
@@ -528,6 +544,44 @@ pub fn plan_filelist_write(
     options: FileListWriteOptions,
 ) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
     plan_filelist_write_cancellable(root, entries, options, &|| false)
+}
+
+// Derive the append and the rollback image from the same bytes. A
+// second read here could authorize replacing an edit with older content.
+fn plan_ancestor_append(
+    path: &Path,
+    child: &Path,
+    should_cancel: &impl Fn() -> bool,
+) -> Result<Option<FileListWriteTarget>> {
+    let mut target = prepare_filelist_target(
+        path.to_owned(),
+        FileListWriteTargetKind::Ancestor,
+        Vec::new(),
+        None,
+        should_cancel,
+    )?;
+    let prior = target
+        .prior
+        .bytes
+        .as_deref()
+        .context("Ancestor FileList disappeared")?;
+    let prior = std::str::from_utf8(prior)?;
+    let text = prior.strip_prefix('\u{feff}').unwrap_or(prior);
+    if parent_filelist_content_contains_child_reference(path, child, text) {
+        return Ok(None);
+    }
+    let mut text = text.to_owned();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&filelist_line_for_entry(
+        child,
+        path.parent().context("Missing ancestor")?,
+        None,
+    ));
+    text.push('\n');
+    target.content = text.into_bytes();
+    Ok(Some(target))
 }
 
 /// Build a write plan without mutating the filesystem. Cancellation during
@@ -593,15 +647,18 @@ where
             error,
         ))
     })?;
-    if fs::symlink_metadata(&root_target).is_ok() && !options.allow_root_overwrite {
-        return Err(Box::new(FileListWriteReport::preflight_failed(
+    let missing_consent = || {
+        Box::new(FileListWriteReport::preflight_failed(
             root_target.clone(),
             root_target.clone(),
             format!(
                 "refusing to overwrite existing FileList target {} without explicit consent",
                 root_target.display()
             ),
-        )));
+        ))
+    };
+    if !options.allow_root_overwrite && fs::symlink_metadata(&root_target).is_ok() {
+        return Err(missing_consent());
     }
 
     let root_text =
@@ -620,7 +677,8 @@ where
         root_target.clone(),
         FileListWriteTargetKind::Root,
         root_text.into_bytes(),
-        false,
+        None,
+        should_cancel,
     )
     .map_err(|error| {
         Box::new(FileListWriteReport::preflight_failed(
@@ -629,6 +687,10 @@ where
             error,
         ))
     })?;
+    // A peer may have created the list while we serialized the entries.
+    if !options.allow_root_overwrite && root_write_target.prior.bytes.is_some() {
+        return Err(missing_consent());
+    }
     let mut targets = Vec::new();
 
     if options.propagate_to_ancestors {
@@ -648,52 +710,14 @@ where
                 if should_cancel() {
                     return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
                 }
-                if inspect_filelist_target(parent_filelist).is_err() {
-                    if should_cancel() {
-                        return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
-                    }
-                    break 'ancestors;
-                }
-                let mut content = match read_filelist_text_strict(parent_filelist) {
-                    Ok(content) => content,
-                    Err(_) => {
-                        if should_cancel() {
-                            return Err(Box::new(FileListWriteReport::canceled(
-                                root_target.clone(),
-                            )));
-                        }
-                        break 'ancestors;
-                    }
-                };
+                let planned = plan_ancestor_append(parent_filelist, &root_target, should_cancel);
                 if should_cancel() {
                     return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
                 }
-                if !parent_filelist_content_contains_child_reference(
-                    parent_filelist,
-                    &root_target,
-                    &content,
-                ) {
-                    if !content.is_empty() && !content.ends_with('\n') {
-                        content.push('\n');
-                    }
-                    content.push_str(&filelist_line_for_entry(&root_target, directory, None));
-                    content.push('\n');
-                    match prepare_filelist_target(
-                        parent_filelist.clone(),
-                        FileListWriteTargetKind::Ancestor,
-                        content.into_bytes(),
-                        true,
-                    ) {
-                        Ok(target) => targets.push(target),
-                        Err(_) => {
-                            if should_cancel() {
-                                return Err(Box::new(FileListWriteReport::canceled(
-                                    root_target.clone(),
-                                )));
-                            }
-                            break 'ancestors;
-                        }
-                    }
+                match planned {
+                    Ok(Some(target)) => targets.push(target),
+                    Ok(None) => {}
+                    Err(_) => break 'ancestors,
                 }
             }
             ancestor = discovery.next_ancestor(directory);
@@ -735,11 +759,10 @@ where
             )
         }
     };
-    let report = execute_filelist_write_plan_with(
-        plan,
-        should_cancel,
-        &mut write_filelist_target_atomically,
-    );
+    let report =
+        execute_filelist_write_plan_with(plan, should_cancel, &mut |target, bytes, phase, fp| {
+            write_filelist_target_cancellable(target, bytes, phase, fp, should_cancel)
+        });
     drop(claim);
     // Only a successful root commit may seed the disposable cache. A cache
     // miss or late cancellation must never change the transaction report.
@@ -810,15 +833,8 @@ where
             rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
             return report;
         }
-        if let Err(error) = revalidate_filelist_target(target) {
-            report.status = FileListWriteStatus::Failed;
-            report.failed.push(FileListWriteFailure {
-                path: target.path.clone(),
-                error: error.to_string(),
-            });
-            rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
-            return report;
-        }
+        // The second check belongs in the atomic writer, after syncing
+        // the temporary file. Large writes can outlast a concurrent edit.
         let mut committed_fingerprint = None;
         if let Err(error) = replace_filelist_target(
             replace,
@@ -827,6 +843,14 @@ where
             FileListReplacementPhase::Commit,
             &mut committed_fingerprint,
         ) {
+            if error
+                .get_ref()
+                .is_some_and(|e| e.is::<ReplacementCanceled>())
+            {
+                report.status = FileListWriteStatus::Canceled;
+                rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
+                return report;
+            }
             if atomic_write_replaced_destination(&error) {
                 report.committed.push(target.path.clone());
                 committed_indexes.push((index, committed_fingerprint));
@@ -847,17 +871,46 @@ where
     report
 }
 
+// Distinguish an explicit cancellation from an interrupted I/O operation.
+#[derive(Debug)]
+struct ReplacementCanceled;
+
+impl std::fmt::Display for ReplacementCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileList replacement canceled")
+    }
+}
+
+impl std::error::Error for ReplacementCanceled {}
+
+#[cfg(test)]
 pub(super) fn write_filelist_target_atomically(
     target: &FileListWriteTarget,
     bytes: &[u8],
     phase: FileListReplacementPhase,
     fingerprint: &mut Option<FileMetadataFingerprint>,
 ) -> std::io::Result<()> {
+    write_filelist_target_cancellable(target, bytes, phase, fingerprint, &|| false)
+}
+
+fn write_filelist_target_cancellable(
+    target: &FileListWriteTarget,
+    bytes: &[u8],
+    phase: FileListReplacementPhase,
+    fingerprint: &mut Option<FileMetadataFingerprint>,
+    should_cancel: &impl Fn() -> bool,
+) -> std::io::Result<()> {
     write_bytes_atomic_with_metadata_observed(
         &target.path,
         bytes,
         filelist_write_metadata(target, phase),
-        |tmp| capture_prepared_filelist_target(target, tmp, fingerprint),
+        |tmp| {
+            capture_prepared_filelist_target(target, tmp, phase, fingerprint)?;
+            if matches!(phase, FileListReplacementPhase::Commit) && should_cancel() {
+                return Err(std::io::Error::other(ReplacementCanceled));
+            }
+            Ok(())
+        },
     )
 }
 
@@ -877,8 +930,21 @@ fn filelist_write_metadata(
 fn capture_prepared_filelist_target(
     target: &FileListWriteTarget,
     tmp: &Path,
+    phase: FileListReplacementPhase,
     fingerprint: &mut Option<FileMetadataFingerprint>,
 ) -> std::io::Result<()> {
+    match phase {
+        FileListReplacementPhase::Commit => {
+            if target.kind == FileListWriteTargetKind::Root {
+                check_root_selection(target)?;
+            }
+            revalidate_filelist_target(target)?;
+        }
+        FileListReplacementPhase::Rollback => {
+            // The restore must still be replacing the exact object we committed.
+            revalidate_filelist_state(target, Some(&target.content), fingerprint.as_ref())?;
+        }
+    }
     let parent = target
         .path
         .parent()
@@ -914,7 +980,7 @@ where
         &target.path,
         bytes,
         filelist_write_metadata(target, phase),
-        |tmp| capture_prepared_filelist_target(target, tmp, fingerprint),
+        |tmp| capture_prepared_filelist_target(target, tmp, phase, fingerprint),
         sync,
     )
 }
@@ -1156,6 +1222,23 @@ fn inspect_filelist_target(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
+// Keep only the rollback snapshot, even for a multi-million-row list.
+// Stop at the expected length plus one byte if the source grows.
+fn matches_filelist_bytes(
+    reader: &mut impl std::io::Read,
+    expected: &[u8],
+) -> std::io::Result<bool> {
+    let mut buffer = [0; 64 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        let bytes = &mut buffer[..chunk.len()];
+        reader.read_exact(bytes)?;
+        if bytes != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(reader.read(&mut [0])? == 0)
+}
+
 fn revalidate_filelist_target(target: &FileListWriteTarget) -> std::io::Result<()> {
     revalidate_filelist_state(
         target,
@@ -1204,16 +1287,17 @@ fn revalidate_filelist_state(
             {
                 return Err(changed());
             }
-            let actual = fs::read(&target.path)?;
+            if !matches_filelist_bytes(&mut fs::File::open(&target.path)?, expected_bytes)? {
+                return Err(changed());
+            }
             let metadata_after = inspect_filelist_target(&target.path)
                 .map_err(|error| std::io::Error::other(error.to_string()))?
                 .ok_or_else(changed)?;
             let parent_after = filelist_directory_identity(parent)
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
-            if actual.as_slice() == expected_bytes
-                && file_metadata_fingerprint(&target.path, &metadata_after)
-                    .map_err(|error| std::io::Error::other(error.to_string()))?
-                    == *expected_fingerprint
+            if file_metadata_fingerprint(&target.path, &metadata_after)
+                .map_err(|error| std::io::Error::other(error.to_string()))?
+                == *expected_fingerprint
                 && parent_after == target.parent_identity
             {
                 Ok(())
@@ -1237,7 +1321,8 @@ fn prepare_filelist_target(
     path: PathBuf,
     kind: FileListWriteTargetKind,
     content: Vec<u8>,
-    preserve_mtime_on_success: bool,
+    max_prior_bytes: Option<u64>,
+    should_cancel: &impl Fn() -> bool,
 ) -> Result<FileListWriteTarget> {
     let parent = path
         .parent()
@@ -1251,9 +1336,27 @@ fn prepare_filelist_target(
                 Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
                 Err(error) => return Err(error.into()),
             };
-            let bytes = fs::read(&path).with_context(|| {
-                format!("failed to read prior FileList target {}", path.display())
-            })?;
+            use std::io::Read;
+            let len = metadata_before.len();
+            anyhow::ensure!(
+                max_prior_bytes.is_none_or(|max| len <= max),
+                "Oversized FileList"
+            );
+            let mut source = fs::File::open(&path)?.take(len.saturating_add(1));
+            let bytes = if kind == FileListWriteTargetKind::Ancestor {
+                read_filelist_snapshot(&path, source, should_cancel)?.into_bytes()
+            } else {
+                let mut bytes = Vec::new();
+                source.read_to_end(&mut bytes).with_context(|| {
+                    format!("failed to read prior FileList target {}", path.display())
+                })?;
+                bytes
+            };
+            anyhow::ensure!(
+                bytes.len() as u64 == len,
+                "FileList length changed while planning: {}",
+                path.display()
+            );
             let metadata_after = inspect_filelist_target(&path)?.ok_or_else(|| {
                 anyhow::anyhow!("FileList target changed while planning: {}", path.display())
             })?;
@@ -1291,7 +1394,7 @@ fn prepare_filelist_target(
         content,
         prior,
         parent_identity,
-        preserve_mtime_on_success,
+        preserve_mtime_on_success: kind == FileListWriteTargetKind::Ancestor,
     })
 }
 
@@ -1322,7 +1425,7 @@ fn rollback_committed_targets<W>(
                     target,
                     bytes,
                     FileListReplacementPhase::Rollback,
-                    &mut None,
+                    &mut fingerprint.clone(),
                 ),
                 None => fs::remove_file(&target.path),
             });

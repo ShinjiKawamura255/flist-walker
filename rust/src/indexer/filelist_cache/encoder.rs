@@ -3,7 +3,7 @@
 use super::{
     block_limit, checksum,
     codec::{pack, put},
-    paths, Reuse, BLOCK_BYTES, CHUNK, INDEXED, MAX_ROWS,
+    paths, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, MAX_ROWS,
 };
 #[cfg(test)]
 use super::{BUILDS, REUSED};
@@ -157,17 +157,16 @@ pub(super) fn build(
 }
 
 impl Image {
-    pub(super) fn finish(
-        self,
-        magic: &[u8; 8],
-        version: [u8; 32],
-        cancel: &impl Fn() -> bool,
-    ) -> Option<Vec<u8>> {
+    pub(super) fn finish(self, source: Stamp, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
         let Image {
             mut bytes,
             frames,
             stamp,
         } = self;
+        let (magic, version) = match source {
+            Stamp::Generation(value) => (INDEXED, value),
+            Stamp::Content(value) => (CONTENT, value),
+        };
         bytes[..8].copy_from_slice(magic);
         bytes[stamp..stamp + 32].copy_from_slice(&version);
         let index_len = u32::try_from(bytes.len()).ok()?;

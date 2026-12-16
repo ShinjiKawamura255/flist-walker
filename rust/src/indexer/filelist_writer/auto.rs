@@ -9,10 +9,13 @@ use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
 
+mod inspection;
 mod lease;
 mod location;
 mod policy;
 pub(in crate::indexer) mod refresh;
+pub(crate) use inspection::Info;
+use inspection::{inspect, last_check, permitted};
 use lease::{Claim, GUARD};
 use policy::Policy;
 pub(crate) use policy::Problem;
@@ -130,19 +133,6 @@ pub(super) fn reserve_write(plan: &FileListWritePlan) -> Result<Option<Claim>> {
     Ok(claim)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Info {
-    pub enabled: bool,
-    pub approved: bool,
-    pub paused: bool,
-    pub hours: u64,
-    pub checked: Option<SystemTime>,
-    pub modified: Option<SystemTime>,
-    pub digest: Option<String>,
-    pub problems: Vec<Problem>,
-    // Actual bytes inspected for opt-in, independent of the declared digest.
-    pub reviewed: Option<[u8; 32]>,
-}
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Inspect,
@@ -189,166 +179,6 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-fn permitted(path: &Path) -> bool {
-    regular(path).ok().flatten().is_some_and(|m| m.len() == 5)
-        && fs::read(path).is_ok_and(|v| v == b"allow")
-}
-
-fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>> {
-    let marker = root.join(CHECK);
-    let Some(meta) = regular(&marker)? else {
-        return Ok(None);
-    };
-    ensure!(
-        meta.len() == 72,
-        "Unexpected check marker. Automatic update paused"
-    );
-    let text = fs::read_to_string(&marker)?;
-    let recorded = text
-        .strip_prefix("FWCHECK1")
-        .context("Unknown check marker")?;
-    ensure!(
-        recorded.len() == 64 && recorded.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Invalid check marker"
-    );
-    Ok((recorded == digest).then_some(meta.modified()?))
-}
-
-struct Inspection {
-    policy: Policy,
-    verified: bool,
-    reviewed: Option<[u8; 32]>,
-}
-
-fn read_policy(
-    path: &Path,
-    len: usize,
-    review: bool,
-    cancel: &impl Fn() -> bool,
-) -> Result<Inspection> {
-    use filelist_cache::PolicyHint;
-    let cached_digest = match filelist_cache::policy_hint(path, len, cancel) {
-        Some(PolicyHint::VerifiedHeader(header)) if !review => {
-            return Ok(Inspection {
-                policy: Policy::parse(&header),
-                verified: true,
-                reviewed: None,
-            });
-        }
-        Some(PolicyHint::ContentDigest(digest)) => Some(digest),
-        _ => None,
-    };
-    let mut file = fs::File::open(path)?;
-    #[cfg(test)]
-    filelist_cache::SOURCE_READS.set(filelist_cache::SOURCE_READS.get() + 1);
-    let mut data = Vec::new();
-    file.by_ref().take(4100).read_to_end(&mut data)?;
-    let p = Policy::parse(&data);
-    if len > LIMIT || (!review && !p.enabled && len > data.len()) {
-        return Ok(Inspection {
-            policy: p,
-            verified: false,
-            reviewed: None,
-        });
-    }
-    let mut buf = [0; 65536];
-    loop {
-        ensure!(!cancel(), "Canceled");
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        ensure!(data.len() + n <= LIMIT, "FileList grew during verification");
-        data.extend_from_slice(&buf[..n]);
-    }
-    let valid = p.matches(&data);
-    if valid
-        && data.len() == len
-        && !cancel()
-        && !cached_digest
-            .is_some_and(|digest| filelist_cache::matches_content(&data, digest, cancel))
-    {
-        filelist_cache::publish(path, &data, cancel);
-    }
-    let reviewed = (!valid).then(|| Sha256::digest(&data).into());
-    Ok(Inspection {
-        policy: p,
-        verified: valid,
-        reviewed,
-    })
-}
-
-fn inspect(
-    root: &Path,
-    path: &Path,
-    permit: &Path,
-    review: bool,
-    cancel: &impl Fn() -> bool,
-) -> Result<Info> {
-    let meta = regular(path)?.context("FileList was removed")?;
-    let Inspection {
-        policy: p,
-        verified,
-        reviewed,
-    } = read_policy(path, usize::try_from(meta.len())?, review, cancel)?;
-    let approved = permitted(permit);
-    let checked = if approved && p.enabled {
-        last_check(root, p.digest.as_deref().unwrap_or_default())?
-    } else {
-        None
-    };
-    let mut problems = p.problems.clone();
-    if p.enabled && !verified {
-        let (reason, fix) = if meta.len() > LIMIT as u64 {
-            (
-                "FileList exceeds 128 MiB.",
-                "Use manual updates for this list.",
-            )
-        } else if p.digest.is_none() {
-            (
-                "BodySHA256 is missing.",
-                "Review the list, then choose Accept edits and resume.",
-            )
-        } else {
-            (
-                "The FileList body was edited.",
-                "Review the changes, then choose Accept edits and resume.",
-            )
-        };
-        problems.push(Problem {
-            line: None,
-            text: String::new(),
-            reason,
-            fix,
-            error: true,
-        });
-    }
-    Ok(Info {
-        problems,
-        enabled: p.enabled,
-        approved,
-        paused: p.invalid || (p.enabled && !verified),
-        hours: p.hours(root),
-        checked,
-        modified: Some(meta.modified()?),
-        digest: p.digest,
-        reviewed,
-    })
-}
-
-impl Info {
-    pub(crate) fn due(&self) -> bool {
-        self.enabled
-            && self.approved
-            && !self.paused
-            && self
-                .modified
-                .max(self.checked)
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|d| d.as_secs() >= self.hours * 3600)
-    }
-}
-
 pub(crate) fn run(
     path: &Path,
     profile: &Path,
@@ -356,6 +186,19 @@ pub(crate) fn run(
     cancel: &impl Fn() -> bool,
 ) -> Result<Outcome> {
     run_with(path, profile, action, cancel, refresh::scan)
+}
+
+// Automatic refresh must not publish a new hierarchy or record a
+// successful check if an ancestor appeared while the share was scanned.
+fn check_ancestors(root: &Path) -> std::io::Result<()> {
+    for ancestor in root.ancestors().skip(1) {
+        if !find_all_filelists_in_directory(ancestor)?.is_empty() {
+            return Err(std::io::Error::other(
+                "Ancestor FileList detected. Use manual creation",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn run_with(
@@ -441,15 +284,12 @@ fn run_with(
         ensure!(id(&list)? == id(&requested)?, "FileList selection changed");
     }
     let status = || inspect(&root, &list, &permit, false, cancel);
-    ensure!(
-        regular(&list)?.is_some_and(|m| m.len() <= LIMIT as u64),
-        "Missing or oversized FileList"
-    );
     let mut target = prepare_filelist_target(
         list.clone(),
         FileListWriteTargetKind::Root,
         Vec::new(),
-        false,
+        Some(LIMIT as u64),
+        cancel,
     )?;
     let original = target.prior.bytes.as_deref().context("FileList removed")?;
     let mut p = Policy::parse(original);
@@ -529,10 +369,7 @@ fn run_with(
             current.enabled && current.approved && !current.paused,
             "Automatic update paused"
         );
-        ensure!(
-            !has_ancestor_filelists(&root),
-            "Ancestor FileList detected. Use manual creation"
-        );
+        check_ancestors(&root)?;
         ensure!(
             claim.current() && !cancel(),
             "FileList lease lost or canceled"
@@ -554,6 +391,9 @@ fn run_with(
                 format!("FWCHECK1{digest}").as_bytes(),
                 AtomicWriteMetadata::default(),
                 |_| {
+                    check_ancestors(&root)?;
+                    check_root_selection(&target)?;
+                    revalidate_filelist_target(&target)?;
                     if cancel()
                         || !claim.current()
                         || !permitted(&permit)
@@ -561,7 +401,7 @@ fn run_with(
                     {
                         return Err(std::io::Error::other("Shared check canceled or changed"));
                     }
-                    revalidate_filelist_target(&target)
+                    Ok(())
                 },
             )?;
             let info = Info {
@@ -592,13 +432,17 @@ fn run_with(
                 bytes,
                 filelist_write_metadata(target, phase),
                 |tmp| {
-                    if matches!(phase, FileListReplacementPhase::Commit) {
-                        if cancel() || !claim.current() || (updating && !permitted(&permit)) {
-                            return Err(std::io::Error::other("Update canceled or lock lost"));
-                        }
-                        revalidate_filelist_target(target)?;
+                    let committing = matches!(phase, FileListReplacementPhase::Commit);
+                    if committing && updating {
+                        check_ancestors(&root)?;
                     }
-                    capture_prepared_filelist_target(target, tmp, fp)
+                    capture_prepared_filelist_target(target, tmp, phase, fp)?;
+                    if committing
+                        && (cancel() || !claim.current() || (updating && !permitted(&permit)))
+                    {
+                        return Err(std::io::Error::other("Update canceled or lock lost"));
+                    }
+                    Ok(())
                 },
             )
         });

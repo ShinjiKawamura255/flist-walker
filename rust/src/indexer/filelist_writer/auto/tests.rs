@@ -1108,3 +1108,158 @@ fn tc_241_management_lookalike_folder_keeps_children() -> Result<()> {
     assert!(refresh::scan(&root, &old, &|| false).is_err());
     Ok(())
 }
+
+#[test]
+fn tc_238_ancestor_appearing_during_scan_stops_commit_and_check() -> Result<()> {
+    for changed in [false, true] {
+        let tmp = TempDir::new("late-ancestor");
+        let (file, pc) = fixture(&tmp);
+        let root = file.parent().unwrap();
+        let before = fs::read(&file)?;
+        let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
+        let ancestor = root.parent().unwrap().join("FileList.txt");
+        let result = run_with(
+            &file,
+            &pc,
+            Action::Update {
+                now: true,
+                expected,
+            },
+            &|| false,
+            |_, _, _| {
+                fs::write(&ancestor, "shared/FileList.txt\n")?;
+                Ok(refresh::Changes {
+                    body: "one\ntwo\n".into(),
+                    added: usize::from(changed),
+                    ..Default::default()
+                })
+            },
+        );
+        assert!(result.is_err(), "changed={changed}");
+        assert_eq!(fs::read(&file)?, before);
+        assert_eq!(fs::read_to_string(&ancestor)?, "shared/FileList.txt\n");
+        assert!(!root.join(CHECK).exists() && !root.join(LOCK).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_no_change_check_revalidates_selected_list() -> Result<()> {
+    let tmp = TempDir::new("late-selection");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let lower = root.join("filelist.txt");
+    fs::rename(&file, &lower)?;
+    let expected = run(&lower, &pc, Action::Inspect, &|| false)?.info;
+    let before = fs::read(&lower)?;
+    let result = run_with(
+        &lower,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+        |_, _, _| {
+            if file.exists() {
+                // Same object, different directory spelling on a case-insensitive volume.
+                fs::rename(&lower, &file)?;
+            } else {
+                fs::write(&file, "replacement\n")?;
+            }
+            Ok(refresh::Changes::default())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&lower)?, before);
+    assert!(!root.join(CHECK).exists() && !root.join(LOCK).exists());
+    Ok(())
+}
+
+#[test]
+fn tc_165_initial_creation_rechecks_names_even_for_default_target() -> Result<()> {
+    let tmp = TempDir::new("late-first-list");
+    let root = tmp.path().canonicalize()?;
+    let plan = plan_filelist_write(
+        &root,
+        &[root.join("one")],
+        FileListWriteOptions {
+            allow_root_overwrite: false,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    let lower = root.join("filelist.txt");
+    fs::write(&lower, "peer\n")?;
+    // On a case-sensitive volume, the default target is still absent.
+    // Verify selection independently of the file identity check.
+    assert!(check_root_selection(&plan.targets[0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn tc_238_manual_commit_rechecks_text_after_temporary_write() -> Result<()> {
+    let tmp = TempDir::new("late-manual");
+    let (file, _) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let plan = plan_filelist_write(
+        root,
+        &[root.join("two")],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    let edited = fs::read_to_string(&file)?.replace("one\n", "new\n");
+    let modified = file.metadata()?.modified()?;
+    let report =
+        execute_filelist_write_plan_with(&plan, &|| false, &mut |target, bytes, phase, fp| {
+            fs::write(&file, &edited)?;
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(modified)?;
+            write_filelist_target_atomically(target, bytes, phase, fp)
+        });
+    assert_eq!(report.status, FileListWriteStatus::Failed);
+    assert_eq!(fs::read_to_string(&file)?, edited);
+    Ok(())
+}
+
+#[test]
+fn tc_165_rollback_preserves_edits_made_while_preparing_restore() -> Result<()> {
+    let tmp = TempDir::new("late-rollback");
+    let (file, _) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let plan = plan_filelist_write(
+        root,
+        &[root.join("two")],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    let mut report = FileListWriteReport::completed(file.clone());
+    let target = &plan.targets[0];
+    let mut fp = None;
+    write_filelist_target_atomically(
+        target,
+        &target.content,
+        FileListReplacementPhase::Commit,
+        &mut fp,
+    )?;
+    rollback_committed_targets(
+        &plan.targets,
+        &[(0, fp)],
+        &mut report,
+        &mut |target, bytes, phase, fp| {
+            fs::write(&file, "foreign edit\n")?;
+            write_filelist_target_atomically(target, bytes, phase, fp)
+        },
+    );
+    assert_eq!(fs::read_to_string(&file)?, "foreign edit\n");
+    assert_eq!(report.rollback_failed.len(), 1);
+    Ok(())
+}

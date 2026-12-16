@@ -20,6 +20,15 @@ const CONTENT: &[u8; 8] = b"FWLIST07";
 const INDEXED: &[u8; 8] = b"FWLIST06";
 const MAGIC: &[u8] = b"FWLIST04";
 const MANAGED: &[u8] = b"FWLIST05";
+
+// Keep the on-disk tag and its meaning together. Only a generation can
+// authorize a zero-byte read, including when inspecting shared settings.
+#[derive(Clone, Copy)]
+enum Stamp {
+    Generation([u8; 32]),
+    Content([u8; 32]),
+}
+
 const MIN: usize = 256 * 1024;
 pub(super) const MAX: usize = 128 * 1024 * 1024;
 pub(super) const MAX_ROWS: usize = 3_000_000;
@@ -149,10 +158,11 @@ fn seal(list: &Path, text: &[u8], image: Image, cancel: &impl Fn() -> bool) -> O
     if version::open(list, text.len())?.1 != before {
         return None;
     }
-    match before {
-        version::Observation::Generation(stamp) => image.finish(INDEXED, stamp, cancel),
-        version::Observation::Identity(_) => image.finish(CONTENT, checksum(text, cancel)?, cancel),
-    }
+    let stamp = match before {
+        version::Observation::Generation(value) => Stamp::Generation(value),
+        version::Observation::Identity(_) => Stamp::Content(checksum(text, cancel)?),
+    };
+    image.finish(stamp, cancel)
 }
 
 // Bounded even when a writer grows the list. Check EOF before accepting a pass.
@@ -205,18 +215,23 @@ pub(super) fn publish_with(
         return None;
     }
     let (path, key) = slot(list)?;
+    prepare_store(&path)?;
     let image = build(list, key, text, cancel, reuse)?;
     let bytes = seal(list, text, image, cancel)?;
     store_image(&path, &bytes, cancel)
 }
 
-fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<()> {
+fn prepare_store(path: &Path) -> Option<()> {
     let dir = path.parent()?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.recursive(true).create(dir).ok()?;
-    if !private(dir) || cancel() {
+    private(dir).then_some(())
+}
+
+fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<()> {
+    if !private(path.parent()?) || cancel() {
         return None;
     }
     crate::fs_atomic::write_bytes_atomic(path, bytes).ok()

@@ -42,8 +42,9 @@ fn seed(list: &Path, bytes: &[u8]) -> Result<()> {
     let (path, key) = slot(list).context("no test slot")?;
     let image = build(list, key, bytes, &|| false, None).context("not cacheable")?;
     let image = image
-        .finish(INDEXED, Sha256::digest(bytes).into(), &|| false)
+        .finish(Stamp::Generation(Sha256::digest(bytes).into()), &|| false)
         .unwrap();
+    prepare_store(&path).context("no test cache directory")?;
     store_image(&path, &image, &|| false).context("cannot save test image")
 }
 
@@ -232,7 +233,9 @@ fn candidate(
     let Some(index) = cached else {
         return Ok((source.snapshot(false, cancel)?.0, None));
     };
-    let expected = index.expected;
+    let expected = match index.stamp {
+        Stamp::Generation(v) | Stamp::Content(v) => v,
+    };
     if matches!(mode, Mode::Streaming | Mode::StreamingOverlap) {
         let hit = if mode == Mode::StreamingOverlap {
             overlap(source, index, query, false, cancel)?.1
@@ -281,7 +284,9 @@ fn overlap(
 ) -> Result<(Vec<u8>, Option<Hit>)> {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let size = source.before.len;
-    let expected = index.expected;
+    let expected = match index.stamp {
+        Stamp::Generation(v) | Stamp::Content(v) => v,
+    };
     let stop = AtomicBool::new(false);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let canceled = || stop.load(Relaxed) || cancel() || std::time::Instant::now() >= deadline;

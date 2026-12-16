@@ -402,3 +402,30 @@ fn tc_237_missing_source_still_skips_compression_and_slot_lookup() {
         assert_eq!(cache::BUILDS.get(), 0);
     });
 }
+
+#[test]
+fn tc_237_blocked_cache_directory_skips_build_and_can_recover() {
+    let tmp = TempDir::new("cache-unavailable");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let dir = root.join("private");
+    fs::write(&dir, "occupied").unwrap();
+    let paths: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("folder/part_{i:05}/image_{i:05}.png")))
+        .collect();
+    cache::with_test_dir(&dir, || {
+        cache::NO_VERSION.set(true);
+        cache::BUILDS.set(0);
+        cache::SCANNED_BYTES.set(0);
+        write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        assert_eq!(fs::read_to_string(&dir).unwrap(), "occupied");
+        assert_eq!(cache::BUILDS.get(), 0);
+        assert_eq!(cache::SCANNED_BYTES.get(), 0);
+        assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), paths);
+        fs::rename(&dir, root.join("moved")).unwrap();
+        cache::publish(&list, &fs::read(&list).unwrap(), &|| false).unwrap();
+        assert!(cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .is_some());
+    });
+}
