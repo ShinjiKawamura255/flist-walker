@@ -243,3 +243,127 @@ fn tc_237_unavailable_change_indicator_preserves_text_and_edits() {
         );
     });
 }
+
+#[test]
+fn tc_240_japanese_projection_keeps_mixed_terms_and_rejects_operators() {
+    let tmp = TempDir::new("cache-jp");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut text = String::from("資料xyz.txt\nカタカナ.txt\nひらがな.txt\n");
+    for i in 0..12000 {
+        text.push_str(&format!("画像作業写真経理月次_{i:05}.txt\n"));
+    }
+    fs::write(&list, &text).unwrap();
+    cache::with_test_dir(&root.join("private"), || {
+        cache::publish(&list, text.as_bytes(), &|| false).unwrap();
+        cache::SOURCE_READS.set(0);
+        let load = |q| {
+            cache::load(&list, &root, Some(q), &|| false)
+                .unwrap()
+                .unwrap()
+        };
+        for (q, want) in [
+            ("資料x", "資料xyz.txt"),
+            ("カナ", "カタカナ.txt"),
+            ("ひな", "ひらがな.txt"),
+        ] {
+            let hit = load(q);
+            assert_eq!(hit.projected_total, Some(12003));
+            assert!(hit.paths(&root).count() < 1025);
+            assert!(hit.paths(&root).any(|p| p == root.join(want)));
+        }
+        for q in [
+            "資料|作業",
+            "!資料",
+            "'カナ",
+            "^画像",
+            "がな$",
+            "𠮷",
+            "a b",
+            "",
+        ] {
+            let hit = load(q);
+            assert_eq!(hit.projected_total, None);
+            assert_eq!(hit.paths(&root).count(), 12003);
+        }
+        assert_eq!(cache::SOURCE_READS.get(), 0);
+    });
+}
+
+#[test]
+fn tc_240_sparse_reads_skip_gaps_and_verify_before_delivery() {
+    let tmp = TempDir::new("cache-gaps");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("filelist.txt");
+    let rows = (0..20000)
+        .map(|i| {
+            let title = match i {
+                0 | 19999 => "資料xyz",
+                10000 => "中間",
+                _ => "写真",
+            };
+            let id = (i as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            format!("{title}_{id:016x}.txt")
+        })
+        .collect::<Vec<_>>();
+    let text = rows.join("\n") + "\n";
+    fs::write(&list, &text).unwrap();
+    cache::with_test_dir(&root.join("private"), || {
+        cache::publish(&list, text.as_bytes(), &|| false).unwrap();
+        let side = cache::location(&list).unwrap();
+        let mut bytes = fs::read(&side).unwrap();
+        assert_eq!(&bytes[..8], b"FWLIST06");
+        let index = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize + 32;
+        let load = |q| {
+            cache::CACHE_BYTES.set(0);
+            cache::load(&list, &root, q, &|| false).unwrap()
+        };
+        cache::SOURCE_READS.set(0);
+        for query in ["資料", "xyz"] {
+            let hit = load(Some(query)).unwrap();
+            assert!(hit
+                .paths(&root)
+                .eq([root.join(&rows[0]), root.join(rows.last().unwrap())]));
+            assert!(cache::CACHE_BYTES.get() < bytes.len() / 2);
+        }
+        assert_eq!(load(Some("翻訳")).unwrap().paths(&root).count(), 0);
+        assert_eq!(cache::CACHE_BYTES.get(), index);
+        assert_eq!(load(None).unwrap().paths(&root).count(), rows.len());
+        assert_eq!(cache::CACHE_BYTES.get(), bytes.len());
+        assert_eq!(cache::SOURCE_READS.get(), 0);
+        // A bad last payload is not used by a middle-only projection.
+        // A projection needing both ends must discard even the valid first hit.
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&side, &bytes).unwrap();
+        assert!(load(Some("中間"))
+            .unwrap()
+            .paths(&root)
+            .any(|p| p == root.join(&rows[10000])));
+        assert!(load(Some("資料")).is_none());
+        assert!(load(None).is_none());
+        let (batch, n) = build_from_discovery(
+            &root,
+            true,
+            Some(list.clone()),
+            (true, true),
+            WalkOptions::default(),
+            Some("資料"),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(n, rows.len());
+        assert!(batch
+            .entries
+            .iter()
+            .map(Entry::path)
+            .eq(rows.iter().map(|r| root.join(r))));
+        assert!(cache::SOURCE_READS.get() > 0);
+        *bytes.last_mut().unwrap() ^= 1;
+        bytes[index - 1] ^= 1;
+        fs::write(&side, &bytes).unwrap();
+        assert!(load(Some("翻訳")).is_none());
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&side, &bytes).unwrap();
+        assert!(load(None).is_none());
+    });
+}

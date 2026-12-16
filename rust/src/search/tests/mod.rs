@@ -1646,3 +1646,82 @@ fn tc_237_bitmap_tracks_snapshot_and_preserves_scores_and_order() {
     let replacement = Arc::new(vec![Entry::unknown(root.join("xyz")); entries.len()]);
     assert_eq!(run(&replacement, "xyz"), replacement.len());
 }
+
+#[test]
+fn tc_240_live_japanese_filter_tracks_replacement_and_preserves_ranking() {
+    let root = Path::new("日本語");
+    let mut cache = SearchPrefixCache::default();
+    for needle in ["資料カナ", "ひらがな"] {
+        let entries = Arc::new(
+            (0..17003)
+                .map(|i| {
+                    let name = if i % 127 == 0 { needle } else { "写真" };
+                    Entry::unknown(root.join(format!("{name}_{i}.txt")))
+                })
+                .collect::<Vec<_>>(),
+        );
+        for (q, filtered) in [
+            ("png", false),
+            (needle, true),
+            ("!写真", false),
+            ("資料|写真", false),
+            ("𠮷", false),
+        ] {
+            let (got, err) = rank_search_results(
+                &entries,
+                q,
+                root,
+                100,
+                false,
+                true,
+                true,
+                &mut cache,
+                Default::default(),
+                Default::default(),
+            );
+            let (expected, err2) = rank_search_results_uncached(
+                &entries,
+                q,
+                root,
+                100,
+                false,
+                true,
+                true,
+                Default::default(),
+                Default::default(),
+            );
+            assert_eq!(err, err2);
+            assert_eq!(got.total_match_count, expected.total_match_count);
+            assert_eq!(got.results, expected.results);
+            assert_eq!(
+                got.evaluated_candidate_count < entries.len(),
+                filtered,
+                "{q}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tc_240_invalid_native_bytes_do_not_discard_the_live_japanese_index() {
+    use std::os::unix::ffi::OsStringExt;
+    let mut entries = vec![Entry::unknown(PathBuf::from("写真")); 16384];
+    let mut bytes = vec![0xff];
+    bytes.extend_from_slice("資料/会議.txt".as_bytes());
+    entries.push(Entry::unknown(PathBuf::from(std::ffi::OsString::from_vec(
+        bytes,
+    ))));
+    let entries = Arc::new(entries);
+    let mut cache = SearchPrefixCache::default();
+    assert!(cache
+        .bitmap_candidates(&entries, "資料", &|| false)
+        .is_none());
+    assert!(cache
+        .bitmap_candidates(&entries, "資料", &|| true)
+        .is_none());
+    for q in ["資料", "会議"] {
+        let candidates = cache.bitmap_candidates(&entries, q, &|| false).unwrap();
+        assert_eq!(candidates.as_slice(), [16384]);
+    }
+}
