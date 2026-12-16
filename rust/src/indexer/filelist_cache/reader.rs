@@ -1,5 +1,5 @@
 //! FWLIST04/05 contain interleaved frames and a whole-file checksum.
-//! FWLIST06 checks the directory first, then verifies every selected
+//! FWLIST06/07 check the directory first, then verify every selected
 //! path frame before exposing any candidate to the caller.
 use super::codec::{number, take, unpack};
 use super::*;
@@ -28,13 +28,8 @@ fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Opt
 }
 
 impl Cache {
-    pub(super) fn open(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
-        let cache = Self::read_index(list, size, cancel)?;
-        (cache.expected == version::observe(list, size)?).then_some(cache)
-    }
-
     // Integrity and path binding alone cannot establish freshness.
-    fn read_index(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
+    pub(super) fn read_index(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
         if !(MIN..=MAX).contains(&size) || cancel() {
             return None;
         }
@@ -51,7 +46,7 @@ impl Cache {
         let mut start = [0u8; 12];
         read(&mut file, &mut start, cancel)?;
         let magic = &start[..8];
-        let (head, payload) = if magic == INDEXED {
+        let (head, payload) = if magic == INDEXED || magic == CONTENT {
             let head = number(&mut &start[8..])?.checked_add(32)?;
             (head, Some(len.checked_sub(head)?))
         } else if magic == MAGIC || magic == MANAGED {
@@ -90,21 +85,60 @@ impl Cache {
         })
     }
 
-    pub(super) fn header(self, list: &Path, size: usize) -> Option<Vec<u8>> {
-        (self.expected == version::observe(list, size)?).then(|| self.bytes[self.prefix].to_vec())
+    pub(super) fn policy_hint(self, list: &Path, size: usize) -> Option<PolicyHint> {
+        if self.bytes.starts_with(CONTENT) {
+            return Some(PolicyHint::ContentDigest(self.expected));
+        }
+        if self.expected != version::observe(list, size)? {
+            return None;
+        }
+        let header = self.bytes[self.prefix].to_vec();
+        (self.expected == version::observe(list, size)?)
+            .then_some(PolicyHint::VerifiedHeader(header))
     }
 
-    pub(super) fn verified_hit(
+    pub(super) fn lookup(
         self,
         list: &Path,
         size: usize,
         query: Option<&str>,
         cancel: &impl Fn() -> bool,
-    ) -> Option<Hit> {
+    ) -> Option<Lookup> {
         let expected = self.expected;
-        let hit = self.decode(size, query, cancel)?;
-        // Reopen by name to also detect an atomic replacement during decoding.
-        (expected == version::observe(list, size)?).then_some(hit)
+        if !self.bytes.starts_with(CONTENT) {
+            if expected != version::observe(list, size)? {
+                return None;
+            }
+            let hit = self.decode(size, query, cancel)?;
+            return (expected == version::observe(list, size)?).then_some(Lookup::Cached(hit));
+        }
+
+        let (mut file, before) = version::open(list, size)?;
+        let mut hash = Sha256::new();
+        scan(&mut file, size, cancel, |chunk| {
+            hash.update(chunk);
+            Some(())
+        })?;
+        let digest: [u8; 32] = hash.finalize().into();
+        let hit = (digest == expected)
+            .then(|| self.decode(size, query, cancel))
+            .flatten();
+        let result = if let Some(hit) = hit {
+            Lookup::Cached(hit)
+        } else {
+            if cancel() {
+                return None;
+            }
+            file.rewind().ok()?;
+            let mut text = Vec::with_capacity(size);
+            scan(&mut file, size, cancel, |chunk| {
+                text.extend_from_slice(chunk);
+                Some(())
+            })?;
+            Lookup::Text(text)
+        };
+        // Keep the original handle alive while checking for replacement by name.
+        (version::open(list, size)?.1 == before).then_some(result)
     }
 
     fn decode(mut self, size: usize, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
@@ -235,10 +269,19 @@ impl Cache {
     // Bind references to that exact header and payload before replacement.
     pub(super) fn reuse(
         mut self,
+        list: &Path,
         original: &[u8],
         changes: &super::super::auto::refresh::Changes,
         cancel: &impl Fn() -> bool,
     ) -> Option<Reuse> {
+        let stamp = if self.bytes.starts_with(CONTENT) {
+            checksum(original, cancel)?
+        } else {
+            version::observe(list, original.len())?
+        };
+        if stamp != self.expected {
+            return None;
+        }
         let mut data = vec![0; self.payload?];
         if self.prefix.is_empty()
             || self.bytes[self.prefix.clone()] != *original.get(..self.prefix.len())?
@@ -439,10 +482,12 @@ mod tests {
                 bytes.extend(Sha256::digest(&bytes));
                 store_image(&path, &bytes, &|| false).unwrap();
                 SOURCE_READS.set(0);
-                assert_eq!(
-                    super::super::header(&list, text.len(), &|| false).unwrap(),
-                    header.as_bytes()
-                );
+                let Some(PolicyHint::VerifiedHeader(saved)) =
+                    policy_hint(&list, text.len(), &|| false)
+                else {
+                    panic!("missing verified legacy header");
+                };
+                assert_eq!(saved, header.as_bytes());
                 let hit = load(&list, &root, Some("資料"), &|| false)
                     .unwrap()
                     .unwrap();

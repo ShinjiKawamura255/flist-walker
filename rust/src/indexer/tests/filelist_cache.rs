@@ -233,18 +233,32 @@ fn tc_237_unavailable_change_indicator_preserves_text_and_edits() {
         cache::SLOT_LOOKUPS.set(0);
         cache::BUILDS.set(0);
         write_filelist(&root, &paths, "FileList.txt", false).unwrap();
-        assert_eq!(
-            cache::BUILDS.get(),
-            0,
-            "do not compress an unpublishable list"
-        );
-        assert_eq!(cache::SLOT_LOOKUPS.get(), 0, "skip remote canonicalization");
+        assert_eq!(cache::BUILDS.get(), 1);
         let slot = cache::location(&list).unwrap();
-        assert!(!slot.exists());
+        let image = fs::read(&slot).unwrap();
+        assert!(image.starts_with(b"FWLIST07"));
         assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), paths);
         let mut text = fs::read(&list).unwrap();
+        cache::SOURCE_READS.set(0);
+        let hit = cache::load(&list, &root, Some("11999"), &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.projected_total, Some(paths.len()));
+        assert!(hit.paths(&root).any(|p| &p == paths.last().unwrap()));
+        assert_eq!(cache::SOURCE_READS.get(), 1);
+        let modified = list.metadata().unwrap().modified().unwrap();
         text[..6].copy_from_slice(b"edited");
-        fs::write(&list, text).unwrap();
+        fs::write(&list, &text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&list)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .is_none());
+        assert_eq!(fs::read(&slot).unwrap(), image);
         assert_eq!(
             parse_filelist(&list, &root, true, true).unwrap()[0],
             root.join("edited/part_00000/image_00000.png")
@@ -373,5 +387,18 @@ fn tc_240_sparse_reads_skip_gaps_and_verify_before_delivery() {
         bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
         fs::write(&side, &bytes).unwrap();
         assert!(load(None).is_none());
+    });
+}
+
+#[test]
+fn tc_237_missing_source_still_skips_compression_and_slot_lookup() {
+    let tmp = TempDir::new("missing-source");
+    let list = tmp.path().join("FileList.txt");
+    cache::with_test_dir(&tmp.path().join("private"), || {
+        cache::SLOT_LOOKUPS.set(0);
+        cache::BUILDS.set(0);
+        assert!(cache::publish(&list, &vec![0; 300000], &|| false).is_none());
+        assert_eq!(cache::SLOT_LOOKUPS.get(), 0);
+        assert_eq!(cache::BUILDS.get(), 0);
     });
 }

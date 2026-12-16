@@ -684,17 +684,32 @@ fn read_stream(
     should_cancel: impl Fn() -> bool,
     mut on_entry: impl FnMut(PathBuf, Option<bool>),
 ) -> Result<Option<usize>> {
+    use super::filelist_cache::{lookup, Lookup};
     if include_files && include_dirs && max_depth.is_unlimited() {
-        if let Some(hit) =
-            super::filelist_cache::load(filelist_path, root, batch_query, &should_cancel)?
-        {
-            for path in hit.paths(root) {
-                if should_cancel() {
-                    anyhow::bail!("superseded");
+        match lookup(filelist_path, root, batch_query, &should_cancel)? {
+            Some(Lookup::Cached(hit)) => {
+                for path in hit.paths(root) {
+                    if should_cancel() {
+                        anyhow::bail!("superseded");
+                    }
+                    on_entry(path, None);
                 }
-                on_entry(path, None);
+                return Ok(hit.projected_total);
             }
-            return Ok(hit.projected_total);
+            Some(Lookup::Text(bytes)) => {
+                let reader = preflight(std::io::Cursor::new(bytes), filelist_path, &should_cancel)?;
+                stream_text(
+                    reader,
+                    filelist_path,
+                    root,
+                    (include_files, include_dirs),
+                    max_depth,
+                    should_cancel,
+                    on_entry,
+                )?;
+                return Ok(None);
+            }
+            None => {}
         }
     }
     let reader = open_validated_filelist(filelist_path, &should_cancel)?;

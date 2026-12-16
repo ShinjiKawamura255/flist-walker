@@ -373,10 +373,10 @@ fn perf_share_probe_resources() -> Result<()> {
 }
 
 #[test]
-#[ignore = "release, verify CPU work skipped on a share without a version"]
+#[ignore = "release, compare publication with the prior generation-only gate"]
 fn perf_share_probe_publication() -> Result<()> {
     for dirs in [100, 1000, 3000] {
-        let tmp = TempDir::new("share-skip");
+        let tmp = TempDir::new("share-publish");
         let root = tmp.path().canonicalize()?;
         let list = root.join("FileList.txt");
         let source = fixture(dirs);
@@ -386,14 +386,12 @@ fn perf_share_probe_publication() -> Result<()> {
             NO_VERSION.set(true);
             for i in 0..=5 {
                 let now = Instant::now();
-                let (path, key) = slot(&list).unwrap();
-                let image = build(&list, key, text, &|| false, None).unwrap();
-                assert!(seal(&list, text, image, &|| false).is_none());
+                assert!(!can_publish(&list, text.len()));
                 let old = now.elapsed().as_secs_f64() * 1000.;
                 let now = Instant::now();
-                assert!(publish(&list, text, &|| false).is_none());
+                publish(&list, text, &|| false).unwrap();
                 let new = now.elapsed().as_secs_f64() * 1000.;
-                assert!(!path.exists());
+                assert!(location(&list).unwrap().is_file());
                 if i > 0 {
                     println!("PUBLISH,{dirs},{old:.4},{new:.4}");
                 }
@@ -451,6 +449,100 @@ fn perf_share_probe_product() -> Result<()> {
                     }
                 }
                 assert_eq!(pair[0], pair[1]);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+// Charge the same page waits as the trial, using byte counts at production
+// cancellation points. No sleeps or extra I/O in non-test builds.
+#[test]
+#[ignore = "release, actual cache dispatcher versus metered text on a simulated share"]
+fn perf_share_verified_search() -> Result<()> {
+    use crate::indexer::{build_from_discovery, WalkOptions};
+    let link = Link {
+        mbps: 1000,
+        ms: 5,
+        warm_rewind: false,
+    };
+    for dirs in [100, 1000, 3000] {
+        let tmp = TempDir::new("share-verified");
+        let root = tmp.path().canonicalize()?;
+        let list = root.join("FileList.txt");
+        let source = fixture(dirs);
+        let size = source.len();
+        fs::write(&list, &source)?;
+        with_test_dir(&root.join("private"), || -> Result<()> {
+            NO_VERSION.set(true);
+            publish(&list, source.as_bytes(), &|| false).unwrap();
+            for (q, edited) in [
+                (Query::Selective, false),
+                (Query::Full, false),
+                (Query::Selective, true),
+            ] {
+                if dirs != 1000 && (edited || q == Query::Full) {
+                    continue;
+                }
+                if edited {
+                    let modified = list.metadata()?.modified()?;
+                    fs::write(&list, source.replacen("資料_00623", "改訂_00623", 1))?;
+                    fs::File::options()
+                        .write(true)
+                        .open(&list)?
+                        .set_modified(modified)?;
+                }
+                for rep in 1..=3 {
+                    let mut pair = Vec::new();
+                    for product in [rep % 2 == 0, rep % 2 != 0] {
+                        let mut meter = Source::open(&list)?;
+                        link.attach(&mut meter);
+                        SCANNED_BYTES.set(0);
+                        SOURCE_READS.set(0);
+                        CACHE_BYTES.set(0);
+                        let start = Instant::now();
+                        let (entries, count, bytes) = if product {
+                            let charge = std::cell::RefCell::new(meter.on_read.take().unwrap());
+                            let (index, n) = build_from_discovery(
+                                &root,
+                                true,
+                                Some(list.clone()),
+                                (true, true),
+                                WalkOptions::default(),
+                                q.projection(),
+                                || {
+                                    charge.borrow_mut()(SCANNED_BYTES.get()).unwrap();
+                                    false
+                                },
+                            )?;
+                            assert_eq!(SOURCE_READS.get(), if edited { 2 } else { 1 });
+                            (index.entries, n, SCANNED_BYTES.get())
+                        } else {
+                            let out = probe(&mut meter, Mode::Text, q.projection(), &|| false)?;
+                            (
+                                out.paths.into_iter().map(Entry::from).collect(),
+                                out.total,
+                                meter.bytes,
+                            )
+                        };
+                        let entries = Arc::new(entries);
+                        let hits = q.rank(&entries, &root);
+                        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(count, dirs * 1000);
+                        assert_eq!(bytes, if product && !edited { size } else { size * 2 });
+                        assert_eq!(hits.total_match_count, dirs / 100 + usize::from(edited));
+                        assert_eq!(hits.evaluated_candidate_count, entries.len());
+                        if product && !edited && q == Query::Selective {
+                            assert!(entries.len() < count);
+                        } else {
+                            assert_eq!(entries.len(), count);
+                        }
+                        pair.push(hits.results);
+                        println!("VERIFIED,{dirs},{q:?},{edited},{product},{rep},{bytes},{},{},{elapsed:.3}",CACHE_BYTES.get(), entries.len());
+                    }
+                    assert_eq!(pair[0], pair[1]);
+                }
             }
             Ok(())
         })?;

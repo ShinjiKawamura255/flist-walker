@@ -802,6 +802,15 @@ fn tc_241_large_refresh_limits() {
 
 #[test]
 fn tc_241_reuses_only_validated_blocks_after_early_deletion() -> Result<()> {
+    check_reuse_after_deletion(false)
+}
+
+#[test]
+fn tc_241_content_cache_reuses_verified_blocks_after_early_deletion() -> Result<()> {
+    check_reuse_after_deletion(true)
+}
+
+fn check_reuse_after_deletion(no_version: bool) -> Result<()> {
     let tmp = TempDir::new("refresh-cache");
     let base = tmp.path().canonicalize()?;
     let root = base.join("share");
@@ -815,7 +824,11 @@ fn tc_241_reuses_only_validated_blocks_after_early_deletion() -> Result<()> {
     let policy = Policy::default();
     fs::write(&list, policy.render(&root, true, b"", body.as_bytes())?)?;
     filelist_cache::with_test_dir(&base.join("private"), || -> Result<()> {
+        filelist_cache::NO_VERSION.set(no_version);
         let wait = || {
+            if no_version {
+                return;
+            }
             let start = std::time::Instant::now();
             while !filelist_cache::can_publish(&list, list.metadata().unwrap().len() as usize) {
                 assert!(start.elapsed() < Duration::from_secs(2));
