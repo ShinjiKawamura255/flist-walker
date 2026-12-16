@@ -7,6 +7,7 @@ pub mod entry;
 pub mod fs_atomic;
 pub mod ignore_list;
 pub mod indexer;
+mod japanese_bitmap;
 pub mod launch_path;
 mod path_bitmap;
 pub mod path_utils;

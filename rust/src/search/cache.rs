@@ -1,4 +1,6 @@
 use crate::entry::Entry;
+use crate::japanese_bitmap::{JapaneseBitmap, JapaneseQuery};
+use crate::path_bitmap::{supported, Bitmap, BLOCK};
 use crate::path_utils::{normalize_windows_path, path_key};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -179,7 +181,8 @@ impl SearchPrefixCache {
 #[derive(Default)]
 struct SnapshotBitmap {
     owner: Weak<Vec<Entry>>,
-    blocks: Vec<crate::path_bitmap::Bitmap>,
+    blocks: Vec<Bitmap>,
+    japanese: Vec<JapaneseBitmap>,
 }
 
 impl SearchPrefixCache {
@@ -189,8 +192,11 @@ impl SearchPrefixCache {
         query: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Option<Arc<Vec<usize>>> {
-        use crate::path_bitmap::{supported, Bitmap, BLOCK};
-        if !(16_384..=1_200_000).contains(&entries.len()) || !supported(query) {
+        if !(16_384..=1_200_000).contains(&entries.len()) {
+            return None;
+        }
+        let jp = JapaneseQuery::new(query);
+        if jp.is_none() && !supported(query) {
             return None;
         }
         let state = &mut self.bitmap;
@@ -198,56 +204,93 @@ impl SearchPrefixCache {
         if !Weak::ptr_eq(&state.owner, &owner) {
             *state = SnapshotBitmap {
                 owner,
-                blocks: Vec::new(),
+                ..Default::default()
             };
             return None;
         }
         if query.len() < 2 {
             return None;
         }
-        if state.blocks.is_empty() {
-            let mut blocks = Vec::new();
-            for chunk in entries.chunks(BLOCK) {
-                if cancel() {
-                    return None;
-                }
-                let mut map = Bitmap::new(chunk.len());
-                for (i, entry) in chunk.iter().enumerate() {
-                    // Name and relative display can only drop ASCII letters
-                    // or digits from the full native path. Retain a superset
-                    // across root, display and case changes.
-                    let raw = entry.path().as_os_str().as_encoded_bytes();
-                    if raw.len() > 4096 {
-                        return None;
-                    }
-                    if i % 64 == 0 && cancel() {
-                        return None;
-                    }
-                    map.add(i, raw);
-                }
-                blocks.push(map);
+        // Build only the columns used by the query. Both maps belong to
+        // the same immutable snapshot. A canceled build is never published.
+        if let Some(jp) = jp {
+            if state.japanese.is_empty() {
+                state.japanese =
+                    build_maps(entries, cancel, JapaneseBitmap::new, |map, i, path| {
+                        // Preserve valid characters on either side of unrepresentable
+                        // native bytes, just like the displayed path.
+                        map.add(i, &path.to_string_lossy());
+                    })?;
             }
-            state.blocks = blocks;
+            collect_masks(
+                entries.len(),
+                cancel,
+                state.japanese.iter().map(|m| m.masks(&jp)),
+            )
+        } else {
+            if state.blocks.is_empty() {
+                state.blocks = build_maps(entries, cancel, Bitmap::new, |map, i, path| {
+                    map.add(i, path.as_os_str().as_encoded_bytes());
+                })?;
+            }
+            collect_masks(
+                entries.len(),
+                cancel,
+                state.blocks.iter().map(|m| Some(m.masks(query))),
+            )
         }
-        let mut indices = Vec::new();
-        for (block, map) in state.blocks.iter().enumerate() {
-            if cancel() {
-                return None;
-            }
-            for (word, mut bits) in map.masks(query).enumerate() {
-                if word % 4 == 0 && cancel() {
-                    return None;
-                }
-                while bits != 0 {
-                    indices.push(block * BLOCK + word * 64 + bits.trailing_zeros() as usize);
-                    bits &= bits - 1;
-                }
-            }
-            // Preserve the contiguous parallel collector for dense queries.
-            if indices.len() > entries.len() / 2 {
-                return None;
-            }
-        }
-        Some(Arc::new(indices))
     }
+}
+
+// A full native path is a superset of the characters in its filename
+// and relative display. Keep the existing bound on individual path lengths.
+fn build_maps<T>(
+    entries: &[Entry],
+    cancel: &dyn Fn() -> bool,
+    new: fn(usize) -> T,
+    add: fn(&mut T, usize, &Path),
+) -> Option<Vec<T>> {
+    let mut blocks = Vec::new();
+    for chunk in entries.chunks(BLOCK) {
+        if cancel() {
+            return None;
+        }
+        let mut map = new(chunk.len());
+        for (i, entry) in chunk.iter().enumerate() {
+            let raw = entry.path().as_os_str().as_encoded_bytes();
+            if raw.len() > 4096 || (i % 64 == 0 && cancel()) {
+                return None;
+            }
+            add(&mut map, i, entry.path());
+        }
+        blocks.push(map);
+    }
+    Some(blocks)
+}
+
+fn collect_masks<I: IntoIterator<Item = u64>>(
+    count: usize,
+    cancel: &dyn Fn() -> bool,
+    blocks: impl Iterator<Item = Option<I>>,
+) -> Option<Arc<Vec<usize>>> {
+    let mut indices = Vec::new();
+    for (block, masks) in blocks.enumerate() {
+        if cancel() {
+            return None;
+        }
+        for (word, mut bits) in masks?.into_iter().enumerate() {
+            if word % 4 == 0 && cancel() {
+                return None;
+            }
+            while bits != 0 {
+                indices.push(block * BLOCK + word * 64 + bits.trailing_zeros() as usize);
+                bits &= bits - 1;
+            }
+        }
+        // Preserve the contiguous parallel collector for dense queries.
+        if indices.len() > count / 2 {
+            return None;
+        }
+    }
+    Some(Arc::new(indices))
 }

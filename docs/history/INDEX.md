@@ -4,6 +4,7 @@ This directory contains completed maintenance and closure records. These documen
 
 | Record | Contents |
 | --- | --- |
+| [FileList 部分読み込みと日本語検索の製品コード比較 2026-12-17](filelist-selective-load-2026-12-17.md) | FWLIST04 と FWLIST06 の検索時間、読取量、作成コスト |
 | [FileList の部分読み込み・日本語検索・差分更新の試作比較 2026-12-17](filelist-next-probe-2026-12-17.md) | 候補の分布と読取量、変更率ごとの走査時間、属性比較による見逃し |
 | [FileList キャッシュの原文読み込み省略 2026-12-16](filelist-cache-io-2026-12-16.md) | 製品 CLI での原文アクセス、手編集の反映、3 方式の時間比較 |
 | [FileList 読み込みから上位結果確定までの試作比較 2026-12-16](filelist-cache-probe-2026-12-16.md) | 適応型 LZ4、4 区間ビットマップ、共通接頭辞の差分符号化の測定と保留事項 |

@@ -3,6 +3,7 @@
 mod codec;
 #[cfg(unix)]
 mod delta;
+mod fixture;
 mod image;
 #[path = "../../src/path_bitmap.rs"]
 mod path_bitmap;

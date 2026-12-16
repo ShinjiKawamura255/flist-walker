@@ -2,8 +2,10 @@
 //! discover FileLists through cache files or publish a partially decoded hit.
 mod codec;
 mod paths;
+mod reader;
 mod version;
 
+use crate::japanese_bitmap::JapaneseBitmap;
 use crate::path_bitmap::{Bitmap, BLOCK};
 use codec::{number, pack, put, take, unpack};
 use sha2::{Digest, Sha256};
@@ -13,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const INDEXED: &[u8] = b"FWLIST06";
 const MAGIC: &[u8] = b"FWLIST04";
 const MANAGED: &[u8] = b"FWLIST05";
 const MIN: usize = 256 * 1024;
@@ -25,6 +28,7 @@ const BLOCK_BYTES: usize = 40 * 1024;
 thread_local! {
     static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(super) static NO_VERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
@@ -98,7 +102,11 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
     if prefix > 4096 {
         return None;
     }
-    let mut bytes = if prefix == 0 { MAGIC } else { MANAGED }.to_vec();
+    // FWLIST06: header + block directory + directory digest, then independently
+    // hashed path frames in FileList order. No absolute seek offsets on disk.
+    let mut bytes = INDEXED.to_vec();
+    put(&mut bytes, 0);
+    let mut frames = Vec::new();
     put(&mut bytes, text.len());
     bytes.extend(key);
     let stamp = bytes.len();
@@ -106,11 +114,11 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
     // The writer deduplicates entries, but an embedded newline in a Unix
     // filename could still produce duplicate logical lines.
     let mut seen = std::collections::HashSet::new();
+    put(&mut bytes, prefix);
     if prefix > 0 {
         if !super::auto::cacheable(text) {
             return None;
         }
-        put(&mut bytes, prefix);
         bytes.extend(&text[..prefix]);
     }
     let nested_flag = bytes.len();
@@ -146,16 +154,31 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
             rest = &rest[end + 1..];
         }
         let mut bits = Bitmap::new(rows.len());
+        let mut japanese = None;
         for (i, line) in rows.iter().enumerate() {
             bits.add(i, line.as_bytes());
+            if !line.is_ascii() {
+                japanese
+                    .get_or_insert_with(|| JapaneseBitmap::new(rows.len()))
+                    .add(i, line);
+            }
         }
         put(&mut bytes, rows.len());
         put(&mut bytes, len);
         let (front, packed) = paths::encode(&rows);
         bytes.push(front.into());
         bytes.extend(pack(&bits.encode()));
-        bytes.extend(packed);
-        if bytes.len() + 32 >= text.len() {
+        if let Some(map) = japanese.filter(|m| m.summary.iter().any(|&b| b != 0)) {
+            bytes.push(1);
+            bytes.extend(map.summary);
+            bytes.extend(pack(&map.planes));
+        } else {
+            bytes.push(0);
+        }
+        put(&mut bytes, packed.len());
+        bytes.extend(Sha256::digest(&packed));
+        frames.extend(packed);
+        if bytes.len() + 32 + frames.len() >= text.len() {
             return None;
         }
     }
@@ -179,7 +202,16 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
         return None;
     }
     bytes[stamp..stamp + 32].copy_from_slice(&before);
+    let index_len = u32::try_from(bytes.len()).ok()?;
+    bytes[8..12].copy_from_slice(&index_len.to_le_bytes());
     bytes.extend(checksum(&bytes, cancel)?);
+    bytes.reserve_exact(frames.len());
+    for chunk in frames.chunks(CHUNK) {
+        if cancel() {
+            return None;
+        }
+        bytes.extend_from_slice(chunk);
+    }
     Some(bytes)
 }
 
@@ -223,154 +255,8 @@ impl Hit {
     }
 }
 
-fn read(path: &Path, len: usize, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    let mut file = fs::File::open(path).ok()?;
-    #[cfg(test)]
-    if path.extension() != Some(std::ffi::OsStr::new("bin")) {
-        SOURCE_READS.set(SOURCE_READS.get() + 1);
-    }
-    let mut data = Vec::with_capacity(len);
-    let mut buf = [0; CHUNK];
-    loop {
-        if cancel() {
-            return None;
-        }
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            return (data.len() == len).then_some(data);
-        }
-        if n > len - data.len() {
-            return None;
-        }
-        data.extend_from_slice(&buf[..n]);
-    }
-}
-
-fn decode(
-    mut src: &[u8],
-    size: usize,
-    query: Option<&str>,
-    cancel: &impl Fn() -> bool,
-) -> Option<Hit> {
-    // Never project a list before its nested overrides have been applied.
-    let query = match take(&mut src, 1)? {
-        [0] => query,
-        [1] => None,
-        _ => return None,
-    };
-    let mut text = String::with_capacity(if query.is_some() { 0 } else { size });
-    let mut ranges = Vec::new();
-    let mut total = 0;
-    let mut offset = 0usize;
-    while !src.is_empty() {
-        if cancel() {
-            return None;
-        }
-        let n = number(&mut src)?;
-        if !(1..=BLOCK).contains(&n) || total + n > MAX_ROWS {
-            return None;
-        }
-        let block_len = number(&mut src)?;
-        if block_len > BLOCK_BYTES || block_len < n * 2 || offset + block_len > size {
-            return None;
-        }
-        let front = match take(&mut src, 1)? {
-            [0] => false,
-            [1] => true,
-            _ => return None,
-        };
-        let masks = if let Some(q) = query {
-            let bits = unpack(&mut src)?;
-            Bitmap::decode(&bits, n)?.masks(q).collect::<Vec<_>>()
-        } else {
-            codec::skip(&mut src)?;
-            vec![u64::MAX; n.div_ceil(64)]
-        };
-        if masks.iter().all(|&word| word == 0) {
-            codec::skip(&mut src)?;
-            total += n;
-            offset += block_len;
-            continue;
-        }
-        let start = offset;
-        paths::decode(&unpack(&mut src)?, n, front, |i, path| {
-            offset += path.len() + 1;
-            if offset - start > block_len {
-                return None;
-            }
-            if masks[i / 64] & (1 << (i % 64)) != 0 {
-                let path = std::str::from_utf8(path).ok()?;
-                if !paths::safe_relative(path) {
-                    return None;
-                }
-                let begin = text.len();
-                text.push_str(path);
-                ranges.push(begin as u32..text.len() as u32);
-            }
-            Some(())
-        })?;
-        if offset - start != block_len {
-            return None;
-        }
-        total += n;
-    }
-    if offset != size || cancel() {
-        return None;
-    }
-    Some(Hit {
-        text,
-        ranges,
-        projected_total: query.map(|_| total),
-    })
-}
-
-fn checked_bytes(
-    list: &Path,
-    size: usize,
-    cancel: &impl Fn() -> bool,
-) -> Option<(Vec<u8>, usize, usize, [u8; 32])> {
-    if !(MIN..=MAX).contains(&size) {
-        return None;
-    }
-    let (path, key) = slot(list)?;
-    if !private(path.parent()?) {
-        return None;
-    }
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() >= size as u64 {
-        return None;
-    }
-    let bytes = read(&path, meta.len() as usize, cancel)?;
-    let (body, tag) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
-    let mut src = body;
-    let magic = take(&mut src, MAGIC.len())?;
-    if (magic != MAGIC && magic != MANAGED)
-        || number(&mut src)? != size
-        || take(&mut src, 32)? != key
-        || checksum(body, cancel)? != tag
-    {
-        return None;
-    }
-    let expected: [u8; 32] = take(&mut src, 32)?.try_into().ok()?;
-    if expected != version::observe(list, size)? {
-        return None;
-    }
-    let prefix = if magic == MANAGED {
-        number(&mut src)?
-    } else {
-        0
-    };
-    if prefix > 4096 || prefix > size {
-        return None;
-    }
-    let start = body.len() - src.len();
-    take(&mut src, prefix)?;
-    Some((bytes, start, prefix, expected))
-}
-
 pub(super) fn header(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    let (bytes, start, prefix, _) = checked_bytes(list, size, cancel)?;
-    Some(bytes[start..start + prefix].to_vec())
+    reader::Cache::open(list, size, cancel)?.header(list, size)
 }
 
 fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
@@ -378,13 +264,9 @@ fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> boo
         return None;
     }
     let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
-    let (bytes, start, prefix, expected) = checked_bytes(list, size, cancel)?;
-    let hit = decode(
-        &bytes[start + prefix..bytes.len() - 32],
-        size - prefix,
-        q.filter(|q| crate::path_bitmap::supported(q)),
-        cancel,
-    )?;
+    let cache = reader::Cache::open(list, size, cancel)?;
+    let expected = cache.expected;
+    let hit = cache.decode(size, q, cancel)?;
     // Reopen by name to also detect an atomic replacement during decoding.
     (expected == version::observe(list, size)?).then_some(hit)
 }
