@@ -1,0 +1,435 @@
+use super::*;
+use crate::indexer::tests::TempDir;
+
+#[test]
+fn tc_238_directive_defaults_and_opt_in() {
+    for header in [
+        "",
+        "# ordinary comment\n",
+        "#@FlistWalker AutoUpdate=false\n",
+        "#@FlistWalker AutoUpdate=True\n",
+        "#@FlistWalker AutoUpdate=true\n#@FlistWalker AutoUpdate=false\n",
+        "#@FlistWalker AutoUpdate=true\n#@FlistWalker UpdateInterval=0h\n",
+        "file\n#@FlistWalker AutoUpdate=true\n",
+    ] {
+        assert!(!Policy::parse(header.as_bytes()).enabled);
+    }
+    let p = Policy::parse(b"\xef\xbb\xbf#@FlistWalker AutoUpdate=true\r\nfile\r\n");
+    assert!(p.enabled);
+    assert_eq!(p.interval.as_secs(), 86400);
+    assert_eq!(
+        Policy::parse(b"#@FlistWalker AutoUpdate=true\n#@FlistWalker UpdateInterval=6h\n")
+            .interval
+            .as_secs(),
+        21600
+    );
+}
+
+fn fixture(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let base = tmp.path().canonicalize().unwrap();
+    let dir = base.join("shared");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("FileList.txt");
+    fs::write(dir.join("one"), []).unwrap();
+    fs::write(&file, "one\n").unwrap();
+    let pc = base.join("pc1");
+    let marked = run(
+        &file,
+        &pc,
+        Action::Configure {
+            enable: true,
+            reviewed: run(&file, &pc, Action::Inspect, &|| false)
+                .unwrap()
+                .info
+                .reviewed,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert!(marked.info.enabled && !marked.info.approved);
+    let approved = run(&file, &pc, Action::Permit(true), &|| false).unwrap();
+    assert!(!approved.info.due());
+    expire(&file);
+    (file, pc)
+}
+
+fn expire(file: &Path) {
+    fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(90000))
+        .unwrap();
+}
+
+#[test]
+fn tc_238_separate_clients_share_one_scan_and_one_commit() {
+    use std::process::Command;
+    use std::time::Instant;
+    let wait = |path: &Path| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !path.exists() {
+            assert!(
+                Instant::now() < until,
+                "Barrier timed out: {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    if let Some(base) = std::env::var_os("FW_TEST_SHARED_FIXTURE") {
+        let base = PathBuf::from(base);
+        assert!(base.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(base
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("fff-rs-shared-pcs-"));
+        let file = base.join("shared/FileList.txt");
+        let pc = base.join("pc1");
+        let expected = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+        assert!(expected.due());
+        run_with(
+            &file,
+            &pc,
+            Action::Update {
+                now: false,
+                expected,
+            },
+            &|| false,
+            |root, cancel| {
+                fs::File::create_new(base.join("scan"))?;
+                wait(&base.join("resume"));
+                scan(root, cancel)
+            },
+        )
+        .unwrap();
+        return;
+    }
+    for changed in [false, true] {
+        let tmp = TempDir::new("shared-pcs");
+        let (file, _) = fixture(&tmp);
+        let base = tmp.path().canonicalize().unwrap();
+        let root = file.parent().unwrap();
+        let original = fs::read(&file).unwrap();
+        if changed {
+            fs::write(root.join("two"), []).unwrap();
+        }
+        let pc = base.join("pc2");
+        let expected = run(&file, &pc, Action::Permit(true), &|| false)
+            .unwrap()
+            .info;
+        let try_update = || {
+            run_with(
+                &file,
+                &pc,
+                Action::Update {
+                    now: false,
+                    expected: expected.clone(),
+                },
+                &|| false,
+                |_, _| panic!("duplicate scan"),
+            )
+        };
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["tc_238_separate_clients_share_one_scan_and_one_commit"])
+            .env("FW_TEST_SHARED_FIXTURE", &base)
+            .spawn()
+            .unwrap();
+        wait(&base.join("scan"));
+        let busy = try_update();
+        fs::write(base.join("resume"), []).unwrap();
+        let until = Instant::now() + Duration::from_secs(20);
+        let result = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if Instant::now() >= until {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child failed to settle");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(result.success());
+        assert!(busy.unwrap().message.contains("lock"));
+        assert!(!root.join(LOCK).exists());
+        assert_eq!(fs::read(&file).unwrap() != original, changed);
+        let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+        let late = try_update().unwrap();
+        assert!(!late.refresh && !late.info.due());
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), stamp);
+        let paths = crate::indexer::parse_filelist(&file, root, true, true).unwrap();
+        assert_eq!(paths.len(), 1 + usize::from(changed));
+        if changed {
+            assert_eq!(paths[1], root.join("two"));
+        }
+    }
+}
+
+#[test]
+fn tc_238_manual_edits_errors_cancellation_and_permission_do_not_publish() {
+    let tmp = TempDir::new("shared-edits");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let original = fs::read(&file).unwrap();
+    let expected = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+    let action = Action::Update {
+        now: false,
+        expected,
+    };
+    assert!(run(&file, &tmp.path().join("reader"), action.clone(), &|| false).is_err());
+    assert!(
+        run_with(&file, &pc, action.clone(), &|| false, |_, _| bail!(
+            "unreadable subtree"
+        ))
+        .is_err()
+    );
+    let stopped = std::cell::Cell::new(false);
+    assert!(
+        run_with(&file, &pc, action.clone(), &|| stopped.get(), |_, _| {
+            stopped.set(true);
+            Ok(vec!["other".into()])
+        })
+        .is_err()
+    );
+    assert!(!root.join(LOCK).exists());
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let edited = String::from_utf8(original)
+        .unwrap()
+        .replace("one\n", "new\n");
+    assert!(run_with(&file, &pc, action, &|| false, |_, _| {
+        fs::write(&file, &edited)?;
+        Ok(vec!["one".into(), "two".into()])
+    })
+    .is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    assert!(
+        run(&file, &pc, Action::Inspect, &|| false)
+            .unwrap()
+            .info
+            .paused
+    );
+    assert!(!root.join(LOCK).exists());
+    assert!(
+        !run(
+            &file,
+            &pc,
+            Action::Configure {
+                enable: false,
+                reviewed: None
+            },
+            &|| false
+        )
+        .unwrap()
+        .info
+        .enabled
+    );
+    assert!(fs::read_to_string(file).unwrap().ends_with("new\n"));
+}
+
+#[test]
+fn tc_238_manual_rebuild_observes_lock_and_preserves_shared_policy() {
+    let tmp = TempDir::new("shared-rebuild");
+    let (file, _) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let prior = fs::read_to_string(&file).unwrap().replace("24h", "12h");
+    fs::write(&file, &prior).unwrap();
+    let entries = [
+        root.join("two"),
+        file.clone(),
+        root.join(LOCK),
+        root.join(CHECK),
+    ];
+    let plan = plan_filelist_write(
+        root,
+        &entries,
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    let lock = Claim::take(root).unwrap().unwrap();
+    assert_eq!(
+        execute_filelist_write_plan(&plan, &|| false).status,
+        FileListWriteStatus::Failed
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), prior);
+    drop(lock);
+    assert_eq!(
+        execute_filelist_write_plan(&plan, &|| false).status,
+        FileListWriteStatus::Completed
+    );
+    let bytes = fs::read(&file).unwrap();
+    let policy = Policy::parse(&bytes);
+    assert!(policy.matches(&bytes));
+    assert_eq!(policy.interval, Duration::from_secs(43200));
+    assert_eq!(&bytes[policy.offset..], b"two\n");
+}
+
+#[test]
+fn tc_238_managed_cache_keeps_policy_and_paths_without_source_reads() {
+    let tmp = TempDir::new("shared-cache");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let paths: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("資料/part_{i:05}/image_{i:05}.png")))
+        .collect();
+    filelist_cache::with_test_dir(&root.join("private"), || {
+        let plan =
+            managed_plan(plan_filelist_write(&root, &paths, Default::default()).unwrap()).unwrap();
+        assert_eq!(
+            execute_filelist_write_plan(&plan, &|| false).status,
+            FileListWriteStatus::Completed
+        );
+        filelist_cache::SOURCE_READS.set(0);
+        let info = run(&list, &root.join("pc"), Action::Inspect, &|| false)
+            .unwrap()
+            .info;
+        assert!(info.enabled && !info.approved && !info.paused);
+        let hit = filelist_cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(hit.paths(&root).eq(paths));
+        assert_eq!(filelist_cache::SOURCE_READS.get(), 0);
+    });
+}
+
+#[test]
+fn tc_238_discovered_lowercase_name_is_preserved_on_update() {
+    let tmp = TempDir::new("shared-lowercase");
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("shared");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("filelist.txt"), b"one\n").unwrap();
+    fs::write(root.join("one"), []).unwrap();
+    fs::write(root.join("two"), []).unwrap();
+    let file = crate::indexer::find_filelist(&root).unwrap();
+    let pc = base.join("profile");
+    run(
+        &file,
+        &pc,
+        Action::Configure {
+            enable: true,
+            reviewed: run(&file, &pc, Action::Inspect, &|| false)
+                .unwrap()
+                .info
+                .reviewed,
+        },
+        &|| false,
+    )
+    .unwrap();
+    let expected = run(&file, &pc, Action::Permit(true), &|| false)
+        .unwrap()
+        .info;
+    let result = run(
+        &file,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert!(result.refresh);
+    assert_eq!(
+        find_all_filelists_in_directory(&root).unwrap(),
+        vec![root.join("filelist.txt")]
+    );
+    assert!(fs::read_to_string(file).unwrap().contains("two\n"));
+}
+
+#[test]
+fn tc_238_resume_does_not_approve_a_later_same_size_same_mtime_edit() {
+    let tmp = TempDir::new("shared-resume");
+    let (file, pc) = fixture(&tmp);
+    let first = fs::read_to_string(&file).unwrap().replace("one\n", "two\n");
+    fs::write(&file, &first).unwrap();
+    let review = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+    assert!(review.paused);
+    let second = first.replace("two\n", "six\n");
+    fs::write(&file, &second).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(review.modified.unwrap())
+        .unwrap();
+    let resume = Action::Configure {
+        enable: true,
+        reviewed: review.reviewed,
+    };
+    assert!(run(&file, &pc, resume, &|| false).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), second);
+    let reviewed = run(&file, &pc, Action::Inspect, &|| false)
+        .unwrap()
+        .info
+        .reviewed;
+    let accepted = run(
+        &file,
+        &pc,
+        Action::Configure {
+            enable: true,
+            reviewed,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert!(accepted.info.enabled && !accepted.info.paused);
+    assert!(fs::read_to_string(&file).unwrap().ends_with("six\n"));
+}
+
+#[test]
+fn tc_238_generated_header_overflow_retains_original() {
+    let tmp = TempDir::new("shared-overflow");
+    let base = tmp.path().canonicalize().unwrap();
+    let file = base.join("FileList.txt");
+    let original = format!("{PREFIX}Custom={}\none\n", "a".repeat(4000));
+    fs::write(&file, &original).unwrap();
+    let reviewed = run(&file, &base, Action::Review, &|| false)
+        .unwrap()
+        .info
+        .reviewed;
+    let error = run(
+        &file,
+        &base,
+        Action::Configure {
+            enable: true,
+            reviewed,
+        },
+        &|| false,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("4096"));
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+}
+
+#[test]
+fn tc_238_large_manual_list_only_reads_body_for_explicit_enrollment() {
+    let tmp = TempDir::new("shared-review-large");
+    let base = tmp.path().canonicalize().unwrap();
+    let file = base.join("FileList.txt");
+    let original = (0..1200).map(|i| format!("file-{i}\n")).collect::<String>();
+    fs::write(&file, &original).unwrap();
+    let info = run(&file, &base, Action::Inspect, &|| false).unwrap().info;
+    assert!(!info.enabled && info.reviewed.is_none());
+    let reviewed = run(&file, &base, Action::Review, &|| false)
+        .unwrap()
+        .info
+        .reviewed;
+    assert!(reviewed.is_some());
+    let marked = run(
+        &file,
+        &base,
+        Action::Configure {
+            enable: true,
+            reviewed,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert!(marked.info.enabled && !marked.info.paused);
+    assert!(fs::read_to_string(&file).unwrap().ends_with(&original));
+}

@@ -55,6 +55,8 @@ impl FileListManager {
         let req = FileListRequest {
             request_id,
             tab_id,
+            managed: phase == FileListRequestPhase::Write
+                && self.shared.take_creation(tab_id, &root),
             root,
             entries,
             prepared_request_id,
@@ -80,6 +82,7 @@ impl FileListManager {
                 entries: None,
                 prepared_request_id: Some(prepared_request_id),
                 phase: FileListRequestPhase::Discard,
+                managed: false,
                 propagate_to_ancestors: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             },

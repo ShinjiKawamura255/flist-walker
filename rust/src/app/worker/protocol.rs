@@ -193,6 +193,7 @@ pub(in crate::app) struct FileListRequest {
     pub(in crate::app) entries: Option<Vec<PathBuf>>,
     pub(in crate::app) prepared_request_id: Option<u64>,
     pub(in crate::app) phase: FileListRequestPhase,
+    pub(in crate::app) managed: bool,
     pub(in crate::app) propagate_to_ancestors: bool,
     pub(in crate::app) cancel: Arc<AtomicBool>,
 }

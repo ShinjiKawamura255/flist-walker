@@ -32,6 +32,19 @@ The GUI source label shows when its index snapshot was loaded (FileList) or inde
 
 Use `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexing, or `Stop All Indexing` to stop every tab. The last committed results remain available. An explicit refresh resumes only that tab; new tabs also stay paused after a global stop. An unavailable server can still fail to load. If the OS cannot terminate old work and the process budget is exhausted, the application reports the failure instead of spawning unlimited replacements.
 
+### Automatic updates for shared FileLists
+
+Existing lists stay manual. For a folder whose entire contents may be listed, select `Auto-update…` → `Enable automatic updates for everyone` in the GUI. For large lists, select `Review FileList before enabling updates` if shown, then reopen the menu. You can also enable it for the next `Create File List`. Select `Allow this PC to update this folder` only on computers with access to every entry. While the GUI and tab are active, updates are due every **24 hours** by default. Use `Update Now` to scan sooner.
+
+The settings are leading comments in `FileList.txt`. Set an integer interval of 1–8760 hours. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.
+
+```text
+#@FlistWalker AutoUpdate=true
+#@FlistWalker UpdateInterval=24h
+```
+
+The share must support exclusive directory creation and atomic replacement. A scan holds `.flistwalker-auto.lock`. A check without changes records `.flistwalker-auto.checked`. If a crash leaves the lock behind, an administrator should verify that all writers have stopped before removing the empty lock directory. Each PC keeps its own cache. Shares without a reliable change indicator use text.
+
 ## Quick Start
 
 ```bash
