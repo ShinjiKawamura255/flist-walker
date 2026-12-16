@@ -283,3 +283,6 @@ pub(super) fn load(
     }
     Ok(hit)
 }
+
+#[cfg(test)]
+pub(in crate::indexer) mod server_probe;
