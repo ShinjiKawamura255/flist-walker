@@ -573,6 +573,14 @@ where
     super::filelist_cache::SOURCE_READS.set(super::filelist_cache::SOURCE_READS.get() + 1);
     let file = File::open(filelist_path)
         .with_context(|| format!("failed to read {}", filelist_path.display()))?;
+    preflight(file, filelist_path, should_cancel)
+}
+
+fn preflight<R: Read + Seek>(
+    file: R,
+    filelist_path: &Path,
+    should_cancel: &impl Fn() -> bool,
+) -> Result<BufReader<R>> {
     let mut reader = BufReader::with_capacity(FILELIST_READ_BUFFER_BYTES, file);
     validate_filelist_reader(&mut reader, filelist_path, should_cancel)?;
     reader
@@ -689,8 +697,28 @@ fn read_stream(
             return Ok(hit.projected_total);
         }
     }
-    let mut reader = open_validated_filelist(filelist_path, &should_cancel)?;
+    let reader = open_validated_filelist(filelist_path, &should_cancel)?;
+    stream_text(
+        reader,
+        filelist_path,
+        root,
+        (include_files, include_dirs),
+        max_depth,
+        should_cancel,
+        on_entry,
+    )?;
+    Ok(None)
+}
 
+fn stream_text(
+    mut reader: impl BufRead,
+    filelist_path: &Path,
+    root: &Path,
+    (include_files, include_dirs): (bool, bool),
+    max_depth: MaxDepth,
+    should_cancel: impl Fn() -> bool,
+    mut on_entry: impl FnMut(PathBuf, Option<bool>),
+) -> Result<()> {
     let mut raw = Vec::new();
     let mut seen = HashSet::new();
     let filelist_base = filelist_path.parent().unwrap_or(root);
@@ -756,7 +784,27 @@ fn read_stream(
             break;
         }
     }
-    Ok(None)
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn probe_text(
+    file: impl Read + Seek,
+    filelist_path: &Path,
+    root: &Path,
+    cancel: &impl Fn() -> bool,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    stream_text(
+        preflight(file, filelist_path, cancel)?,
+        filelist_path,
+        root,
+        (true, true),
+        MaxDepth::unlimited(),
+        cancel,
+        |path, _| paths.push(path),
+    )?;
+    Ok(paths)
 }
 
 pub(crate) fn resolve_filelist_entry_candidates(

@@ -1,13 +1,13 @@
 //! A disposable, private accelerator for canonical writer output. Never
 //! discover FileLists through cache files or publish a partially decoded hit.
 mod codec;
+mod encoder;
 mod paths;
 mod reader;
 mod version;
 
-use crate::japanese_bitmap::JapaneseBitmap;
-use crate::path_bitmap::{Bitmap, BLOCK};
-use codec::{number, pack, put, take, unpack};
+use crate::path_bitmap::BLOCK;
+use encoder::{build, Image};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -28,6 +28,8 @@ const BLOCK_BYTES: usize = 40 * 1024;
 thread_local! {
     static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     pub(super) static NO_VERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SLOT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::indexer) static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -59,6 +61,8 @@ fn slot(list: &Path) -> Option<(PathBuf, [u8; 32])> {
     if !dir.is_absolute() {
         return None;
     }
+    #[cfg(test)]
+    SLOT_LOOKUPS.set(SLOT_LOOKUPS.get() + 1);
     let canonical = list.canonicalize().ok()?;
     // Self-reference detection depends on the list's own spelling.
     if canonical.file_name() != list.file_name() {
@@ -126,166 +130,7 @@ pub(super) fn prepare_reuse(
     reader::Cache::open(list, original.len(), cancel)?.reuse(original, changes, cancel)
 }
 
-struct Image {
-    bytes: Vec<u8>,
-    frames: Vec<u8>,
-    stamp: usize,
-}
-
-fn build(
-    list: &Path,
-    key: [u8; 32],
-    text: &[u8],
-    cancel: &impl Fn() -> bool,
-    reuse: Option<Reuse>,
-) -> Option<Image> {
-    let prefix = super::auto::metadata_len(text);
-    if prefix > 4096 {
-        return None;
-    }
-    // FWLIST06: header + block directory + directory digest, then independently
-    // hashed path frames in FileList order. No absolute seek offsets on disk.
-    let mut bytes = INDEXED.to_vec();
-    put(&mut bytes, 0);
-    let mut frames = Vec::new();
-    put(&mut bytes, text.len());
-    bytes.extend(key);
-    let stamp = bytes.len();
-    bytes.extend([0; 32]);
-    // The writer deduplicates entries, but an embedded newline in a Unix
-    // filename could still produce duplicate logical lines.
-    // A completed full enumeration has already checked uniqueness per directory.
-    // Manual creation and peer imports still validate all rows.
-    let mut seen = reuse.is_none().then(std::collections::HashSet::new);
-    let mut reuse = reuse.unwrap_or_default();
-    let mut count = 0;
-    put(&mut bytes, prefix);
-    if prefix > 0 {
-        if !super::auto::cacheable(text) {
-            return None;
-        }
-        bytes.extend(&text[..prefix]);
-    }
-    let nested_flag = bytes.len();
-    bytes.push(0);
-    let mut rest = &text[prefix..];
-    let mut rows = Vec::with_capacity(BLOCK);
-    let mut remaining = block_limit(rest.len());
-    while !rest.is_empty() {
-        if cancel() {
-            return None;
-        }
-        if remaining == 0 {
-            // Repeated tiny edits can fragment blocks. Compact via a full build.
-            return if seen.is_none() {
-                build(list, key, text, cancel, None)
-            } else {
-                None
-            };
-        }
-        remaining -= 1;
-        let pos = text.len() - prefix - rest.len();
-        let next = reuse
-            .spans
-            .front()
-            .map_or(rest.len(), |s| s.start.saturating_sub(pos));
-        if next == 0 {
-            let span = reuse.spans.pop_front()?;
-            if span.start != pos {
-                return None;
-            }
-            bytes.extend_from_slice(&reuse.index[span.index]);
-            frames.extend_from_slice(&reuse.data[span.packed]);
-            count += span.count;
-            if count > MAX_ROWS || bytes.len() + 32 + frames.len() >= text.len() {
-                return None;
-            }
-            rest = rest.get(span.len..)?;
-            #[cfg(test)]
-            REUSED.set(REUSED.get() + 1);
-            continue;
-        }
-        rows.clear();
-        let mut len = 0;
-        while !rest.is_empty() && rows.len() < BLOCK && len < next {
-            let end = rest[..rest.len().min(4097)]
-                .iter()
-                .position(|&b| b == b'\n')?;
-            if len + end + 1 > BLOCK_BYTES {
-                break;
-            }
-            let line = std::str::from_utf8(&rest[..end]).ok()?;
-            count += 1;
-            if !paths::plain(line)
-                || seen.as_mut().is_some_and(|set| !set.insert(line))
-                || count > MAX_ROWS
-            {
-                return None;
-            }
-            if matches!(
-                line.rsplit(std::path::MAIN_SEPARATOR).next(),
-                Some("FileList.txt" | "filelist.txt")
-            ) && list.file_name()? != line
-            {
-                bytes[nested_flag] = 1;
-            }
-            rows.push(line);
-            len += end + 1;
-            rest = &rest[end + 1..];
-        }
-        let mut bits = Bitmap::new(rows.len());
-        let mut japanese = None;
-        for (i, line) in rows.iter().enumerate() {
-            bits.add(i, line.as_bytes());
-            if !line.is_ascii() {
-                japanese
-                    .get_or_insert_with(|| JapaneseBitmap::new(rows.len()))
-                    .add(i, line);
-            }
-        }
-        put(&mut bytes, rows.len());
-        put(&mut bytes, len);
-        let (front, packed) = paths::encode(&rows);
-        bytes.push(front.into());
-        bytes.extend(pack(&bits.encode()));
-        if let Some(map) = japanese.filter(|m| m.summary.iter().any(|&b| b != 0)) {
-            bytes.push(1);
-            bytes.extend(map.summary);
-            bytes.extend(pack(&map.planes));
-        } else {
-            bytes.push(0);
-        }
-        put(&mut bytes, packed.len());
-        bytes.extend(Sha256::digest(&packed));
-        frames.extend(packed);
-        if bytes.len() + 32 + frames.len() >= text.len() {
-            return None;
-        }
-    }
-    Some(Image {
-        bytes,
-        frames,
-        stamp,
-    })
-}
-
-fn encode(
-    list: &Path,
-    key: [u8; 32],
-    text: &[u8],
-    cancel: &impl Fn() -> bool,
-    reuse: Option<Reuse>,
-) -> Option<Vec<u8>> {
-    let image = build(list, key, text, cancel, reuse)?;
-    seal(list, text, image, cancel)
-}
-
 fn seal(list: &Path, text: &[u8], image: Image, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    let Image {
-        mut bytes,
-        frames,
-        stamp,
-    } = image;
     // Hashing the planned bytes alone would risk binding stale content to
     // a newer file if an editor saved between the root commit and publish.
     let (mut source, before) = version::open(list, text.len())?;
@@ -305,18 +150,7 @@ fn seal(list: &Path, text: &[u8], image: Image, cancel: &impl Fn() -> bool) -> O
     if version::observe(list, text.len())? != before {
         return None;
     }
-    bytes[stamp..stamp + 32].copy_from_slice(&before);
-    let index_len = u32::try_from(bytes.len()).ok()?;
-    bytes[8..12].copy_from_slice(&index_len.to_le_bytes());
-    bytes.extend(checksum(&bytes, cancel)?);
-    bytes.reserve_exact(frames.len());
-    for chunk in frames.chunks(CHUNK) {
-        if cancel() {
-            return None;
-        }
-        bytes.extend_from_slice(chunk);
-    }
-    Some(bytes)
+    image.finish(before, cancel)
 }
 
 pub(super) fn can_publish(list: &Path, len: usize) -> bool {
@@ -336,15 +170,21 @@ pub(super) fn publish_with(
     if !(MIN..=MAX).contains(&text.len()) || cancel() {
         return None;
     }
-    if reuse.is_some() {
-        #[cfg(target_os = "linux")]
-        version::wait_after_replace(list, cancel);
-        if cancel() || !can_publish(list, text.len()) {
-            return None;
-        }
+    // Creation, peer imports and refreshes all require a usable version.
+    // Reject before slot() resolves the remote path. seal still verifies
+    // the committed bytes and the handle/path versions after encoding.
+    #[cfg(target_os = "linux")]
+    version::wait_after_replace(list, cancel);
+    if cancel() || !can_publish(list, text.len()) {
+        return None;
     }
     let (path, key) = slot(list)?;
-    let bytes = encode(list, key, text, cancel, reuse)?;
+    let image = build(list, key, text, cancel, reuse)?;
+    let bytes = seal(list, text, image, cancel)?;
+    store_image(&path, &bytes, cancel)
+}
+
+fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<()> {
     let dir = path.parent()?;
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -353,7 +193,7 @@ pub(super) fn publish_with(
     if !private(dir) || cancel() {
         return None;
     }
-    crate::fs_atomic::write_bytes_atomic(&path, &bytes).ok()
+    crate::fs_atomic::write_bytes_atomic(path, bytes).ok()
 }
 
 // A single compact allocation, rather than keeping an extra PathBuf for
@@ -384,11 +224,7 @@ fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> boo
         return None;
     }
     let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
-    let cache = reader::Cache::open(list, size, cancel)?;
-    let expected = cache.expected;
-    let hit = cache.decode(size, q, cancel)?;
-    // Reopen by name to also detect an atomic replacement during decoding.
-    (expected == version::observe(list, size)?).then_some(hit)
+    reader::Cache::open(list, size, cancel)?.verified_hit(list, size, q, cancel)
 }
 
 pub(super) fn load(

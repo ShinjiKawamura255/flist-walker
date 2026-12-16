@@ -99,7 +99,7 @@ impl Share {
 }
 
 // One grouped input block per folder. Each changed folder renames its first file.
-fn rows(dir: usize, files: usize, changed: bool) -> String {
+pub(super) fn rows(dir: usize, files: usize, changed: bool) -> String {
     let prefix = format!("部門_{dir:05}");
     let mut s = String::with_capacity(40 * (files + 1));
     writeln!(s, "{prefix}").unwrap();

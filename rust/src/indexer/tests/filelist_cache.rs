@@ -230,7 +230,15 @@ fn tc_237_unavailable_change_indicator_preserves_text_and_edits() {
         .collect();
     cache::with_test_dir(&root.join("private"), || {
         cache::NO_VERSION.set(true);
+        cache::SLOT_LOOKUPS.set(0);
+        cache::BUILDS.set(0);
         write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        assert_eq!(
+            cache::BUILDS.get(),
+            0,
+            "do not compress an unpublishable list"
+        );
+        assert_eq!(cache::SLOT_LOOKUPS.get(), 0, "skip remote canonicalization");
         let slot = cache::location(&list).unwrap();
         assert!(!slot.exists());
         assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), paths);

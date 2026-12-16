@@ -1,6 +1,8 @@
 //! Exercise the production path codecs and both bitmaps, with flexible
 //! boundaries so a deletion does not invalidate every following block.
+use super::codec::pack;
 use super::*;
+use crate::{japanese_bitmap::JapaneseBitmap, path_bitmap::Bitmap};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Frame {

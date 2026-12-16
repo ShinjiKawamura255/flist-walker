@@ -1,8 +1,10 @@
 //! FWLIST04/05 contain interleaved frames and a whole-file checksum.
 //! FWLIST06 checks the directory first, then verifies every selected
 //! path frame before exposing any candidate to the caller.
+use super::codec::{number, take, unpack};
 use super::*;
 use crate::japanese_bitmap::{JapaneseQuery, SUMMARY_BYTES};
+use crate::path_bitmap::Bitmap;
 use std::{io::Seek, ops::Range};
 
 pub(super) struct Cache {
@@ -10,7 +12,7 @@ pub(super) struct Cache {
     bytes: Vec<u8>,
     prefix: Range<usize>,
     payload: Option<usize>,
-    pub(super) expected: [u8; 32],
+    expected: [u8; 32],
 }
 
 fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Option<()> {
@@ -27,6 +29,12 @@ fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Opt
 
 impl Cache {
     pub(super) fn open(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
+        let cache = Self::read_index(list, size, cancel)?;
+        (cache.expected == version::observe(list, size)?).then_some(cache)
+    }
+
+    // Integrity and path binding alone cannot establish freshness.
+    fn read_index(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
         if !(MIN..=MAX).contains(&size) || cancel() {
             return None;
         }
@@ -64,9 +72,6 @@ impl Cache {
             return None;
         }
         let expected: [u8; 32] = take(&mut src, 32)?.try_into().ok()?;
-        if expected != version::observe(list, size)? {
-            return None;
-        }
         let prefix_len = if magic == MAGIC { 0 } else { number(&mut src)? };
         if prefix_len > 4096 || prefix_len > size {
             return None;
@@ -89,12 +94,20 @@ impl Cache {
         (self.expected == version::observe(list, size)?).then(|| self.bytes[self.prefix].to_vec())
     }
 
-    pub(super) fn decode(
-        mut self,
+    pub(super) fn verified_hit(
+        self,
+        list: &Path,
         size: usize,
-        q: Option<&str>,
+        query: Option<&str>,
         cancel: &impl Fn() -> bool,
     ) -> Option<Hit> {
+        let expected = self.expected;
+        let hit = self.decode(size, query, cancel)?;
+        // Reopen by name to also detect an atomic replacement during decoding.
+        (expected == version::observe(list, size)?).then_some(hit)
+    }
+
+    fn decode(mut self, size: usize, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
         let (mut hit, blocks, offset) = self.parse(size, q, cancel)?;
         read_frames(&mut self.file, &blocks, offset, &mut hit, cancel)?;
         (!cancel()).then_some(hit)
@@ -195,6 +208,7 @@ impl Cache {
                 let digest = take(&mut src, 32)?;
                 if needed {
                     blocks.push(Frame {
+                        raw_start: raw - len,
                         block,
                         range: offset..offset + packed,
                         digest: digest.try_into().ok()?,
@@ -237,12 +251,13 @@ impl Cache {
         let old = &original[self.prefix.len()..];
         let new = changes.body.as_bytes();
         let mut deleted = changes.removed.iter().peekable();
-        let (mut offset, mut shift) = (0, 0);
+        let mut shift = 0;
         let mut spans = std::collections::VecDeque::new();
         for frame in blocks {
             if cancel() {
                 return None;
             }
+            let offset = frame.raw_start;
             let end = offset + frame.block.len;
             let start = offset.checked_sub(shift)?;
             while let Some(r) = deleted.next_if(|r| r.start < end) {
@@ -259,7 +274,6 @@ impl Cache {
                     packed: frame.range,
                 });
             }
-            offset = end;
         }
         Some(Reuse {
             index: self.bytes,
@@ -284,22 +298,27 @@ impl Block {
             if len > self.len {
                 return None;
             }
-            if self.masks[i / 64] & (1 << (i % 64)) != 0 {
-                let path = std::str::from_utf8(path).ok()?;
-                if !paths::safe_relative(path) {
-                    return None;
-                }
-                let begin = hit.text.len();
-                hit.text.push_str(path);
-                hit.ranges.push(begin as u32..hit.text.len() as u32);
-            }
-            Some(())
+            self.select(hit, i, path)
         })?;
         (len == self.len).then_some(())
+    }
+
+    fn select(&self, hit: &mut Hit, i: usize, path: &[u8]) -> Option<()> {
+        if self.masks[i / 64] & (1 << (i % 64)) != 0 {
+            let path = std::str::from_utf8(path).ok()?;
+            if !paths::safe_relative(path) {
+                return None;
+            }
+            let begin = hit.text.len();
+            hit.text.push_str(path);
+            hit.ranges.push(begin as u32..hit.text.len() as u32);
+        }
+        Some(())
     }
 }
 
 struct Frame {
+    raw_start: usize,
     index: Range<usize>,
     block: Block,
     range: Range<usize>,
@@ -357,6 +376,7 @@ fn read_frames(
 
 #[cfg(test)]
 mod tests {
+    use super::codec::{pack, put};
     use super::*;
     use crate::indexer::tests::TempDir;
 
@@ -370,10 +390,6 @@ mod tests {
             .collect::<Vec<_>>();
         let body = rows.join("\n") + "\n";
         let dir = root.join("private");
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir).unwrap();
         with_test_dir(&dir, || {
             for (magic, header) in [
                 (MAGIC, ""),
@@ -421,7 +437,7 @@ mod tests {
                     bytes.extend(packed);
                 }
                 bytes.extend(Sha256::digest(&bytes));
-                fs::write(&path, &bytes).unwrap();
+                store_image(&path, &bytes, &|| false).unwrap();
                 SOURCE_READS.set(0);
                 assert_eq!(
                     super::super::header(&list, text.len(), &|| false).unwrap(),
@@ -443,3 +459,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "share_probe/mod.rs"]
+mod share_probe;
