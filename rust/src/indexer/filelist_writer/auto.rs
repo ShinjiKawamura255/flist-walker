@@ -34,13 +34,10 @@ fn hash(data: &[u8]) -> String {
     s
 }
 
-pub(crate) fn cacheable(bytes: &[u8]) -> bool {
+// Only valid management settings and a matching managed body can be cached.
+pub(in crate::indexer) fn cache_prefix(bytes: &[u8]) -> Option<usize> {
     let p = Policy::parse(bytes);
-    !p.invalid && (!p.enabled || p.matches(bytes))
-}
-
-pub(crate) fn metadata_len(bytes: &[u8]) -> usize {
-    Policy::parse(bytes).offset
+    (!p.invalid && (!p.enabled || p.matches(bytes))).then_some(p.offset)
 }
 
 pub(crate) fn managed_plan(mut plan: FileListWritePlan) -> Result<FileListWritePlan> {
@@ -262,7 +259,7 @@ fn read_policy(
         data.extend_from_slice(&buf[..n]);
     }
     let valid = p.matches(&data);
-    if valid && !cancel() && filelist_cache::can_publish(path, len) {
+    if valid && data.len() == len && !cancel() {
         filelist_cache::publish(path, &data, cancel);
     }
     let reviewed = (!valid).then(|| Sha256::digest(&data).into());
