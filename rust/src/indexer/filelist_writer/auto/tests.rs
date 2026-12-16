@@ -708,3 +708,14 @@ fn tc_239_interval_save_preserves_body_unknown_keys_and_rejects_stale_edits() {
         text.contains("  #@FlistWalker UpdateIntervel=6h  \r\n") && text.ends_with("one\nnew\n")
     );
 }
+
+#[test]
+fn server_probe_disk_mutations() -> Result<()> {
+    filelist_cache::server_probe::disk::mutations(scan)
+}
+
+#[test]
+#[ignore = "release comparison with the production serial scan on 100k paths"]
+fn perf_server_disk_scan() -> Result<()> {
+    filelist_cache::server_probe::disk::measure(scan)
+}
