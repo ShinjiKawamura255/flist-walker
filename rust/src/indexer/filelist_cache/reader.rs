@@ -95,6 +95,17 @@ impl Cache {
         q: Option<&str>,
         cancel: &impl Fn() -> bool,
     ) -> Option<Hit> {
+        let (mut hit, blocks, offset) = self.parse(size, q, cancel)?;
+        read_frames(&mut self.file, &blocks, offset, &mut hit, cancel)?;
+        (!cancel()).then_some(hit)
+    }
+
+    fn parse(
+        &self,
+        size: usize,
+        q: Option<&str>,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<(Hit, Vec<Frame>, usize)> {
         let size = size - self.prefix.len();
         let mut src = &self.bytes[self.prefix.end..self.bytes.len() - 32];
         // A nested list can override whole subtrees before any filtering.
@@ -115,14 +126,14 @@ impl Cache {
         };
         let mut blocks = Vec::new();
         let (mut rows, mut raw, mut offset) = (0, 0, 0);
-        // Every non-final block has either 1024 rows or more than
-        // BLOCK_BYTES - 4097 source bytes, even for a 4096-byte last path.
-        let mut remaining = 1 + MAX_ROWS / BLOCK + size / (BLOCK_BYTES - 4097);
+        // Reused frames can be short. Keep the original bounded parser budget.
+        let mut remaining = block_limit(size);
         while !src.is_empty() {
             if cancel() || remaining == 0 {
                 return None;
             }
             remaining -= 1;
+            let begin = self.bytes.len() - 32 - src.len();
             let count = number(&mut src)?;
             if !(1..=BLOCK).contains(&count) || rows + count > MAX_ROWS {
                 return None;
@@ -186,7 +197,8 @@ impl Cache {
                     blocks.push(Frame {
                         block,
                         range: offset..offset + packed,
-                        digest,
+                        digest: digest.try_into().ok()?,
+                        index: begin..self.bytes.len() - 32 - src.len(),
                     });
                 }
                 offset += packed;
@@ -202,8 +214,58 @@ impl Cache {
         if projected {
             hit.projected_total = Some(rows);
         }
-        read_frames(&mut self.file, &blocks, offset, &mut hit, cancel)?;
-        (!cancel()).then_some(hit)
+        (!cancel()).then_some((hit, blocks, offset))
+    }
+
+    // The caller has verified the entire managed body against BodySHA256.
+    // Bind references to that exact header and payload before replacement.
+    pub(super) fn reuse(
+        mut self,
+        original: &[u8],
+        changes: &super::super::auto::refresh::Changes,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Reuse> {
+        let mut data = vec![0; self.payload?];
+        if self.prefix.is_empty()
+            || self.bytes[self.prefix.clone()] != *original.get(..self.prefix.len())?
+            || self.bytes[self.prefix.end] != 0
+        {
+            return None;
+        }
+        let (_, blocks, _) = self.parse(original.len(), None, cancel)?;
+        read(&mut self.file, &mut data, cancel)?;
+        let old = &original[self.prefix.len()..];
+        let new = changes.body.as_bytes();
+        let mut deleted = changes.removed.iter().peekable();
+        let (mut offset, mut shift) = (0, 0);
+        let mut spans = std::collections::VecDeque::new();
+        for frame in blocks {
+            if cancel() {
+                return None;
+            }
+            let end = offset + frame.block.len;
+            let start = offset.checked_sub(shift)?;
+            while let Some(r) = deleted.next_if(|r| r.start < end) {
+                shift += r.len();
+            }
+            if new.get(start..start + frame.block.len) == Some(&old[offset..end])
+                && checksum(&data[frame.range.clone()], cancel)? == frame.digest
+            {
+                spans.push_back(Span {
+                    start,
+                    len: frame.block.len,
+                    count: frame.block.count,
+                    index: frame.index,
+                    packed: frame.range,
+                });
+            }
+            offset = end;
+        }
+        Some(Reuse {
+            index: self.bytes,
+            data,
+            spans,
+        })
     }
 }
 
@@ -237,17 +299,18 @@ impl Block {
     }
 }
 
-struct Frame<'a> {
+struct Frame {
+    index: Range<usize>,
     block: Block,
     range: Range<usize>,
-    digest: &'a [u8],
+    digest: [u8; 32],
 }
 
 // Keep dense projections sequential. For sparse projections coalesce small
 // intervening gaps (one 4 KiB page) and seek past larger ones.
 fn read_frames(
     file: &mut fs::File,
-    mut frames: &[Frame<'_>],
+    mut frames: &[Frame],
     payload: usize,
     hit: &mut Hit,
     cancel: &impl Fn() -> bool,

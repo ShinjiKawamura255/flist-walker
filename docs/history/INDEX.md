@@ -4,6 +4,7 @@ This directory contains completed maintenance and closure records. These documen
 
 | Record | Contents |
 | --- | --- |
+| [FileList 自動更新の並列化・製品計測 2026-12-17](filelist-parallel-refresh-2026-12-17.md) | 模擬遅延と実ファイルの比較、300 万件の保存・再確認、圧縮ブロック再利用 |
 | [共有 FileList の自動更新の試作 2026-12-17](filelist-server-probe-2026-12-17.md) | 模擬遅延、並列走査、差分再利用、100万・300万件のメモリと見逃し条件 |
 | [FileList 部分読み込みと日本語検索の製品コード比較 2026-12-17](filelist-selective-load-2026-12-17.md) | FWLIST04 と FWLIST06 の検索時間、読取量、作成コスト |
 | [FileList の部分読み込み・日本語検索・差分更新の試作比較 2026-12-17](filelist-next-probe-2026-12-17.md) | 候補の分布と読取量、変更率ごとの走査時間、属性比較による見逃し |

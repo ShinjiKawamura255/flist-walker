@@ -36,6 +36,7 @@ fn scan_errors_and_changed_versions_abort() -> Result<()> {
 }
 
 mod frames;
+mod product;
 use frames::{encode_frame, verify, Frame};
 use rayon::prelude::*;
 use std::{
@@ -300,8 +301,13 @@ fn refresh(share: &Share, old: &Old, mode: Mode) -> Result<Output> {
 const MODES: [Mode; 4] = [Mode::Serial, Mode::Parallel, Mode::Reuse, Mode::Delta];
 
 fn check(share: &Share, out: &Output) -> Result<()> {
+    check_rows(share, &out.text, out.removed, out.added)?;
+    verify(out)
+}
+
+fn check_rows(share: &Share, text: &str, removed: usize, added: usize) -> Result<()> {
     // Generate the expected ordering directly, without the scanner, stamps or merge.
-    let mut lines = out.text.lines();
+    let mut lines = text.lines();
     for d in 0..share.dirs {
         let prefix = format!("部門_{d:05}");
         ensure!(lines.next() == Some(prefix.as_str()));
@@ -316,8 +322,8 @@ fn check(share: &Share, out: &Output) -> Result<()> {
             ensure!(lines.next() == Some(format!("部門_{d:05}{SEP}改訂_00000.xlsx").as_str()));
         }
     }
-    ensure!(lines.next().is_none() && (out.removed, out.added) == (edits, edits));
-    verify(out)
+    ensure!(lines.next().is_none() && (removed, added) == (edits, edits));
+    Ok(())
 }
 
 #[test]
@@ -365,16 +371,7 @@ fn timed(share: &Share, old: &Old, mode: Mode) -> Result<()> {
 #[test]
 #[ignore = "release, synthetic latency and full output verification"]
 fn perf_server_matrix() -> Result<()> {
-    for (dirs, files, ms, percent) in [
-        (100, 999, 1, 1),
-        (100, 999, 5, 1),
-        (100, 999, 10, 1),
-        (100, 999, 30, 1),
-        (100, 999, 5, 0),
-        (100, 999, 5, 100),
-        (100, 99, 5, 1),
-        (1000, 999, 1, 1),
-    ] {
+    for (dirs, files, ms, percent) in CASES {
         let mut share = Share::new(dirs, files, ms);
         share.percent = percent;
         let old = snapshot(&share)?;
@@ -478,3 +475,14 @@ fn shuffled_listing_keeps_prior_order_and_rejects_duplicates() -> Result<()> {
     assert!(merge("", &["a", "a"], &mut kept, &mut new).is_err());
     Ok(())
 }
+
+const CASES: [(usize, usize, u64, usize); 8] = [
+    (100, 999, 1, 1),
+    (100, 999, 5, 1),
+    (100, 999, 10, 1),
+    (100, 999, 30, 1),
+    (100, 999, 5, 0),
+    (100, 999, 5, 100),
+    (100, 99, 5, 1),
+    (1000, 999, 1, 1),
+];
