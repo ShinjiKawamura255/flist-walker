@@ -4,7 +4,9 @@
 - DES-001 Index Source Resolver
 - 役割: FileList 優先モード有効時に `FileList.txt`/`filelist.txt`（`filelist.txt` の大小違い含む）を検出して優先読み込み。
 - 役割補足: root discovery と write target planning は共通の純粋な名前precedence helperを使い、`FileList.txt`、`filelist.txt`、case-sensitiveな非canonical辞書順で決定する。canonical 2名の直接probe後のfallback scanは候補全体から最小名を選び、filesystemの列挙順へ依存しない。
-- `filelist_cache` はルート確定後、256 KiB〜64 MiB、120 万行以内、各行 4096 バイト以下の重複がない標準的な相対パスを対象に、テキストより小さくなる場合だけ原子的に保存する。正規化した FileList パスのハッシュで 8 枠の保存先を選び、衝突時は置換する。保存元パスの SHA-256 全体と形式、キャッシュ本体の SHA-256、正本の SHA-256 を検査し、復元した行と正本を照合する。
+- `filelist_cache` はルート確定後、256 KiB〜64 MiB、120 万行以内、各行 4096 バイト以下の重複がない標準的な相対パスを対象に、テキストより小さくなる場合だけ原子的に保存する。正規化した FileList パスのハッシュで 8 枠の保存先を選び、衝突時は置換する。保存元パスの SHA-256 全体と形式、キャッシュ本体の SHA-256 を検査する。
+- `FWLIST04` は圧縮後、確定したテキストを作成時に一度だけ読み、作成内容と照合する。照合前後で同一のファイル識別情報・変更情報を保存し、次回以降は展開前後にその情報を検証する。原文の本文を読まずに、選択した相対パスをキャッシュから復元する。旧版、照合失敗、判定不能の場合は通常のテキスト経路を使う。
+- [version.rs](../../rust/src/indexer/filelist_cache/version.rs) はファイルの識別情報、サイズ、更新時刻に加え、macOS では作成時刻と有効な変更世代、Windows では書き込み中でないファイルの USN（V2）、Linux では対応するローカルファイルシステムの ctime を確認する。Linux では ctime が秒境界または現在の粗い時計の刻み以降なら採用しない。時刻を巻き戻せる環境での意図的な属性偽装の検出は保証しない。
 - 1 ブロックは最大 1024 行、元テキスト 40 KiB。ディレクトリ辞書と共通接頭辞の差分（32 件ごとに完全パス）を比較し、圧縮後に 5% 以上小さくなる場合に限り差分を採用する。パスとビットマップは別々に無圧縮、LZ4 一重、二重から最小のものを選ぶ。各展開先を 64 KiB 以下に制限する。
 - 役割補足: `filelist_reader` は同じ open handle を 64 KiB 以下の chunk で事前検証し、UTF-8 と先頭 UTF-8 BOM だけを受理する。UTF-16 BOM、NUL、不正/途中切れ UTF-8、1 MiB 超の論理行は候補 callback 前に path/offset/limit を伴う error とし、validation 後は `BufReader::seek(SeekFrom::Start(0))` で内部 buffer を破棄してから strict byte-line parser を実行する。
 - 役割補足: `filelist_hierarchy` は child FileList を local replacement vector へ完全に読み込んでから subtree を置換する。`filelist_writer` は UTF-8 BOM なしで生成し、祖先 FileList の重複判定/追記では同じ strict validator を使って先頭 BOM を参照文字列から除外し、拒否対象の親を変更しない。祖先 discovery は canonical 2 名を列挙とは独立に probe し、scan が不完全なら partial candidate を破棄して直接確認済み候補だけを処理後に上位 traversal を停止する。祖先 target の inspect/read/prepare failure も optional propagation だけを停止し、strict な root target と既に計画済みの下位祖先 target を維持する。

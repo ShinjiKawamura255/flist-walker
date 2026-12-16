@@ -4,6 +4,7 @@ This directory contains completed maintenance and closure records. These documen
 
 | Record | Contents |
 | --- | --- |
+| [FileList キャッシュの原文読み込み省略 2026-12-16](filelist-cache-io-2026-12-16.md) | 製品 CLI での原文アクセス、手編集の反映、3 方式の時間比較 |
 | [FileList 読み込みから上位結果確定までの試作比較 2026-12-16](filelist-cache-probe-2026-12-16.md) | 適応型 LZ4、4 区間ビットマップ、共通接頭辞の差分符号化の測定と保留事項 |
 | [Indexing v10 accepted calibration 2026-10-27](indexing-v10-accepted-2026-10-27/measurement-diagnosis.md) | Native-admitted preserved reference, explicit minimal GUI/dependency/tooling range, fixed3+2 originals/replays and reviewed interruption provenance; application-source CI/comparison remain separate |
 | [TC-207 timing observations 2026-10-24](tc207-timing-2026-10-24/diagnosis.md) | Exact-source wall/CPU bounds, [native macOS scheduling traces](tc207-timing-2026-10-24/system-trace/README.md), [natural100ms reproduction](tc207-timing-2026-10-24/natural-reproduction/README.md), separate WSL evidence and unresolved historical causes |

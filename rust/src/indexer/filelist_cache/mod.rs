@@ -2,6 +2,7 @@
 //! discover FileLists through cache files or publish a partially decoded hit.
 mod codec;
 mod paths;
+mod version;
 
 use crate::path_bitmap::{Bitmap, BLOCK};
 use codec::{number, pack, put, take, unpack};
@@ -12,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAGIC: &[u8] = b"FWLIST03";
+const MAGIC: &[u8] = b"FWLIST04";
 const MIN: usize = 256 * 1024;
 const MAX: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 1_200_000;
@@ -20,13 +21,18 @@ const CHUNK: usize = 64 * 1024;
 const BLOCK_BYTES: usize = 40 * 1024;
 
 #[cfg(test)]
-thread_local! {static TEST_DIR:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)};}
+thread_local! {
+    static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    pub(super) static NO_VERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 pub(super) fn with_test_dir(path: &Path, f: impl FnOnce()) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_DIR.set(None);
+            NO_VERSION.set(false);
         }
     }
     let _reset = Reset;
@@ -90,7 +96,8 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
     let mut bytes = MAGIC.to_vec();
     put(&mut bytes, text.len());
     bytes.extend(key);
-    bytes.extend(checksum(text, cancel)?);
+    let stamp = bytes.len();
+    bytes.extend([0; 32]);
     // The writer deduplicates entries, but an embedded newline in a Unix
     // filename could still produce duplicate logical lines.
     let mut seen = std::collections::HashSet::new();
@@ -140,6 +147,26 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
             return None;
         }
     }
+    // Hashing the planned bytes alone would risk binding stale content to
+    // a newer file if an editor saved between the root commit and publish.
+    let (mut source, before) = version::open(list, text.len())?;
+    let mut buf = [0; CHUNK];
+    for part in text.chunks(CHUNK) {
+        if cancel() {
+            return None;
+        }
+        #[cfg(test)]
+        SOURCE_READS.set(SOURCE_READS.get() + 1);
+        source.read_exact(&mut buf[..part.len()]).ok()?;
+        if &buf[..part.len()] != part {
+            return None;
+        }
+    }
+    drop(source);
+    if version::observe(list, text.len())? != before {
+        return None;
+    }
+    bytes[stamp..stamp + 32].copy_from_slice(&before);
     bytes.extend(checksum(&bytes, cancel)?);
     Some(bytes)
 }
@@ -164,23 +191,28 @@ pub(super) fn publish(list: &Path, text: &[u8], cancel: &impl Fn() -> bool) -> O
 // A single compact allocation, rather than keeping an extra PathBuf for
 // every entry while streaming to the GUI. Ranges are checked UTF-8 lines.
 pub(super) struct Hit {
-    text: Vec<u8>,
+    text: String,
     ranges: Vec<std::ops::Range<u32>>,
     pub(super) projected_total: Option<usize>,
 }
 impl Hit {
     pub(super) fn paths<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
         self.ranges.iter().map(move |r| {
-            root.join(
-                std::str::from_utf8(&self.text[r.start as usize..r.end as usize])
-                    .expect("validated cache range"),
-            )
+            let relative = &self.text[r.start as usize..r.end as usize];
+            let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + relative.len());
+            path.push(root);
+            path.push(relative);
+            path
         })
     }
 }
 
 fn read(path: &Path, len: usize, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
     let mut file = fs::File::open(path).ok()?;
+    #[cfg(test)]
+    if path.extension() != Some(std::ffi::OsStr::new("bin")) {
+        SOURCE_READS.set(SOURCE_READS.get() + 1);
+    }
     let mut data = Vec::with_capacity(len);
     let mut buf = [0; CHUNK];
     loop {
@@ -200,7 +232,7 @@ fn read(path: &Path, len: usize, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> 
 
 fn decode(
     mut src: &[u8],
-    text: Vec<u8>,
+    size: usize,
     query: Option<&str>,
     cancel: &impl Fn() -> bool,
 ) -> Option<Hit> {
@@ -210,6 +242,7 @@ fn decode(
         [1] => None,
         _ => return None,
     };
+    let mut text = String::with_capacity(if query.is_some() { 0 } else { size });
     let mut ranges = Vec::new();
     let mut total = 0;
     let mut offset = 0usize;
@@ -222,7 +255,7 @@ fn decode(
             return None;
         }
         let block_len = number(&mut src)?;
-        if block_len > BLOCK_BYTES || block_len < n * 2 || offset + block_len > text.len() {
+        if block_len > BLOCK_BYTES || block_len < n * 2 || offset + block_len > size {
             return None;
         }
         let front = match take(&mut src, 1)? {
@@ -245,18 +278,19 @@ fn decode(
         }
         let start = offset;
         paths::decode(&unpack(&mut src)?, n, front, |i, path| {
-            let end = offset + path.len();
-            if end - start > BLOCK_BYTES
-                || text.get(offset..end)? != path
-                || text.get(end) != Some(&b'\n')
-            {
+            offset += path.len() + 1;
+            if offset - start > block_len {
                 return None;
             }
-            std::str::from_utf8(path).ok()?;
             if masks[i / 64] & (1 << (i % 64)) != 0 {
-                ranges.push(offset as u32..end as u32);
+                let path = std::str::from_utf8(path).ok()?;
+                if !paths::safe_relative(path) {
+                    return None;
+                }
+                let begin = text.len();
+                text.push_str(path);
+                ranges.push(begin as u32..text.len() as u32);
             }
-            offset = end + 1;
             Some(())
         })?;
         if offset - start != block_len {
@@ -264,7 +298,7 @@ fn decode(
         }
         total += n;
     }
-    if offset != text.len() || cancel() {
+    if offset != size || cancel() {
         return None;
     }
     Some(Hit {
@@ -300,16 +334,18 @@ fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> boo
     {
         return None;
     }
-    let text = read(list, size, cancel)?;
-    if take(&mut src, 32)? != checksum(&text, cancel)? {
+    let expected = take(&mut src, 32)?;
+    if expected != version::observe(list, size)? {
         return None;
     }
-    decode(
+    let hit = decode(
         src,
-        text,
+        size,
         q.filter(|q| crate::path_bitmap::supported(q)),
         cancel,
-    )
+    )?;
+    // Reopen by name to also detect an atomic replacement during decoding.
+    (expected == version::observe(list, size)?).then_some(hit)
 }
 
 pub(super) fn load(

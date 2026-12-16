@@ -569,6 +569,8 @@ pub(crate) fn open_validated_filelist<C>(
 where
     C: Fn() -> bool,
 {
+    #[cfg(test)]
+    super::filelist_cache::SOURCE_READS.set(super::filelist_cache::SOURCE_READS.get() + 1);
     let file = File::open(filelist_path)
         .with_context(|| format!("failed to read {}", filelist_path.display()))?;
     let mut reader = BufReader::with_capacity(FILELIST_READ_BUFFER_BYTES, file);
