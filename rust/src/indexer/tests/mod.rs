@@ -1562,6 +1562,33 @@ fn tc165_cancellation_after_commit_rolls_back_every_committed_target() {
 }
 
 #[test]
+fn tc052_overwrite_prompt_keeps_planned_target_during_temporary_disappearance() {
+    let tmp = TempDir::new("overwrite-confirmation");
+    let root = tmp.path();
+    let list = root.join("filelist.txt");
+    let moved = root.join("saved");
+    fs::write(&list, "manual\n").unwrap();
+    let plan = plan_filelist_write(
+        root,
+        &[root.join("entry")],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    fs::rename(&list, &moved).unwrap();
+    let confirmation = plan.existing_root_target();
+    fs::rename(&moved, &list).unwrap();
+    assert_eq!(confirmation, Some(list.as_path()));
+    fs::write(&list, "changed\n").unwrap();
+    let report = execute_filelist_write_plan(&plan, &|| false);
+    assert_eq!(report.status, FileListWriteStatus::Failed);
+    assert!(report.committed.is_empty());
+    assert_eq!(fs::read_to_string(list).unwrap(), "changed\n");
+}
+
+#[test]
 fn tc165_target_changed_after_plan_fails_without_first_write() {
     let root = test_root("tc165-target-changed-before-first");
     fs::create_dir_all(&root).expect("create root");
