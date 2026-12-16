@@ -415,19 +415,22 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             );
         });
 
-        ui.add(egui::Label::new(app.source_text()).wrap()).on_hover_ui(|ui| {
-            if let Some(snapshot) = app.shell.runtime.freshness.as_ref() {
-                ui.label(format!("Root: {}", normalize_path_for_display(&snapshot.root)));
-                if let crate::indexer::IndexSource::FileList(path) = &snapshot.source {
-                    ui.label(format!("FileList: {}", normalize_path_for_display(path)));
+        let settings_paused = ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Label::new(app.source_text()).wrap()).on_hover_ui(|ui| {
+                if let Some(snapshot) = app.shell.runtime.freshness.as_ref() {
+                    ui.label(format!("Root: {}", normalize_path_for_display(&snapshot.root)));
+                    if let crate::indexer::IndexSource::FileList(path) = &snapshot.source {
+                        ui.label(format!("FileList: {}", normalize_path_for_display(path)));
+                    }
+                    if let Some(time) = crate::ui_model::format_system_time(snapshot.acquired_at) {
+                        ui.label(format!("Acquired: {time}"));
+                    }
                 }
-                if let Some(time) = crate::ui_model::format_system_time(snapshot.acquired_at) {
-                    ui.label(format!("Acquired: {time}"));
-                }
-            }
-            ui.label("Acquisition time describes this snapshot; it does not guarantee the tree is current.");
-            ui.label("Change checks cover only the loaded root FileList, not child FileLists, new FileLists, or tree changes.");
-        });
+                ui.label("Acquisition time describes this snapshot; it does not guarantee the tree is current.");
+                ui.label("Change checks cover only the loaded root FileList, not child FileLists, new FileLists, or tree changes.");
+            });
+            app.shared_settings_problem(ui)
+        }).inner;
 
         app.shared_filelist_status(ui);
         let freshness_warning = app.shell.runtime.freshness.as_ref().and_then(|snapshot| {
@@ -435,6 +438,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 return None;
             }
             match snapshot.change {
+                crate::app::freshness::FileListChange::Changed if settings_paused => None,
                 crate::app::freshness::FileListChange::Changed => Some("FileList changed since loading"),
                 crate::app::freshness::FileListChange::Unavailable => Some("FileList change check unavailable"),
                 crate::app::freshness::FileListChange::Unchanged => None,

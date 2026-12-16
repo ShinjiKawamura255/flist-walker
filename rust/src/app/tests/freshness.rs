@@ -233,9 +233,18 @@ fn freshness_monitor_latches_deletion_or_replacement_without_changing_acquired_t
             now + Duration::from_secs(10),
         );
         assert!(
-            !monitor.in_progress(),
-            "Changed is latched until a new snapshot"
+            monitor.in_progress(),
+            "Keep monitoring settings after the first edit"
         );
+        settle_monitor(
+            &mut monitor,
+            &mut snapshot,
+            1,
+            &root,
+            now + Duration::from_secs(10),
+        );
+        assert_eq!(snapshot.change, FileListChange::Changed);
+        assert_eq!(snapshot.acquired_at, acquired_at);
         monitor.disconnect();
         handle.join().unwrap();
         fs::remove_dir_all(root).unwrap();

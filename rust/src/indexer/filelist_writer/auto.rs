@@ -8,12 +8,15 @@ use std::io::{ErrorKind, Read};
 use std::time::Duration;
 
 mod lease;
+mod location;
+mod policy;
 use lease::{Claim, GUARD};
+use policy::Policy;
+pub(crate) use policy::Problem;
 #[cfg(test)]
 mod tests;
 
 const PREFIX: &str = "#@FlistWalker ";
-const DEFAULT_HOURS: u64 = 24;
 const LOCK: &str = ".flistwalker-auto.lock";
 const CHECK: &str = ".flistwalker-auto.checked";
 const LIMIT: usize = 64 * 1024 * 1024;
@@ -26,126 +29,6 @@ fn hash(data: &[u8]) -> String {
         write!(s, "{b:02x}").unwrap();
     }
     s
-}
-
-#[derive(Debug)]
-struct Policy {
-    enabled: bool,
-    interval: Duration,
-    digest: Option<String>,
-    offset: usize,
-    extra: String,
-    invalid: bool,
-}
-
-impl Policy {
-    fn parse(bytes: &[u8]) -> Self {
-        let mut p = Self {
-            enabled: false,
-            interval: Duration::from_secs(DEFAULT_HOURS * 3600),
-            digest: None,
-            offset: 0,
-            extra: String::new(),
-            invalid: false,
-        };
-        let mut flag = None;
-        let mut hours = None;
-        let data = bytes.strip_prefix(BOM).unwrap_or(bytes);
-        for raw in data.split_inclusive(|&b| b == b'\n') {
-            if !raw.starts_with(PREFIX.as_bytes()) {
-                break;
-            }
-            p.offset += raw.len();
-            if p.offset > 4096 {
-                p.invalid = true;
-                break;
-            }
-            let Ok(line) = std::str::from_utf8(raw) else {
-                p.invalid = true;
-                break;
-            };
-            let line = line.trim_end_matches(['\r', '\n']);
-            let (key, value) = line[PREFIX.len()..]
-                .split_once('=')
-                .unwrap_or((&line[PREFIX.len()..], ""));
-            match key {
-                "AutoUpdate" => {
-                    if flag.is_some() || !matches!(value, "true" | "false") {
-                        p.invalid = true;
-                    }
-                    flag = Some(value == "true");
-                }
-                "UpdateInterval" => {
-                    let n = value
-                        .strip_suffix('h')
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .filter(|n| (1..=8760).contains(n));
-                    if hours.is_some() || n.is_none() {
-                        p.invalid = true;
-                    }
-                    hours = n;
-                }
-                "BodySHA256" => {
-                    if p.digest.is_some()
-                        || value.len() != 64
-                        || !value.bytes().all(|b| b.is_ascii_hexdigit())
-                    {
-                        p.invalid = true;
-                    }
-                    p.digest = Some(value.to_owned());
-                }
-                _ => {
-                    p.extra.push_str(line);
-                    p.extra.push('\n');
-                }
-            }
-        }
-        if p.offset > 0 {
-            p.offset += bytes.len() - data.len();
-        }
-        if let Some(n) = hours {
-            p.interval = Duration::from_secs(n * 3600);
-        }
-        p.enabled = flag == Some(true) && !p.invalid;
-        p
-    }
-
-    fn matches(&self, data: &[u8]) -> bool {
-        self.enabled
-            && self
-                .digest
-                .as_ref()
-                .is_some_and(|d| *d == hash(&data[self.offset..]))
-    }
-
-    fn render(&self, enabled: bool, original: &[u8], body: &[u8]) -> Result<Vec<u8>> {
-        let mut data = if original.starts_with(BOM) {
-            BOM.to_vec()
-        } else {
-            Vec::new()
-        };
-        data.extend(
-            format!(
-                "{PREFIX}AutoUpdate={enabled}\n{PREFIX}UpdateInterval={}h\n",
-                self.interval.as_secs() / 3600
-            )
-            .bytes(),
-        );
-        if enabled {
-            data.extend(format!("{PREFIX}BodySHA256={}\n", hash(body)).bytes());
-        }
-        data.extend(self.extra.as_bytes());
-        ensure!(
-            data.len() <= 4096,
-            "Generated FileList header exceeds 4096 bytes"
-        );
-        ensure!(
-            data.len() + body.len() <= LIMIT,
-            "Managed FileList exceeds 64 MiB"
-        );
-        data.extend(body);
-        Ok(data)
-    }
 }
 
 pub(crate) fn cacheable(bytes: &[u8]) -> bool {
@@ -210,11 +93,19 @@ fn enable_target(target: &mut FileListWriteTarget) -> Result<()> {
         if line.eq_ignore_ascii_case("filelist.txt") || management_entry(line) {
             continue;
         }
-        ensure!(!line.starts_with(PREFIX), "Reserved directive in path");
+        ensure!(
+            policy::directive(line).is_none(),
+            "Reserved directive in path"
+        );
         body.extend_from_slice(line.as_bytes());
         body.push(b'\n');
     }
-    target.content = policy.render(true, prior, &body)?;
+    target.content = policy.render(
+        target.path.parent().context("Missing FileList root")?,
+        true,
+        prior,
+        &body,
+    )?;
     Ok(())
 }
 
@@ -248,6 +139,7 @@ pub(crate) struct Info {
     pub checked: Option<SystemTime>,
     pub modified: Option<SystemTime>,
     pub digest: Option<String>,
+    pub problems: Vec<Problem>,
     // Actual bytes inspected for opt-in, independent of the declared digest.
     pub reviewed: Option<[u8; 32]>,
 }
@@ -259,6 +151,10 @@ pub(crate) enum Action {
     Configure {
         enable: bool,
         reviewed: Option<[u8; 32]>,
+    },
+    SetInterval {
+        hours: u64,
+        expected: Info,
     },
     Update {
         now: bool,
@@ -393,11 +289,38 @@ fn inspect(
     } else {
         None
     };
+    let mut problems = p.problems.clone();
+    if p.enabled && !verified {
+        let (reason, fix) = if meta.len() > LIMIT as u64 {
+            (
+                "FileList exceeds 64 MiB.",
+                "Use manual updates for this list.",
+            )
+        } else if p.digest.is_none() {
+            (
+                "BodySHA256 is missing.",
+                "Review the list, then choose Accept edits and resume.",
+            )
+        } else {
+            (
+                "The FileList body was edited.",
+                "Review the changes, then choose Accept edits and resume.",
+            )
+        };
+        problems.push(Problem {
+            line: None,
+            text: String::new(),
+            reason,
+            fix,
+            error: true,
+        });
+    }
     Ok(Info {
+        problems,
         enabled: p.enabled,
         approved,
         paused: p.invalid || (p.enabled && !verified),
-        hours: p.interval.as_secs() / 3600,
+        hours: p.hours(root),
         checked,
         modified: Some(meta.modified()?),
         digest: p.digest,
@@ -521,7 +444,7 @@ fn run_with(
         false,
     )?;
     let original = target.prior.bytes.as_deref().context("FileList removed")?;
-    let p = Policy::parse(original);
+    let mut p = Policy::parse(original);
     let body = if p.offset == 0 {
         original.strip_prefix(BOM).unwrap_or(original)
     } else {
@@ -529,15 +452,29 @@ fn run_with(
     };
     let body_text = std::str::from_utf8(body)?;
     ensure!(
-        !body_text.contains('\0')
-            && !body_text
-                .lines()
-                .any(|s| s.trim_start().starts_with(PREFIX)),
+        !body_text.contains('\0') && !body_text.lines().any(|s| policy::directive(s).is_some()),
         "Invalid or misplaced FileList directive"
     );
     let updating = matches!(action, Action::Update { .. });
     let message: String;
-    if let Action::Configure { enable, reviewed } = action {
+    if let Action::SetInterval { hours, expected } = action {
+        ensure!(
+            (1..=8760).contains(&hours),
+            "Use an interval from 1h to 8760h"
+        );
+        ensure!(
+            expected.enabled
+                && !expected.paused
+                && p.matches(original)
+                && expected.modified == target.prior.modified
+                && expected.digest == p.digest
+                && expected.hours == p.hours(&root),
+            "FileList changed. Recheck the settings before saving."
+        );
+        p.interval = Some(hours);
+        target.content = p.render(&root, true, original, body)?;
+        message = "Shared update interval saved".into();
+    } else if let Action::Configure { enable, reviewed } = action {
         if enable {
             ensure!(
                 reviewed == Some(Sha256::digest(original).into()),
@@ -548,7 +485,7 @@ fn run_with(
             !p.invalid,
             "Fix duplicate or malformed directives in the FileList"
         );
-        target.content = p.render(enable, original, body)?;
+        target.content = p.render(&root, enable, original, body)?;
         message = if enable {
             "Shared automatic updates enabled".into()
         } else {
@@ -564,7 +501,8 @@ fn run_with(
             enabled: p.enabled,
             approved: permitted(&permit),
             paused: p.invalid || !p.matches(original),
-            hours: p.interval.as_secs() / 3600,
+            hours: p.hours(&root),
+            problems: p.problems.clone(),
             checked: last_check(&root, p.digest.as_deref().unwrap_or_default())?,
             modified: target.prior.modified,
             digest: p.digest.clone(),
@@ -670,7 +608,7 @@ fn run_with(
             new_body.len() + 4096 <= LIMIT,
             "FileList exceeds automatic update limit"
         );
-        target.content = p.render(true, original, new_body.as_bytes())?;
+        target.content = p.render(&root, true, original, new_body.as_bytes())?;
         message = format!("Shared FileList updated (+{added}, −{removed})");
     }
     let plan = FileListWritePlan {

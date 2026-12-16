@@ -20,6 +20,13 @@ pub(in crate::app) struct CheckIdentity {
     path: PathBuf,
 }
 
+fn suspend_monitor(snapshot: &mut SnapshotFreshness) {
+    snapshot.monitor_suspended = true;
+    if snapshot.change != FileListChange::Changed {
+        snapshot.change = FileListChange::Unavailable;
+    }
+}
+
 impl CheckIdentity {
     pub(in crate::app) fn matches(
         &self,
@@ -41,10 +48,7 @@ impl CheckIdentity {
         root: &Path,
     ) {
         if self.matches(snapshot, tab_id, root) {
-            snapshot.monitor_suspended = true;
-            if snapshot.change != FileListChange::Changed {
-                snapshot.change = FileListChange::Unavailable;
-            }
+            suspend_monitor(snapshot);
         }
     }
 }
@@ -165,12 +169,16 @@ impl FreshnessMonitor {
                         if let Some(snapshot) = snapshot.as_deref_mut() {
                             if response.identity.matches(snapshot, tab_id, root)
                                 && !snapshot.monitor_suspended
-                                && snapshot.change != FileListChange::Changed
                             {
-                                snapshot.change = FileListChange::compare(
-                                    &snapshot.baseline,
-                                    &response.observation,
-                                );
+                                // Keep the stale-results notice latched while observing
+                                // subsequent saves, including fixes to malformed settings.
+                                if snapshot.change != FileListChange::Changed {
+                                    snapshot.change = FileListChange::compare(
+                                        &snapshot.baseline,
+                                        &response.observation,
+                                    );
+                                }
+                                snapshot.latest = response.observation;
                             }
                         }
                     }
@@ -218,10 +226,7 @@ impl FreshnessMonitor {
         let (Some(snapshot), Some(tab_id)) = (snapshot, tab_id) else {
             return result;
         };
-        if snapshot.root != root
-            || snapshot.monitor_suspended
-            || snapshot.change == FileListChange::Changed
-        {
+        if snapshot.root != root || snapshot.monitor_suspended {
             return result;
         }
         let IndexSource::FileList(path) = &snapshot.source else {
@@ -237,8 +242,7 @@ impl FreshnessMonitor {
             return result;
         }
         let Some(next_serial) = self.next_serial.checked_add(1) else {
-            snapshot.change = FileListChange::Unavailable;
-            snapshot.monitor_suspended = true;
+            suspend_monitor(snapshot);
             return result;
         };
         let identity = CheckIdentity {
@@ -262,8 +266,7 @@ impl FreshnessMonitor {
             });
             result.repaint_after = Some(Duration::from_millis(100));
         } else {
-            snapshot.change = FileListChange::Unavailable;
-            snapshot.monitor_suspended = true;
+            suspend_monitor(snapshot);
         }
         result
     }
@@ -272,6 +275,26 @@ impl FreshnessMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_239_disconnected_monitor_preserves_pending_change_notice() {
+        let root = PathBuf::from("folder");
+        let mut snapshot = SnapshotFreshness::acquired(
+            1,
+            root.clone(),
+            IndexSource::FileList(root.join("FileList.txt")),
+            FileObservation::Missing,
+            FileObservation::Missing,
+        );
+        snapshot.change = FileListChange::Changed;
+        let (mut monitor, handle) = FreshnessMonitor::new(Arc::new(AtomicBool::new(true)));
+        monitor.disconnect();
+        handle.join().unwrap();
+        let now = snapshot.last_checked_at + CHECK_INTERVAL;
+        monitor.tick(Some(&mut snapshot), Some(1), &root, true, true, now);
+        assert!(snapshot.monitor_suspended);
+        assert_eq!(snapshot.change, FileListChange::Changed);
+    }
 
     #[test]
     fn freshness_ui_routes_inactive_timeout_then_rejects_late_response_on_return() {
@@ -462,6 +485,10 @@ mod tests {
         let now = Instant::now();
         snapshot.last_checked_at = now - CHECK_INTERVAL;
         monitor.tick(Some(&mut snapshot), Some(1), &root, true, true, now);
+        assert!(
+            monitor.in_progress(),
+            "the request must reach the shutdown worker"
+        );
         handle.join().unwrap();
         monitor.tick(Some(&mut snapshot), Some(1), &root, true, true, now);
         assert!(!monitor.in_progress());

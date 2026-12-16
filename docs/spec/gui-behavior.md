@@ -240,6 +240,8 @@
 
 ## SP-026 Snapshotの取得情報とroot FileListの変更確認
 - `Auto-update…` で共有設定とこの PC の参加許可を別々に変更する。GUI の変更確認が有効で、前面タブのルート FileList 読込が成功し、入力・検索終了から 3 秒経過後に期限を確認する。変更検出時は管理対象の検証済み一覧だけを自動再読込する。更新には通知からの再読込と同じ状態保持を使う。`Update Now` も間隔以外の検査を行う。更新中は進行状態を表示し、タブ変更・停止・終了で取消を要求し、失効した応答を破棄する（TC-238）。
+- 変更通知を保持している間も次の保存を検出し、保存された共有設定をチェック状態と間隔に反映する。各 PC の許可は独立に保つ。自動更新が有効で本文検証済みなら `Interval` と `Apply` で共有の間隔を変更できる（TC-239）。
+- 設定の問題は `Source` 横のアイコンで示す。未知キーは黄色い三角に !、記法エラーや本文の変更による停止は赤い丸に × とし、停止を優先する。ホバーで概要、クリックで正本パス、該当する行番号と原文、理由、修正方法を英語で示す。利用者のパス・原文はそのまま表示する。`Recheck` で再確認し、問題解消後はアイコンを消す。変更通知と停止が重なる場合は詳細内に `Refresh Index` を置く（TC-239）。
 ### Requirements
 - MUST: 成功したsnapshotがない初回index要求では、受付からsnapshot公開までSource欄に `Indexing…` を表示する。source確定前は `Detecting…`、workerのStarted応答後は選択されたFileList名またはWalkerを表示し、取得成功前のLoaded/Indexedや取得時刻は表示しない。未取得かつindex要求がない場合は `None · Not loaded` とする。
 - MUST: 成功して公開したindex snapshotにsource、root、request generation、取得時刻を保持する。FileListは Loaded、Walkerは Indexed と相対経過時間を表示し、tooltipでpathとUTC取得時刻を示す。取得情報は独立した幅制約付きrowへ配置し、長い更新・失敗表示も折り返して表示する。更新中・失敗時は直前の取得情報を維持し、起動間の永続化は行わない。
