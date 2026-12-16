@@ -597,19 +597,27 @@ where
     open_validated_filelist(filelist_path, should_cancel).map(|_| ())
 }
 
-pub(super) fn read_filelist_text_strict(filelist_path: &Path) -> std::io::Result<String> {
-    let file = File::open(filelist_path)?;
+// Preserve the exact serialized bytes (including a possible BOM) for
+// rollback. The writer strips the BOM only in the new file and comparisons.
+pub(super) fn read_filelist_snapshot(
+    filelist_path: &Path,
+    file: impl Read,
+    should_cancel: &impl Fn() -> bool,
+) -> std::io::Result<String> {
     let mut reader = BufReader::with_capacity(FILELIST_READ_BUFFER_BYTES, file);
     let mut raw = Vec::new();
     let mut text = String::new();
     let mut line_number = 1usize;
     let mut line_start_offset = 0usize;
     loop {
-        let bytes_read =
-            read_bounded_raw_line(&mut reader, &mut raw, filelist_path, line_number, &|| false)
-                .map_err(|err| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
-                })?;
+        let bytes_read = read_bounded_raw_line(
+            &mut reader,
+            &mut raw,
+            filelist_path,
+            line_number,
+            should_cancel,
+        )
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
         if bytes_read == 0 {
             return Ok(text);
         }
@@ -621,6 +629,9 @@ pub(super) fn read_filelist_text_strict(filelist_path: &Path) -> std::io::Result
             filelist_path,
         )
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+        if line_number == 1 && raw.starts_with(UTF8_BOM) {
+            text.push('\u{feff}');
+        }
         text.push_str(line.serialized_without_bom);
         line_start_offset = line_start_offset.saturating_add(bytes_read);
         line_number = line_number.saturating_add(1);

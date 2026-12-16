@@ -51,6 +51,8 @@ With change checks enabled, the active tab picks up saved settings automatically
 
 During a scan the writer renews `.flistwalker-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A check without changes records `.flistwalker-auto.checked`.
 
+Automatic updates check the parent folders for other FileLists. If a writer cannot list a parent folder or finds a FileList there, it leaves both the list and the check time unchanged. You can still search and recreate the list manually.
+
 The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. Leave the empty `.flistwalker-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. Each PC keeps its own cache. If a share provides file identity but no reliable change indicator, each PC can use a cache after checking the entire FileList. If identity is unavailable, FlistWalker parses the text as usual.
 
 ## Quick Start

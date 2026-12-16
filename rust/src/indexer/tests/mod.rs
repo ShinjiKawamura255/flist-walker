@@ -941,6 +941,59 @@ fn tc165_ancestor_opt_out_leaves_ancestor_unchanged() {
 }
 
 #[test]
+fn tc161_tc165_ancestor_append_never_discards_an_edit_during_planning() {
+    // Inject the same-size edit at each cancellation point. Planning may
+    // incorporate the edit or reject a stale plan, never overwrite the edit.
+    let mut checkpoints = 0;
+    for inject in 0.. {
+        if inject > checkpoints {
+            break;
+        }
+        let tmp = TempDir::new("ancestor-snapshot");
+        let root = tmp.path().join("child");
+        fs::create_dir(&root).unwrap();
+        let parent = tmp.path().join("FileList.txt");
+        fs::write(&parent, "old.txt\n").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let plan = super::filelist_writer::plan_filelist_write_cancellable_with_ancestor_boundary(
+            &root,
+            &[root.join("item")],
+            FileListWriteOptions {
+                allow_root_overwrite: false,
+                propagate_to_ancestors: true,
+            },
+            tmp.path().parent().unwrap(),
+            &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() == inject {
+                    fs::write(&parent, "new.txt\n").unwrap();
+                }
+                false
+            },
+        )
+        .unwrap();
+        if inject == 0 {
+            checkpoints = calls.get();
+            assert!(checkpoints > 0);
+            continue;
+        }
+        let report = execute_filelist_write_plan(&plan, &|| false);
+        let text = fs::read_to_string(&parent).unwrap();
+        assert!(text.starts_with("new.txt\n"), "checkpoint {inject}: {text}");
+        if plan.targets().len() == 1 {
+            // SP-001: failed ancestor preparation stops propagation only.
+            assert_eq!(report.status, FileListWriteStatus::Completed);
+            assert_eq!(text, "new.txt\n");
+        } else if report.status == FileListWriteStatus::Completed {
+            assert!(text.contains("child"));
+        } else {
+            assert!(report.committed.is_empty());
+            assert_eq!(text, "new.txt\n");
+        }
+    }
+}
+
+#[test]
 fn tc165_plan_materializes_all_ancestor_targets_before_execution() {
     let top = test_root("tc165-multi-ancestor");
     let parent = top.join("parent");
@@ -1403,6 +1456,70 @@ fn tc165_cancellation_during_plan_returns_clean_report_without_writes() {
     assert!(report.failed.is_empty());
     assert!(!root.join("FileList.txt").exists());
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tc165_peer_creation_during_serialization_requires_overwrite_consent() {
+    let tmp = TempDir::new("concurrent-creation");
+    let root = tmp.path();
+    let list = root.join("FileList.txt");
+    let calls = std::cell::Cell::new(0);
+    let result = plan_filelist_write_cancellable(
+        root,
+        &[root.join("item")],
+        FileListWriteOptions {
+            allow_root_overwrite: false,
+            propagate_to_ancestors: false,
+        },
+        &|| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                fs::write(&list, "peer\n").unwrap();
+            }
+            false
+        },
+    );
+    assert_eq!(fs::read_to_string(list).unwrap(), "peer\n");
+    let report = result.unwrap_err();
+    assert_eq!(report.status, FileListWriteStatus::Failed);
+    assert!(report.committed.is_empty());
+    assert!(report.summary().contains("consent"));
+}
+
+#[test]
+fn tc165_cancel_before_root_rename_restores_parent_even_if_cancel_stays_set() {
+    let tmp = TempDir::new("late-cancel");
+    let root = tmp.path().join("child");
+    fs::create_dir(&root).unwrap();
+    let parent = tmp.path().join("FileList.txt");
+    fs::write(&parent, "keep\n").unwrap();
+    let plan = super::filelist_writer::plan_filelist_write_cancellable_with_ancestor_boundary(
+        &root,
+        &[root.join("item")],
+        FileListWriteOptions {
+            allow_root_overwrite: false,
+            propagate_to_ancestors: true,
+        },
+        tmp.path().parent().unwrap(),
+        &|| false,
+    )
+    .unwrap();
+    let canceled = std::cell::Cell::new(false);
+    let report = execute_filelist_write_plan(&plan, &|| {
+        if fs::read_dir(&root)
+            .unwrap()
+            .any(|e| e.unwrap().path().extension().is_some_and(|s| s == "tmp"))
+        {
+            canceled.set(true);
+        }
+        canceled.get()
+    });
+    assert_eq!(report.status, FileListWriteStatus::Canceled);
+    assert_eq!(report.exit_code(), 130);
+    assert!(report.failed.is_empty());
+    assert_eq!(report.rolled_back, std::slice::from_ref(&parent));
+    assert_eq!(fs::read_to_string(parent).unwrap(), "keep\n");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
 }
 
 #[test]

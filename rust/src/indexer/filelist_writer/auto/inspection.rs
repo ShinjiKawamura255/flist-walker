@@ -1,0 +1,191 @@
+//! Observe the shared list and this PC's permission. A verified peer
+//! snapshot may seed a local cache, but only the writer can authorize a scan.
+use super::*;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Info {
+    pub enabled: bool,
+    pub approved: bool,
+    pub paused: bool,
+    pub hours: u64,
+    pub checked: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    pub digest: Option<String>,
+    pub problems: Vec<Problem>,
+    // Actual bytes inspected for opt-in, independent of the declared digest.
+    pub reviewed: Option<[u8; 32]>,
+}
+
+pub(super) fn permitted(path: &Path) -> bool {
+    let mut bytes = [0; 6];
+    regular(path).ok().flatten().is_some_and(|m| m.len() == 5)
+        && fs::File::open(path).is_ok_and(|mut file| {
+            file.read_exact(&mut bytes[..5]).is_ok()
+                && &bytes[..5] == b"allow"
+                && matches!(file.read(&mut bytes[5..]), Ok(0))
+        })
+}
+
+pub(super) fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>> {
+    let marker = root.join(CHECK);
+    let Some(meta) = regular(&marker)? else {
+        return Ok(None);
+    };
+    ensure!(
+        meta.len() == 72,
+        "Unexpected check marker. Automatic update paused"
+    );
+    // Another PC can replace this file between a path stat and open.
+    // Always pair the digest with the timestamp from the same handle.
+    let mut file = fs::File::open(&marker)?;
+    let mut record = [0; 72];
+    file.read_exact(&mut record)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.len() == 72,
+        "Unexpected check marker. Automatic update paused"
+    );
+    let recorded = std::str::from_utf8(&record)?
+        .strip_prefix("FWCHECK1")
+        .context("Unknown check marker")?;
+    ensure!(
+        recorded.len() == 64 && recorded.bytes().all(|c| c.is_ascii_hexdigit()),
+        "Invalid check marker"
+    );
+    Ok((recorded == digest).then_some(meta.modified()?))
+}
+
+struct Inspection {
+    policy: Policy,
+    verified: bool,
+    reviewed: Option<[u8; 32]>,
+}
+
+fn read_policy(
+    path: &Path,
+    len: usize,
+    review: bool,
+    cancel: &impl Fn() -> bool,
+) -> Result<Inspection> {
+    use filelist_cache::PolicyHint;
+    let cached_digest = match filelist_cache::policy_hint(path, len, cancel) {
+        Some(PolicyHint::VerifiedHeader(header)) if !review => {
+            return Ok(Inspection {
+                policy: Policy::parse(&header),
+                verified: true,
+                reviewed: None,
+            });
+        }
+        Some(PolicyHint::ContentDigest(digest)) => Some(digest),
+        _ => None,
+    };
+    let mut file = fs::File::open(path)?;
+    #[cfg(test)]
+    filelist_cache::SOURCE_READS.set(filelist_cache::SOURCE_READS.get() + 1);
+    let mut data = Vec::new();
+    file.by_ref().take(4100).read_to_end(&mut data)?;
+    let p = Policy::parse(&data);
+    if len > LIMIT || (!review && !p.enabled && len > data.len()) {
+        return Ok(Inspection {
+            policy: p,
+            verified: false,
+            reviewed: None,
+        });
+    }
+    let mut buf = [0; 65536];
+    loop {
+        ensure!(!cancel(), "Canceled");
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(data.len() + n <= LIMIT, "FileList grew during verification");
+        data.extend_from_slice(&buf[..n]);
+    }
+    let valid = p.matches(&data);
+    if valid
+        && data.len() == len
+        && !cancel()
+        && !cached_digest
+            .is_some_and(|digest| filelist_cache::matches_content(&data, digest, cancel))
+    {
+        filelist_cache::publish(path, &data, cancel);
+    }
+    let reviewed = (!valid).then(|| Sha256::digest(&data).into());
+    Ok(Inspection {
+        policy: p,
+        verified: valid,
+        reviewed,
+    })
+}
+
+pub(super) fn inspect(
+    root: &Path,
+    path: &Path,
+    permit: &Path,
+    review: bool,
+    cancel: &impl Fn() -> bool,
+) -> Result<Info> {
+    let meta = regular(path)?.context("FileList was removed")?;
+    let Inspection {
+        policy: p,
+        verified,
+        reviewed,
+    } = read_policy(path, usize::try_from(meta.len())?, review, cancel)?;
+    let approved = permitted(permit);
+    let checked = if approved && p.enabled {
+        last_check(root, p.digest.as_deref().unwrap_or_default())?
+    } else {
+        None
+    };
+    let mut problems = p.problems.clone();
+    if p.enabled && !verified {
+        let (reason, fix) = if meta.len() > LIMIT as u64 {
+            (
+                "FileList exceeds 128 MiB.",
+                "Use manual updates for this list.",
+            )
+        } else if p.digest.is_none() {
+            (
+                "BodySHA256 is missing.",
+                "Review the list, then choose Accept edits and resume.",
+            )
+        } else {
+            (
+                "The FileList body was edited.",
+                "Review the changes, then choose Accept edits and resume.",
+            )
+        };
+        problems.push(Problem {
+            line: None,
+            text: String::new(),
+            reason,
+            fix,
+            error: true,
+        });
+    }
+    Ok(Info {
+        problems,
+        enabled: p.enabled,
+        approved,
+        paused: p.invalid || (p.enabled && !verified),
+        hours: p.hours(root),
+        checked,
+        modified: Some(meta.modified()?),
+        digest: p.digest,
+        reviewed,
+    })
+}
+
+impl Info {
+    pub(crate) fn due(&self) -> bool {
+        self.enabled
+            && self.approved
+            && !self.paused
+            && self
+                .modified
+                .max(self.checked)
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d.as_secs() >= self.hours * 3600)
+    }
+}

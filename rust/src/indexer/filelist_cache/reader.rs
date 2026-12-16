@@ -12,7 +12,7 @@ pub(super) struct Cache {
     bytes: Vec<u8>,
     prefix: Range<usize>,
     payload: Option<usize>,
-    expected: [u8; 32],
+    stamp: Stamp,
 }
 
 fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Option<()> {
@@ -25,6 +25,19 @@ fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Opt
         CACHE_BYTES.set(CACHE_BYTES.get() + chunk.len());
     }
     Some(())
+}
+
+fn verify_generation<T>(
+    list: &Path,
+    size: usize,
+    expected: [u8; 32],
+    restore: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if expected != version::observe(list, size)? {
+        return None;
+    }
+    let result = restore()?;
+    (expected == version::observe(list, size)?).then_some(result)
 }
 
 impl Cache {
@@ -81,20 +94,21 @@ impl Cache {
             bytes,
             prefix: pos..pos + prefix_len,
             payload,
-            expected,
+            stamp: if magic == CONTENT {
+                Stamp::Content(expected)
+            } else {
+                Stamp::Generation(expected)
+            },
         })
     }
 
     pub(super) fn policy_hint(self, list: &Path, size: usize) -> Option<PolicyHint> {
-        if self.bytes.starts_with(CONTENT) {
-            return Some(PolicyHint::ContentDigest(self.expected));
+        match self.stamp {
+            Stamp::Content(digest) => Some(PolicyHint::ContentDigest(digest)),
+            Stamp::Generation(expected) => verify_generation(list, size, expected, || {
+                Some(PolicyHint::VerifiedHeader(self.bytes[self.prefix].to_vec()))
+            }),
         }
-        if self.expected != version::observe(list, size)? {
-            return None;
-        }
-        let header = self.bytes[self.prefix].to_vec();
-        (self.expected == version::observe(list, size)?)
-            .then_some(PolicyHint::VerifiedHeader(header))
     }
 
     pub(super) fn lookup(
@@ -104,15 +118,13 @@ impl Cache {
         query: Option<&str>,
         cancel: &impl Fn() -> bool,
     ) -> Option<Lookup> {
-        let expected = self.expected;
-        if !self.bytes.starts_with(CONTENT) {
-            if expected != version::observe(list, size)? {
-                return None;
+        let expected = match self.stamp {
+            Stamp::Generation(value) => {
+                return verify_generation(list, size, value, || self.decode(size, query, cancel))
+                    .map(Lookup::Cached);
             }
-            let hit = self.decode(size, query, cancel)?;
-            return (expected == version::observe(list, size)?).then_some(Lookup::Cached(hit));
-        }
-
+            Stamp::Content(value) => value,
+        };
         let (mut file, before) = version::open(list, size)?;
         let mut hash = Sha256::new();
         scan(&mut file, size, cancel, |chunk| {
@@ -274,12 +286,11 @@ impl Cache {
         changes: &super::super::auto::refresh::Changes,
         cancel: &impl Fn() -> bool,
     ) -> Option<Reuse> {
-        let stamp = if self.bytes.starts_with(CONTENT) {
-            checksum(original, cancel)?
-        } else {
-            version::observe(list, original.len())?
+        let matches = match self.stamp {
+            Stamp::Content(digest) => matches_content(original, digest, cancel),
+            Stamp::Generation(value) => version::observe(list, original.len())? == value,
         };
-        if stamp != self.expected {
+        if !matches {
             return None;
         }
         let mut data = vec![0; self.payload?];
@@ -480,6 +491,7 @@ mod tests {
                     bytes.extend(packed);
                 }
                 bytes.extend(Sha256::digest(&bytes));
+                prepare_store(&path).unwrap();
                 store_image(&path, &bytes, &|| false).unwrap();
                 SOURCE_READS.set(0);
                 let Some(PolicyHint::VerifiedHeader(saved)) =
