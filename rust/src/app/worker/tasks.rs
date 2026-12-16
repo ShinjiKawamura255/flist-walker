@@ -757,9 +757,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                         &cancellation_requested,
                     ) {
                         Ok(plan) => {
-                            let existing_path = std::fs::symlink_metadata(plan.root_target())
-                                .is_ok()
-                                .then(|| plan.root_target().to_path_buf());
+                            let existing_path = plan.existing_root_target().map(Path::to_path_buf);
                             let ancestor_confirmation_needed = plan
                                 .targets()
                                 .iter()

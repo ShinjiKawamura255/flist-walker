@@ -176,6 +176,17 @@ impl FileListWritePlan {
         &self.root_target
     }
 
+    pub(crate) fn existing_root_target(&self) -> Option<&Path> {
+        // Consent follows the snapshot we may replace. A transient stat
+        // failure must never turn a planned overwrite into a new file.
+        self.targets
+            .iter()
+            .find(|target| {
+                target.kind == FileListWriteTargetKind::Root && target.prior.bytes.is_some()
+            })
+            .map(|target| target.path.as_path())
+    }
+
     pub fn targets(&self) -> &[FileListWriteTarget] {
         &self.targets
     }
