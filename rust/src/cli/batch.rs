@@ -21,10 +21,10 @@ use crate::ignore_list::{
     load_ignore_terms_from_path_result,
 };
 use crate::indexer::{
-    build_index_with_metadata_cancellable_and_options,
-    build_index_with_metadata_from_discovery_cancellable_and_options, execute_filelist_write_plan,
-    find_filelist_in_first_level_cancellable, is_index_build_cancelled,
-    plan_filelist_write_cancellable, FileListWriteOptions, FileListWriteReport,
+    build_from_discovery, build_index_with_metadata_cancellable_and_options,
+    execute_filelist_write_plan, find_filelist_in_first_level_cancellable,
+    is_index_build_cancelled, plan_filelist_write_cancellable, FileListWriteOptions,
+    FileListWriteReport,
 };
 use crate::path_utils::{normalize_path_for_display, output_path_bytes};
 use crate::persistence::load_persisted_roots_and_history;
@@ -421,19 +421,19 @@ fn run_cli_with_backend(
     if args.progress {
         eprintln!("Indexing {}...", root.display());
     }
-    let indexed_entries = match build_index_with_metadata_from_discovery_cancellable_and_options(
+    let (indexed_entries, indexed_count) = match build_from_discovery(
         root,
         use_filelist,
         discovered_filelist,
-        include_files,
-        include_dirs,
+        (include_files, include_dirs),
         crate::indexer::WalkOptions {
             max_depth: args.max_depth(),
             follow_links: args.follow_links,
         },
+        (!args.regex).then(|| args.query.trim()),
         || cancelled.load(Ordering::Relaxed),
     ) {
-        Ok(result) => result.entries,
+        Ok((result, total)) => (result.entries, total),
         Err(error) if is_index_build_cancelled(&error) => return Ok(BatchOutcome::Cancelled),
         Err(error) => return Err(error),
     };
@@ -443,7 +443,7 @@ fn run_cli_with_backend(
     if args.progress {
         eprintln!(
             "Indexed {} candidate(s) in {} ms; filtering and searching...",
-            indexed_entries.len(),
+            indexed_count,
             index_started.elapsed().as_millis()
         );
     }

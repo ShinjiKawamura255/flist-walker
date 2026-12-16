@@ -1,0 +1,326 @@
+//! A disposable, private accelerator for canonical writer output. Never
+//! discover FileLists through cache files or publish a partially decoded hit.
+mod codec;
+mod paths;
+
+use crate::path_bitmap::{Bitmap, BLOCK};
+use codec::{number, pack, put, take, unpack};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+const MAGIC: &[u8] = b"FWLIST03";
+const MIN: usize = 256 * 1024;
+const MAX: usize = 64 * 1024 * 1024;
+const MAX_ROWS: usize = 1_200_000;
+const CHUNK: usize = 64 * 1024;
+const BLOCK_BYTES: usize = 40 * 1024;
+
+#[cfg(test)]
+thread_local! {static TEST_DIR:std::cell::RefCell<Option<PathBuf>>=const{std::cell::RefCell::new(None)};}
+#[cfg(test)]
+pub(super) fn with_test_dir(path: &Path, f: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_DIR.set(None);
+        }
+    }
+    let _reset = Reset;
+    TEST_DIR.set(Some(path.to_owned()));
+    f();
+}
+
+#[cfg(test)]
+pub(super) fn location(list: &Path) -> Option<PathBuf> {
+    slot(list).map(|(path, _)| path)
+}
+
+fn slot(list: &Path) -> Option<(PathBuf, [u8; 32])> {
+    #[cfg(test)]
+    let dir = TEST_DIR.with(|d| d.borrow().clone())?;
+    #[cfg(not(test))]
+    let dir = crate::runtime_config::settings_base_dir()?.join("filelist-cache");
+    if !dir.is_absolute() {
+        return None;
+    }
+    let canonical = list.canonicalize().ok()?;
+    // Self-reference detection depends on the list's own spelling.
+    if canonical.file_name() != list.file_name() {
+        return None;
+    }
+    let key = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    // Fixed slots bound disk use without directory scans or a cleanup task.
+    Some((dir.join(format!("{:02x}.bin", key[0] % 8)), key.into()))
+}
+
+fn private(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn checksum(bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<[u8; 32]> {
+    let mut hash = Sha256::new();
+    for part in bytes.chunks(CHUNK) {
+        if cancel() {
+            return None;
+        }
+        hash.update(part);
+    }
+    Some(hash.finalize().into())
+}
+
+fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
+    let mut bytes = MAGIC.to_vec();
+    put(&mut bytes, text.len());
+    bytes.extend(key);
+    bytes.extend(checksum(text, cancel)?);
+    // The writer deduplicates entries, but an embedded newline in a Unix
+    // filename could still produce duplicate logical lines.
+    let mut seen = std::collections::HashSet::new();
+    let nested_flag = bytes.len();
+    bytes.push(0);
+    let mut rest = text;
+    let mut rows = Vec::with_capacity(BLOCK);
+    while !rest.is_empty() {
+        if cancel() {
+            return None;
+        }
+        rows.clear();
+        let mut len = 0;
+        while !rest.is_empty() && rows.len() < BLOCK {
+            let end = rest[..rest.len().min(4097)]
+                .iter()
+                .position(|&b| b == b'\n')?;
+            if len + end + 1 > BLOCK_BYTES {
+                break;
+            }
+            let line = std::str::from_utf8(&rest[..end]).ok()?;
+            if !paths::plain(line) || !seen.insert(line) || seen.len() > MAX_ROWS {
+                return None;
+            }
+            if matches!(
+                line.rsplit(std::path::MAIN_SEPARATOR).next(),
+                Some("FileList.txt" | "filelist.txt")
+            ) && list.file_name()? != line
+            {
+                bytes[nested_flag] = 1;
+            }
+            rows.push(line);
+            len += end + 1;
+            rest = &rest[end + 1..];
+        }
+        let mut bits = Bitmap::new(rows.len());
+        for (i, line) in rows.iter().enumerate() {
+            bits.add(i, line.as_bytes());
+        }
+        put(&mut bytes, rows.len());
+        put(&mut bytes, len);
+        let (front, packed) = paths::encode(&rows);
+        bytes.push(front.into());
+        bytes.extend(pack(&bits.encode()));
+        bytes.extend(packed);
+        if bytes.len() + 32 >= text.len() {
+            return None;
+        }
+    }
+    bytes.extend(checksum(&bytes, cancel)?);
+    Some(bytes)
+}
+
+pub(super) fn publish(list: &Path, text: &[u8], cancel: &impl Fn() -> bool) -> Option<()> {
+    if !(MIN..=MAX).contains(&text.len()) || cancel() {
+        return None;
+    }
+    let (path, key) = slot(list)?;
+    let bytes = encode(list, key, text, cancel)?;
+    let dir = path.parent()?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir).ok()?;
+    if !private(dir) || cancel() {
+        return None;
+    }
+    crate::fs_atomic::write_bytes_atomic(&path, &bytes).ok()
+}
+
+// A single compact allocation, rather than keeping an extra PathBuf for
+// every entry while streaming to the GUI. Ranges are checked UTF-8 lines.
+pub(super) struct Hit {
+    text: Vec<u8>,
+    ranges: Vec<std::ops::Range<u32>>,
+    pub(super) projected_total: Option<usize>,
+}
+impl Hit {
+    pub(super) fn paths<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.ranges.iter().map(move |r| {
+            root.join(
+                std::str::from_utf8(&self.text[r.start as usize..r.end as usize])
+                    .expect("validated cache range"),
+            )
+        })
+    }
+}
+
+fn read(path: &Path, len: usize, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut data = Vec::with_capacity(len);
+    let mut buf = [0; CHUNK];
+    loop {
+        if cancel() {
+            return None;
+        }
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            return (data.len() == len).then_some(data);
+        }
+        if n > len - data.len() {
+            return None;
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn decode(
+    mut src: &[u8],
+    text: Vec<u8>,
+    query: Option<&str>,
+    cancel: &impl Fn() -> bool,
+) -> Option<Hit> {
+    // Never project a list before its nested overrides have been applied.
+    let query = match take(&mut src, 1)? {
+        [0] => query,
+        [1] => None,
+        _ => return None,
+    };
+    let mut ranges = Vec::new();
+    let mut total = 0;
+    let mut offset = 0usize;
+    while !src.is_empty() {
+        if cancel() {
+            return None;
+        }
+        let n = number(&mut src)?;
+        if !(1..=BLOCK).contains(&n) || total + n > MAX_ROWS {
+            return None;
+        }
+        let block_len = number(&mut src)?;
+        if block_len > BLOCK_BYTES || block_len < n * 2 || offset + block_len > text.len() {
+            return None;
+        }
+        let front = match take(&mut src, 1)? {
+            [0] => false,
+            [1] => true,
+            _ => return None,
+        };
+        let masks = if let Some(q) = query {
+            let bits = unpack(&mut src)?;
+            Bitmap::decode(&bits, n)?.masks(q).collect::<Vec<_>>()
+        } else {
+            codec::skip(&mut src)?;
+            vec![u64::MAX; n.div_ceil(64)]
+        };
+        if masks.iter().all(|&word| word == 0) {
+            codec::skip(&mut src)?;
+            total += n;
+            offset += block_len;
+            continue;
+        }
+        let start = offset;
+        paths::decode(&unpack(&mut src)?, n, front, |i, path| {
+            let end = offset + path.len();
+            if end - start > BLOCK_BYTES
+                || text.get(offset..end)? != path
+                || text.get(end) != Some(&b'\n')
+            {
+                return None;
+            }
+            std::str::from_utf8(path).ok()?;
+            if masks[i / 64] & (1 << (i % 64)) != 0 {
+                ranges.push(offset as u32..end as u32);
+            }
+            offset = end + 1;
+            Some(())
+        })?;
+        if offset - start != block_len {
+            return None;
+        }
+        total += n;
+    }
+    if offset != text.len() || cancel() {
+        return None;
+    }
+    Some(Hit {
+        text,
+        ranges,
+        projected_total: query.map(|_| total),
+    })
+}
+
+fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
+    if list.parent() != Some(root) {
+        return None;
+    }
+    let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
+    if !(MIN..=MAX).contains(&size) {
+        return None;
+    }
+    let (path, key) = slot(list)?;
+    if !private(path.parent()?) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() >= size as u64 {
+        return None;
+    }
+    let bytes = read(&path, meta.len() as usize, cancel)?;
+    let (body, tag) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+    let mut src = body;
+    if take(&mut src, MAGIC.len())? != MAGIC
+        || number(&mut src)? != size
+        || take(&mut src, 32)? != key
+        || checksum(body, cancel)? != tag
+    {
+        return None;
+    }
+    let text = read(list, size, cancel)?;
+    if take(&mut src, 32)? != checksum(&text, cancel)? {
+        return None;
+    }
+    decode(
+        src,
+        text,
+        q.filter(|q| crate::path_bitmap::supported(q)),
+        cancel,
+    )
+}
+
+pub(super) fn load(
+    list: &Path,
+    root: &Path,
+    q: Option<&str>,
+    cancel: &impl Fn() -> bool,
+) -> anyhow::Result<Option<Hit>> {
+    let hit = try_load(list, root, q, cancel);
+    if cancel() {
+        anyhow::bail!("superseded");
+    }
+    Ok(hit)
+}

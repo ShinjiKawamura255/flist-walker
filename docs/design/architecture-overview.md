@@ -4,6 +4,8 @@
 - DES-001 Index Source Resolver
 - 役割: FileList 優先モード有効時に `FileList.txt`/`filelist.txt`（`filelist.txt` の大小違い含む）を検出して優先読み込み。
 - 役割補足: root discovery と write target planning は共通の純粋な名前precedence helperを使い、`FileList.txt`、`filelist.txt`、case-sensitiveな非canonical辞書順で決定する。canonical 2名の直接probe後のfallback scanは候補全体から最小名を選び、filesystemの列挙順へ依存しない。
+- `filelist_cache` はルート確定後、256 KiB〜64 MiB、120 万行以内、各行 4096 バイト以下の重複がない標準的な相対パスを対象に、テキストより小さくなる場合だけ原子的に保存する。正規化した FileList パスのハッシュで 8 枠の保存先を選び、衝突時は置換する。保存元パスの SHA-256 全体と形式、キャッシュ本体の SHA-256、正本の SHA-256 を検査し、復元した行と正本を照合する。
+- 1 ブロックは最大 1024 行、元テキスト 40 KiB。ディレクトリ辞書と共通接頭辞の差分（32 件ごとに完全パス）を比較し、圧縮後に 5% 以上小さくなる場合に限り差分を採用する。パスとビットマップは別々に無圧縮、LZ4 一重、二重から最小のものを選ぶ。各展開先を 64 KiB 以下に制限する。
 - 役割補足: `filelist_reader` は同じ open handle を 64 KiB 以下の chunk で事前検証し、UTF-8 と先頭 UTF-8 BOM だけを受理する。UTF-16 BOM、NUL、不正/途中切れ UTF-8、1 MiB 超の論理行は候補 callback 前に path/offset/limit を伴う error とし、validation 後は `BufReader::seek(SeekFrom::Start(0))` で内部 buffer を破棄してから strict byte-line parser を実行する。
 - 役割補足: `filelist_hierarchy` は child FileList を local replacement vector へ完全に読み込んでから subtree を置換する。`filelist_writer` は UTF-8 BOM なしで生成し、祖先 FileList の重複判定/追記では同じ strict validator を使って先頭 BOM を参照文字列から除外し、拒否対象の親を変更しない。祖先 discovery は canonical 2 名を列挙とは独立に probe し、scan が不完全なら partial candidate を破棄して直接確認済み候補だけを処理後に上位 traversal を停止する。祖先 target の inspect/read/prepare failure も optional propagation だけを停止し、strict な root target と既に計画済みの下位祖先 target を維持する。
 - 役割補足: validation と parse の間の in-place valid UTF-8 rewrite は一貫 snapshot を保証しない。parser は parse 中も strict UTF-8/NUL/行上限/cancel を確認し、安定した拒否入力の zero-callback と invalid child の no-subtree-mutation を保証する。
@@ -15,6 +17,8 @@
 - 実装: `rust/src/indexer/mod.rs`, `rust/src/indexer/filelist_reader.rs`, `rust/src/indexer/filelist_hierarchy.rs`, `rust/src/indexer/walker.rs`
 
 - DES-003 Fuzzy Search Engine
+- ASCII 英数字 1〜64 バイトの通常語は、36 文字種 × パスの 4 区間のビットマップで、同じ区間または後続区間に次の文字がある候補を残す。階層リストを含まない batch CLI は保存済みの相対パス索引を使い、候補ゼロのブロックはパス展開を省く。
+- GUI/TUI では表示対象がフィルターや索引の途中更新で変わるため、検索 worker が同じ候補配列を再検索するときにフルパスから作る。16,384〜120 万件、各パス 4096 バイト以下の 1 snapshot 分だけを弱参照の同一性で管理する。prefix cache を優先し、候補が半数を超えた場合は通常走査する。
 - regex matcher の構築前に top-level OR を正規化し、空枝を除去する。exact枝はASCII case条件と厳密anchorを保持したescaped literalとして組み込み、regex group/class/escapeは維持する。
 - 役割: query domain の `CompiledQuery` / `PreparedCandidate` / `QueryEvaluation` がクエリ解釈（`'` `!` `^` `$` `|`）、候補文字列正規化、match/visibility、既存 score/bonus、任意の文字 index highlight span を一元的に担う。非 regex の `^`/`$` は隣接文字制約付きファジーとして評価し、regex モードでも plain include token は regex へ昇格させず、regex 構文を含む token だけを regex matcher として扱う。
 - 役割補足: 空白で分割した通常語 token は AND 条件で絞り込みつつ、score では token ごとのリテラル一致を subsequence 一致より優先して順位付けする。

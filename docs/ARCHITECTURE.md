@@ -24,6 +24,8 @@ FlistWalker は Rust 製の GUI/CLI ハイブリッド検索ツールで、FileL
   - public indexer facade、`IndexSource` / `IndexBuildResult`、index build orchestration を担当する。
 - [indexer/filelist_reader.rs](../rust/src/indexer/filelist_reader.rs)
   - FileList 検出、stream parse、hierarchy 読み込みを担当する。
+- [indexer/filelist_cache](../rust/src/indexer/filelist_cache/mod.rs)
+  - 作成後の圧縮キャッシュ保存と照合、単発検索用の候補抽出を担当する。出現区間の判定は [path_bitmap.rs](../rust/src/path_bitmap.rs) を対話検索と共有する。
 - [indexer/filelist_hierarchy.rs](../rust/src/indexer/filelist_hierarchy.rs)
   - nested FileList override の queue/discovery、mtime precedence、subtree replacement を担当する。
 - [indexer/filelist_writer.rs](../rust/src/indexer/filelist_writer.rs)
@@ -41,7 +43,7 @@ FlistWalker は Rust 製の GUI/CLI ハイブリッド検索ツールで、FileL
 - [search/match_eval.rs](../rust/src/search/match_eval.rs)
   - query compile、literal/regex match、searchable entry materialization、candidate score evaluation を担当する。
 - [search/cache.rs](../rust/src/search/cache.rs)
-  - prefix cache と snapshot key を担当する。
+  - prefix cache、snapshot key、同じ候補集合を再検索する際のビットマップを担当する。
 - [search/config.rs](../rust/src/search/config.rs)
   - parallel threshold / thread count / execution mode 判定を担当する。
 - [search/execute.rs](../rust/src/search/execute.rs)

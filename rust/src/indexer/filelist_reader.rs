@@ -236,27 +236,51 @@ pub fn build_entries_from_filelist_hierarchy_with_max_depth<C>(
 where
     C: Fn() -> bool,
 {
-    let root_modified = filelist_modified_time(filelist_path);
-    let mut entries = Vec::new();
-    parse_filelist_stream_with_max_depth(
+    read_hierarchy(
         filelist_path,
         root,
-        include_files,
-        include_dirs,
+        (include_files, include_dirs),
         max_depth,
+        None,
+        should_cancel,
+    )
+    .map(|(entries, _)| entries)
+}
+
+// Only a one-shot batch query may request a projected snapshot. A cache
+// miss continues through the normal reader without another lookup.
+pub(super) fn read_hierarchy<C: Fn() -> bool>(
+    filelist_path: &Path,
+    root: &Path,
+    kinds: (bool, bool),
+    max_depth: MaxDepth,
+    batch_query: Option<&str>,
+    should_cancel: C,
+) -> Result<(Vec<PathBuf>, usize)> {
+    let root_modified = filelist_modified_time(filelist_path);
+    let mut entries = Vec::new();
+    if let Some(total) = read_stream(
+        filelist_path,
+        root,
+        kinds,
+        max_depth,
+        batch_query,
         &should_cancel,
         |path, _is_dir| entries.push(path),
-    )?;
+    )? {
+        return Ok((entries, total));
+    }
     apply_nested_filelist_overrides(
         filelist_path,
         root,
         root_modified,
         &mut entries,
-        (include_files, include_dirs),
+        kinds,
         max_depth,
         &should_cancel,
     )?;
-    Ok(entries)
+    let total = entries.len();
+    Ok((entries, total))
 }
 
 pub fn apply_filelist_hierarchy_overrides<C>(
@@ -623,12 +647,46 @@ pub fn parse_filelist_stream_with_max_depth<F, C>(
     include_dirs: bool,
     max_depth: MaxDepth,
     should_cancel: C,
-    mut on_entry: F,
+    on_entry: F,
 ) -> Result<()>
 where
     F: FnMut(PathBuf, Option<bool>),
     C: Fn() -> bool,
 {
+    read_stream(
+        filelist_path,
+        root,
+        (include_files, include_dirs),
+        max_depth,
+        None,
+        should_cancel,
+        on_entry,
+    )
+    .map(|_| ())
+}
+
+fn read_stream(
+    filelist_path: &Path,
+    root: &Path,
+    (include_files, include_dirs): (bool, bool),
+    max_depth: MaxDepth,
+    batch_query: Option<&str>,
+    should_cancel: impl Fn() -> bool,
+    mut on_entry: impl FnMut(PathBuf, Option<bool>),
+) -> Result<Option<usize>> {
+    if include_files && include_dirs && max_depth.is_unlimited() {
+        if let Some(hit) =
+            super::filelist_cache::load(filelist_path, root, batch_query, &should_cancel)?
+        {
+            for path in hit.paths(root) {
+                if should_cancel() {
+                    anyhow::bail!("superseded");
+                }
+                on_entry(path, None);
+            }
+            return Ok(hit.projected_total);
+        }
+    }
     let mut reader = open_validated_filelist(filelist_path, &should_cancel)?;
 
     let mut raw = Vec::new();
@@ -696,7 +754,7 @@ where
             break;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn resolve_filelist_entry_candidates(

@@ -239,7 +239,9 @@ fn rank_search_results_cancellable_with_cache(
         None
     } else {
         prefix_cache.as_deref_mut().and_then(|cache| {
-            cache.lookup_candidates(entries, root, ignore_case, prefer_relative, &query_trimmed)
+            cache
+                .lookup_candidates(entries, root, ignore_case, prefer_relative, &query_trimmed)
+                .or_else(|| cache.bitmap_candidates(entries, &query_trimmed, cancellation))
         })
     };
     let evaluated_candidate_count = if query_trimmed.is_empty() {

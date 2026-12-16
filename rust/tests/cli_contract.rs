@@ -2307,3 +2307,66 @@ fn tc_111_cli_profiles_copy_gui_config_once_without_changing_it() {
         assert_eq!(fs::read(&gui).unwrap(), original);
     }
 }
+
+#[test]
+fn tc_237_cli_created_filelist_cache_matches_text_across_processes() {
+    let base = test_root("cache");
+    let root = base.join("data");
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&root).unwrap();
+    for i in 0..3200 {
+        let name = format!(
+            "{}_{}_{i:05}.txt",
+            if i % 100 == 0 { "xyz" } else { "abc" },
+            "sample".repeat(13)
+        );
+        fs::write(root.join(name), []).unwrap();
+    }
+    let run = |settings: &std::path::Path, args: &[&str]| {
+        let mut cmd = cli_command_in_settings(settings);
+        cmd.arg("--cli")
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let created = run(&home, &["--create-filelist"]);
+    assert!(created.status.success(), "{:?}", created.stderr);
+    let dir = home
+        .join(if cfg!(windows) {
+            "flistwalker"
+        } else {
+            ".flistwalker"
+        })
+        .join("filelist-cache");
+    let cache = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    let source = root.join("FileList.txt");
+    assert!(cache.metadata().unwrap().len() < source.metadata().unwrap().len());
+    let empty = base.join("other");
+    fs::create_dir(&empty).unwrap();
+    for q in ["XYZ", "txt", "'sample", "xyz|abc", "!xyz"] {
+        let args = [
+            q,
+            "--source",
+            "filelist",
+            "--sort",
+            "name-desc",
+            "--limit",
+            "11",
+            "--no-ignore",
+        ];
+        let hit = run(&home, &args);
+        let plain = run(&empty, &args);
+        assert!(hit.status.success() && plain.status.success());
+        assert_eq!(hit.stdout, plain.stdout);
+        assert_eq!(String::from_utf8(hit.stdout).unwrap().lines().count(), 11);
+    }
+    fs::write(cache, b"invalid").unwrap();
+    let args = ["xyz", "--source", "filelist", "--no-ignore"];
+    assert_eq!(run(&home, &args).stdout, run(&empty, &args).stdout);
+    fs::write(&source, "xyz-new.txt\n").unwrap();
+    assert_eq!(run(&home, &args).stdout, b"xyz-new.txt\n");
+    fs::remove_dir_all(base).unwrap();
+}

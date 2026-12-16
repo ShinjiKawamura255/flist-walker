@@ -8,6 +8,8 @@
 - MUST: 上記の非canonical名が複数存在できるfilesystemでは、case-sensitiveなファイル名の辞書順で最初の候補を選ぶ。`read_dir` の列挙順へ依存してはならず、読み込みとFileList作成の既存target選択は同じ `FileList.txt`、`filelist.txt`、非canonical辞書順の優先規則を使う。
 - MUST: FileList 検出中に同一 tab の新しい request_id が発行された場合、root 直下の discovery は次の候補確認前に中断し、旧 request は `Canceled` として終端しなければならない。
 - MUST: 空行と `#` コメント行を無視する。
+- FileList 作成でルートのテキストを正常に確定した後に限り、設定ディレクトリの `filelist-cache` に再生成可能な圧縮索引を保存できる。キャッシュの失敗・取消は確定済みの書き込み結果を変更しない。読み込みだけでは作成しない。
+- ルート直下の正本と内容が一致し、ファイル・フォルダ両方かつ深さ無制限の場合だけキャッシュを使える。欠損・破損・版違い・不一致・未対応形式では従来のテキスト解析に戻る。確定まで候補を通知せず、取消時は旧要求の結果を破棄する。階層 FileList の優先規則は維持する（TC-237）。
 - MUST: root と階層の FileList は UTF-8 として読み込む。byte offset 0 の UTF-8 BOM (`EF BB BF`) は 1 個だけ任意とし、候補文字列には含めない。UTF-8 BOM の有無、LF/CRLF、ASCII/非 ASCII path の違いで候補解釈を変えてはならない。
 - MUST: UTF-16LE/BE BOM、NUL byte、不正または途中切れ UTF-8 を locale、置換文字、または文字コード推測で復号してはならない。FileList path と `expected UTF-8 (optional BOM)`、不正 byte offset または拒否理由を含むエラーで失敗しなければならない。
 - MUST: optional BOM と CR/LF を除く 1 論理行の encoded payload は 1 MiB 以下とする。上限超過は候補化せず、FileList path と上限を含むエラーで失敗しなければならない。
@@ -118,6 +120,7 @@
 
 ## SP-007 性能
 ### Requirements
+- 英数字だけの通常語では、文字の出現区間から不一致と確定できる行を事前に除ける。最終的な一致判定は既存の matcher が行い、一致総数・スコア・順位を変えない。単発検索で間引いた集合を対話検索に再利用しない（TC-237）。
 - MUST: 同一候補集合でスコアが同点なら元の候補順を保つ。prefix cache の有無や入力過程、逐次・並列評価によって limit 境界の結果を変えない。
 - SHOULD: 10万件規模で検索応答 100ms 未満を目標とする。
 - SHOULD: インデックス構築中も UI 操作が停止しない。

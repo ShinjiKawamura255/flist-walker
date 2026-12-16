@@ -4,6 +4,7 @@
 | TC ID | Level | Purpose | Related SP |
 | --- | --- | --- | --- |
 | TC-001 | unit+integration | 純粋な候補selectionへ順序を変えた入力を与え、`FileList.txt`、`filelist.txt`、case-sensitiveな非canonical辞書順の決定的な優先検出を全platformで固定する。distinct case variantを作成できるfilesystemでは、作成順や`read_dir`列挙順に依存しないroot discoveryもtemporary directoryで検証する [`find_filelist_prefers_uppercase_name`](../../rust/src/indexer/tests/mod.rs) | SP-001 |
+| TC-237 | unit+integration | [FileList](../../rust/src/indexer/tests/filelist_cache.rs) の `tc_237_written_cache_preserves_order_and_rejects_stale_or_corrupt_data`、`tc_237_identical_text_from_another_list_cannot_supply_nested_policy`、`tc_237_batch_never_hides_nested_lists_and_checks_cancellation`、[展開境界](../../rust/src/indexer/filelist_cache/codec.rs) の `tc_237_checked_layers`、[検索](../../rust/src/search/tests/mod.rs) の `tc_237_bitmap_tracks_snapshot_and_preserves_scores_and_order`、[別プロセスのCLI](../../rust/tests/cli_contract.rs) の `tc_237_cli_created_filelist_cache_matches_text_across_processes` で互換性と候補削減を確認する。 | SP-001, SP-003, SP-007 |
 | TC-002 | unit | リスト未存在時に walker 走査で候補生成し、batch collect/stream と GUI/TUI のファイル・ディレクトリ・リンク・特殊ファイル分類を一致させる | SP-002 |
 | TC-003 | unit | ファジー検索が関連度順・件数制限を満たす | SP-003 |
 | TC-003A | unit | 通常語の各 token は subsequence-only よりリテラル一致を高順位にする | SP-003 |

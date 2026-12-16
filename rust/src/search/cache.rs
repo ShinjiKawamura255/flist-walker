@@ -33,6 +33,7 @@ pub(crate) struct SearchPrefixCacheEntry {
 
 #[derive(Default)]
 pub struct SearchPrefixCache {
+    bitmap: SnapshotBitmap,
     pub(crate) entries: VecDeque<SearchPrefixCacheEntry>,
     pub(crate) total_bytes: usize,
 }
@@ -169,5 +170,84 @@ impl SearchPrefixCache {
             };
             self.total_bytes = self.total_bytes.saturating_sub(oldest.approx_bytes);
         }
+    }
+}
+
+// The GUI may project, ignore-filter or replace batches after decoding the
+// FileList. Never attach disk row numbers to a different live snapshot.
+// Wait for reuse before spending time on a transient partial index.
+#[derive(Default)]
+struct SnapshotBitmap {
+    owner: Weak<Vec<Entry>>,
+    blocks: Vec<crate::path_bitmap::Bitmap>,
+}
+
+impl SearchPrefixCache {
+    pub(super) fn bitmap_candidates(
+        &mut self,
+        entries: &Arc<Vec<Entry>>,
+        query: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<Arc<Vec<usize>>> {
+        use crate::path_bitmap::{supported, Bitmap, BLOCK};
+        if !(16_384..=1_200_000).contains(&entries.len()) || !supported(query) {
+            return None;
+        }
+        let state = &mut self.bitmap;
+        let owner = Arc::downgrade(entries);
+        if !Weak::ptr_eq(&state.owner, &owner) {
+            *state = SnapshotBitmap {
+                owner,
+                blocks: Vec::new(),
+            };
+            return None;
+        }
+        if query.len() < 2 {
+            return None;
+        }
+        if state.blocks.is_empty() {
+            let mut blocks = Vec::new();
+            for chunk in entries.chunks(BLOCK) {
+                if cancel() {
+                    return None;
+                }
+                let mut map = Bitmap::new(chunk.len());
+                for (i, entry) in chunk.iter().enumerate() {
+                    // Name and relative display can only drop ASCII letters
+                    // or digits from the full native path. Retain a superset
+                    // across root, display and case changes.
+                    let raw = entry.path().as_os_str().as_encoded_bytes();
+                    if raw.len() > 4096 {
+                        return None;
+                    }
+                    if i % 64 == 0 && cancel() {
+                        return None;
+                    }
+                    map.add(i, raw);
+                }
+                blocks.push(map);
+            }
+            state.blocks = blocks;
+        }
+        let mut indices = Vec::new();
+        for (block, map) in state.blocks.iter().enumerate() {
+            if cancel() {
+                return None;
+            }
+            for (word, mut bits) in map.masks(query).enumerate() {
+                if word % 4 == 0 && cancel() {
+                    return None;
+                }
+                while bits != 0 {
+                    indices.push(block * BLOCK + word * 64 + bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                }
+            }
+            // Preserve the contiguous parallel collector for dense queries.
+            if indices.len() > entries.len() / 2 {
+                return None;
+            }
+        }
+        Some(Arc::new(indices))
     }
 }
