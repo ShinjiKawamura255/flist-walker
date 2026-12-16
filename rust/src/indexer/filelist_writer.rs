@@ -718,7 +718,23 @@ pub fn execute_filelist_write_plan<C>(
 where
     C: Fn() -> bool,
 {
-    execute_filelist_write_plan_with(plan, should_cancel, &mut write_filelist_target_atomically)
+    let report = execute_filelist_write_plan_with(
+        plan,
+        should_cancel,
+        &mut write_filelist_target_atomically,
+    );
+    // Only a successful root commit may seed the disposable cache. A cache
+    // miss or late cancellation must never change the transaction report.
+    if report.status == FileListWriteStatus::Completed {
+        if let Some(target) = plan
+            .targets
+            .iter()
+            .find(|t| t.kind == FileListWriteTargetKind::Root)
+        {
+            super::filelist_cache::publish(&target.path, &target.content, should_cancel);
+        }
+    }
+    report
 }
 
 pub(super) fn execute_filelist_write_plan_with<C, W>(

@@ -50,6 +50,10 @@
 - 確認した配布導線
 - 実行した検証コマンド
 
+## FileList cache
+
+The four packaged targets use `lz4_flex 0.14.2` (MIT) for raw blocks with safe encoding, safe decoding and checked decoding. Frame support is disabled. The crate adds no transitive dependencies. Its copyright and MIT license are included in `THIRD_PARTY_NOTICES.txt` and travel with the existing archive, app bundle and standalone notices.
+
 ## Repository-specific notes
 - release asset と standalone 配布では `LICENSE` / `THIRD_PARTY_NOTICES` の sidecar を必須とする。
 - CLI 専用 `fw` standalone は同一 platform の version 付き README/LICENSE/THIRD_PARTY_NOTICES release asset を universal binary と共有し、既存 archive の内容は変更しない。

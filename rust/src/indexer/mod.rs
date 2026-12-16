@@ -1,4 +1,5 @@
 mod depth;
+mod filelist_cache;
 mod filelist_hierarchy;
 mod filelist_reader;
 mod filelist_writer;
@@ -227,12 +228,36 @@ pub fn build_index_with_metadata_from_discovery_cancellable_and_options<C>(
 where
     C: Fn() -> bool,
 {
+    build_from_discovery(
+        root,
+        use_filelist,
+        discovered_filelist,
+        (include_files, include_dirs),
+        options,
+        None,
+        should_cancel,
+    )
+    .map(|(result, _)| result)
+}
+
+pub(crate) fn build_from_discovery(
+    root: &Path,
+    use_filelist: bool,
+    discovered_filelist: Option<PathBuf>,
+    (include_files, include_dirs): (bool, bool),
+    options: WalkOptions,
+    batch_query: Option<&str>,
+    should_cancel: impl Fn() -> bool,
+) -> Result<(IndexBuildResult, usize)> {
     let started_at = Instant::now();
     if !include_files && !include_dirs {
-        return Ok(IndexBuildResult {
-            entries: Vec::new(),
-            source: IndexSource::None,
-        });
+        return Ok((
+            IndexBuildResult {
+                entries: Vec::new(),
+                source: IndexSource::None,
+            },
+            0,
+        ));
     }
     if should_cancel() {
         return Err(IndexBuildCancelled.into());
@@ -257,14 +282,15 @@ where
             }
         }
     });
+    let mut filelist_total = None;
     let result = if use_filelist {
         if let Some(filelist) = discovered_filelist {
-            let entries = build_entries_from_filelist_hierarchy_with_max_depth(
+            let (entries, total) = filelist_reader::read_hierarchy(
                 &filelist,
                 &root,
-                include_files,
-                include_dirs,
+                (include_files, include_dirs),
                 options.max_depth,
+                batch_query,
                 &should_cancel,
             )
             .map_err(|error| {
@@ -274,6 +300,7 @@ where
                     error
                 }
             })?;
+            filelist_total = Some(total);
             IndexBuildResult {
                 entries: entries.into_iter().map(Entry::from).collect(),
                 source: IndexSource::FileList(filelist),
@@ -313,18 +340,19 @@ where
     if should_cancel() {
         return Err(IndexBuildCancelled.into());
     }
+    let total = filelist_total.unwrap_or(result.entries.len());
     info!(
         root = %root.display(),
         use_filelist,
         include_files,
         include_dirs,
         max_depth = ?options.max_depth.value(),
-        entry_count = result.entries.len(),
+        entry_count = total,
         source = ?result.source,
         elapsed_ms = started_at.elapsed().as_millis(),
         "index build completed"
     );
-    Ok(result)
+    Ok((result, total))
 }
 
 pub fn build_index(

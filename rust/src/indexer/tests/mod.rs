@@ -1,3 +1,4 @@
+mod filelist_cache;
 mod perf;
 
 #[cfg(not(windows))]

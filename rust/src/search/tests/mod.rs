@@ -1595,3 +1595,54 @@ fn include_token_pipe_still_combines_with_and_tokens() {
     assert!(names.contains(&"bar.txt"));
     assert_eq!(out.len(), 2);
 }
+
+#[test]
+fn tc_237_bitmap_tracks_snapshot_and_preserves_scores_and_order() {
+    let root = Path::new("root");
+    let mut cache = SearchPrefixCache::default();
+    let mut run = |entries: &Arc<Vec<Entry>>, q: &str| {
+        let (actual, err) = rank_search_results(
+            entries,
+            q,
+            root,
+            100,
+            false,
+            true,
+            true,
+            &mut cache,
+            Default::default(),
+            Default::default(),
+        );
+        let (reference, ref_err) = rank_search_results_uncached(
+            entries,
+            q,
+            root,
+            100,
+            false,
+            true,
+            true,
+            Default::default(),
+            Default::default(),
+        );
+        assert_eq!(err, ref_err);
+        assert_eq!(actual.total_match_count, reference.total_match_count);
+        assert_eq!(actual.results, reference.results);
+        actual.evaluated_candidate_count
+    };
+    let entries = Arc::new(
+        (0..20000)
+            .map(|i| {
+                Entry::unknown(root.join(format!(
+                    "資料/{i}/{}",
+                    if i % 137 == 0 { "XYZ" } else { "abcd" }
+                )))
+            })
+            .collect::<Vec<_>>(),
+    );
+    run(&entries, "abc");
+    assert!(run(&entries, "xYz") < entries.len());
+    assert_eq!(run(&entries, "資料"), entries.len());
+    assert_eq!(run(&entries, "xyz|abc"), entries.len());
+    let replacement = Arc::new(vec![Entry::unknown(root.join("xyz")); entries.len()]);
+    assert_eq!(run(&replacement, "xyz"), replacement.len());
+}

@@ -8,6 +8,7 @@ pub mod fs_atomic;
 pub mod ignore_list;
 pub mod indexer;
 pub mod launch_path;
+mod path_bitmap;
 pub mod path_utils;
 pub mod persistence;
 pub mod process_entry;
