@@ -2,7 +2,8 @@
 
 ## Architecture overview
 - DES-001 Index Source Resolver
-- `app/filelist/shared.rs` はタブ、ルート、正本パス、取得世代に結び付けた 1 件だけを専用 worker に渡す。`indexer/filelist_writer/auto.rs` は `.flistwalker-auto.lock` を排他的に作成し、正本を読み直してから走査する。競合中は待たず、時間でロックを奪わない。解放時は所有ディレクトリの同一性を確認する。差分がなければ `.flistwalker-auto.checked` に本文ハッシュを保存し、その mtime を共有する。差分があれば置換前に正本と所有権を再検証し、既存の書込処理で確定する。
+- `app/filelist/shared.rs` はタブ、ルート、正本パス、取得世代に結び付けた 1 件だけを専用 worker に渡す。`indexer/filelist_writer/auto.rs` は更新権を取得し、正本を読み直してから走査する。差分がなければ `.flistwalker-auto.checked` に本文ハッシュを保存し、その mtime を共有する。差分があれば置換前に正本と所有権を再検証し、既存の書込処理で確定する。
+- [lease.rs](../../rust/src/indexer/filelist_writer/auto/lease.rs) は常設の空ファイル `.flistwalker-auto.guard` の OS 排他を待たずに取得する。取得、延長、確定、解放で共有し、走査中は保持しない。`.flistwalker-auto.lock` は `FWLEASE1` と乱数 16 バイトを原子的に保存し、mtime で期限を判定する。単調時計で走査の中断確認時に延長し、延長失敗時は処理を中止する。確定前と解放時にはロックを保持してルートの同一性と所有者を照合する。
 - `FWLIST05` は `FWLIST04` の検証情報に管理ヘッダーを追加する。通常のキャッシュは引き続き `FWLIST04` を利用する。共有設定だけでは更新を許可せず、設定ディレクトリの `filelist-writers` にある正規化ルート別の許可を確認する。
 - 役割: FileList 優先モード有効時に `FileList.txt`/`filelist.txt`（`filelist.txt` の大小違い含む）を検出して優先読み込み。
 - 役割補足: root discovery と write target planning は共通の純粋な名前precedence helperを使い、`FileList.txt`、`filelist.txt`、case-sensitiveな非canonical辞書順で決定する。canonical 2名の直接probe後のfallback scanは候補全体から最小名を選び、filesystemの列挙順へ依存しない。

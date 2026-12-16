@@ -106,7 +106,7 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
         .unwrap();
         return;
     }
-    for changed in [false, true] {
+    for (changed, crash) in [(false, false), (true, false), (false, true), (true, true)] {
         let tmp = TempDir::new("shared-pcs");
         let (file, _) = fixture(&tmp);
         let base = tmp.path().canonicalize().unwrap();
@@ -138,7 +138,11 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
             .unwrap();
         wait(&base.join("scan"));
         let busy = try_update();
-        fs::write(base.join("resume"), []).unwrap();
+        if crash {
+            child.kill().unwrap();
+        } else {
+            fs::write(base.join("resume"), []).unwrap();
+        }
         let until = Instant::now() + Duration::from_secs(20);
         let result = loop {
             if let Some(s) = child.try_wait().unwrap() {
@@ -151,8 +155,46 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        assert!(result.success());
         assert!(busy.unwrap().message.contains("lock"));
+        if crash {
+            assert!(!result.success());
+            // The OS cannot run Drop in the killed process. Both contenders
+            // must still respect its last heartbeat and the winner's new one.
+            assert!(root.join(LOCK).exists());
+            assert!(try_update().unwrap().message.contains("lock"));
+            age_lease(root, 901);
+            let scans = std::sync::atomic::AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(2);
+            let race = || {
+                start.wait();
+                run_with(
+                    &file,
+                    &pc,
+                    Action::Update {
+                        now: false,
+                        expected: expected.clone(),
+                    },
+                    &|| false,
+                    |dir, cancel| {
+                        scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        scan(dir, cancel)
+                    },
+                )
+                .unwrap()
+            };
+            std::thread::scope(|scope| {
+                let a = scope.spawn(race);
+                let b = race();
+                let a = a.join().unwrap();
+                assert_eq!(
+                    usize::from(a.refresh) + usize::from(b.refresh),
+                    usize::from(changed)
+                );
+            });
+            assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 1);
+        } else {
+            assert!(result.success());
+        }
         assert!(!root.join(LOCK).exists());
         assert_eq!(fs::read(&file).unwrap() != original, changed);
         let stamp = fs::metadata(&file).unwrap().modified().unwrap();
@@ -239,6 +281,7 @@ fn tc_238_manual_rebuild_observes_lock_and_preserves_shared_policy() {
         root.join("two"),
         file.clone(),
         root.join(LOCK),
+        root.join(GUARD),
         root.join(CHECK),
     ];
     let plan = plan_filelist_write(
@@ -432,4 +475,112 @@ fn tc_238_large_manual_list_only_reads_body_for_explicit_enrollment() {
     .unwrap();
     assert!(marked.info.enabled && !marked.info.paused);
     assert!(fs::read_to_string(&file).unwrap().ends_with(&original));
+}
+
+pub(super) fn age_lease(root: &Path, seconds: u64) {
+    let marker = root.join(LOCK);
+    fs::File::options()
+        .write(true)
+        .open(marker)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(seconds))
+        .unwrap();
+}
+
+#[test]
+fn tc_238_expired_owner_cannot_release_successor_or_publish() {
+    for changed in [false, true] {
+        let tmp = TempDir::new("expired-writer");
+        let (file, pc) = fixture(&tmp);
+        let root = file.parent().unwrap();
+        let before = fs::read(&file).unwrap();
+        let expected = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+        let next = std::cell::RefCell::new(None);
+        let result = run_with(
+            &file,
+            &pc,
+            Action::Update {
+                now: false,
+                expected,
+            },
+            &|| false,
+            |root, _| {
+                age_lease(root, 901);
+                next.replace(Claim::take(root)?);
+                let mut paths = vec!["one".to_owned()];
+                if changed {
+                    paths.push("two".into());
+                }
+                Ok(paths)
+            },
+        );
+        assert!(result.is_err());
+        assert!(next.borrow().as_ref().unwrap().current());
+        assert!(Claim::take(root).unwrap().is_none());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(!root.join(CHECK).exists());
+        drop(next);
+        assert!(!root.join(LOCK).exists());
+    }
+}
+
+#[test]
+fn tc_238_recovery_ignores_only_root_management_temps_without_removing_them() {
+    let tmp = TempDir::new("shared-temp");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let orphan = "..flistwalker-auto.lock.12.345.6.tmp";
+    let check = "..flistwalker-auto.checked.123.45.20.tmp";
+    let lookalike = "..flistwalker-auto.lock.12.mine.6.tmp";
+    fs::create_dir(root.join("sub")).unwrap();
+    let nested = Path::new("sub").join(orphan);
+    for name in [
+        Path::new(orphan),
+        Path::new(check),
+        Path::new(lookalike),
+        &nested,
+    ] {
+        fs::write(root.join(name), b"leave intact").unwrap();
+    }
+    let expected = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
+    let changed = run(
+        &file,
+        &pc,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert!(changed.refresh);
+    let verify = || {
+        let bytes = fs::read_to_string(&file).unwrap();
+        assert!(!bytes.lines().any(|s| s == orphan || s == check));
+        assert!(bytes.lines().any(|s| s == lookalike));
+        assert!(bytes.lines().any(|s| Path::new(s) == nested));
+        assert_eq!(fs::read(root.join(orphan)).unwrap(), b"leave intact");
+        assert_eq!(fs::read(root.join(check)).unwrap(), b"leave intact");
+    };
+    verify();
+    let entries = [
+        root.join(orphan),
+        root.join(check),
+        root.join(lookalike),
+        root.join(&nested),
+    ];
+    let plan = plan_filelist_write(
+        root,
+        &entries,
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        execute_filelist_write_plan(&plan, &|| false).status,
+        FileListWriteStatus::Completed
+    );
+    verify();
 }

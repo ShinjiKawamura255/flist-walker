@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
 
+mod lease;
+use lease::{Claim, GUARD};
 #[cfg(test)]
 mod tests;
 
@@ -174,6 +176,28 @@ pub(super) fn preserve_policy(target: &mut FileListWriteTarget) -> Result<()> {
     Ok(())
 }
 
+// Match the PID, timestamp and sequence from fs_atomic::build_temp_path.
+// Only exclude abandoned management files at the managed root.
+fn management_entry(name: &str) -> bool {
+    if matches!(name, LOCK | GUARD | CHECK) {
+        return true;
+    }
+    let Some(rest) = name
+        .strip_prefix("..flistwalker-auto.")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut fields = rest.split('.');
+    matches!(fields.next(), Some("lock" | "checked"))
+        && (0..3).all(|_| {
+            fields
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        && fields.next().is_none()
+}
+
 fn enable_target(target: &mut FileListWriteTarget) -> Result<()> {
     let prior = target.prior.bytes.as_deref().unwrap_or_default();
     let policy = Policy::parse(prior);
@@ -183,7 +207,7 @@ fn enable_target(target: &mut FileListWriteTarget) -> Result<()> {
     );
     let mut body = Vec::with_capacity(target.content.len());
     for line in std::str::from_utf8(&target.content)?.lines() {
-        if line.eq_ignore_ascii_case("filelist.txt") || matches!(line, LOCK | CHECK) {
+        if line.eq_ignore_ascii_case("filelist.txt") || management_entry(line) {
             continue;
         }
         ensure!(!line.starts_with(PREFIX), "Reserved directive in path");
@@ -209,39 +233,10 @@ pub(super) fn reserve_write(plan: &FileListWritePlan) -> Result<Option<Claim>> {
             );
         }
     }
+    if let Some(lock) = &mut claim {
+        lock.seal()?;
+    }
     Ok(claim)
-}
-
-// mkdir is a single exclusive server operation. Never infer abandonment
-// from a clock or a PID on a different machine. Never recursively delete.
-pub(super) struct Claim {
-    path: PathBuf,
-    identity: FileSystemObjectIdentity,
-}
-impl Claim {
-    fn take(root: &Path) -> Result<Option<Self>> {
-        let path = root.join(LOCK);
-        match fs::create_dir(&path) {
-            Ok(()) => Ok(Some(Self {
-                identity: filelist_directory_identity(&path)?,
-                path,
-            })),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-    fn current(&self) -> bool {
-        filelist_directory_identity(&self.path).ok().as_ref() == Some(&self.identity)
-    }
-}
-impl Drop for Claim {
-    fn drop(&mut self) {
-        if self.current() {
-            if let Err(e) = fs::remove_dir(&self.path) {
-                tracing::warn!(error=%e,"Could not release shared FileList lock");
-            }
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -497,7 +492,7 @@ fn run_with(
     }
     validate_filelist_directory(&root)?;
     ensure!(!cancel(), "Canceled");
-    let Some(claim) = Claim::take(&root)? else {
+    let Some(mut claim) = Claim::take(&root)? else {
         let info = match action {
             Action::Update { expected, .. } => expected,
             _ => status()?,
@@ -591,7 +586,11 @@ fn run_with(
             !has_ancestor_filelists(&root),
             "Ancestor FileList detected. Use manual creation"
         );
-        let entries = walker(&root, cancel)?;
+        ensure!(
+            claim.current() && !cancel(),
+            "FileList lease lost or canceled"
+        );
+        let entries = walker(&root, &|| cancel() || claim.stopped())?;
         ensure!(
             !cancel() && claim.current() && permitted(&permit),
             "Update canceled or ownership changed"
@@ -602,7 +601,10 @@ fn run_with(
         let mut removed = 0;
         let mut previous = 0;
         for line in body_text.lines() {
-            ensure!(!cancel(), "Canceled");
+            ensure!(
+                !cancel() && !claim.stopped(),
+                "Canceled or FileList lease lost"
+            );
             if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 ordered.push(line);
                 continue;
@@ -625,6 +627,7 @@ fn run_with(
             "Large deletion detected. Review and use Create File List"
         );
         if added == 0 && removed == 0 {
+            claim.seal()?;
             revalidate_filelist_target(&target)?;
             ensure!(!cancel() && claim.current(), "Canceled");
             let digest = p.digest.unwrap();
@@ -675,6 +678,7 @@ fn run_with(
         root_target: list.clone(),
         targets: vec![target],
     };
+    claim.seal()?;
     let report =
         execute_filelist_write_plan_with(&plan, cancel, &mut |target, bytes, phase, fp| {
             write_bytes_atomic_with_metadata_observed(
@@ -697,6 +701,7 @@ fn run_with(
         "{}",
         report.summary()
     );
+    drop(claim);
     // Inspect also seeds the cache on eligible volumes, including for peers.
     finish(status()?, true, &message)
 }
@@ -718,7 +723,12 @@ fn scan(root: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<String>> {
                 return false;
             }
             let path = &entry.path;
-            if path.parent() == Some(root) && (path.ends_with(LOCK) || path.ends_with(CHECK)) {
+            if path.parent() == Some(root)
+                && path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(management_entry)
+            {
                 return true;
             }
             if path

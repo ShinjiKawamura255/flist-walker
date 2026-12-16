@@ -725,7 +725,7 @@ pub fn execute_filelist_write_plan<C>(
 where
     C: Fn() -> bool,
 {
-    let _claim = match auto::reserve_write(plan) {
+    let claim = match auto::reserve_write(plan) {
         Ok(claim) => claim,
         Err(error) => {
             return FileListWriteReport::preflight_failed(
@@ -740,6 +740,7 @@ where
         should_cancel,
         &mut write_filelist_target_atomically,
     );
+    drop(claim);
     // Only a successful root commit may seed the disposable cache. A cache
     // miss or late cancellation must never change the transaction report.
     if report.status == FileListWriteStatus::Completed {

@@ -43,7 +43,9 @@ The settings are leading comments in `FileList.txt`. Set an integer interval of 
 #@FlistWalker UpdateInterval=24h
 ```
 
-The share must support exclusive directory creation and atomic replacement. A scan holds `.flistwalker-auto.lock`. A check without changes records `.flistwalker-auto.checked`. If a crash leaves the lock behind, an administrator should verify that all writers have stopped before removing the empty lock directory. Each PC keeps its own cache. Shares without a reliable change indicator use text.
+During a scan the writer renews `.flistwalker-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A check without changes records `.flistwalker-auto.checked`.
+
+The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. Leave the empty `.flistwalker-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. Each PC keeps its own cache. Shares without a reliable change indicator use text.
 
 ## Quick Start
 
