@@ -1,17 +1,24 @@
 //! File identity + a change indicator, sampled on a readable handle.
-//! Never accept an mtime/size match alone. Unknown indicators are misses.
+//! Identity can reject a race but never establish content equality.
 use sha2::{Digest, Sha256};
-use std::{
-    fs::{File, Metadata},
-    path::Path,
-    time::UNIX_EPOCH,
-};
+#[cfg(not(windows))]
+use std::fs::Metadata;
+use std::{fs::File, path::Path, time::UNIX_EPOCH};
 
-pub(super) fn observe(path: &Path, len: usize) -> Option<[u8; 32]> {
-    open(path, len).map(|(_, stamp)| stamp)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Observation {
+    Generation([u8; 32]),
+    Identity([u8; 32]),
 }
 
-pub(super) fn open(path: &Path, len: usize) -> Option<(File, [u8; 32])> {
+pub(super) fn observe(path: &Path, len: usize) -> Option<[u8; 32]> {
+    match open(path, len)?.1 {
+        Observation::Generation(stamp) => Some(stamp),
+        Observation::Identity(_) => None,
+    }
+}
+
+pub(super) fn open(path: &Path, len: usize) -> Option<(File, Observation)> {
     let mut options = File::options();
     options.read(true);
     // Do not observe a coalesced USN while another writer has the file open.
@@ -40,15 +47,40 @@ pub(super) fn open(path: &Path, len: usize) -> Option<(File, [u8; 32])> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        if meta.ino() == 0 {
+            return None;
+        }
         hash.update(meta.dev().to_le_bytes());
         hash.update(meta.ino().to_le_bytes());
     }
+    #[cfg(windows)]
+    let id = {
+        let (volume, id) = crate::ui_model::windows_file_identity(&file)?;
+        if id == 0 {
+            return None;
+        }
+        hash.update(volume.to_le_bytes());
+        hash.update(id.to_le_bytes());
+        id
+    };
+    #[cfg(not(any(unix, windows)))]
+    return None;
+
+    // Some platform probes can fail after appending data to the hasher.
+    let identity = Observation::Identity(hash.clone().finalize().into());
     #[cfg(test)]
     if super::NO_VERSION.get() {
-        return None;
+        return Some((file, identity));
     }
-    platform(&file, &meta, &mut hash)?;
-    Some((file, hash.finalize().into()))
+    #[cfg(windows)]
+    let generation = platform(&file, id, &mut hash);
+    #[cfg(not(windows))]
+    let generation = platform(&file, &meta, &mut hash);
+    let observation = match generation {
+        Some(()) => Observation::Generation(hash.finalize().into()),
+        None => identity,
+    };
+    Some((file, observation))
 }
 
 #[cfg(target_os = "macos")]
@@ -125,7 +157,7 @@ fn platform(file: &File, meta: &Metadata, hash: &mut Sha256) -> Option<()> {
 }
 
 #[cfg(windows)]
-fn platform(file: &File, _: &Metadata, hash: &mut Sha256) -> Option<()> {
+fn platform(file: &File, id: u64, hash: &mut Sha256) -> Option<()> {
     use std::{ffi::c_void, os::windows::io::AsRawHandle, ptr::null_mut};
     #[link(name = "kernel32")]
     extern "system" {
@@ -141,7 +173,6 @@ fn platform(file: &File, _: &Metadata, hash: &mut Sha256) -> Option<()> {
         ) -> i32;
     }
     const FSCTL_READ_FILE_USN_DATA: u32 = 0x900eb;
-    let (volume, id) = crate::ui_model::windows_file_identity(file)?;
     let mut data = [0u8; 1024];
     let mut len = 0;
     // SAFETY: synchronous call on a live handle, no input, bounded output.
@@ -168,8 +199,6 @@ fn platform(file: &File, _: &Metadata, hash: &mut Sha256) -> Option<()> {
     {
         return None;
     }
-    hash.update(volume.to_le_bytes());
-    hash.update(id.to_le_bytes());
     hash.update(&data[24..32]);
     Some(())
 }

@@ -226,15 +226,18 @@ fn read_policy(
     review: bool,
     cancel: &impl Fn() -> bool,
 ) -> Result<Inspection> {
-    if !review {
-        if let Some(header) = filelist_cache::header(path, len, cancel) {
+    use filelist_cache::PolicyHint;
+    let cached_digest = match filelist_cache::policy_hint(path, len, cancel) {
+        Some(PolicyHint::VerifiedHeader(header)) if !review => {
             return Ok(Inspection {
                 policy: Policy::parse(&header),
                 verified: true,
                 reviewed: None,
             });
         }
-    }
+        Some(PolicyHint::ContentDigest(digest)) => Some(digest),
+        _ => None,
+    };
     let mut file = fs::File::open(path)?;
     #[cfg(test)]
     filelist_cache::SOURCE_READS.set(filelist_cache::SOURCE_READS.get() + 1);
@@ -259,7 +262,12 @@ fn read_policy(
         data.extend_from_slice(&buf[..n]);
     }
     let valid = p.matches(&data);
-    if valid && data.len() == len && !cancel() {
+    if valid
+        && data.len() == len
+        && !cancel()
+        && !cached_digest
+            .is_some_and(|digest| filelist_cache::matches_content(&data, digest, cancel))
+    {
         filelist_cache::publish(path, &data, cancel);
     }
     let reviewed = (!valid).then(|| Sha256::digest(&data).into());

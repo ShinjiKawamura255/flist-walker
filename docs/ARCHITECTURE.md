@@ -26,7 +26,7 @@ FlistWalker は Rust 製の GUI/CLI ハイブリッド検索ツールで、FileL
   - FileList 検出、stream parse、hierarchy 読み込みを担当する。
 - [共有更新の GUI](../rust/src/app/filelist/shared.rs) は実行時期・取消と表示対象を管理する。[診断表示](../rust/src/app/filelist/issues.rs) は [設定解析](../rust/src/indexer/filelist_writer/auto/policy.rs) の結果を使い、[保存先の判定](../rust/src/indexer/filelist_writer/auto/location.rs) は worker が行う。[共有更新の writer](../rust/src/indexer/filelist_writer/auto.rs) は共有設定とローカル許可の照合、排他、確認記録と正本の確定を担当する。[並列走査](../rust/src/indexer/filelist_writer/auto/refresh.rs) が全フォルダーを列挙し、既存本文と照合する。
 - [indexer/filelist_cache](../rust/src/indexer/filelist_cache/mod.rs)
-  - キャッシュを作成できるかの判断、確定した原文との照合、端末ごとの保存を担当する。[符号化](../rust/src/indexer/filelist_cache/encoder.rs) はメモリ上で索引と圧縮ブロックを組み立てる。[読み込み](../rust/src/indexer/filelist_cache/reader.rs) は形式と原文の版を検証し、単発検索に必要な範囲を選択する。[版の取得](../rust/src/indexer/filelist_cache/version.rs) が OS ごとの判定を担当する。[英数字の出現区間](../rust/src/path_bitmap.rs) と [日本語の文字判定](../rust/src/japanese_bitmap.rs) は対話検索と共有する。
+  - キャッシュを作成できるかの判断、確定した原文との照合、端末ごとの保存を担当する。[符号化](../rust/src/indexer/filelist_cache/encoder.rs) はメモリ上で索引と圧縮ブロックを組み立てる。[読み込み](../rust/src/indexer/filelist_cache/reader.rs) は形式を検証して原文の変更世代または全体の SHA-256 を照合し、単発検索に必要な範囲を選択する。[版の取得](../rust/src/indexer/filelist_cache/version.rs) が OS ごとの判定を担当する。[英数字の出現区間](../rust/src/path_bitmap.rs) と [日本語の文字判定](../rust/src/japanese_bitmap.rs) は対話検索と共有する。
 - [indexer/filelist_hierarchy.rs](../rust/src/indexer/filelist_hierarchy.rs)
   - nested FileList override の queue/discovery、mtime precedence、subtree replacement を担当する。
 - [indexer/filelist_writer.rs](../rust/src/indexer/filelist_writer.rs)

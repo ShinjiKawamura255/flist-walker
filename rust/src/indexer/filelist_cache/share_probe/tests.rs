@@ -381,6 +381,11 @@ fn separate_profiles_and_stale_headers_cannot_authorize_updates() -> Result<()> 
             assert!(probe(&mut Source::open(&list)?, Mode::Directory, None, &|| false)?.reused);
             let info = run(&list, client, Action::Permit(true), &|| false)?.info;
             assert!(info.enabled && info.approved && !info.paused);
+            let builds = BUILDS.get();
+            assert!(load(&list, &root, Some("改訂"), &|| false)?.is_some());
+            let checked = run(&list, client, Action::Inspect, &|| false)?.info;
+            assert_eq!(info, checked);
+            assert_eq!(BUILDS.get(), builds, "do not rebuild on every inspection");
             decisions.push(info);
             Ok(())
         })?;
@@ -411,6 +416,7 @@ fn separate_profiles_and_stale_headers_cannot_authorize_updates() -> Result<()> 
                     .count(),
                 12
             );
+            assert!(load(&list, &root, Some("更新"), &|| false)?.is_none());
             let update = run(
                 &list,
                 client,
@@ -545,6 +551,86 @@ fn streaming_reuses_only_after_eof_and_rereads_on_a_digest_miss() -> Result<()> 
                 assert_eq!(output.paths, paths);
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_237_content_cache_verifies_before_emitting_and_recovers_from_corruption() -> Result<()> {
+    use crate::indexer::{parse_filelist, parse_filelist_stream};
+    with_list("content-verify", |root, list, source| {
+        let paths = parse_filelist(&list, &root, true, true)?;
+        publish(&list, source.as_bytes(), &|| false).unwrap();
+        let slot = location(&list).unwrap();
+        let image = fs::read(&slot)?;
+        assert!(image.starts_with(CONTENT));
+        let size = source.len();
+        SCANNED_BYTES.set(0);
+        let mut callbacks = 0;
+        assert!(parse_filelist_stream(
+            &list,
+            &root,
+            true,
+            true,
+            || SCANNED_BYTES.get() >= CHUNK,
+            |_, _| callbacks += 1
+        )
+        .is_err());
+        assert_eq!(SCANNED_BYTES.get(), CHUNK);
+        assert_eq!(callbacks, 0);
+        for (at, scanned) in [(16, 0), (image.len() - 1, 2 * size)] {
+            let mut broken = image.clone();
+            broken[at] ^= 1;
+            fs::write(&slot, broken)?;
+            SCANNED_BYTES.set(0);
+            assert_eq!(parse_filelist(&list, &root, true, true)?, paths);
+            assert_eq!(SCANNED_BYTES.get(), scanned);
+        }
+        fs::write(&slot, &image)?;
+        let mut bad = source.into_bytes();
+        bad[size - 2] = 0xff;
+        fs::write(&list, bad)?;
+        SCANNED_BYTES.set(0);
+        assert!(
+            parse_filelist_stream(&list, &root, true, true, || false, |_, _| callbacks += 1)
+                .is_err()
+        );
+        assert_eq!(SCANNED_BYTES.get(), 2 * size);
+        assert_eq!(callbacks, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_237_content_cache_rechecks_name_and_includes_settings() -> Result<()> {
+    use crate::indexer::auto::{run, Action};
+    with_list("content-change", |root, list, source| {
+        publish(&list, source.as_bytes(), &|| false).unwrap();
+        let modified = list.metadata()?.modified()?;
+        let replacement = root.join("replacement");
+        let edited = source.replace("24h", "12h");
+        fs::write(&replacement, &edited)?;
+        fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(modified)?;
+        SCANNED_BYTES.set(0);
+        let replaced = std::cell::Cell::new(false);
+        let hit = load(&list, &root, None, &|| {
+            if SCANNED_BYTES.get() >= CHUNK && !replaced.replace(true) {
+                // Keep the original handle alive without overwriting an open
+                // destination on Windows.
+                fs::rename(&list, root.join("previous")).unwrap();
+                fs::rename(&replacement, &list).unwrap();
+            }
+            false
+        })?;
+        assert!(replaced.get() && hit.is_none());
+        assert!(load(&list, &root, None, &|| false)?.is_none());
+        let info = run(&list, &root.join("pc"), Action::Inspect, &|| false)?.info;
+        assert_eq!(info.hours, 12);
+        assert!(load(&list, &root, None, &|| false)?.is_some());
+        assert_eq!(fs::read(&list)?, edited.as_bytes());
         Ok(())
     })
 }

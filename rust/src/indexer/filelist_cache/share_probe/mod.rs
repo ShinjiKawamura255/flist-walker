@@ -1,5 +1,5 @@
 //! Experimental read paths for a share with no reliable per-file generation.
-//! The normal reader never opens a candidate without verifying the OS version.
+//! The deliberately mismatched FWLIST06 tag keeps trial images out of production reads.
 //! Here a test-only image in a temporary profile carries a full content digest.
 use super::*;
 use crate::indexer::{apply_filelist_hierarchy_overrides, filelist_reader::probe_text};
@@ -42,7 +42,7 @@ fn seed(list: &Path, bytes: &[u8]) -> Result<()> {
     let (path, key) = slot(list).context("no test slot")?;
     let image = build(list, key, bytes, &|| false, None).context("not cacheable")?;
     let image = image
-        .finish(Sha256::digest(bytes).into(), &|| false)
+        .finish(INDEXED, Sha256::digest(bytes).into(), &|| false)
         .unwrap();
     store_image(&path, &image, &|| false).context("cannot save test image")
 }

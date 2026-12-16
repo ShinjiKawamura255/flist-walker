@@ -1,4 +1,4 @@
-//! Build FWLIST06 in memory. No filesystem access or publication here.
+//! Build FWLIST06/07 in memory. No filesystem access or publication here.
 //! The caller supplies the verified source version before finalizing the image.
 use super::{
     block_limit, checksum,
@@ -33,7 +33,7 @@ pub(super) fn build(
     if prefix > 4096 {
         return None;
     }
-    // FWLIST06: header + block directory + directory digest, then independently
+    // FWLIST06/07: header + block directory + directory digest, then independently
     // hashed path frames in FileList order. No absolute seek offsets on disk.
     let mut bytes = INDEXED.to_vec();
     put(&mut bytes, 0);
@@ -157,12 +157,18 @@ pub(super) fn build(
 }
 
 impl Image {
-    pub(super) fn finish(self, version: [u8; 32], cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
+    pub(super) fn finish(
+        self,
+        magic: &[u8; 8],
+        version: [u8; 32],
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Vec<u8>> {
         let Image {
             mut bytes,
             frames,
             stamp,
         } = self;
+        bytes[..8].copy_from_slice(magic);
         bytes[stamp..stamp + 32].copy_from_slice(&version);
         let index_len = u32::try_from(bytes.len()).ok()?;
         bytes[8..12].copy_from_slice(&index_len.to_le_bytes());

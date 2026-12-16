@@ -15,7 +15,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const INDEXED: &[u8] = b"FWLIST06";
+// Same directory as FWLIST06. The stamp is a full source digest, never an OS version.
+const CONTENT: &[u8; 8] = b"FWLIST07";
+const INDEXED: &[u8; 8] = b"FWLIST06";
 const MAGIC: &[u8] = b"FWLIST04";
 const MANAGED: &[u8] = b"FWLIST05";
 const MIN: usize = 256 * 1024;
@@ -31,6 +33,7 @@ thread_local! {
     pub(super) static SLOT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::indexer) static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -102,6 +105,10 @@ fn checksum(bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<[u8; 32]> {
     Some(hash.finalize().into())
 }
 
+pub(super) fn matches_content(text: &[u8], digest: [u8; 32], cancel: &impl Fn() -> bool) -> bool {
+    checksum(text, cancel) == Some(digest)
+}
+
 fn block_limit(body_len: usize) -> usize {
     1 + MAX_ROWS / BLOCK + body_len / (BLOCK_BYTES - 4097)
 }
@@ -127,32 +134,52 @@ pub(super) fn prepare_reuse(
     changes: &super::auto::refresh::Changes,
     cancel: &impl Fn() -> bool,
 ) -> Option<Reuse> {
-    reader::Cache::open(list, original.len(), cancel)?.reuse(original, changes, cancel)
+    reader::Cache::read_index(list, original.len(), cancel)?.reuse(list, original, changes, cancel)
 }
 
 fn seal(list: &Path, text: &[u8], image: Image, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
     // Hashing the planned bytes alone would risk binding stale content to
     // a newer file if an editor saved between the root commit and publish.
     let (mut source, before) = version::open(list, text.len())?;
+    let mut remaining = text;
+    scan(&mut source, text.len(), cancel, |chunk| {
+        remaining = remaining.strip_prefix(chunk)?;
+        Some(())
+    })?;
+    if version::open(list, text.len())?.1 != before {
+        return None;
+    }
+    match before {
+        version::Observation::Generation(stamp) => image.finish(INDEXED, stamp, cancel),
+        version::Observation::Identity(_) => image.finish(CONTENT, checksum(text, cancel)?, cancel),
+    }
+}
+
+// Bounded even when a writer grows the list. Check EOF before accepting a pass.
+fn scan(
+    file: &mut fs::File,
+    mut left: usize,
+    cancel: &impl Fn() -> bool,
+    mut consume: impl FnMut(&[u8]) -> Option<()>,
+) -> Option<()> {
+    #[cfg(test)]
+    SOURCE_READS.set(SOURCE_READS.get() + 1);
     let mut buf = [0; CHUNK];
-    for part in text.chunks(CHUNK) {
+    while left != 0 {
         if cancel() {
             return None;
         }
+        let chunk = &mut buf[..left.min(CHUNK)];
+        file.read_exact(chunk).ok()?;
         #[cfg(test)]
-        SOURCE_READS.set(SOURCE_READS.get() + 1);
-        source.read_exact(&mut buf[..part.len()]).ok()?;
-        if &buf[..part.len()] != part {
-            return None;
-        }
+        SCANNED_BYTES.set(SCANNED_BYTES.get() + chunk.len());
+        consume(chunk)?;
+        left -= chunk.len();
     }
-    drop(source);
-    if version::observe(list, text.len())? != before {
-        return None;
-    }
-    image.finish(before, cancel)
+    (!cancel() && file.read(&mut [0]).ok()? == 0).then_some(())
 }
 
+#[cfg(test)]
 pub(super) fn can_publish(list: &Path, len: usize) -> bool {
     (MIN..=MAX).contains(&len) && version::observe(list, len).is_some()
 }
@@ -170,12 +197,11 @@ pub(super) fn publish_with(
     if !(MIN..=MAX).contains(&text.len()) || cancel() {
         return None;
     }
-    // Creation, peer imports and refreshes all require a usable version.
-    // Reject before slot() resolves the remote path. seal still verifies
-    // the committed bytes and the handle/path versions after encoding.
+    // Reject unreadable or unidentifiable sources before compression.
+    // seal checks the committed bytes again after encoding.
     #[cfg(target_os = "linux")]
     version::wait_after_replace(list, cancel);
-    if cancel() || !can_publish(list, text.len()) {
+    if cancel() || version::open(list, text.len()).is_none() {
         return None;
     }
     let (path, key) = slot(list)?;
@@ -215,29 +241,57 @@ impl Hit {
     }
 }
 
-pub(super) fn header(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    reader::Cache::open(list, size, cancel)?.header(list, size)
+pub(super) enum PolicyHint {
+    VerifiedHeader(Vec<u8>),
+    // Can suppress a repeat build only after independent policy validation.
+    ContentDigest([u8; 32]),
 }
 
-fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
-    if list.parent() != Some(root) {
-        return None;
+pub(super) fn policy_hint(
+    list: &Path,
+    size: usize,
+    cancel: &impl Fn() -> bool,
+) -> Option<PolicyHint> {
+    reader::Cache::read_index(list, size, cancel)?.policy_hint(list, size)
+}
+
+pub(super) enum Lookup {
+    Cached(Hit),
+    // A failed content match already spent one pass. Validate and parse this
+    // bounded second pass in memory rather than fetching the list a third time.
+    Text(Vec<u8>),
+}
+
+pub(super) fn lookup(
+    list: &Path,
+    root: &Path,
+    q: Option<&str>,
+    cancel: &impl Fn() -> bool,
+) -> anyhow::Result<Option<Lookup>> {
+    let result = (|| {
+        if list.parent() != Some(root) || cancel() {
+            return None;
+        }
+        let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
+        reader::Cache::read_index(list, size, cancel)?.lookup(list, size, q, cancel)
+    })();
+    if cancel() {
+        anyhow::bail!("superseded");
     }
-    let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
-    reader::Cache::open(list, size, cancel)?.verified_hit(list, size, q, cancel)
+    Ok(result)
 }
 
+#[cfg(test)]
 pub(super) fn load(
     list: &Path,
     root: &Path,
     q: Option<&str>,
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<Option<Hit>> {
-    let hit = try_load(list, root, q, cancel);
-    if cancel() {
-        anyhow::bail!("superseded");
-    }
-    Ok(hit)
+    Ok(match lookup(list, root, q, cancel)? {
+        Some(Lookup::Cached(hit)) => Some(hit),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
