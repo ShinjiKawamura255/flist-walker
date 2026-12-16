@@ -12,7 +12,9 @@ pub(crate) use adaptive::{
     walk_adaptive_filtered_with_frontier_limits,
     walk_adaptive_filtered_with_frontier_limits_and_max_depth, LimitDirection,
 };
-pub(crate) use adaptive::{walk_adaptive_with_options, AdaptiveWalkerEntry, AdaptiveWalkerMetrics};
+pub(crate) use adaptive::{
+    inventory_policy, walk_adaptive_with_options, AdaptiveWalkerEntry, AdaptiveWalkerMetrics,
+};
 
 const ADAPTIVE_WALKER_MAX_LIMIT_CAP: usize = 64;
 const ADAPTIVE_WALKER_MAX_LIMIT_DEFAULT_CAP: usize = 8;

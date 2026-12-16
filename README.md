@@ -36,6 +36,8 @@ Use `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexi
 
 Existing lists stay manual. For a folder whose entire contents may be listed, select `Auto-update…` → `Enable automatic updates for everyone` in the GUI. For large lists, select `Review FileList before enabling updates` if shown, then reopen the menu. You can also enable it for the next `Create File List`. Select `Allow this PC to update this folder` only on computers with access to every entry. Keep the GUI and tab active for scheduled updates. Use `Update Now` to scan sooner.
 
+Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList exceeds 128 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
+
 When you create or enable a managed list, FlistWalker fills in a missing `UpdateInterval` with **1 hour on local storage** or **24 hours on remote or unidentified storage**. All PCs use the saved value, including an existing `24h`. To change it, edit `Interval` in `Auto-update…` and select `Apply`, or edit the file directly.
 
 The settings are leading comments in `FileList.txt`. Set an integer interval of 1–8760 hours. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.

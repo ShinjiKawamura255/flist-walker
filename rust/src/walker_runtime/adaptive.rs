@@ -801,6 +801,11 @@ fn adaptive_entry_policy(entry: &fs::DirEntry, file_type: &fs::FileType) -> Adap
     adaptive_entry_policy_from_attrs(windows_reparse_file_attributes(entry))
 }
 
+pub(crate) fn inventory_policy(entry: &fs::DirEntry, ty: &fs::FileType) -> Option<bool> {
+    let policy = adaptive_entry_policy(entry, ty);
+    (!policy.skip).then(|| recurse_into(entry, ty, &policy, false))
+}
+
 fn should_emit_entry(
     entry: &fs::DirEntry,
     file_type: &fs::FileType,

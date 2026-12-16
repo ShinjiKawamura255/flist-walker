@@ -95,10 +95,10 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
                 expected,
             },
             &|| false,
-            |root, cancel| {
+            |root, body, cancel| {
                 fs::File::create_new(base.join("scan"))?;
                 wait(&base.join("resume"));
-                scan(root, cancel)
+                refresh::scan(root, body, cancel)
             },
         )
         .unwrap();
@@ -126,7 +126,7 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
                     expected: expected.clone(),
                 },
                 &|| false,
-                |_, _| panic!("duplicate scan"),
+                |_, _, _| panic!("duplicate scan"),
             )
         };
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -173,9 +173,9 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
                         expected: expected.clone(),
                     },
                     &|| false,
-                    |dir, cancel| {
+                    |dir, body, cancel| {
                         scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        scan(dir, cancel)
+                        refresh::scan(dir, body, cancel)
                     },
                 )
                 .unwrap()
@@ -220,16 +220,20 @@ fn tc_238_manual_edits_errors_cancellation_and_permission_do_not_publish() {
     };
     assert!(run(&file, &tmp.path().join("reader"), action.clone(), &|| false).is_err());
     assert!(
-        run_with(&file, &pc, action.clone(), &|| false, |_, _| bail!(
+        run_with(&file, &pc, action.clone(), &|| false, |_, _, _| bail!(
             "unreadable subtree"
         ))
         .is_err()
     );
     let stopped = std::cell::Cell::new(false);
     assert!(
-        run_with(&file, &pc, action.clone(), &|| stopped.get(), |_, _| {
+        run_with(&file, &pc, action.clone(), &|| stopped.get(), |_, _, _| {
             stopped.set(true);
-            Ok(vec!["other".into()])
+            Ok(refresh::Changes {
+                body: "other\n".into(),
+                added: 1,
+                ..Default::default()
+            })
         })
         .is_err()
     );
@@ -238,9 +242,13 @@ fn tc_238_manual_edits_errors_cancellation_and_permission_do_not_publish() {
     let edited = String::from_utf8(original)
         .unwrap()
         .replace("one\n", "new\n");
-    assert!(run_with(&file, &pc, action, &|| false, |_, _| {
+    assert!(run_with(&file, &pc, action, &|| false, |_, _, _| {
         fs::write(&file, &edited)?;
-        Ok(vec!["one".into(), "two".into()])
+        Ok(refresh::Changes {
+            body: "one\ntwo\n".into(),
+            added: 1,
+            ..Default::default()
+        })
     })
     .is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
@@ -504,14 +512,18 @@ fn tc_238_expired_owner_cannot_release_successor_or_publish() {
                 expected,
             },
             &|| false,
-            |root, _| {
+            |root, _, _| {
                 age_lease(root, 901);
                 next.replace(Claim::take(root)?);
                 let mut paths = vec!["one".to_owned()];
                 if changed {
                     paths.push("two".into());
                 }
-                Ok(paths)
+                Ok(refresh::Changes {
+                    body: paths.join("\n") + "\n",
+                    added: usize::from(changed),
+                    ..Default::default()
+                })
             },
         );
         assert!(result.is_err());
@@ -718,4 +730,368 @@ fn server_probe_disk_mutations() -> Result<()> {
 #[ignore = "release comparison with the production serial scan on 100k paths"]
 fn perf_server_disk_scan() -> Result<()> {
     filelist_cache::server_probe::disk::measure(scan)
+}
+
+#[test]
+fn tc_241_full_refresh_keeps_interleaved_order_and_detects_edits() -> Result<()> {
+    let tmp = TempDir::new("parallel-managed");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    for d in 0..40 {
+        let dir = root.join(format!("d{d}"));
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("資料"), [])?;
+        fs::write(dir.join("残す"), [])?;
+    }
+    let mut body = String::from("# comment\n\none\n");
+    for d in (0..40).rev() {
+        body.push_str(&format!("d{d}/残す\n"));
+    }
+    for d in 0..40 {
+        body.push_str(&format!("d{d}\nd{d}/資料\n"));
+    }
+    let before = fs::read(&file)?;
+    let policy = Policy::parse(&before);
+    fs::write(&file, policy.render(root, true, &before, body.as_bytes())?)?;
+    let update = || {
+        let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
+        run(
+            &file,
+            &pc,
+            Action::Update {
+                now: true,
+                expected,
+            },
+            &|| false,
+        )
+    };
+    assert!(!update()?.refresh);
+    let old_time = root.join("d3").metadata()?.modified()?;
+    fs::rename(root.join("d3/資料"), root.join("d3/新名"))?;
+    #[cfg(unix)]
+    fs::File::open(root.join("d3"))?.set_modified(old_time)?;
+    #[cfg(not(unix))]
+    let _ = old_time;
+    fs::rename(root.join("d7/資料"), root.join("d12/移動"))?;
+    fs::remove_file(root.join("d22/資料"))?;
+    fs::write(root.join("d24/追加"), [])?;
+    assert!(update()?.refresh);
+    let actual = fs::read(&file)?;
+    let p = Policy::parse(&actual);
+    assert!(p.matches(&actual));
+    let text = std::str::from_utf8(&actual[p.offset..])?;
+    let kept = body
+        .replace("d3/資料\n", "")
+        .replace("d7/資料\n", "")
+        .replace("d22/資料\n", "");
+    assert!(text.starts_with(&kept));
+    let mut added: Vec<_> = text[kept.len()..].lines().collect();
+    added.sort_unstable();
+    assert_eq!(added, ["d12/移動", "d24/追加", "d3/新名"]);
+    assert!(!update()?.refresh);
+    fs::write(root.join("d39/FileList.txt"), [])?;
+    assert!(update().is_err());
+    assert_eq!(actual, fs::read(&file)?);
+    Ok(())
+}
+
+#[test]
+fn tc_241_large_refresh_limits() {
+    assert!(std::hint::black_box(LIMIT) >= 128 * 1024 * 1024);
+}
+
+#[test]
+fn tc_241_reuses_only_validated_blocks_after_early_deletion() -> Result<()> {
+    let tmp = TempDir::new("refresh-cache");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("share");
+    fs::create_dir(&root)?;
+    let list = root.join("FileList.txt");
+    let pc = base.join("pc");
+    let mut body = String::new();
+    for i in 0..12288 {
+        body.push_str(&format!("資料_{i:06}_report.xlsx\n"));
+    }
+    let policy = Policy::default();
+    fs::write(&list, policy.render(&root, true, b"", body.as_bytes())?)?;
+    filelist_cache::with_test_dir(&base.join("private"), || -> Result<()> {
+        let wait = || {
+            let start = std::time::Instant::now();
+            while !filelist_cache::can_publish(&list, list.metadata().unwrap().len() as usize) {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait();
+        run(&list, &pc, Action::Permit(true), &|| false)?;
+        let image = filelist_cache::location(&list).unwrap();
+        for round in 0..3 {
+            if round == 1 {
+                let mut bytes = fs::read(&image)?;
+                *bytes.last_mut().unwrap() ^= 1;
+                fs::write(&image, bytes)?;
+            }
+            let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+            let removed = body.lines().nth(round + 2).unwrap();
+            let next = body.replace(&format!("{removed}\n"), "") + &format!("新規_{round}.txt\n");
+            filelist_cache::REUSED.set(0);
+            let result = run_with(
+                &list,
+                &pc,
+                Action::Update {
+                    now: true,
+                    expected,
+                },
+                &|| false,
+                |_, old, stop| {
+                    refresh::enumerate(old, stop, |dir, budget| {
+                        assert!(dir.is_empty());
+                        let mut listing = refresh::Listing::default();
+                        for name in next.lines() {
+                            listing.push(dir, name, false, budget)?;
+                        }
+                        Ok(listing)
+                    })
+                },
+            )?;
+            assert!(result.refresh);
+            wait();
+            let hit = filelist_cache::load(&list, &root, None, &|| false)?.unwrap();
+            assert!(hit.paths(&root).eq(next.lines().map(|p| root.join(p))));
+            let hit = filelist_cache::load(&list, &root, Some("新規"), &|| false)?.unwrap();
+            assert!(hit
+                .paths(&root)
+                .any(|p| p == root.join(format!("新規_{round}.txt"))));
+            if round != 1 {
+                assert!(filelist_cache::REUSED.get() >= 10);
+            }
+            body = next;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "real directory enumeration and diff on 100k items"]
+fn perf_production_disk_refresh() -> Result<()> {
+    use std::time::Instant;
+    let tmp = TempDir::new("disk-refresh");
+    let root = &tmp.path().canonicalize()?;
+    for d in 0..100 {
+        let dir = root.join(format!("部門_{d:05}"));
+        fs::create_dir(&dir)?;
+        for i in 0..999 {
+            fs::write(dir.join(format!("資料_{i:05}.xlsx")), [])?;
+        }
+    }
+    let old = scan(root, &|| false)?.join("\n") + "\n";
+    let dir = root.join("部門_00000");
+    fs::rename(dir.join("資料_00000.xlsx"), dir.join("改訂_00000.xlsx"))?;
+    let expected = old.replace("部門_00000/資料_00000.xlsx\n", "") + "部門_00000/改訂_00000.xlsx\n";
+    for rep in 0..=7 {
+        for i in 0..2 {
+            let product = (i + rep) % 2 == 0;
+            let start = Instant::now();
+            let body = if product {
+                refresh::scan(root, &old, &|| false)?
+                    .body
+                    .replace('\\', "/")
+            } else {
+                let entries = scan(root, &|| false)?;
+                let mut pending: HashSet<_> = entries.iter().map(String::as_str).collect();
+                ensure!(pending.len() == entries.len());
+                let mut ordered: Vec<_> = old.lines().filter(|s| pending.remove(s)).collect();
+                ordered.extend(
+                    entries
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| pending.contains(s)),
+                );
+                ordered.join("\n") + "\n"
+            };
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            ensure!(expected == body);
+            if rep > 0 {
+                println!("DISK,{product},{elapsed:.3}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_241_order_and_failure_across_concurrent_directories() -> Result<()> {
+    use std::sync::{Condvar, Mutex};
+    let completed = Mutex::new(false);
+    let notify = Condvar::new();
+    let changes = refresh::enumerate("b/old\na\nb\n", &|| false, |dir, budget| {
+        let mut rows = refresh::Listing::default();
+        match dir {
+            "" => {
+                rows.push(dir, "a", true, budget)?;
+                rows.push(dir, "b", true, budget)?;
+            }
+            "a/" => {
+                let done = notify
+                    .wait_timeout_while(completed.lock().unwrap(), Duration::from_secs(3), |flag| {
+                        !*flag
+                    })
+                    .unwrap();
+                ensure!(*done.0, "second directory did not run concurrently");
+                rows.push(dir, "new", false, budget)?;
+            }
+            "b/" => {
+                rows.push(dir, "old", false, budget)?;
+                rows.push(dir, "later", false, budget)?;
+                *completed.lock().unwrap() = true;
+                notify.notify_all();
+            }
+            _ => unreachable!(),
+        }
+        Ok(rows)
+    })?;
+    assert_eq!(changes.body, "b/old\na\nb\na/new\nb/later\n");
+    for fail in [true, false] {
+        let result = refresh::enumerate("", &|| false, |dir, budget| {
+            let mut rows = refresh::Listing::default();
+            if dir.is_empty() {
+                rows.push(dir, "a", true, budget)?;
+                rows.push(dir, "b", true, budget)?;
+            } else if dir == "b/" {
+                if fail {
+                    bail!("interrupted enumeration");
+                }
+                rows.push(dir, "dup", false, budget)?;
+                rows.push(dir, "dup", false, budget)?;
+            }
+            Ok(rows)
+        });
+        assert!(result.is_err());
+    }
+    let old = "missing\n".repeat(100);
+    assert!(refresh::enumerate(&old, &|| false, |_, _| Ok(refresh::Listing::default())).is_err());
+    Ok(())
+}
+
+#[test]
+fn tc_241_refresh_cancellation_and_legacy_separators() -> Result<()> {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let result = refresh::enumerate(
+        "",
+        &|| calls.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        |dir, budget| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut rows = refresh::Listing::default();
+            rows.push(dir, "a", true, budget)?;
+            Ok(rows)
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(calls.into_inner(), 1);
+    let body = "# comment\r\na\\keep\r\na\r\n\r\na/gone";
+    let changes = refresh::enumerate(body, &|| false, |dir, budget| {
+        let mut rows = refresh::Listing::default();
+        if dir.is_empty() {
+            rows.push(dir, "a", true, budget)?;
+        } else {
+            rows.push(dir, "add", false, budget)?;
+            rows.push(dir, "keep", false, budget)?;
+        }
+        Ok(rows)
+    })?;
+    assert_eq!(changes.body, "# comment\na\\keep\na\n\na/add\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "full managed replacement, cache publication and second no-op at the 3M limit"]
+fn perf_production_managed_three_million() -> Result<()> {
+    let tmp = TempDir::new("large-managed");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("share");
+    fs::create_dir(&root)?;
+    let list = root.join("FileList.txt");
+    let pc = base.join("profile");
+    let mut body = String::new();
+    let sep = std::path::MAIN_SEPARATOR;
+    for i in 0..3000 {
+        let dir = format!("部門_{i:05}");
+        body.push_str(&format!("{dir}\n"));
+        for j in 0..999 {
+            body.push_str(&format!("{dir}{sep}資料_{j:05}.xlsx\n"));
+        }
+    }
+    fs::write(
+        &list,
+        Policy::default().render(&root, true, b"", body.as_bytes())?,
+    )?;
+    drop(body);
+    filelist_cache::with_test_dir(&base.join("cache"), || -> Result<()> {
+        let mut expected = run(&list, &pc, Action::Permit(true), &|| false)?.info;
+        for changed in [true, false] {
+            let start = std::time::Instant::now();
+            let result = run_with(
+                &list,
+                &pc,
+                Action::Update {
+                    now: true,
+                    expected,
+                },
+                &|| false,
+                |_, old, stop| {
+                    refresh::enumerate(old, stop, |dir, budget| {
+                        let mut rows = refresh::Listing::default();
+                        if dir.is_empty() {
+                            for i in 0..3000 {
+                                rows.push(dir, &format!("部門_{i:05}"), true, budget)?;
+                            }
+                        } else {
+                            for j in 0..999 {
+                                let name = if j == 0 && dir.ends_with("00/") {
+                                    "改訂"
+                                } else {
+                                    "資料"
+                                };
+                                rows.push(dir, &format!("{name}_{j:05}.xlsx"), false, budget)?;
+                            }
+                        }
+                        Ok(rows)
+                    })
+                },
+            )?;
+            println!(
+                "MANAGED,{changed},{:.3},{}",
+                start.elapsed().as_secs_f64() * 1000.,
+                filelist_cache::REUSED.get()
+            );
+            assert_eq!(result.refresh, changed);
+            assert!(!result.info.paused && result.info.enabled);
+            expected = result.info;
+            let bytes = fs::read(&list)?;
+            let p = Policy::parse(&bytes);
+            assert!(p.matches(&bytes));
+            let body = std::str::from_utf8(&bytes[p.offset..])?;
+            assert_eq!(body.lines().count(), 3_000_000);
+            assert_eq!(body.matches("改訂").count(), 30);
+            let hit = filelist_cache::load(&list, &root, None, &|| false)?.unwrap();
+            assert!(hit.paths(&root).eq(body.lines().map(|s| root.join(s))));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_241_management_lookalike_folder_keeps_children() -> Result<()> {
+    let temp = TempDir::new("management-dir");
+    let root = temp.path().canonicalize()?;
+    let name = "..flistwalker-auto.lock.1.2.3.tmp";
+    let dir = root.join(name);
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("retain"), [])?;
+    let old = format!("{name}/retain\n");
+    let changes = refresh::scan(&root, &old, &|| false)?;
+    assert!(changes.removed.is_empty() && changes.added == 0);
+    fs::write(dir.join("FileList.txt"), [])?;
+    assert!(refresh::scan(&root, &old, &|| false).is_err());
+    Ok(())
 }

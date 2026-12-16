@@ -98,15 +98,12 @@ fn platform(file: &File, meta: &Metadata, hash: &mut Sha256) -> Option<()> {
 fn platform(file: &File, meta: &Metadata, hash: &mut Sha256) -> Option<()> {
     use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
     let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: the kernel initializes each output on success.
-    let (fs, now) = unsafe {
-        if libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) != 0
-            || libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, now.as_mut_ptr()) != 0
-        {
+    // SAFETY: the kernel initializes fs on success.
+    let fs = unsafe {
+        if libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) != 0 {
             return None;
         }
-        (fs.assume_init(), now.assume_init())
+        fs.assume_init()
     };
     // Avoid coarse timestamp filesystems and the current timestamp tick:
     // another same-size edit could otherwise retain even ctime.
@@ -118,7 +115,7 @@ fn platform(file: &File, meta: &Metadata, hash: &mut Sha256) -> Option<()> {
             | libc::TMPFS_MAGIC
             | libc::OVERLAYFS_SUPER_MAGIC
     ) || meta.ctime_nsec() == 0
-        || (meta.ctime(), meta.ctime_nsec()) >= (now.tv_sec, now.tv_nsec)
+        || current_tick(meta)?
     {
         return None;
     }
@@ -180,4 +177,35 @@ fn platform(file: &File, _: &Metadata, hash: &mut Sha256) -> Option<()> {
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn platform(_: &File, _: &Metadata, _: &mut Sha256) -> Option<()> {
     None
+}
+
+#[cfg(target_os = "linux")]
+fn current_tick(meta: &Metadata) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let mut now = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes now on success.
+    let now = unsafe {
+        if libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, now.as_mut_ptr()) != 0 {
+            return None;
+        }
+        now.assume_init()
+    };
+    Some((meta.ctime(), meta.ctime_nsec()) >= (now.tv_sec, now.tv_nsec))
+}
+
+// After replacement a Linux version can be temporarily ineligible. Wait
+// only for that clock tick, then require all normal checks on a new handle.
+#[cfg(target_os = "linux")]
+pub(super) fn wait_after_replace(path: &Path, cancel: &impl Fn() -> bool) {
+    use std::time::{Duration, Instant};
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let start = Instant::now();
+    while !cancel()
+        && start.elapsed() < Duration::from_millis(20)
+        && current_tick(&meta) == Some(true)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }

@@ -2,7 +2,9 @@
 //! policy. Authority to participate is stored only in the local profile.
 use super::*;
 use crate::indexer::filelist_cache;
-use anyhow::{bail, ensure};
+#[cfg(test)]
+use anyhow::bail;
+use anyhow::ensure;
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
@@ -10,6 +12,7 @@ use std::time::Duration;
 mod lease;
 mod location;
 mod policy;
+pub(in crate::indexer) mod refresh;
 use lease::{Claim, GUARD};
 use policy::Policy;
 pub(crate) use policy::Problem;
@@ -19,7 +22,7 @@ mod tests;
 const PREFIX: &str = "#@FlistWalker ";
 const LOCK: &str = ".flistwalker-auto.lock";
 const CHECK: &str = ".flistwalker-auto.checked";
-const LIMIT: usize = 64 * 1024 * 1024;
+const LIMIT: usize = filelist_cache::MAX;
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
 fn hash(data: &[u8]) -> String {
@@ -293,7 +296,7 @@ fn inspect(
     if p.enabled && !verified {
         let (reason, fix) = if meta.len() > LIMIT as u64 {
             (
-                "FileList exceeds 64 MiB.",
+                "FileList exceeds 128 MiB.",
                 "Use manual updates for this list.",
             )
         } else if p.digest.is_none() {
@@ -347,7 +350,7 @@ pub(crate) fn run(
     action: Action,
     cancel: &impl Fn() -> bool,
 ) -> Result<Outcome> {
-    run_with(path, profile, action, cancel, scan)
+    run_with(path, profile, action, cancel, refresh::scan)
 }
 
 fn run_with(
@@ -355,7 +358,7 @@ fn run_with(
     profile: &Path,
     action: Action,
     cancel: &impl Fn() -> bool,
-    walker: impl FnOnce(&Path, &dyn Fn() -> bool) -> Result<Vec<String>>,
+    walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool) -> Result<refresh::Changes>,
 ) -> Result<Outcome> {
     ensure!(
         profile.is_absolute() && !cancel(),
@@ -457,6 +460,7 @@ fn run_with(
     );
     let updating = matches!(action, Action::Update { .. });
     let message: String;
+    let mut reuse = None;
     if let Action::SetInterval { hours, expected } = action {
         ensure!(
             (1..=8760).contains(&hours),
@@ -528,42 +532,13 @@ fn run_with(
             claim.current() && !cancel(),
             "FileList lease lost or canceled"
         );
-        let entries = walker(&root, &|| cancel() || claim.stopped())?;
+        let changes = walker(&root, body_text, &|| cancel() || claim.stopped())?;
         ensure!(
             !cancel() && claim.current() && permitted(&permit),
             "Update canceled or ownership changed"
         );
-        let mut pending: HashSet<_> = entries.iter().map(String::as_str).collect();
-        ensure!(pending.len() == entries.len(), "Ambiguous paths");
-        let mut ordered = Vec::new();
-        let mut removed = 0;
-        let mut previous = 0;
-        for line in body_text.lines() {
-            ensure!(
-                !cancel() && !claim.stopped(),
-                "Canceled or FileList lease lost"
-            );
-            if line.trim().is_empty() || line.trim_start().starts_with('#') {
-                ordered.push(line);
-                continue;
-            }
-            previous += 1;
-            let found = if line.contains('\\') {
-                pending.remove(line.replace('\\', "/").as_str())
-            } else {
-                pending.remove(line)
-            };
-            if found {
-                ordered.push(line);
-            } else {
-                removed += 1;
-            }
-        }
-        let added = pending.len();
-        ensure!(
-            removed < 10000 && (previous < 100 || removed * 2 < previous),
-            "Large deletion detected. Review and use Create File List"
-        );
+        let added = changes.added;
+        let removed = changes.removed.len();
         if added == 0 && removed == 0 {
             claim.seal()?;
             revalidate_filelist_target(&target)?;
@@ -590,25 +565,13 @@ fn run_with(
             };
             return finish(info, false, "Checked — no changes");
         }
-        ordered.extend(
-            entries
-                .iter()
-                .map(String::as_str)
-                .filter(|s| pending.contains(s)),
+        target.content = p.render(&root, true, original, changes.body.as_bytes())?;
+        reuse = Some(
+            filelist_cache::prepare_reuse(&list, original, &changes, &|| {
+                cancel() || claim.stopped()
+            })
+            .unwrap_or_default(),
         );
-        let mut new_body = ordered.join("\n");
-        #[cfg(windows)]
-        if !body_text.contains('/') && !body_text.contains('#') {
-            new_body = new_body.replace('/', "\\");
-        }
-        if !new_body.is_empty() {
-            new_body.push('\n');
-        }
-        ensure!(
-            new_body.len() + 4096 <= LIMIT,
-            "FileList exceeds automatic update limit"
-        );
-        target.content = p.render(&root, true, original, new_body.as_bytes())?;
         message = format!("Shared FileList updated (+{added}, −{removed})");
     }
     let plan = FileListWritePlan {
@@ -640,10 +603,16 @@ fn run_with(
         report.summary()
     );
     drop(claim);
+    // Publication is best effort, after the transaction and outside the lease.
+    if reuse.is_some() && !cancel() {
+        filelist_cache::publish_with(&list, &plan.targets[0].content, cancel, reuse);
+    }
+    drop(plan);
     // Inspect also seeds the cache on eligible volumes, including for peers.
     finish(status()?, true, &message)
 }
 
+#[cfg(test)]
 fn scan(root: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<String>> {
     use crate::walker_runtime::{classify_walker_entry, walk_adaptive_with_options};
     let mut entries = Vec::new();
