@@ -1,8 +1,5 @@
 use super::codec::{number, pack, put, take};
-use std::{
-    collections::HashMap,
-    path::{Path, MAIN_SEPARATOR},
-};
+use std::{collections::HashMap, path::MAIN_SEPARATOR};
 
 // Only the writer's unambiguous, normalized relative spelling can bypass
 // ordinary candidate resolution. Mixed separators and quoted lines fall back.
@@ -11,15 +8,34 @@ pub(super) fn plain(line: &str) -> bool {
         && line.len() <= 4096
         && line.trim() == line
         && !line.starts_with(['#', '\'', '"', '\u{feff}'])
-        && !line.contains(['\0', '\n', '\r', if cfg!(windows) { '/' } else { '\\' }])
-        && !line
-            .split(MAIN_SEPARATOR)
-            .any(|s| matches!(s, "" | "." | ".."))
-        && !Path::new(line).has_root()
-        && !matches!(
-            Path::new(line).components().next(),
-            Some(std::path::Component::Prefix(_))
-        )
+        && safe_relative(line)
+}
+
+// One byte scan on the hot path. A decoded record must never escape root
+// when pushed onto a PathBuf, even if the cache was not produced by us.
+pub(super) fn safe_relative(line: &str) -> bool {
+    #[cfg(windows)]
+    if matches!(
+        std::path::Path::new(line).components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            0 | b'\n' | b'\r' => return false,
+            b'/' | b'\\' => {
+                if b != MAIN_SEPARATOR as u8 || matches!(&bytes[start..i], b"" | b"." | b"..") {
+                    return false;
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    !matches!(&bytes[start..], b"" | b"." | b"..")
 }
 
 fn field<'a>(src: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -107,4 +123,22 @@ pub(super) fn decode(
         emit(i, &buf)?;
     }
     src.is_empty().then_some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tc_237_cache_records_must_remain_relative() {
+        for invalid in [
+            "", ".", "..", "a/../b", "a\\..\\b", "/abs", "\\abs", "a/", "a\\", "a//b", "a\\\\b",
+            "a\nb", "a\0b", "a\rb",
+        ] {
+            assert!(!safe_relative(invalid), "{invalid:?}");
+        }
+        #[cfg(windows)]
+        assert!(!safe_relative("C:relative"));
+        assert!(safe_relative(&format!("a{MAIN_SEPARATOR}..image.png")));
+    }
 }
