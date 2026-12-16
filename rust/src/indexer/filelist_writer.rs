@@ -616,7 +616,7 @@ where
                 ))
             }
         })?;
-    let root_write_target = prepare_filelist_target(
+    let mut root_write_target = prepare_filelist_target(
         root_target.clone(),
         FileListWriteTargetKind::Root,
         root_text.into_bytes(),
@@ -699,6 +699,13 @@ where
             ancestor = discovery.next_ancestor(directory);
         }
     }
+    if let Err(error) = auto::preserve_policy(&mut root_write_target) {
+        return Err(Box::new(FileListWriteReport::preflight_failed(
+            root_target.clone(),
+            root_target,
+            error,
+        )));
+    }
     targets.push(root_write_target);
 
     Ok(FileListWritePlan {
@@ -718,6 +725,16 @@ pub fn execute_filelist_write_plan<C>(
 where
     C: Fn() -> bool,
 {
+    let _claim = match auto::reserve_write(plan) {
+        Ok(claim) => claim,
+        Err(error) => {
+            return FileListWriteReport::preflight_failed(
+                plan.root_target.clone(),
+                plan.root_target.clone(),
+                error,
+            )
+        }
+    };
     let report = execute_filelist_write_plan_with(
         plan,
         should_cancel,
@@ -1407,3 +1424,4 @@ where
         Err(anyhow::anyhow!(report.summary()))
     }
 }
+pub(crate) mod auto;

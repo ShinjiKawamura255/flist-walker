@@ -216,6 +216,7 @@ pub(super) struct FileListResponseContext {
 
 #[derive(Default)]
 pub(super) struct FileListManager {
+    pub(super) shared: super::filelist::shared::Maintenance,
     pub(super) workflow: FileListWorkflowState,
 }
 

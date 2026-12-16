@@ -649,6 +649,9 @@ impl FlistWalkerApp {
         if !self.shell.indexing.index_admitted(tab_id) {
             return false;
         }
+        if self.shell.features.filelist.shared.running_for(tab_id) {
+            return true;
+        }
         let indexing = &self.shell.indexing;
         if indexing.pending_queue.iter().any(|request| {
             request.tab_id == tab_id

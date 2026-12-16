@@ -68,6 +68,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                     "{} already exists. Overwrite it?",
                     normalize_path_for_display(&existing_path)
                 ));
+                app.shared_creation_toggle(ui);
                 super::right_actions(ui, |ui| {
                     if app
                         .dialog_button(
@@ -175,6 +176,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 ui.label(line1);
                 ui.label(line2);
+                app.shared_creation_toggle(ui);
                 super::right_actions(ui, |ui| {
                     if app
                         .dialog_button(

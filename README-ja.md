@@ -31,6 +31,19 @@ GUIのSource表示には、FileListを読み込んだ時刻／Walkerで取得し
 
 GUIの `Refresh Index` は現在のタブを再試行します。応答待ちの探索を止めるには `Stop Indexing`、全タブを止めるには `Stop All Indexing` を使います。停止後も直前の確定結果は残り、明示的なRefreshで対象タブだけを再開できます。全停止後は新規タブも自動で探索を始めません。サーバ停止中は読み取りに失敗します。OSが子処理を終了できず資源上限に達した場合は、理由を表示して再試行を停止します。
 
+### 共有する FileList の自動更新
+
+既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable automatic updates for everyone` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。新規作成時は同じメニューで次の `Create File List` に設定できます。全項目を読める更新担当の PC でだけ `Allow this PC to update this folder` を選びます。起動中の GUI で対象タブを表示している間、既定で **24 時間**ごとに更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
+
+共有設定は `FileList.txt` 先頭のコメントです。間隔は 1〜8760 時間の整数で変更できます。本文の手編集後や設定行だけを手で追加したときは自動更新を一時停止します。内容を確認し、次回から全件走査で置き換えてよい場合だけ `Accept edits and resume` を選びます。選別したリストや階層リストには手動管理を使ってください。
+
+```text
+#@FlistWalker AutoUpdate=true
+#@FlistWalker UpdateInterval=24h
+```
+
+同じ共有先で排他的なディレクトリ作成とファイル置換ができる必要があります。走査中は `.flistwalker-auto.lock`、変更なしの確認には `.flistwalker-auto.checked` を使います。異常終了でロックが残った場合は、全端末で更新が停止したことを管理者が確認してから空のロックディレクトリを取り除いてください。圧縮キャッシュは各 PC で管理し、変更を確実に識別できない共有先ではテキストを使用します。
+
 ## クイックスタート（GUI）
 
 ```bash

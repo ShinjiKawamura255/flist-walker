@@ -1,3 +1,4 @@
+pub(crate) use filelist_writer::auto;
 mod depth;
 mod filelist_cache;
 mod filelist_hierarchy;

@@ -814,6 +814,26 @@ pub(in crate::app) fn spawn_filelist_worker(
                     } else {
                         prepared.plan.into_root_only()
                     };
+                    let plan = if req.managed {
+                        match crate::indexer::auto::managed_plan(plan) {
+                            Ok(plan) => plan,
+                            Err(error) => {
+                                if tx_res
+                                    .send(FileListResponse::Failed {
+                                        request_id: req.request_id,
+                                        root: req.root.clone(),
+                                        error: error.to_string(),
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        plan
+                    };
                     let path = plan.root_target().to_path_buf();
                     let report = execute_filelist_write_plan(&plan, &cancellation_requested);
                     match report.status {
@@ -1497,6 +1517,7 @@ mod filelist_worker_tests {
             entries,
             prepared_request_id,
             phase,
+            managed: false,
             propagate_to_ancestors: false,
             cancel: Arc::new(AtomicBool::new(canceled)),
         }

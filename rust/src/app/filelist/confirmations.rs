@@ -6,6 +6,7 @@ impl FlistWalkerApp {
         &mut self,
         tab_id: u64,
     ) -> bool {
+        self.shell.features.filelist.shared.cancel(tab_id);
         let overwrite_token = self
             .shell
             .features
@@ -248,6 +249,7 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn cancel_pending_filelist_overwrite(&mut self) {
+        self.shell.features.filelist.shared.clear_creation();
         if let Some(pending) = self
             .shell
             .features
@@ -267,6 +269,7 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn cancel_pending_filelist_ancestor_confirmation(&mut self) {
+        self.shell.features.filelist.shared.clear_creation();
         if let Some(pending) = self
             .shell
             .features
@@ -286,6 +289,7 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn cancel_pending_filelist_use_walker(&mut self) {
+        self.shell.features.filelist.shared.clear_creation();
         if self
             .shell
             .features

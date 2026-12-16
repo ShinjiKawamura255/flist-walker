@@ -341,6 +341,7 @@ impl FlistWalkerApp {
         }
         self.poll_runtime_events();
         self.tick_freshness(&ctx);
+        self.tick_shared_filelist(&ctx);
         if self.request_viewport_close_if_needed(&ctx) {
             return false;
         }

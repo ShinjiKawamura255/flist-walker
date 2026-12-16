@@ -75,6 +75,7 @@ impl FlistWalkerApp {
     }
 
     fn cancel_index_generation(&mut self, tab_id: u64) {
+        self.shell.features.filelist.shared.cancel(tab_id);
         let requests = self.shell.indexing.request_ids_for_tab(tab_id);
         // Invalidate before attempting reclamation: Full must never resurrect a
         // delayed terminal or finalization. Supervisors observe latest=0 and stop.

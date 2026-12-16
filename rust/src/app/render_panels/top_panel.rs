@@ -429,6 +429,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             ui.label("Change checks cover only the loaded root FileList, not child FileLists, new FileLists, or tree changes.");
         });
 
+        app.shared_filelist_status(ui);
         let freshness_warning = app.shell.runtime.freshness.as_ref().and_then(|snapshot| {
             if !matches!(snapshot.source, crate::indexer::IndexSource::FileList(_)) {
                 return None;
@@ -442,7 +443,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         if let Some(message) = freshness_warning {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(message).color(ui.visuals().warn_fg_color))
-                    .on_hover_text("Only the loaded root FileList is checked. Refresh is manual.");
+                    .on_hover_text("Only the loaded root FileList is checked. Verified shared updates reload automatically.");
                 if ui.add(action_button("Refresh Index")).clicked() {
                     app.refresh_changed_filelist();
                 }
@@ -632,6 +633,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     app.queue_render_command(crate::app::render::RenderCommand::TopAction(command));
                 }
             }
+            app.shared_filelist_menu(ui);
             let count = app.shell.runtime.pinned_paths.len();
             if count > 0
                 && !app.shell.runtime.query_state.history_search_active

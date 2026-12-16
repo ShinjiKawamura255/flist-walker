@@ -14,6 +14,7 @@ use std::{
 };
 
 const MAGIC: &[u8] = b"FWLIST04";
+const MANAGED: &[u8] = b"FWLIST05";
 const MIN: usize = 256 * 1024;
 const MAX: usize = 64 * 1024 * 1024;
 const MAX_ROWS: usize = 1_200_000;
@@ -93,7 +94,11 @@ fn checksum(bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<[u8; 32]> {
 }
 
 fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    let mut bytes = MAGIC.to_vec();
+    let prefix = super::auto::metadata_len(text);
+    if prefix > 4096 {
+        return None;
+    }
+    let mut bytes = if prefix == 0 { MAGIC } else { MANAGED }.to_vec();
     put(&mut bytes, text.len());
     bytes.extend(key);
     let stamp = bytes.len();
@@ -101,9 +106,16 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
     // The writer deduplicates entries, but an embedded newline in a Unix
     // filename could still produce duplicate logical lines.
     let mut seen = std::collections::HashSet::new();
+    if prefix > 0 {
+        if !super::auto::cacheable(text) {
+            return None;
+        }
+        put(&mut bytes, prefix);
+        bytes.extend(&text[..prefix]);
+    }
     let nested_flag = bytes.len();
     bytes.push(0);
-    let mut rest = text;
+    let mut rest = &text[prefix..];
     let mut rows = Vec::with_capacity(BLOCK);
     while !rest.is_empty() {
         if cancel() {
@@ -169,6 +181,10 @@ fn encode(list: &Path, key: [u8; 32], text: &[u8], cancel: &impl Fn() -> bool) -
     bytes[stamp..stamp + 32].copy_from_slice(&before);
     bytes.extend(checksum(&bytes, cancel)?);
     Some(bytes)
+}
+
+pub(super) fn can_publish(list: &Path, len: usize) -> bool {
+    (MIN..=MAX).contains(&len) && version::observe(list, len).is_some()
 }
 
 pub(super) fn publish(list: &Path, text: &[u8], cancel: &impl Fn() -> bool) -> Option<()> {
@@ -308,11 +324,11 @@ fn decode(
     })
 }
 
-fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
-    if list.parent() != Some(root) {
-        return None;
-    }
-    let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
+fn checked_bytes(
+    list: &Path,
+    size: usize,
+    cancel: &impl Fn() -> bool,
+) -> Option<(Vec<u8>, usize, usize, [u8; 32])> {
     if !(MIN..=MAX).contains(&size) {
         return None;
     }
@@ -327,20 +343,45 @@ fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> boo
     let bytes = read(&path, meta.len() as usize, cancel)?;
     let (body, tag) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
     let mut src = body;
-    if take(&mut src, MAGIC.len())? != MAGIC
+    let magic = take(&mut src, MAGIC.len())?;
+    if (magic != MAGIC && magic != MANAGED)
         || number(&mut src)? != size
         || take(&mut src, 32)? != key
         || checksum(body, cancel)? != tag
     {
         return None;
     }
-    let expected = take(&mut src, 32)?;
+    let expected: [u8; 32] = take(&mut src, 32)?.try_into().ok()?;
     if expected != version::observe(list, size)? {
         return None;
     }
+    let prefix = if magic == MANAGED {
+        number(&mut src)?
+    } else {
+        0
+    };
+    if prefix > 4096 || prefix > size {
+        return None;
+    }
+    let start = body.len() - src.len();
+    take(&mut src, prefix)?;
+    Some((bytes, start, prefix, expected))
+}
+
+pub(super) fn header(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
+    let (bytes, start, prefix, _) = checked_bytes(list, size, cancel)?;
+    Some(bytes[start..start + prefix].to_vec())
+}
+
+fn try_load(list: &Path, root: &Path, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
+    if list.parent() != Some(root) {
+        return None;
+    }
+    let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
+    let (bytes, start, prefix, expected) = checked_bytes(list, size, cancel)?;
     let hit = decode(
-        src,
-        size,
+        &bytes[start + prefix..bytes.len() - 32],
+        size - prefix,
         q.filter(|q| crate::path_bitmap::supported(q)),
         cancel,
     )?;
