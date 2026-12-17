@@ -716,7 +716,6 @@ pub(in crate::app) fn spawn_filelist_worker(
             request_id: u64,
             tab_id: u64,
             root: PathBuf,
-            entry_count: usize,
             plan: FileListWritePlan,
         }
 
@@ -781,11 +780,10 @@ pub(in crate::app) fn spawn_filelist_worker(
                         }
                         continue;
                     };
-                    let mut entry_count = 0;
                     let paths = entries.paths(&req.root, &cancellation_requested);
                     match plan_walked_filelist(
                         &req.root,
-                        paths.inspect(|_| entry_count += 1),
+                        paths,
                         FileListWriteOptions {
                             allow_root_overwrite: true,
                             propagate_to_ancestors: true,
@@ -803,7 +801,6 @@ pub(in crate::app) fn spawn_filelist_worker(
                                 request_id: req.request_id,
                                 tab_id: req.tab_id,
                                 root: req.root.clone(),
-                                entry_count,
                                 plan,
                             });
                             FileListResponse::PreflightFinished {
@@ -843,7 +840,6 @@ pub(in crate::app) fn spawn_filelist_worker(
                         }
                         continue;
                     };
-                    let count = prepared.entry_count;
                     let plan = if req.propagate_to_ancestors {
                         prepared.plan
                     } else {
@@ -878,7 +874,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                             root: req.root.clone(),
                             path,
                             cache_skip,
-                            count,
+                            count: plan.created_entries,
                         },
                         FileListWriteStatus::Canceled if report.exit_code() == 130 => {
                             canceled_response()
@@ -1669,6 +1665,82 @@ mod filelist_worker_tests {
                 ..
             }
         ));
+
+        stop_worker(&shutdown, tx, handle);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filelist_worker_reports_saved_count_on_overwrite() {
+        let root = test_root("worker-overwrite-count");
+        std::fs::create_dir_all(&root).unwrap();
+        let list = root.join("FileList.txt");
+        std::fs::write(&list, "old.txt\n").unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx, handle) = spawn_filelist_worker(Arc::clone(&shutdown));
+
+        let overwrite = |id, managed, names: &[&str], expected: &[&str]| {
+            let paths = names.iter().map(|name| root.join(name)).collect();
+            tx.send(request(
+                id,
+                9,
+                root.clone(),
+                FileListRequestPhase::Preflight,
+                Some(paths),
+                None,
+                false,
+            ))
+            .unwrap();
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                FileListResponse::PreflightFinished {
+                    existing_path: Some(_),
+                    ..
+                }
+            ));
+            let mut write = request(
+                id + 1,
+                9,
+                root.clone(),
+                FileListRequestPhase::Write,
+                None,
+                Some(id),
+                false,
+            );
+            write.managed = managed;
+            tx.send(write).unwrap();
+            let FileListResponse::Finished { count, .. } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("overwrite failed for request {id}");
+            };
+            let text = std::fs::read_to_string(&list).unwrap();
+            let saved: Vec<_> = text
+                .lines()
+                .filter(|line| !line.starts_with("#@FlistWalker "))
+                .collect();
+            assert_eq!(saved, expected);
+            assert_eq!(count, saved.len(), "overwrite of {names:?}");
+        };
+
+        let list_and_entry = &["one", "FileList.txt"];
+        overwrite(1, false, list_and_entry, list_and_entry);
+        overwrite(3, false, &["one", "one"], &["one"]);
+        // Enable at write time, then inherit the stored policy on later writes.
+        overwrite(5, true, list_and_entry, &["one"]);
+        overwrite(
+            7,
+            false,
+            &[
+                "one",
+                "two",
+                "FileList.txt",
+                ".filelist-auto.guard",
+                ".filelist-auto.checked",
+            ],
+            &["one", "two"],
+        );
+        overwrite(9, false, &["FileList.txt", ".filelist-auto.guard"], &[]);
 
         stop_worker(&shutdown, tx, handle);
         let _ = std::fs::remove_dir_all(&root);
