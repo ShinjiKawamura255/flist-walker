@@ -171,6 +171,8 @@ pub struct FileListWritePlan {
     root: PathBuf,
     root_target: PathBuf,
     targets: Vec<FileListWriteTarget>,
+    // Root paths emitted by Create File List, excluding headers and ancestor edits.
+    pub(crate) created_entries: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,14 +230,14 @@ pub fn build_filelist_text_cancellable<C>(
 where
     C: Fn() -> bool,
 {
-    serialize_filelist(entries.iter(), root, should_cancel)
+    serialize_filelist(entries.iter(), root, should_cancel).map(|(text, _)| text)
 }
 
 fn serialize_filelist<'a>(
     entries: impl Iterator<Item = &'a PathBuf>,
     root: &Path,
     should_cancel: &impl Fn() -> bool,
-) -> Result<String> {
+) -> Result<(String, usize)> {
     let root_canonical = root.canonicalize().ok();
     let prefix = root.to_str().filter(|_| root.is_absolute()).map(|s| {
         let mut prefix = s.to_owned();
@@ -285,7 +287,7 @@ fn serialize_filelist<'a>(
             text.truncate(start);
         }
     }
-    Ok(text)
+    Ok((text, seen.len()))
 }
 
 fn already_normalized(line: &str) -> bool {
@@ -761,8 +763,8 @@ where
         return Err(missing_consent());
     }
 
-    let root_text =
-        serialize_filelist(entries.into_iter(), root, should_cancel).map_err(|error| {
+    let (root_text, entry_count) = serialize_filelist(entries.into_iter(), root, should_cancel)
+        .map_err(|error| {
             if should_cancel() {
                 Box::new(FileListWriteReport::canceled(root_target.clone()))
             } else {
@@ -839,19 +841,21 @@ where
             ancestor = discovery.next_ancestor(directory);
         }
     }
-    if let Err(error) = auto::preserve_policy(&mut root_write_target) {
-        return Err(Box::new(FileListWriteReport::preflight_failed(
-            root_target.clone(),
-            root_target,
-            error,
-        )));
-    }
+    let created_entries =
+        auto::preserve_policy(&mut root_write_target, entry_count).map_err(|error| {
+            Box::new(FileListWriteReport::preflight_failed(
+                root_target.clone(),
+                root_target.clone(),
+                error,
+            ))
+        })?;
     targets.push(root_write_target);
 
     Ok(FileListWritePlan {
         root: destination,
         root_target,
         targets,
+        created_entries,
     })
 }
 

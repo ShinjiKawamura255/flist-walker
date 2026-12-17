@@ -53,16 +53,19 @@ pub(crate) fn managed_plan(mut plan: FileListWritePlan) -> Result<FileListWriteP
     );
     let target = &mut plan.targets[0];
     if !Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled {
-        enable_target(target)?;
+        plan.created_entries = enable_target(target)?;
     }
     Ok(plan)
 }
 
-pub(super) fn preserve_policy(target: &mut FileListWriteTarget) -> Result<()> {
+pub(super) fn preserve_policy(
+    target: &mut FileListWriteTarget,
+    entry_count: usize,
+) -> Result<usize> {
     if Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled {
-        enable_target(target)?;
+        return enable_target(target);
     }
-    Ok(())
+    Ok(entry_count)
 }
 
 // Match the PID, timestamp and sequence from fs_atomic::build_temp_path.
@@ -91,7 +94,7 @@ fn management_entry(name: &str) -> bool {
         && fields.next().is_none()
 }
 
-fn enable_target(target: &mut FileListWriteTarget) -> Result<()> {
+fn enable_target(target: &mut FileListWriteTarget) -> Result<usize> {
     let prior = target.prior.bytes.as_deref().unwrap_or_default();
     let policy = Policy::parse(prior);
     ensure!(
@@ -99,6 +102,7 @@ fn enable_target(target: &mut FileListWriteTarget) -> Result<()> {
         "Fix malformed FileList directives before enabling updates"
     );
     let mut body = Vec::with_capacity(target.content.len());
+    let mut entry_count = 0;
     for line in std::str::from_utf8(&target.content)?.lines() {
         if line.eq_ignore_ascii_case("filelist.txt") || management_entry(line) {
             continue;
@@ -109,6 +113,7 @@ fn enable_target(target: &mut FileListWriteTarget) -> Result<()> {
         );
         body.extend_from_slice(line.as_bytes());
         body.push(b'\n');
+        entry_count += 1;
     }
     target.content = policy.render(
         target.path.parent().context("Missing FileList root")?,
@@ -116,7 +121,7 @@ fn enable_target(target: &mut FileListWriteTarget) -> Result<()> {
         prior,
         &body,
     )?;
-    Ok(())
+    Ok(entry_count)
 }
 
 pub(super) fn reserve_write(plan: &FileListWritePlan) -> Result<Option<Claim>> {
@@ -430,6 +435,7 @@ fn run_with(
         root: root.clone(),
         root_target: list.clone(),
         targets: vec![target],
+        created_entries: 0, // Settings and automatic refresh use their own notices.
     };
     claim.seal()?;
     let report =
