@@ -46,14 +46,20 @@ fn select_preferred_filelist_path(
         .min_by(|left, right| compare_filelist_path_precedence(left, right))
 }
 
-fn is_filelist_case_variant_file(path: &Path, mut is_file: impl FnMut(&Path) -> bool) -> bool {
-    // Regression guard: a large root without FileList must not issue metadata I/O
-    // for every neighbor. Do not move the file probe before the paired name check;
-    // see the discovery_regression_tests metadata-probe cases below.
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("filelist.txt"))
-        && is_file(path)
+fn candidate_path(
+    name: &std::ffi::OsStr,
+    path: impl FnOnce() -> PathBuf,
+    accept: impl FnOnce(&Path) -> bool,
+) -> Option<PathBuf> {
+    // Keep path construction and any file-type probe behind the name check.
+    name.eq_ignore_ascii_case(std::ffi::OsStr::new("filelist.txt"))
+        .then(path)
+        .filter(|p| accept(p))
+}
+
+pub(super) fn filelist_candidate(entry: &fs::DirEntry) -> Option<PathBuf> {
+    // Writers must also discover unsafe targets so they can reject the write.
+    candidate_path(&entry.file_name(), || entry.path(), |_| true)
 }
 
 #[cfg(test)]
@@ -62,13 +68,30 @@ mod discovery_regression_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn non_filelist_neighbors_skip_full_path_construction() {
+        for name in ["ordinary.txt", "FileList.txt.bak", "filelist.txt "] {
+            assert!(candidate_path(
+                name.as_ref(),
+                || panic!("path constructed for {name}"),
+                |_| true
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
     fn non_filelist_neighbors_skip_metadata_probe_regression() {
         let probes = AtomicUsize::new(0);
 
-        let matched = is_filelist_case_variant_file(Path::new("ordinary.txt"), |_| {
-            probes.fetch_add(1, Ordering::SeqCst);
-            true
-        });
+        let matched = candidate_path(
+            "ordinary.txt".as_ref(),
+            || PathBuf::from("ordinary.txt"),
+            |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )
+        .is_some();
 
         assert!(!matched);
         assert_eq!(probes.load(Ordering::SeqCst), 0);
@@ -78,10 +101,15 @@ mod discovery_regression_tests {
     fn filelist_case_variant_probes_file_type_once_regression() {
         let probes = AtomicUsize::new(0);
 
-        let matched = is_filelist_case_variant_file(Path::new("FiLeLiSt.TxT"), |_| {
-            probes.fetch_add(1, Ordering::SeqCst);
-            true
-        });
+        let matched = candidate_path(
+            "FiLeLiSt.TxT".as_ref(),
+            || PathBuf::from("FiLeLiSt.TxT"),
+            |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )
+        .is_some();
 
         assert!(matched);
         assert_eq!(probes.load(Ordering::SeqCst), 1);
@@ -158,8 +186,7 @@ where
         let Ok(entry) = entry else {
             continue;
         };
-        let path = entry.path();
-        if is_filelist_case_variant_file(&path, Path::is_file) {
+        if let Some(path) = candidate_path(&entry.file_name(), || entry.path(), Path::is_file) {
             matches.push(path);
         }
     }

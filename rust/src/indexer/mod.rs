@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::info;
 
+// Hints only. Bound speculative allocations even for huge or duplicate-heavy
+// lists. Both the writer and the cache can grow beyond these initial sizes.
+const FILELIST_RESERVE_ROWS: usize = 1_000_000;
+const FILELIST_ESTIMATED_ROW_BYTES: usize = 32;
+
 pub use depth::MaxDepth;
 pub use filelist_reader::{
     apply_filelist_hierarchy_overrides, apply_filelist_hierarchy_overrides_with_max_depth,

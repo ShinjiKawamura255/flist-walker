@@ -5,7 +5,7 @@ use std::path::Path;
 
 // Keep allocation instrumentation in this integration-test binary, separate
 // from application workers and the library test suite. Count only this thread
-// and only while path_key runs; fixture construction/assertions are excluded.
+// and only during the operation under test, excluding fixture setup and assertions.
 struct CountingAllocator;
 
 thread_local! {
@@ -45,6 +45,20 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+#[test]
+fn tc161_filelist_writer_does_not_allocate_per_normalized_path() {
+    let root = std::env::current_dir().unwrap();
+    let entries = (0..4096)
+        .map(|i| root.join("資料").join(format!("item_{i}.txt")))
+        .collect::<Vec<_>>();
+    ALLOCATIONS.with(|count| count.set(Some(0)));
+    let text = flist_walker::indexer::build_filelist_text(&entries, &root);
+    let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
+    assert_eq!(text.lines().count(), entries.len());
+    // Allow root canonicalization and buffer growth, but no allocation per row.
+    assert!(allocations < 128, "{allocations} allocations for 4096 rows");
+}
 
 #[test]
 fn valid_path_key_needs_only_its_output_allocation() {

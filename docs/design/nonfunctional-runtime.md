@@ -94,6 +94,8 @@
 - FileList 系の副作用は `UiCommand`、`WorkerCommand`、`FileListAppCommand` のようなカテゴリ化した戻り値で表現し、単一巨大 enum や `&mut FlistWalkerApp` への直接依存を増やさない。
 - `pending_after_index`、tab/root 切替時の再インデックス判断、active/background tab への反映は orchestration として `FlistWalkerApp` 側に残し、manager は必要な app command を返すだけに留める。
 - [書き込み処理](../../rust/src/indexer/filelist_writer.rs) は祖先への追記案と復旧用の原文を同じ読み取りから作る。置換前の照合では原文のコピーを増やさず、64 KiB 以下の単位で全バイトと終端を比較し、前後のファイル属性・識別情報と親の識別情報を検査する。一時ファイルの同期後にも、確定時は計画時の正本と、復旧時はこの処理が直前に書いた内容・識別情報と照合する。確定時は照合後にも取消を確認する。取消が続いても復旧は行い、復旧の失敗は別途報告する。
+- FileList 候補の探索では名前が一致した項目だけフルパスを組み立てる。読み込み時はファイルかを確認し、書き込み時は同名のディレクトリなども候補に残して上書き可否を判定する。
+- 本文生成では、ルート配下の正規化済み相対パスを入力から借用し、それ以外は従来の字句正規化と実パス解決を使う。両方を同じ集合で重複判定し、初出順に改行付きで本文へ書く。本文と重複判定用の集合は最大 100 万行分を先に確保し、必要に応じて拡張する。キャッシュ作成時の行数見積もりにも同じ上限を使い、手動作成時は改行を含む名前も考慮して本文の各行を再検査する。
 - FileList 作成は各 target と同一 directory の create-new 一時ファイルへ出力し、bytes、既存 permissions、祖先の accessed/modified time を適用して file sync 後に atomic replace する。祖先 target は root に近い位置から上位へ処理し、root target を最後の commit point とする。replace 後の directory sync failure は destination が変化済みであることを型付き error で上位へ伝え、current target を含めて rollback しながら durability failure を保持する。通常の failure/cancel/panic は従来どおり rollback を試み、root commit 前の process abort は旧 root と append-only の祖先参照だけを残すため、再実行時の重複除去で収束する。untrusted root 内に新たな transaction marker は置かない。
 - Create File List の worker request は cancel flag を持ち、テキスト生成、root 直下への最終置換、祖先 FileList 追記の各境界で中断確認する。キャンセル後は `Canceled` 応答を返し、UI は notice 更新だけ行う。
 - FileList 作成後は root の親から filesystem root まで順に辿り、祖先ディレクトリ直下の既存 `FileList.txt` / `filelist.txt` へ子 FileList 参照を相対表現で追記する。既に同一参照がある場合は追記しない。

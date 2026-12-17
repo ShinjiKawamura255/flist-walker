@@ -8,6 +8,7 @@ mod version;
 
 use crate::path_bitmap::BLOCK;
 use encoder::{build, Image};
+pub(super) use paths::safe_relative;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
