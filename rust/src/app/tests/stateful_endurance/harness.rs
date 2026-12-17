@@ -806,6 +806,7 @@ impl StatefulHarness {
             }
             (FileListRequestPhase::Write, TerminalOutcome::Finished) => {
                 FileListResponse::Finished {
+                    cache_skip: None,
                     request_id: request.request_id,
                     path: request.root.join("FileList.txt"),
                     root: request.root,

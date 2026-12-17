@@ -167,19 +167,31 @@ impl Cache {
     ) -> Option<(Hit, Vec<Frame>, usize)> {
         let size = size - self.prefix.len();
         let mut src = &self.bytes[self.prefix.end..self.bytes.len() - 32];
-        // A nested list can override whole subtrees before any filtering.
-        let query = match take(&mut src, 1)? {
-            [0] => q,
-            [1] => None,
-            _ => return None,
+        let flags = take(&mut src, 1)?[0];
+        if flags & !(NESTED | LOGICAL_ROWS) != 0 {
+            return None;
+        }
+        let omitted = if flags & LOGICAL_ROWS != 0 {
+            if self.payload.is_none() || !self.prefix.is_empty() {
+                return None;
+            }
+            let (directory, mut trailer) = src.split_at_checked(src.len().checked_sub(4)?)?;
+            src = directory;
+            number(&mut trailer)?
+        } else {
+            0
         };
+        let decoded_size = size.checked_sub(omitted)?;
+        let directory_end = self.prefix.end + 1 + src.len();
+        // A nested list can override whole subtrees before any filtering.
+        let query = if flags & NESTED != 0 { None } else { q };
         let ascii = query.filter(|q| crate::path_bitmap::supported(q));
         let jp = query
             .filter(|_| self.payload.is_some())
             .and_then(JapaneseQuery::new);
         let projected = ascii.is_some() || jp.is_some();
         let mut hit = Hit {
-            text: String::with_capacity(if projected { 0 } else { size }),
+            text: String::with_capacity(if projected { 0 } else { decoded_size }),
             ranges: Vec::new(),
             projected_total: None,
         };
@@ -192,13 +204,13 @@ impl Cache {
                 return None;
             }
             remaining -= 1;
-            let begin = self.bytes.len() - 32 - src.len();
+            let begin = directory_end - src.len();
             let count = number(&mut src)?;
             if !(1..=BLOCK).contains(&count) || rows + count > MAX_ROWS {
                 return None;
             }
             let len = number(&mut src)?;
-            if !(count * 2..=BLOCK_BYTES).contains(&len) || raw + len > size {
+            if !(count * 2..=BLOCK_BYTES).contains(&len) || raw + len > decoded_size {
                 return None;
             }
             rows += count;
@@ -258,7 +270,7 @@ impl Cache {
                         block,
                         range: offset..offset + packed,
                         digest: digest.try_into().ok()?,
-                        index: begin..self.bytes.len() - 32 - src.len(),
+                        index: begin..directory_end - src.len(),
                     });
                 }
                 offset += packed;
@@ -268,7 +280,7 @@ impl Cache {
                 codec::skip(&mut src)?;
             }
         }
-        if raw != size || self.payload.is_some_and(|total| total != offset) {
+        if raw != decoded_size || self.payload.is_some_and(|total| total != offset) {
             return None;
         }
         if projected {

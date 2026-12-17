@@ -1,8 +1,9 @@
 use super::super::{
-    FlistWalkerApp, PendingFileListAfterIndex, PendingFileListAncestorConfirmation,
+    FileListInput, FlistWalkerApp, PendingFileListAfterIndex, PendingFileListAncestorConfirmation,
     PendingFileListConfirmation, PendingFileListUseWalkerConfirmation,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 impl FlistWalkerApp {
     pub(in crate::app) fn discard_prepared_filelist_snapshot(&mut self, request_id: u64) {
         let commands = self
@@ -50,7 +51,7 @@ impl FlistWalkerApp {
         let commands = self.shell.features.filelist.start_preflight_commands(
             tab_id,
             root,
-            entries,
+            FileListInput::Paths(entries),
             walked_root,
         );
         self.dispatch_filelist_commands(commands);
@@ -110,6 +111,51 @@ impl FlistWalkerApp {
             return;
         }
         self.start_filelist_creation(tab_id, root, prepared_request_id, false);
+    }
+
+    fn reuse_walker_for_filelist(&mut self, tab_id: u64) -> bool {
+        let indexing = &self.shell.indexing;
+        let runtime = &self.shell.runtime;
+        if !indexing.index_start_admitted(tab_id)
+            || indexing.lifecycle() != crate::app::TabResourceLifecycle::Ready
+            || !indexing.committed_snapshot_present()
+            || indexing.in_progress
+            || indexing.pending_finish.is_some()
+            || indexing.pending_request_id.is_some()
+            || indexing.refresh_after_pending_finish.is_some()
+            || indexing.root_after_pending_finish.is_some()
+            || indexing.build_reclaim_pending
+        {
+            return false;
+        }
+        let Some(snapshot) = runtime.freshness.as_ref().filter(|s| {
+            s.root == runtime.root
+                && s.source == crate::indexer::IndexSource::Walker
+                && s.reusable_walker_follow_links == Some(runtime.follow_links)
+                && s.walked_root.is_some()
+        }) else {
+            return false;
+        };
+
+        // Share the complete, unfiltered input. Query, sort and the display
+        // limit must never change membership in the saved list.
+        let commands = self.shell.features.filelist.start_preflight_commands(
+            tab_id,
+            runtime.root.clone(),
+            FileListInput::Walker {
+                entries: Arc::clone(&runtime.all_entries),
+                ignore_terms: self
+                    .shell
+                    .ui
+                    .ignore_list_enabled
+                    .then(|| Arc::clone(&runtime.ignore_list_terms)),
+                ignore_case: runtime.ignore_case,
+            },
+            snapshot.walked_root.clone(),
+        );
+        self.set_notice("Creating File List from the last complete Walker scan");
+        self.dispatch_filelist_commands(commands);
+        true
     }
 
     pub(in crate::app) fn create_filelist(&mut self) {
@@ -172,6 +218,13 @@ impl FlistWalkerApp {
         if !self.shell.runtime.include_files || !self.shell.runtime.include_dirs {
             self.shell.runtime.include_files = true;
             self.shell.runtime.include_dirs = true;
+        }
+
+        if self.reuse_walker_for_filelist(tab_id) {
+            if filters_adjusted {
+                self.apply_entry_filters(true);
+            }
+            return;
         }
 
         self.shell.features.filelist.workflow.pending_after_index =

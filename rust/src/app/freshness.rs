@@ -82,6 +82,9 @@ impl FileListChange {
 
 #[derive(Clone, Debug)]
 pub(super) struct SnapshotFreshness {
+    // Present only for complete Walker results. The value is the traversal
+    // policy used by the worker, independent of later UI changes.
+    pub(super) reusable_walker_follow_links: Option<bool>,
     pub(super) walked_root: Option<crate::indexer::WalkedRoot>,
     pub(super) request_id: u64,
     pub(super) root: PathBuf,
@@ -108,6 +111,7 @@ impl SnapshotFreshness {
             root,
             source,
             walked_root: None,
+            reusable_walker_follow_links: None,
             acquired_at: SystemTime::now(),
             baseline,
             latest: current,

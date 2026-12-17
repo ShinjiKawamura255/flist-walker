@@ -96,6 +96,9 @@ impl FlistWalkerApp {
         request_id: u64,
         reset_kind_resolution: bool,
     ) {
+        if let Some(snapshot) = self.shell.runtime.snapshot_freshness_mut() {
+            snapshot.reusable_walker_follow_links = None;
+        }
         let query_non_empty = !self.shell.runtime.query_state.query.trim().is_empty();
         self.shell
             .indexing
@@ -357,6 +360,9 @@ impl FlistWalkerApp {
         }
         tab.index_state.refresh_after_pending_finish = None;
         tab.index_state.root_after_pending_finish = None;
+        if let Some(snapshot) = tab.result_state.committed.freshness.as_mut() {
+            snapshot.reusable_walker_follow_links = None;
+        }
         indexing.begin_background_refresh(tab, request_id, "Refreshing from created FileList");
 
         let req = IndexRequest {

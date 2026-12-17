@@ -97,9 +97,9 @@ use worker::bus::{
     RootValidationWorkerBus, SortWorkerBus, UpdateWorkerBus, WorkerBus,
 };
 use worker::protocol::{
-    ActionRequest, ActionResponse, CatalogRequest, CatalogRequestKind, FileListRequest,
-    FileListRequestPhase, FileListResponse, IndexEntry, IndexRequest, IndexResponse,
-    KindResolveRequest, PreviewRequest, PreviewResponse, RootValidationIntent,
+    ActionRequest, ActionResponse, CatalogRequest, CatalogRequestKind, FileListInput,
+    FileListRequest, FileListRequestPhase, FileListResponse, IndexEntry, IndexRequest,
+    IndexResponse, KindResolveRequest, PreviewRequest, PreviewResponse, RootValidationIntent,
     RootValidationRequest, SearchRequest, SearchResponse, SortMetadataRequest,
     SortMetadataResponse, UpdateRequest, UpdateRequestKind, UpdateResponse,
 };

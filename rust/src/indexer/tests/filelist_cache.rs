@@ -13,6 +13,10 @@ fn tc_237_duplicate_after_many_distinct_lines_is_not_cached() {
     fs::write(&list, &text).unwrap();
     cache::with_test_dir(&root.join("private"), || {
         assert!(cache::publish(&list, text.as_bytes(), &|| false).is_none());
+        assert_eq!(
+            cache::publish_detailed(&list, text.as_bytes(), &|| false, None),
+            Err(cache::CacheSkip::DuplicateRow(12001))
+        );
         assert!(!cache::location(&list).unwrap().exists());
     });
 }
@@ -443,5 +447,172 @@ fn tc_237_blocked_cache_directory_skips_build_and_can_recover() {
         assert!(cache::load(&list, &root, None, &|| false)
             .unwrap()
             .is_some());
+    });
+}
+
+#[test]
+fn tc_237_create_and_overwrite_cache_for_varied_filenames() {
+    let tmp = TempDir::new("cache-varied");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    cache::with_test_dir(&root.join("private"), || {
+        for (seed, overwrite) in [(12, false), (34, true)] {
+            cache::NO_VERSION.set(overwrite);
+            cache::BUILDS.set(0);
+            let entries = (0..12_000u64)
+                .map(|i| {
+                    use std::hash::{DefaultHasher, Hasher};
+                    let mut h = DefaultHasher::new();
+                    h.write_u64(i + seed);
+                    let hash = h.finish();
+                    let dir = if overwrite && i == 11_999 {
+                        "資料"
+                    } else {
+                        "d"
+                    };
+                    root.join(dir).join(format!("{hash:016x}.jpg"))
+                })
+                .collect::<Vec<_>>();
+            let plan = plan_filelist_write(
+                &root,
+                &entries,
+                FileListWriteOptions {
+                    allow_root_overwrite: overwrite,
+                    propagate_to_ancestors: false,
+                },
+            )
+            .unwrap();
+            let (report, skipped) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+            assert_eq!(report.status, FileListWriteStatus::Completed);
+            assert_eq!(skipped, None);
+            assert_eq!(cache::BUILDS.get(), 2, "one compact retry");
+            let bytes = list.metadata().unwrap().len();
+            assert!(bytes >= 256 * 1024);
+            let slot = cache::location(&list).unwrap();
+            assert!(slot.is_file(), "cache missing for {bytes} bytes");
+            assert!(slot.metadata().unwrap().len() < bytes);
+            let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+            assert!(hit.paths(&root).eq(entries.iter().cloned()));
+            let needle = entries[123].file_stem().unwrap().to_str().unwrap();
+            let hits = cache::load(&list, &root, Some(needle), &|| false)
+                .unwrap()
+                .unwrap();
+            assert!(hits.paths(&root).any(|p| p == entries[123]));
+            if overwrite {
+                let hits = cache::load(&list, &root, Some("資料"), &|| false)
+                    .unwrap()
+                    .unwrap();
+                assert!(hits.paths(&root).any(|p| p == entries[11_999]));
+            }
+        }
+    });
+}
+
+#[test]
+fn tc_237_incompressible_list_remains_committed_without_oversized_cache() {
+    let tmp = TempDir::new("cache-budget");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let entries = (0..16_000u64)
+        .map(|i| {
+            use std::hash::{DefaultHasher, Hasher};
+            let mut h = DefaultHasher::new();
+            h.write_u64(i);
+            root.join(format!("{:016x}", h.finish()))
+        })
+        .collect::<Vec<_>>();
+    cache::with_test_dir(&root.join("private"), || {
+        let plan = plan_filelist_write(
+            &root,
+            &entries,
+            FileListWriteOptions {
+                allow_root_overwrite: false,
+                propagate_to_ancestors: false,
+            },
+        )
+        .unwrap();
+        let (report, skipped) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+        assert_eq!(report.status, FileListWriteStatus::Completed);
+        assert_eq!(skipped, Some(cache::CacheSkip::NotSmaller));
+        assert!(!cache::location(&list).unwrap().exists());
+        assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), entries);
+    });
+}
+
+#[test]
+fn tc_237_manual_cache_matches_text_for_comments_quotes_and_whitespace() {
+    let tmp = TempDir::new("cache-logical-lines");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut paths = (0..12000)
+        .map(|i| root.join(format!("images/part_{i:05}/sample_{i:05}.jpg")))
+        .collect::<Vec<_>>();
+    paths.insert(0, root.join("#work"));
+    paths.insert(100, root.join("#work").join("hidden.jpg"));
+    paths.insert(1000, root.join("  space.jpg"));
+    paths.insert(1024, root.join("'90s"));
+    paths.push(root.join("'quoted.jpg'"));
+    for overwrite in [false, true] {
+        if overwrite {
+            paths.push(root.join("資料.jpg"));
+        }
+        let plan = plan_filelist_write(
+            &root,
+            &paths,
+            FileListWriteOptions {
+                allow_root_overwrite: overwrite,
+                propagate_to_ancestors: false,
+            },
+        )
+        .unwrap();
+        let private = root.join("private");
+        cache::with_test_dir(&private, || {
+            cache::NO_VERSION.set(overwrite);
+            let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+            assert_eq!(report.status, FileListWriteStatus::Completed);
+            assert_eq!(skip, None);
+        });
+        // Without a test store this is the ordinary text parser, even on a hit.
+        let expected = parse_filelist(&list, &root, true, true).unwrap();
+        assert_eq!(expected.len(), paths.len() - 2);
+        cache::with_test_dir(&private, || {
+            cache::NO_VERSION.set(overwrite);
+            let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+            assert!(hit.paths(&root).eq(expected.iter().cloned()));
+            for needle in ["space", "quoted", "90s", "sample"] {
+                let hit = cache::load(&list, &root, Some(needle), &|| false)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(hit.projected_total, Some(expected.len()));
+                assert!(hit.paths(&root).any(|p| p
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(needle)));
+            }
+        });
+    }
+}
+
+#[test]
+fn tc_237_manual_cache_rejects_unsafe_or_duplicate_logical_paths() {
+    let tmp = TempDir::new("cache-unsafe-lines");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let body = (0..12000)
+        .map(|i| format!("file_{i:05}_example_long_name.txt\n"))
+        .collect::<String>();
+    cache::with_test_dir(&root.join("private"), || {
+        for row in [
+            "   ../escape",
+            "'..'",
+            "   file_00000_example_long_name.txt",
+            "#ignored\0",
+        ] {
+            let text = format!("{body}{row}\n");
+            fs::write(&list, &text).unwrap();
+            assert!(cache::publish(&list, text.as_bytes(), &|| false).is_none());
+            assert!(!cache::location(&list).unwrap().exists());
+        }
     });
 }

@@ -1,4 +1,4 @@
-use super::super::{FileListRequest, FileListRequestPhase};
+use super::super::{FileListInput, FileListRequest, FileListRequestPhase};
 use super::commands::{FileListCommand, FileListUiCommand, FileListWorkerCommand};
 use crate::app::state::{
     FileListManager, FileListRequestContext, FileListResponseContext, FileListResponseScope,
@@ -29,7 +29,7 @@ impl FileListManager {
         &mut self,
         tab_id: u64,
         root: PathBuf,
-        entries: Vec<PathBuf>,
+        entries: FileListInput,
         walked_root: Option<crate::indexer::WalkedRoot>,
     ) -> Vec<FileListCommand> {
         self.start_request_commands_for_phase(
@@ -46,7 +46,7 @@ impl FileListManager {
         &mut self,
         tab_id: u64,
         root: PathBuf,
-        snapshot: Option<(Vec<PathBuf>, Option<crate::indexer::WalkedRoot>)>,
+        snapshot: Option<(FileListInput, Option<crate::indexer::WalkedRoot>)>,
         prepared_request_id: Option<u64>,
         phase: FileListRequestPhase,
         propagate_to_ancestors: bool,

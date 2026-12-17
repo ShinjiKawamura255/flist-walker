@@ -1,8 +1,7 @@
 use super::codec::{number, pack, put, take};
 use std::{collections::HashMap, path::MAIN_SEPARATOR};
 
-// Only the writer's unambiguous, normalized relative spelling can bypass
-// ordinary candidate resolution. Mixed separators and quoted lines fall back.
+// Managed updates reuse exact byte spans and require canonical rows.
 pub(super) fn plain(line: &str) -> bool {
     !line.is_empty()
         && line.len() <= 4096

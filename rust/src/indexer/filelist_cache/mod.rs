@@ -36,6 +36,10 @@ pub(super) const MAX_ROWS: usize = 3_000_000;
 const CHUNK: usize = 64 * 1024;
 const BLOCK_BYTES: usize = 40 * 1024;
 
+// Directory flags. Older readers reject unknown values and parse the original.
+const NESTED: u8 = 1;
+const LOGICAL_ROWS: u8 = 2;
+
 #[cfg(test)]
 thread_local! {
     static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -48,7 +52,22 @@ thread_local! {
     pub(in crate::indexer) static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
-pub(super) fn with_test_dir<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+pub(crate) fn test_cached_paths(list: &Path, root: &Path) -> Vec<PathBuf> {
+    load(list, root, None, &|| false)
+        .unwrap()
+        .expect("expected cache hit")
+        .paths(root)
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn worker_test_cache() -> impl FnOnce() {
+    let dir = TEST_DIR.with(|d| d.borrow().clone());
+    move || TEST_DIR.set(dir)
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_dir<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -195,6 +214,21 @@ pub(super) fn can_publish(list: &Path, len: usize) -> bool {
     (MIN..=MAX).contains(&len) && version::observe(list, len).is_some()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheSkip {
+    TooSmall,
+    TooLarge,
+    SourceUnavailable,
+    Storage,
+    UnsupportedRows,
+    UnsupportedRow(usize),
+    DuplicateRow(usize),
+    TooManyRows,
+    NotSmaller,
+    Verification,
+    Canceled,
+}
+
 pub(super) fn publish(list: &Path, text: &[u8], cancel: &impl Fn() -> bool) -> Option<()> {
     publish_with(list, text, cancel, None)
 }
@@ -205,21 +239,44 @@ pub(super) fn publish_with(
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
 ) -> Option<()> {
-    if !(MIN..=MAX).contains(&text.len()) || cancel() {
-        return None;
+    publish_detailed(list, text, cancel, reuse).ok()
+}
+
+pub(super) fn publish_detailed(
+    list: &Path,
+    text: &[u8],
+    cancel: &impl Fn() -> bool,
+    reuse: Option<Reuse>,
+) -> Result<(), CacheSkip> {
+    use CacheSkip::*;
+    if text.len() < MIN {
+        return Err(TooSmall);
+    }
+    if text.len() > MAX {
+        return Err(TooLarge);
+    }
+    if cancel() {
+        return Err(Canceled);
     }
     // Reject unreadable or unidentifiable sources before compression.
     // seal checks the committed bytes again after encoding.
     #[cfg(target_os = "linux")]
     version::wait_after_replace(list, cancel);
-    if cancel() || version::open(list, text.len()).is_none() {
-        return None;
+    if cancel() {
+        return Err(Canceled);
     }
-    let (path, key) = slot(list)?;
-    prepare_store(&path)?;
+    version::open(list, text.len()).ok_or(SourceUnavailable)?;
+    let (path, key) = slot(list).ok_or(Storage)?;
+    prepare_store(&path).ok_or(Storage)?;
     let image = build(list, key, text, cancel, reuse)?;
-    let bytes = seal(list, text, image, cancel)?;
-    store_image(&path, &bytes, cancel)
+    let bytes = seal(list, text, image, cancel).ok_or_else(|| {
+        if cancel() {
+            Canceled
+        } else {
+            Verification
+        }
+    })?;
+    store_image(&path, &bytes, cancel).ok_or_else(|| if cancel() { Canceled } else { Storage })
 }
 
 fn prepare_store(path: &Path) -> Option<()> {

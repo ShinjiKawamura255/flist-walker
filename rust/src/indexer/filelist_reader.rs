@@ -763,6 +763,11 @@ fn read_stream(
     Ok(None)
 }
 
+pub(super) fn entry_line(line: &str) -> Option<&str> {
+    let line = line.trim();
+    (!line.is_empty() && !line.starts_with('#')).then_some(line)
+}
+
 fn stream_text(
     mut reader: impl BufRead,
     filelist_path: &Path,
@@ -797,10 +802,9 @@ fn stream_text(
         )?;
         line_start_offset = line_start_offset.saturating_add(bytes_read);
         line_number = line_number.saturating_add(1);
-        let line = validated.logical.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let Some(line) = entry_line(validated.logical) else {
             continue;
-        }
+        };
         let candidates = resolve_filelist_entry_candidates(line, filelist_base, root)
             .into_iter()
             .filter(|path| max_depth.includes_path(root, path));

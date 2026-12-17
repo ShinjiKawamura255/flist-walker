@@ -1,5 +1,11 @@
+pub(crate) use filelist_cache::CacheSkip;
+#[cfg(test)]
+pub(crate) use filelist_cache::{
+    test_cached_paths, with_test_dir as with_test_filelist_cache, worker_test_cache,
+};
 pub(crate) use filelist_writer::{
-    auto, plan_walked_filelist, FileSystemObjectIdentity, WalkedRoot,
+    auto, execute_filelist_write_plan_with_cache, plan_walked_filelist, FileSystemObjectIdentity,
+    WalkedRoot,
 };
 mod depth;
 mod filelist_cache;

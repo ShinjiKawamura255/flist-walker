@@ -3,7 +3,8 @@
 use super::{
     block_limit, checksum,
     codec::{pack, put},
-    paths, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, MAX_ROWS,
+    paths, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, LOGICAL_ROWS, MAX_ROWS,
+    NESTED,
 };
 #[cfg(test)]
 use super::{BUILDS, REUSED};
@@ -26,12 +27,64 @@ pub(super) fn build(
     text: &[u8],
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
-) -> Option<Image> {
+) -> Result<Image, CacheSkip> {
+    match encode(list, key, text, cancel, reuse, false) {
+        // Retry only on overflow, after dropping the first image and its row set.
+        // Rebuild reused blocks too, without walking the filesystem again.
+        Err(CacheSkip::NotSmaller) if !cancel() => encode(list, key, text, cancel, None, true),
+        result => result,
+    }
+}
+
+// A bit may admit an extra candidate, never exclude a possible match. On
+// overflow keep per-block presence in the same FWLIST06/07 plane layout.
+fn pack_planes(mut planes: Vec<u8>, rows: usize, compact: bool) -> Vec<u8> {
+    if compact {
+        for plane in planes.chunks_exact_mut(rows.div_ceil(64) * 8) {
+            if plane.iter().any(|b| *b != 0) {
+                plane.fill(0xff);
+            }
+        }
+    }
+    pack(&planes)
+}
+
+// Use the same logical rows as stream_text, then admit only paths that
+// resolve to one unambiguous relative spelling without filesystem probes.
+fn manual_entry(raw: &str, number: usize) -> Result<Option<&str>, CacheSkip> {
+    use crate::indexer::filelist_reader::{entry_line, strip_wrapping_quotes};
+    let raw = if number == 1 {
+        raw.strip_prefix('\u{feff}').unwrap_or(raw)
+    } else {
+        raw
+    };
+    let Some(entry) = entry_line(raw) else {
+        if raw.contains('\0') {
+            return Err(CacheSkip::UnsupportedRow(number));
+        }
+        return Ok(None);
+    };
+    let path = strip_wrapping_quotes(entry);
+    if !paths::safe_relative(path) {
+        return Err(CacheSkip::UnsupportedRow(number));
+    }
+    Ok(Some(path))
+}
+
+fn encode(
+    list: &Path,
+    key: [u8; 32],
+    text: &[u8],
+    cancel: &impl Fn() -> bool,
+    reuse: Option<Reuse>,
+    compact: bool,
+) -> Result<Image, CacheSkip> {
+    use CacheSkip::{NotSmaller, UnsupportedRows};
     #[cfg(test)]
     BUILDS.set(BUILDS.get() + 1);
-    let prefix = crate::indexer::auto::cache_prefix(text)?;
+    let prefix = crate::indexer::auto::cache_prefix(text).ok_or(UnsupportedRows)?;
     if prefix > 4096 {
-        return None;
+        return Err(UnsupportedRows);
     }
     // FWLIST06/07: header + block directory + directory digest, then independently
     // hashed path frames in FileList order. No absolute seek offsets on disk.
@@ -54,25 +107,27 @@ pub(super) fn build(
     });
     let mut reuse = reuse.unwrap_or_default();
     let mut count = 0;
+    let header_lines = text[..prefix].iter().filter(|&&b| b == b'\n').count();
     put(&mut bytes, prefix);
     if prefix > 0 {
         bytes.extend(&text[..prefix]);
     }
-    let nested_flag = bytes.len();
+    let flags = bytes.len();
+    let mut omitted = 0;
     bytes.push(0);
     let mut rest = &text[prefix..];
     let mut rows = Vec::with_capacity(BLOCK);
     let mut remaining = block_limit(rest.len());
     while !rest.is_empty() {
         if cancel() {
-            return None;
+            return Err(CacheSkip::Canceled);
         }
         if remaining == 0 {
             // Repeated tiny edits can fragment blocks. Compact via a full build.
             return if seen.is_none() {
-                build(list, key, text, cancel, None)
+                encode(list, key, text, cancel, None, compact)
             } else {
-                None
+                Err(UnsupportedRows)
             };
         }
         remaining -= 1;
@@ -82,48 +137,71 @@ pub(super) fn build(
             .front()
             .map_or(rest.len(), |s| s.start.saturating_sub(pos));
         if next == 0 {
-            let span = reuse.spans.pop_front()?;
+            let span = reuse.spans.pop_front().ok_or(UnsupportedRows)?;
             if span.start != pos {
-                return None;
+                return Err(UnsupportedRows);
             }
             bytes.extend_from_slice(&reuse.index[span.index]);
             frames.extend_from_slice(&reuse.data[span.packed]);
             count += span.count;
-            if count > MAX_ROWS || bytes.len() + 32 + frames.len() >= text.len() {
-                return None;
+            if count > MAX_ROWS {
+                return Err(CacheSkip::TooManyRows);
             }
-            rest = rest.get(span.len..)?;
+            if bytes.len() + 32 + frames.len() >= text.len() {
+                return Err(NotSmaller);
+            }
+            rest = rest.get(span.len..).ok_or(UnsupportedRows)?;
             #[cfg(test)]
             REUSED.set(REUSED.get() + 1);
             continue;
         }
         rows.clear();
+        let mut consumed = 0;
         let mut len = 0;
-        while !rest.is_empty() && rows.len() < BLOCK && len < next {
+        while !rest.is_empty() && rows.len() < BLOCK && consumed < next {
+            let line_no = header_lines + count + 1;
             let end = rest[..rest.len().min(4097)]
                 .iter()
-                .position(|&b| b == b'\n')?;
-            if len + end + 1 > BLOCK_BYTES {
+                .position(|&b| b == b'\n')
+                .ok_or(CacheSkip::UnsupportedRow(line_no))?;
+            if consumed + end + 1 > BLOCK_BYTES {
                 break;
             }
-            let line = std::str::from_utf8(&rest[..end]).ok()?;
+            let raw = std::str::from_utf8(&rest[..end])
+                .map_err(|_| CacheSkip::UnsupportedRow(line_no))?;
             count += 1;
-            if !paths::plain(line)
-                || seen.as_mut().is_some_and(|set| !set.insert(line))
-                || count > MAX_ROWS
-            {
-                return None;
+            if count > MAX_ROWS {
+                return Err(CacheSkip::TooManyRows);
+            }
+            consumed += end + 1;
+            rest = &rest[end + 1..];
+            let line = if prefix == 0 && seen.is_some() {
+                let Some(path) = manual_entry(raw, line_no)? else {
+                    omitted += end + 1;
+                    continue;
+                };
+                omitted += end - path.len();
+                path
+            } else if paths::plain(raw) {
+                raw
+            } else {
+                return Err(CacheSkip::UnsupportedRow(line_no));
+            };
+            if seen.as_mut().is_some_and(|set| !set.insert(line)) {
+                return Err(CacheSkip::DuplicateRow(line_no));
             }
             if matches!(
                 line.rsplit(std::path::MAIN_SEPARATOR).next(),
                 Some("FileList.txt" | "filelist.txt")
-            ) && list.file_name()? != line
+            ) && list.file_name().ok_or(UnsupportedRows)? != line
             {
-                bytes[nested_flag] = 1;
+                bytes[flags] |= NESTED;
             }
             rows.push(line);
-            len += end + 1;
-            rest = &rest[end + 1..];
+            len += line.len() + 1;
+        }
+        if rows.is_empty() {
+            continue;
         }
         let mut bits = Bitmap::new(rows.len());
         let mut japanese = None;
@@ -139,11 +217,11 @@ pub(super) fn build(
         put(&mut bytes, len);
         let (front, packed) = paths::encode(&rows);
         bytes.push(front.into());
-        bytes.extend(pack(&bits.encode()));
+        bytes.extend(pack_planes(bits.encode(), rows.len(), compact));
         if let Some(map) = japanese.filter(|m| m.summary.iter().any(|&b| b != 0)) {
             bytes.push(1);
             bytes.extend(map.summary);
-            bytes.extend(pack(&map.planes));
+            bytes.extend(pack_planes(map.planes, rows.len(), compact));
         } else {
             bytes.push(0);
         }
@@ -151,10 +229,19 @@ pub(super) fn build(
         bytes.extend(Sha256::digest(&packed));
         frames.extend(packed);
         if bytes.len() + 32 + frames.len() >= text.len() {
-            return None;
+            return Err(NotSmaller);
         }
     }
-    Some(Image {
+    if omitted != 0 {
+        // Keep the original stamp and source length. Only the decoded path
+        // frames are shorter. The directory checksum covers this trailer.
+        bytes[flags] |= LOGICAL_ROWS;
+        put(&mut bytes, omitted);
+        if bytes.len() + 32 + frames.len() >= text.len() {
+            return Err(NotSmaller);
+        }
+    }
+    Ok(Image {
         bytes,
         frames,
         stamp,
