@@ -46,7 +46,7 @@ pub(in crate::indexer) fn cache_prefix(bytes: &[u8]) -> Option<usize> {
 pub(crate) fn managed_plan(mut plan: FileListWritePlan) -> Result<FileListWritePlan> {
     ensure!(
         plan.targets.len() == 1,
-        "Shared updates cannot propagate to ancestors"
+        "Automatic updates cannot propagate to ancestors"
     );
     let target = &mut plan.targets[0];
     if !Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled {
@@ -322,12 +322,12 @@ fn run_with(
         );
         p.interval = Some(hours);
         target.content = p.render(&root, true, original, body)?;
-        message = "Shared update interval saved".into();
+        message = "FileList update interval saved".into();
     } else if let Action::Configure { enable, reviewed } = action {
         if enable {
             ensure!(
                 reviewed == Some(Sha256::digest(original).into()),
-                "FileList changed. Check shared settings and review the text again"
+                "FileList changed. Check FileList settings and review the text again"
             );
         }
         ensure!(
@@ -336,9 +336,9 @@ fn run_with(
         );
         target.content = p.render(&root, enable, original, body)?;
         message = if enable {
-            "Shared automatic updates enabled".into()
+            "FileList auto-update enabled".into()
         } else {
-            "Shared automatic updates disabled".into()
+            "FileList auto-update disabled".into()
         };
     } else {
         // Read the authoritative text exactly once for the under-lock decision
@@ -363,7 +363,7 @@ fn run_with(
             } else {
                 current
             };
-            return finish(info, false, "Shared FileList already checked or changed");
+            return finish(info, false, "FileList already checked or changed");
         }
         ensure!(
             current.enabled && current.approved && !current.paused,
@@ -399,7 +399,7 @@ fn run_with(
                         || !permitted(&permit)
                         || last_check(&root, &digest).ok() != Some(current.checked)
                     {
-                        return Err(std::io::Error::other("Shared check canceled or changed"));
+                        return Err(std::io::Error::other("FileList check canceled or changed"));
                     }
                     Ok(())
                 },
@@ -417,7 +417,7 @@ fn run_with(
             })
             .unwrap_or_default(),
         );
-        message = format!("Shared FileList updated (+{added}, −{removed})");
+        message = format!("FileList updated (+{added}, −{removed})");
     }
     let plan = FileListWritePlan {
         root: root.clone(),

@@ -1,10 +1,10 @@
-//! Build FWLIST06/07 in memory. No filesystem access or publication here.
+//! Build FWLIST08/09 in memory. No filesystem access or publication here.
 //! The caller supplies the verified source version before finalizing the image.
 use super::{
     block_limit, checksum,
     codec::{pack, put},
-    paths, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, LOGICAL_ROWS, MAX_ROWS,
-    NESTED,
+    paths, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, LOGICAL_ROWS, MAX_ASCII,
+    MAX_DIRECTORY, MAX_JAPANESE, MAX_PATHS, MAX_ROWS, NESTED, SECTION_HEADER,
 };
 #[cfg(test)]
 use super::{BUILDS, REUSED};
@@ -19,34 +19,8 @@ pub(super) struct Image {
     bytes: Vec<u8>,
     frames: Vec<u8>,
     stamp: usize,
-}
-
-pub(super) fn build(
-    list: &Path,
-    key: [u8; 32],
-    text: &[u8],
-    cancel: &impl Fn() -> bool,
-    reuse: Option<Reuse>,
-) -> Result<Image, CacheSkip> {
-    match encode(list, key, text, cancel, reuse, false) {
-        // Retry only on overflow, after dropping the first image and its row set.
-        // Rebuild reused blocks too, without walking the filesystem again.
-        Err(CacheSkip::NotSmaller) if !cancel() => encode(list, key, text, cancel, None, true),
-        result => result,
-    }
-}
-
-// A bit may admit an extra candidate, never exclude a possible match. On
-// overflow keep per-block presence in the same FWLIST06/07 plane layout.
-fn pack_planes(mut planes: Vec<u8>, rows: usize, compact: bool) -> Vec<u8> {
-    if compact {
-        for plane in planes.chunks_exact_mut(rows.div_ceil(64) * 8) {
-            if plane.iter().any(|b| *b != 0) {
-                plane.fill(0xff);
-            }
-        }
-    }
-    pack(&planes)
+    ascii: Vec<u8>,
+    japanese: Vec<u8>,
 }
 
 // Use the same logical rows as stream_text, then admit only paths that
@@ -71,22 +45,21 @@ fn manual_entry(raw: &str, number: usize) -> Result<Option<&str>, CacheSkip> {
     Ok(Some(path))
 }
 
-fn encode(
+pub(super) fn build(
     list: &Path,
     key: [u8; 32],
     text: &[u8],
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
-    compact: bool,
 ) -> Result<Image, CacheSkip> {
-    use CacheSkip::{NotSmaller, UnsupportedRows};
+    use CacheSkip::{CacheLimit, UnsupportedRows};
     #[cfg(test)]
     BUILDS.set(BUILDS.get() + 1);
     let prefix = crate::indexer::auto::cache_prefix(text).ok_or(UnsupportedRows)?;
     if prefix > 4096 {
         return Err(UnsupportedRows);
     }
-    // FWLIST06/07: header + block directory + directory digest, then independently
+    // FWLIST08/09: header + block directory + directory digest, then independently
     // hashed path frames in FileList order. No absolute seek offsets on disk.
     let mut bytes = INDEXED.to_vec();
     put(&mut bytes, 0);
@@ -94,7 +67,9 @@ fn encode(
     put(&mut bytes, text.len());
     bytes.extend(key);
     let stamp = bytes.len();
-    bytes.extend([0; 32]);
+    bytes.extend([0; 32 + SECTION_HEADER]);
+    let mut ascii = Vec::new();
+    let mut jp = Vec::new();
     // The writer deduplicates entries, but an embedded newline in a Unix
     // filename could still produce duplicate logical lines.
     // A completed full enumeration has already checked uniqueness per directory.
@@ -125,7 +100,7 @@ fn encode(
         if remaining == 0 {
             // Repeated tiny edits can fragment blocks. Compact via a full build.
             return if seen.is_none() {
-                encode(list, key, text, cancel, None, compact)
+                build(list, key, text, cancel, None)
             } else {
                 Err(UnsupportedRows)
             };
@@ -143,12 +118,11 @@ fn encode(
             }
             bytes.extend_from_slice(&reuse.index[span.index]);
             frames.extend_from_slice(&reuse.data[span.packed]);
+            ascii.extend_from_slice(&reuse.ascii[span.ascii]);
+            jp.extend_from_slice(&reuse.japanese[span.japanese]);
             count += span.count;
             if count > MAX_ROWS {
                 return Err(CacheSkip::TooManyRows);
-            }
-            if bytes.len() + 32 + frames.len() >= text.len() {
-                return Err(NotSmaller);
             }
             rest = rest.get(span.len..).ok_or(UnsupportedRows)?;
             #[cfg(test)]
@@ -217,31 +191,35 @@ fn encode(
         put(&mut bytes, len);
         let (front, packed) = paths::encode(&rows);
         bytes.push(front.into());
-        bytes.extend(pack_planes(bits.encode(), rows.len(), compact));
+        let map = pack(&bits.encode());
+        put(&mut bytes, map.len());
+        ascii.extend(map);
+        let start = jp.len();
         if let Some(map) = japanese.filter(|m| m.summary.iter().any(|&b| b != 0)) {
-            bytes.push(1);
-            bytes.extend(map.summary);
-            bytes.extend(pack_planes(map.planes, rows.len(), compact));
-        } else {
-            bytes.push(0);
+            jp.extend(map.summary);
+            jp.extend(pack(&map.planes));
         }
+        put(&mut bytes, jp.len() - start);
         put(&mut bytes, packed.len());
         bytes.extend(Sha256::digest(&packed));
         frames.extend(packed);
-        if bytes.len() + 32 + frames.len() >= text.len() {
-            return Err(NotSmaller);
-        }
     }
     if omitted != 0 {
         // Keep the original stamp and source length. Only the decoded path
         // frames are shorter. The directory checksum covers this trailer.
         bytes[flags] |= LOGICAL_ROWS;
         put(&mut bytes, omitted);
-        if bytes.len() + 32 + frames.len() >= text.len() {
-            return Err(NotSmaller);
-        }
+    }
+    if bytes.len() + 32 > MAX_DIRECTORY
+        || frames.len() > MAX_PATHS
+        || ascii.len() > MAX_ASCII
+        || jp.len() > MAX_JAPANESE
+    {
+        return Err(CacheLimit);
     }
     Ok(Image {
+        ascii,
+        japanese: jp,
         bytes,
         frames,
         stamp,
@@ -254,6 +232,8 @@ impl Image {
             mut bytes,
             frames,
             stamp,
+            ascii,
+            japanese,
         } = self;
         let (magic, version) = match source {
             Stamp::Generation(value) => (INDEXED, value),
@@ -261,11 +241,24 @@ impl Image {
         };
         bytes[..8].copy_from_slice(magic);
         bytes[stamp..stamp + 32].copy_from_slice(&version);
+        // Cover the section lengths and hashes with the directory checksum.
+        // The path frames still carry per-block hashes for sparse reads.
+        let mut sections = Vec::with_capacity(SECTION_HEADER);
+        put(&mut sections, frames.len());
+        for map in [&ascii, &japanese] {
+            put(&mut sections, map.len());
+            sections.extend(checksum(map, cancel)?);
+        }
+        bytes[stamp + 32..stamp + 32 + SECTION_HEADER].copy_from_slice(&sections);
         let index_len = u32::try_from(bytes.len()).ok()?;
         bytes[8..12].copy_from_slice(&index_len.to_le_bytes());
         bytes.extend(checksum(&bytes, cancel)?);
-        bytes.reserve_exact(frames.len());
-        for chunk in frames.chunks(CHUNK) {
+        bytes.reserve_exact(frames.len() + ascii.len() + japanese.len());
+        for chunk in frames
+            .chunks(CHUNK)
+            .chain(ascii.chunks(CHUNK))
+            .chain(japanese.chunks(CHUNK))
+        {
             if cancel() {
                 return None;
             }

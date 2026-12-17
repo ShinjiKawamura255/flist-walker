@@ -256,7 +256,7 @@ fn tc_237_unavailable_change_indicator_preserves_text_and_edits() {
         assert_eq!(cache::BUILDS.get(), 1);
         let slot = cache::location(&list).unwrap();
         let image = fs::read(&slot).unwrap();
-        assert!(image.starts_with(b"FWLIST07"));
+        assert!(image.starts_with(b"FWLIST09"));
         assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), paths);
         let mut text = fs::read(&list).unwrap();
         cache::SOURCE_READS.set(0);
@@ -354,8 +354,9 @@ fn tc_240_sparse_reads_skip_gaps_and_verify_before_delivery() {
         cache::publish(&list, text.as_bytes(), &|| false).unwrap();
         let side = cache::location(&list).unwrap();
         let mut bytes = fs::read(&side).unwrap();
-        assert_eq!(&bytes[..8], b"FWLIST06");
-        let index = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize + 32;
+        assert_eq!(&bytes[..8], b"FWLIST08");
+        let [frames, _, jp] = cache::test_sections(&bytes);
+        let index = frames.start;
         let load = |q| {
             cache::CACHE_BYTES.set(0);
             cache::load(&list, &root, q, &|| false).unwrap()
@@ -369,13 +370,13 @@ fn tc_240_sparse_reads_skip_gaps_and_verify_before_delivery() {
             assert!(cache::CACHE_BYTES.get() < bytes.len() / 2);
         }
         assert_eq!(load(Some("翻訳")).unwrap().paths(&root).count(), 0);
-        assert_eq!(cache::CACHE_BYTES.get(), index);
+        assert_eq!(cache::CACHE_BYTES.get(), index + jp.len());
         assert_eq!(load(None).unwrap().paths(&root).count(), rows.len());
-        assert_eq!(cache::CACHE_BYTES.get(), bytes.len());
+        assert_eq!(cache::CACHE_BYTES.get(), frames.end);
         assert_eq!(cache::SOURCE_READS.get(), 0);
         // A bad last payload is not used by a middle-only projection.
         // A projection needing both ends must discard even the valid first hit.
-        *bytes.last_mut().unwrap() ^= 1;
+        bytes[frames.end - 1] ^= 1;
         fs::write(&side, &bytes).unwrap();
         assert!(load(Some("中間"))
             .unwrap()
@@ -400,7 +401,7 @@ fn tc_240_sparse_reads_skip_gaps_and_verify_before_delivery() {
             .map(Entry::path)
             .eq(rows.iter().map(|r| root.join(r))));
         assert!(cache::SOURCE_READS.get() > 0);
-        *bytes.last_mut().unwrap() ^= 1;
+        bytes[frames.end - 1] ^= 1;
         bytes[index - 1] ^= 1;
         fs::write(&side, &bytes).unwrap();
         assert!(load(Some("翻訳")).is_none());
@@ -485,12 +486,12 @@ fn tc_237_create_and_overwrite_cache_for_varied_filenames() {
             let (report, skipped) = execute_filelist_write_plan_with_cache(&plan, &|| false);
             assert_eq!(report.status, FileListWriteStatus::Completed);
             assert_eq!(skipped, None);
-            assert_eq!(cache::BUILDS.get(), 2, "one compact retry");
+            assert_eq!(cache::BUILDS.get(), 1, "no compact retry");
             let bytes = list.metadata().unwrap().len();
             assert!(bytes >= 256 * 1024);
             let slot = cache::location(&list).unwrap();
             assert!(slot.is_file(), "cache missing for {bytes} bytes");
-            assert!(slot.metadata().unwrap().len() < bytes);
+            assert!(slot.metadata().unwrap().len() > bytes);
             let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
             assert!(hit.paths(&root).eq(entries.iter().cloned()));
             let needle = entries[123].file_stem().unwrap().to_str().unwrap();
@@ -509,7 +510,7 @@ fn tc_237_create_and_overwrite_cache_for_varied_filenames() {
 }
 
 #[test]
-fn tc_237_incompressible_list_remains_committed_without_oversized_cache() {
+fn tc_237_incompressible_list_publishes_larger_cache_and_hits() {
     let tmp = TempDir::new("cache-budget");
     let root = tmp.path().canonicalize().unwrap();
     let list = root.join("FileList.txt");
@@ -533,8 +534,16 @@ fn tc_237_incompressible_list_remains_committed_without_oversized_cache() {
         .unwrap();
         let (report, skipped) = execute_filelist_write_plan_with_cache(&plan, &|| false);
         assert_eq!(report.status, FileListWriteStatus::Completed);
-        assert_eq!(skipped, Some(cache::CacheSkip::NotSmaller));
-        assert!(!cache::location(&list).unwrap().exists());
+        assert_eq!(skipped, None);
+        let size = list.metadata().unwrap().len();
+        assert!(cache::location(&list).unwrap().metadata().unwrap().len() > size);
+        cache::CACHE_BYTES.set(0);
+        let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+        assert!(hit.paths(&root).eq(entries.iter().cloned()));
+        assert!(
+            cache::CACHE_BYTES.get() as u64 > size,
+            "even the path section exceeds the source"
+        );
         assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), entries);
     });
 }
@@ -613,6 +622,66 @@ fn tc_237_manual_cache_rejects_unsafe_or_duplicate_logical_paths() {
             fs::write(&list, &text).unwrap();
             assert!(cache::publish(&list, text.as_bytes(), &|| false).is_none());
             assert!(!cache::location(&list).unwrap().exists());
+        }
+    });
+}
+
+#[test]
+fn tc_240_full_read_skips_heatmaps_and_damaged_heatmaps_keep_path_hits() {
+    let temp = TempDir::new("lazy-maps");
+    let root = temp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let paths = (0..16000)
+        .map(|i| root.join(format!("資料_{i:05}_example_long_name.txt")))
+        .collect::<Vec<_>>();
+    cache::with_test_dir(&root.join("private"), || {
+        for digest in [false, true] {
+            cache::NO_VERSION.set(digest);
+            write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+            let path = cache::location(&list).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let load = |q| {
+                cache::CACHE_BYTES.set(0);
+                cache::load(&list, &root, q, &|| false)
+                    .unwrap()
+                    .expect("path cache hit")
+            };
+            assert!(load(None).paths(&root).eq(paths.iter().cloned()));
+            let end = cache::CACHE_BYTES.get();
+            let [frames, ascii, jp] = cache::test_sections(&bytes);
+            assert_eq!(end, frames.end, "full read fetched the heatmaps");
+            assert!(!ascii.is_empty() && !jp.is_empty());
+            for q in ["", "!資料", "^image"] {
+                assert!(load(Some(q)).paths(&root).eq(paths.iter().cloned()));
+                assert_eq!(cache::CACHE_BYTES.get(), end);
+            }
+            for q in ["example", "資料"] {
+                assert_eq!(load(Some(q)).projected_total, Some(paths.len()));
+                assert_eq!(
+                    cache::CACHE_BYTES.get(),
+                    end + if q.is_ascii() { ascii.len() } else { jp.len() }
+                );
+            }
+            for (at, broken, valid) in [
+                (end, "example", "資料"),
+                (bytes.len() - 1, "資料", "example"),
+            ] {
+                let mut damaged = bytes.clone();
+                damaged[at] ^= 1;
+                fs::write(&path, damaged).unwrap();
+                assert!(load(None).paths(&root).eq(paths.iter().cloned()));
+                assert_eq!(cache::CACHE_BYTES.get(), end);
+                let hit = load(Some(broken));
+                assert_eq!(hit.projected_total, None);
+                assert!(hit.paths(&root).eq(paths.iter().cloned()));
+                assert_eq!(load(Some(valid)).projected_total, Some(paths.len()));
+            }
+            fs::write(&path, &bytes[..end]).unwrap();
+            for q in [None, Some("example"), Some("資料")] {
+                let hit = load(q);
+                assert_eq!(hit.projected_total, None);
+                assert!(hit.paths(&root).eq(paths.iter().cloned()));
+            }
         }
     });
 }

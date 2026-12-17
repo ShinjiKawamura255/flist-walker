@@ -841,7 +841,8 @@ fn check_reuse_after_deletion(no_version: bool) -> Result<()> {
         for round in 0..3 {
             if round == 1 {
                 let mut bytes = fs::read(&image)?;
-                *bytes.last_mut().unwrap() ^= 1;
+                let last_path = filelist_cache::test_sections(&bytes)[0].end - 1;
+                bytes[last_path] ^= 1;
                 fs::write(&image, bytes)?;
             }
             let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;

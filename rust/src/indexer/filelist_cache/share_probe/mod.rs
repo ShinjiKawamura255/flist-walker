@@ -1,5 +1,5 @@
 //! Experimental read paths for a share with no reliable per-file generation.
-//! The deliberately mismatched FWLIST06 tag keeps trial images out of production reads.
+//! The deliberately mismatched FWLIST08 tag keeps trial images out of production reads.
 //! Here a test-only image in a temporary profile carries a full content digest.
 use super::*;
 use crate::indexer::{apply_filelist_hierarchy_overrides, filelist_reader::probe_text};
@@ -317,7 +317,7 @@ fn overlap(
 // We just paid for all the source bytes. Can we skip reading *and* decoding
 // the local path frames, and apply only the verified index to that buffer?
 fn select_from_text(
-    index: Cache,
+    mut index: Cache,
     data: &[u8],
     query: Option<&str>,
     cancel: &impl Fn() -> bool,
