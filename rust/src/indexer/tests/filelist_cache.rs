@@ -867,6 +867,26 @@ fn tc_237_shared_pair_moves_between_roots_and_validates_once_per_pc() {
         fs::copy(root.join(file), peer.join(file)).unwrap();
     }
     let list = peer.join("FileList.txt");
+    // A freshly copied list can still be in Linux's current ctime tick.
+    // Without a reliable generation the peer must use the original text.
+    cache::with_test_dir(&root.join("unversioned"), || {
+        cache::NO_VERSION.set(true);
+        cache::SOURCE_READS.set(0);
+        let result = cache::lookup(&list, &peer, None, &|| false).unwrap();
+        assert!(
+            matches!(result, Some(cache::Lookup::Text(bytes)) if bytes == fs::read(&list).unwrap())
+        );
+        assert_eq!(cache::SOURCE_READS.get(), 1);
+    });
+    let size = list.metadata().unwrap().len() as usize;
+    let start = std::time::Instant::now();
+    while !cache::can_publish(&list, size) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "no reliable peer generation"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
     let open = |q| cache::load(&list, &peer, q, &|| false).unwrap();
     cache::with_test_dir(&root.join("pc2"), || {
         cache::SOURCE_READS.set(0);
