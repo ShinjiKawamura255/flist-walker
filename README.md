@@ -59,7 +59,7 @@ Automatic updates check the parent folders for other FileLists. If a writer cann
 
 Use the same version on all PCs that update a FileList. Older versions may include the new management files in the list. Existing legacy locks and check records are left in place.
 
-The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. Leave the empty `.filelist-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. Each PC keeps its own cache. If a share provides file identity but no reliable change indicator, each PC can use a cache after checking the entire FileList. If identity is unavailable, FlistWalker parses the text as usual.
+The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. Leave the empty `.filelist-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. The shared cache lives alongside the FileList. Each PC keeps its own verification record. If the share cannot reliably identify changes, FlistWalker reads the full text each time.
 
 ## Quick Start
 

@@ -24,6 +24,30 @@
 ### Known issues
 - なし。
 
+## [0.36.0] - 2026-12-18
+### Added
+- `FileList.txt` の作成・更新時に、同じフォルダーに `FileList.cache` と検索用の `FileList.heatmap` を保存する。対象は 256 KiB～128 MiB、300 万行以内の一覧。別の PC でも初回に原文と照合して再利用できる。
+- タブの右クリックメニューで `Protect tab` を選ぶと、解除するまで中クリックやショートカットでも閉じなくなる。`Restore previous tabs` がオンなら再起動後も保護を維持する。
+
+### Changed
+- 同じタブでファイルとフォルダーの両方を深さ無制限で走査し終えた場合、`Create File List` が直前の Walker の結果を再利用する。走査後の変更も含めるには、先に `Refresh Index` を実行する。
+- キャッシュが原文より大きくても保存し、ヒートマップは検索に必要なときだけ読み込む。保存結果と見送り理由を作成完了時に表示する。
+- Walker のパス処理と、ファイルまたはフォルダーに限定した CLI 検索での候補の絞り込みを効率化する。
+- ツールバーを整理し、`Auto-update…` のチェックボックス、更新間隔、ボタンの位置をそろえる。共有設定の適用範囲をツールチップで説明し、更新を担当する PC の許可を `Let this PC update the FileList` と表示する。
+- 自動更新の管理ファイル名を `.filelist-auto.*` に変更する。共有先で更新を担当する PC は同じ版にそろえ、排他用の `.filelist-auto.guard` は残す。
+
+### Fixed
+- Windows で書き込み可能なジャンクションや読み取り専用属性のあるフォルダーに一覧を作成できない問題を修正する。
+- 一覧の上書き完了時に、実際に保存した件数を表示する。先頭が `#` の名前や前後に空白・引用符がある名前を読み戻せるようにし、改行などで表現できないパスがあれば置換前に停止する。
+- `Check FileList settings` を押してもメニューを開いたままにし、更新の進捗と結果を既存のステータスバーに表示する。
+
+### Security
+- キャッシュには相対パスが含まれ、一覧の削除後も残る場合がある。共有範囲を確認し、不要なキャッシュは共有先と各 PC から削除する。
+
+### Known issues
+- 変更を確実に識別できない共有先では、読み込み時に原文全体を確認する。
+- macOS 向け配布物は Apple の公証を受けていない。
+
 ## [0.35.0] - 2026-12-17
 ### Added
 - 大きな FileList の読み込みと検索を速くする圧縮キャッシュを PC ごとに保存する。日本語の候補絞り込みと単発検索時の部分読み込みに対応する。
@@ -2463,7 +2487,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.35.0...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.0...HEAD
+[0.36.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.2...v0.35.0
 [0.34.2]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.1...v0.34.2
 [0.34.1]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.0...v0.34.1
