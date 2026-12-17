@@ -58,6 +58,20 @@ pub(in crate::app) struct Maintenance {
 }
 
 impl Maintenance {
+    pub(in crate::app) fn activity(&self) -> Option<&str> {
+        if let Some(job) = &self.pending {
+            if self.owner.as_ref() != Some(&job.owner) || job.cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            return Some(if job.updating {
+                "Updating FileList in background…"
+            } else {
+                "Checking FileList…"
+            });
+        }
+        (!self.message.is_empty()).then_some(self.message.as_str())
+    }
+
     pub(in crate::app) fn clear_creation(&mut self) {
         self.create = None;
     }
@@ -356,63 +370,77 @@ impl FlistWalkerApp {
                 return;
             };
             ui.label(format!("FileList settings for {}", owner.path.display())).on_hover_text(UPDATE_SCOPE);
-            if state.pending.is_some() {
-                ui.spinner();
-                return;
-            }
+            let pending = state.pending.is_some();
             if let Some(info) = &state.info {
-                if info.enabled && !info.paused {
-                    ui.horizontal(|ui| {
-                        ui.label("Interval").on_hover_text(UPDATE_SCOPE);
-                        let interval = egui::DragValue::new(&mut state.interval_draft)
-                            .range(1..=8760)
-                            .suffix(" h");
-                        ui.add(interval).on_hover_text(UPDATE_SCOPE);
-                        let dirty = state.interval_draft != info.hours;
-                        if ui.add_enabled(dirty, action_button("Apply")).on_hover_text(UPDATE_SCOPE).clicked() {
-                            action = Some(Action::SetInterval {
-                                hours: state.interval_draft,
-                                expected: info.clone(),
-                            });
+                ui.add_enabled_ui(!pending, |ui| {
+                    if info.enabled && !info.paused {
+                        ui.horizontal(|ui| {
+                            ui.label("Interval").on_hover_text(UPDATE_SCOPE);
+                            let interval = egui::DragValue::new(&mut state.interval_draft)
+                                .range(1..=8760)
+                                .suffix(" h");
+                            ui.add(interval).on_hover_text(UPDATE_SCOPE);
+                            let dirty = state.interval_draft != info.hours;
+                            if ui.add_enabled(dirty, action_button("Apply")).on_hover_text(UPDATE_SCOPE).clicked() {
+                                action = Some(Action::SetInterval {
+                                    hours: state.interval_draft,
+                                    expected: info.clone(),
+                                });
+                            }
+                        });
+                    } else if !info.paused {
+                        ui.label(format!("Interval: {} h", info.hours)).on_hover_text(UPDATE_SCOPE);
+                    }
+                    let mut enabled = info.enabled;
+                    if !enabled && info.paused {
+                        ui.label("Fix the FileList settings before enabling updates.");
+                    } else if !enabled && info.reviewed.is_none() {
+                        if ui.add(action_button("Review FileList before enabling updates")).clicked() {
+                            action = Some(Action::Review);
                         }
-                    });
-                } else if !info.paused {
-                    ui.label(format!("Interval: {} h", info.hours)).on_hover_text(UPDATE_SCOPE);
-                }
-                let mut enabled = info.enabled;
-                if !enabled && info.paused {
-                    ui.label("Fix the FileList settings before enabling updates.");
-                } else if !enabled && info.reviewed.is_none() {
-                    if ui.add(action_button("Review FileList before enabling updates")).clicked() {
-                        action = Some(Action::Review);
+                    } else if aligned_checkbox(ui, &mut enabled, "Enable auto-update")
+                        .on_hover_text(UPDATE_SCOPE)
+                        .changed() {
+                        action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
                     }
-                } else if aligned_checkbox(ui, &mut enabled, "Enable auto-update")
-                    .on_hover_text(UPDATE_SCOPE)
-                    .changed() {
-                    action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
-                }
-                ui.label("Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
-                let mut approved = info.approved;
-                if aligned_checkbox(ui, &mut approved, "Allow updates from this PC")
-                    .on_hover_text("This permission applies only to this PC and this folder.")
-                    .changed() {
-                    action = Some(Action::Permit(approved));
-                }
-                if info.paused {
-                    ui.label("Select the icon beside Source for details.");
-                    if info.enabled && info.reviewed.is_some() && ui.add(action_button("Accept edits and resume")).clicked() {
-                        action = Some(Action::Configure { enable: true, reviewed: info.reviewed });
+                    ui.label("Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
+                    let mut approved = info.approved;
+                    if aligned_checkbox(ui, &mut approved, "Allow updates from this PC")
+                        .on_hover_text("This permission applies only to this PC and this folder.")
+                        .changed() {
+                        action = Some(Action::Permit(approved));
                     }
-                }
-                let ready = info.enabled && approved && !info.paused;
-                if ui.add_enabled(ready, action_button("Update Now")).clicked() {
-                    action = Some(Action::Update { now: true, expected: info.clone() });
-                }
+                    if info.paused {
+                        ui.label("Select the icon beside Source for details.");
+                        if info.enabled && info.reviewed.is_some() && ui.add(action_button("Accept edits and resume")).clicked() {
+                            action = Some(Action::Configure { enable: true, reviewed: info.reviewed });
+                        }
+                    }
+                    let ready = info.enabled && approved && !info.paused;
+                    if ui.add_enabled(ready, action_button("Update Now")).clicked() {
+                        action = Some(Action::Update { now: true, expected: info.clone() });
+                    }
+                });
             }
-            if ui.add(action_button("Check FileList settings")).clicked() {
+            if pending {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    if let Some(label) = state.activity() {
+                        ui.label(label);
+                    }
+                });
+            } else if ui.add(action_button("Check FileList settings")).clicked() {
                 action = Some(Action::Inspect);
             }
-            if action.is_some() {
+            if !state.message.is_empty() {
+                ui.label(&state.message);
+            } else if !pending {
+                if let Some(info) = state.info.as_ref().filter(|info| info.enabled && !info.paused) {
+                    ui.label(if info.approved { "This PC can update" } else { "Read only on this PC" })
+                        .on_hover_text(UPDATE_SCOPE);
+                }
+            }
+            if action.is_some() && !matches!(action, Some(Action::Inspect)) {
                 ui.close();
             }
         });
@@ -441,37 +469,6 @@ impl FlistWalkerApp {
             None => (),
         }
         paused
-    }
-
-    pub(in crate::app) fn shared_filelist_status(&self, ui: &mut egui::Ui) {
-        let state = &self.shell.features.filelist.shared;
-        if let Some(job) = &state.pending {
-            if Some(&job.owner) == state.owner.as_ref() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(if job.updating {
-                        "Updating FileList in background…"
-                    } else {
-                        "Checking FileList…"
-                    });
-                });
-            }
-        } else if !state.message.is_empty() {
-            ui.label(&state.message);
-        } else if let Some(info) = &state.info {
-            if info.enabled && !info.paused {
-                ui.label(format!(
-                    "Auto-update · {} h · {}",
-                    info.hours,
-                    if info.approved {
-                        "This PC can update"
-                    } else {
-                        "Read only on this PC"
-                    }
-                ))
-                .on_hover_text(UPDATE_SCOPE);
-            }
-        }
     }
 }
 
@@ -759,6 +756,119 @@ mod tests {
         until(&mut app, |i| i.hours == 8 && !i.paused && !i.approved);
         let written = fs::read_to_string(&list).unwrap();
         assert!(written.contains("UpdateInterval=8h") && written.ends_with("資料.txt\n"));
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tc_238_check_keeps_menu_open_and_update_keeps_panel_height() {
+        use super::super::issues::tests::{click, text_rect};
+        use crate::app::render_panels::{render_status_panel, render_top_panel};
+        let scope = test_settings_scope("check-open");
+        let root = test_root("check-open");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("FileList.txt"), "one.txt\n").unwrap();
+        let mut app = scope.app(root.clone(), 30, String::new());
+        app.filelist_auto_check_enabled = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.shared_owner().is_none() {
+            app.poll_index_response();
+            app.poll_search_response();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        app.shell.features.filelist.shared.owner = app.shared_owner();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut FlistWalkerApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(920., 720.),
+                    )),
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    render_top_panel(app, ui);
+                    render_status_panel(app, ui);
+                },
+            )
+            .shapes
+        };
+        frame(&mut app, vec![]);
+        let button = text_rect(&frame(&mut app, vec![]), "Auto-update…")
+            .unwrap()
+            .center();
+        frame(&mut app, vec![egui::Event::PointerMoved(button)]);
+        frame(&mut app, click(button));
+        frame(&mut app, vec![]);
+        let check = text_rect(&frame(&mut app, vec![]), "Check FileList settings")
+            .unwrap()
+            .center();
+        frame(&mut app, vec![egui::Event::PointerMoved(check)]);
+        frame(&mut app, click(check));
+        assert!(app.shell.features.filelist.shared.pending.is_some());
+        let during = frame(&mut app, vec![]);
+        assert!(
+            text_rect(&during, "FileList settings for").is_some(),
+            "Check closed the menu"
+        );
+        assert_eq!(text_rect(&during, "Auto-update…").unwrap().center(), button);
+        // The progress label inside the popup must stay as legible as its
+        // heading, even when the settings below it cannot be edited.
+        let opacity = |prefix: &str| {
+            during
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t)
+                        if t.galley.text().starts_with(prefix) && t.pos.y < 650. =>
+                    {
+                        Some(t.fallback_color.a())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            opacity("Checking FileList"),
+            opacity("FileList settings for")
+        );
+        assert!(during.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.pos.y > 650. && t.galley.text().starts_with("Checking FileList")
+        )));
+        while app.shell.features.filelist.shared.pending.is_some() {
+            app.tick_shared_filelist(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        frame(&mut app, vec![]);
+        let after = frame(&mut app, vec![]);
+        assert!(text_rect(&after, "Enable auto-update").is_some());
+        assert!(text_rect(&after, "Allow updates from this PC").is_some());
+        assert!(text_rect(&after, "Check FileList settings").is_some());
+        frame(&mut app, click(button));
+        let state = &mut app.shell.features.filelist.shared;
+        state.info.as_mut().unwrap().enabled = true;
+        let (tx, rx) = mpsc::sync_channel(1);
+        state.pending = Some(Pending {
+            owner: state.owner.clone().unwrap(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            reply: rx,
+            updating: true,
+        });
+        let updating = frame(&mut app, vec![]);
+        assert_eq!(
+            text_rect(&updating, "Auto-update…").unwrap().center(),
+            button
+        );
+        assert!(text_rect(&updating, "Updating FileList").unwrap().top() > 650.);
+        drop(tx);
+        app.tick_shared_filelist(&ctx);
+        let failed = frame(&mut app, vec![]);
+        assert_eq!(text_rect(&failed, "Auto-update…").unwrap().center(), button);
+        assert!(text_rect(&failed, "Automatic update paused").unwrap().top() > 650.);
         drop(app);
         fs::remove_dir_all(root).unwrap();
     }

@@ -4,7 +4,7 @@ use super::*;
 use rand_core::{OsRng, RngCore};
 use std::{cell::Cell, fs::File, time::Instant};
 
-pub(super) const GUARD: &str = ".flistwalker-auto.guard";
+pub(super) const GUARD: &str = ".filelist-auto.guard";
 const MAGIC: &[u8; 8] = b"FWLEASE1";
 type Token = [u8; 24];
 const TTL: Duration = Duration::from_secs(15 * 60);
@@ -12,21 +12,56 @@ const RENEW: Duration = Duration::from_secs(60);
 
 // Never unlink this file: simultaneous clients must lock the same object.
 // A non-cooperating filesystem is not a reason to bypass the lock.
-fn gate(root: &Path) -> Result<Option<File>> {
-    let path = root.join(GUARD);
-    if let Some(m) = regular(&path)? {
-        ensure!(m.len() == 0, "Unexpected FileList guard");
+fn lock_guard(path: &Path, create: bool) -> Result<Option<File>> {
+    if create {
+        if let Some(m) = regular(path)? {
+            ensure!(m.len() == 0, "Unexpected FileList guard");
+        }
     }
     let mut options = File::options();
-    options.read(true).write(true).create(true).truncate(false);
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    let file = options.open(&path)?;
+    let file = options.open(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+// Acquire guards in one order. Never create or remove legacy files. If an
+// older installation has used this folder, fence its commits as well.
+struct Gate {
+    _primary: File,
+    legacy: Option<File>,
+}
+
+fn gate(root: &Path) -> Result<Option<Gate>> {
+    let path = root.join(LEGACY_GUARD);
+    let legacy = if let Some(meta) = regular(&path)? {
+        ensure!(meta.len() == 0, "Unexpected legacy FileList guard");
+        let Some(file) = lock_guard(&path, false)? else {
+            return Ok(None);
+        };
+        Some(file)
+    } else {
+        None
+    };
+    if !available(&root.join(LEGACY_LOCK))? {
+        return Ok(None);
+    }
+    let Some(primary) = lock_guard(&root.join(GUARD), true)? else {
+        return Ok(None);
+    };
+    Ok(Some(Gate {
+        _primary: primary,
+        legacy,
+    }))
 }
 
 // Read time and token from the same handle. Refuse unknown objects including
@@ -58,7 +93,7 @@ pub(in crate::indexer::filelist_writer) struct Claim {
     identity: FileSystemObjectIdentity,
     last: Cell<Instant>,
     lost: Cell<bool>,
-    sealed: Option<File>,
+    sealed: Option<Gate>,
 }
 
 impl Claim {
@@ -105,8 +140,14 @@ impl Claim {
             .is_some_and(|(token, expired)| token == self.token && (allow_expired || !expired)))
     }
 
-    pub(super) fn current(&self) -> bool {
-        !self.lost.get() && self.owned(false).unwrap_or(false)
+    pub(in crate::indexer::filelist_writer) fn current(&self) -> bool {
+        !self.lost.get()
+            && self.owned(false).unwrap_or(false)
+            && available(&self.root.join(LEGACY_LOCK)).unwrap_or(false)
+            // A first legacy writer may have created its guard since seal.
+            && self.sealed.as_ref().is_none_or(|gate| {
+                gate.legacy.is_some() || matches!(regular(&self.root.join(LEGACY_GUARD)), Ok(None))
+            })
     }
 
     fn renew(&self) -> Result<()> {
@@ -137,9 +178,13 @@ impl Claim {
     }
 
     fn release(&mut self) -> Result<()> {
-        if self.sealed.is_none() {
-            self.sealed = Some(gate(&self.root)?.context("FileList lease busy")?);
-        }
+        // Releasing our own lease needs only the primary guard, even if
+        // another client has started using the legacy protocol.
+        let _primary = if self.sealed.is_none() {
+            Some(lock_guard(&self.root.join(GUARD), true)?.context("FileList lease busy")?)
+        } else {
+            None
+        };
         if self.owned(true)? {
             fs::remove_file(self.root.join(LOCK))?;
         }

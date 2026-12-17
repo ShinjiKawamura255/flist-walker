@@ -432,7 +432,6 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             app.shared_settings_problem(ui)
         }).inner;
 
-        app.shared_filelist_status(ui);
         let freshness_warning = app.shell.runtime.freshness.as_ref().and_then(|snapshot| {
             if !matches!(snapshot.source, crate::indexer::IndexSource::FileList(_)) {
                 return None;

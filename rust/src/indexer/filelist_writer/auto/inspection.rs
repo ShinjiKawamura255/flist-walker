@@ -27,8 +27,14 @@ pub(super) fn permitted(path: &Path) -> bool {
 }
 
 pub(super) fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>> {
-    let marker = root.join(CHECK);
-    let Some(meta) = regular(&marker)? else {
+    // Both records describe a successful scan of the exact same body.
+    let current = read_check(&root.join(CHECK), digest)?;
+    let legacy = read_check(&root.join(LEGACY_CHECK), digest)?;
+    Ok(current.max(legacy))
+}
+
+fn read_check(marker: &Path, digest: &str) -> Result<Option<SystemTime>> {
+    let Some(meta) = regular(marker)? else {
         return Ok(None);
     };
     ensure!(
@@ -37,7 +43,7 @@ pub(super) fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>
     );
     // Another PC can replace this file between a path stat and open.
     // Always pair the digest with the timestamp from the same handle.
-    let mut file = fs::File::open(&marker)?;
+    let mut file = fs::File::open(marker)?;
     let mut record = [0; 72];
     file.read_exact(&mut record)?;
     let meta = file.metadata()?;

@@ -496,6 +496,106 @@ pub(super) fn age_lease(root: &Path, seconds: u64) {
 }
 
 #[test]
+fn tc_238_neutral_management_files_and_legacy_check() -> Result<()> {
+    let tmp = TempDir::new("neutral-metadata");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    assert!(root.join(".filelist-auto.guard").is_file());
+    let claim = Claim::take(root)?.unwrap();
+    assert!(root.join(".filelist-auto.lock").is_file());
+    assert!(!root.join(".flistwalker-auto.lock").exists());
+    drop(claim);
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    let outcome = run(
+        &list,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(!outcome.refresh);
+    assert!(root.join(".filelist-auto.checked").is_file());
+    assert!(!root.join(".flistwalker-auto.guard").exists());
+    assert!(!root.join(".flistwalker-auto.checked").exists());
+    fs::rename(root.join(CHECK), root.join(".flistwalker-auto.checked"))?;
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    assert!(expected.checked.is_some() && !expected.due());
+    for name in [
+        ".flistwalker-auto.guard",
+        "..filelist-auto.lock.1.2.3.tmp",
+        "..filelist-auto.checked.1.2.3.tmp",
+    ] {
+        fs::write(root.join(name), [])?;
+    }
+    let outcome = run(
+        &list,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(!outcome.refresh);
+    assert!(root.join(CHECK).is_file());
+    Ok(())
+}
+
+#[test]
+fn tc_238_legacy_lease_and_commit_gate_fence_new_writers() -> Result<()> {
+    let tmp = TempDir::new("legacy-fence");
+    let root = tmp.path();
+    let old_guard = fs::File::create(root.join(".flistwalker-auto.guard"))?;
+    old_guard.try_lock()?;
+    assert!(Claim::take(root)?.is_none());
+    assert!(!root.join(GUARD).exists());
+    drop(old_guard);
+    let old_lock = root.join(".flistwalker-auto.lock");
+    let old_token = b"FWLEASE1abcdefghijklmnop";
+    fs::write(&old_lock, old_token)?;
+    assert!(Claim::take(root)?.is_none());
+    fs::File::options()
+        .write(true)
+        .open(&old_lock)?
+        .set_modified(SystemTime::now() - Duration::from_secs(901))?;
+    let mut claim = Claim::take(root)?.unwrap();
+    fs::write(&old_lock, old_token)?;
+    assert!(claim.seal().is_err());
+    drop(claim);
+    assert_eq!(fs::read(&old_lock)?, old_token);
+    assert!(!root.join(LOCK).exists());
+    Ok(())
+}
+
+#[test]
+fn tc_238_manual_rebuild_rechecks_late_legacy_guard() -> Result<()> {
+    let tmp = TempDir::new("legacy-manual");
+    let (list, _) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    let original = fs::read(&list)?;
+    let plan = plan_filelist_write(
+        root,
+        &[root.join("other.txt")],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    let result = execute_filelist_write_plan(&plan, &|| {
+        if root.join(LOCK).exists() {
+            fs::write(root.join(".flistwalker-auto.guard"), []).unwrap();
+        }
+        false
+    });
+    assert_ne!(result.status, FileListWriteStatus::Completed);
+    assert_eq!(fs::read(list)?, original);
+    Ok(())
+}
+
+#[test]
 fn tc_238_expired_owner_cannot_release_successor_or_publish() {
     for changed in [false, true] {
         let tmp = TempDir::new("expired-writer");
