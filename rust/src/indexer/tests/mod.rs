@@ -427,6 +427,52 @@ fn build_index_can_disable_filelist() {
 }
 
 #[test]
+fn tc161_bulk_filelist_keeps_first_spelling_after_lexical_normalization() {
+    let temp = TempDir::new("writer-compat");
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let canonical = root.canonicalize().unwrap();
+    let mut entries = vec![
+        root.join("資料").join("a.txt"),
+        root.join("資料/./a.txt"),
+        root.join("sub/../second"),
+        root.join("second"),
+        root.join("third"),
+        root.join("sub//fourth/"),
+        root.join("sub").join("fourth"),
+        root.join("../outside"),
+        temp.path().join("root-other/item"),
+        canonical.join("資料").join("a.txt"),
+        root.join(" spaced "),
+        root.join("line\nbreak"),
+        root.clone(),
+    ];
+    #[cfg(unix)]
+    entries
+        .push(root.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"bad\xff")));
+    #[cfg(windows)]
+    entries.push(
+        root.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800])),
+    );
+    entries.push(root.join("last"));
+    for basis in [root.clone(), root.join(""), canonical] {
+        let resolved = basis.canonicalize().unwrap();
+        let mut seen = HashSet::new();
+        let mut expected = String::new();
+        for entry in &entries {
+            let line =
+                super::filelist_writer::filelist_line_for_entry(entry, &basis, Some(&resolved));
+            if seen.insert(line.clone()) {
+                expected.push_str(&line);
+                expected.push('\n');
+            }
+        }
+        assert_eq!(build_filelist_text(&entries, &basis), expected);
+        assert_eq!(build_filelist_text(&[], &basis), "");
+    }
+}
+
+#[test]
 fn build_filelist_text_uses_relative_paths_when_possible() {
     let root = test_root("filelist-text");
     let folder = root.join("a");

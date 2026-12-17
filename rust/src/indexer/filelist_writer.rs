@@ -5,6 +5,7 @@ use crate::fs_atomic::{
 use crate::path_utils::path_key;
 use anyhow::{Context, Result};
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -12,8 +13,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use super::filelist_reader::{
-    compare_filelist_path_precedence, looks_like_windows_absolute_path, read_filelist_snapshot,
-    strip_wrapping_quotes,
+    compare_filelist_path_precedence, filelist_candidate, looks_like_windows_absolute_path,
+    read_filelist_snapshot, strip_wrapping_quotes,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,24 +212,61 @@ pub fn build_filelist_text_cancellable<C>(
 where
     C: Fn() -> bool,
 {
-    let root_lexical = root.to_path_buf();
     let root_canonical = root.canonicalize().ok();
-    let mut seen = HashSet::new();
-    let mut lines = Vec::new();
+    let prefix = root.to_str().filter(|_| root.is_absolute()).map(|s| {
+        let mut prefix = s.to_owned();
+        if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+            prefix.push(std::path::MAIN_SEPARATOR);
+        }
+        prefix
+    });
+    let capacity = entries.len().min(super::FILELIST_RESERVE_ROWS);
+    let mut seen = HashSet::with_capacity(capacity);
+    let mut text = String::with_capacity(capacity * super::FILELIST_ESTIMATED_ROW_BYTES);
     for entry in entries {
         if should_cancel() {
             anyhow::bail!("filelist creation canceled");
         }
-        let line = filelist_line_for_entry(entry, &root_lexical, root_canonical.as_deref());
-        if seen.insert(line.clone()) {
-            lines.push(line);
+        // Borrow only an exact, component-delimited, already normalized suffix.
+        // Aliases, invalid Unicode and nonstandard spellings use the original
+        // resolver and participate in the same first-occurrence ordering.
+        let relative = prefix
+            .as_deref()
+            .and_then(|p| entry.to_str()?.strip_prefix(p))
+            .or_else(|| {
+                // A walker can return an absolute canonical path for a relative
+                // or non-verbatim root. Preserve lexical precedence for aliases.
+                entry
+                    .strip_prefix(root)
+                    .ok()
+                    .or_else(|| entry.strip_prefix(root_canonical.as_deref()?).ok())?
+                    .to_str()
+            });
+        let line = match relative.filter(|s| already_normalized(s)) {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(filelist_line_for_entry(
+                entry,
+                root,
+                root_canonical.as_deref(),
+            )),
+        };
+        let start = text.len();
+        text.push_str(&line);
+        text.push('\n');
+        if !seen.insert(line) {
+            text.truncate(start);
         }
     }
-    Ok(if lines.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", lines.join("\n"))
-    })
+    Ok(text)
+}
+
+fn already_normalized(line: &str) -> bool {
+    // A drive prefix in a later component changes how PathBuf::push resolves it.
+    #[cfg(windows)]
+    if line.contains(':') {
+        return false;
+    }
+    super::filelist_cache::safe_relative(line)
 }
 
 pub(super) fn filelist_line_for_entry(
@@ -312,13 +350,9 @@ fn find_all_filelists_in_directory(dir: &Path) -> std::io::Result<Vec<PathBuf>> 
     let mut seen = HashSet::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        let Some(path) = filelist_candidate(&entry) else {
             continue;
         };
-        if !name.eq_ignore_ascii_case("filelist.txt") {
-            continue;
-        }
         if seen.insert(path.clone()) {
             matches.push(path);
         }
@@ -425,11 +459,7 @@ fn discover_ancestor_filelists_in_directory(dir: &Path) -> AncestorFileListDisco
                 return finalize_ancestor_filelist_discovery(directly_proven, Err((scanned, error)))
             }
         };
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("filelist.txt") {
+        if let Some(path) = filelist_candidate(&entry) {
             scanned.push(path);
         }
     }

@@ -46,7 +46,12 @@ pub(super) fn build(
     // filename could still produce duplicate logical lines.
     // A completed full enumeration has already checked uniqueness per directory.
     // Manual creation and peer imports still validate all rows.
-    let mut seen = reuse.is_none().then(std::collections::HashSet::new);
+    let mut seen = reuse.is_none().then(|| {
+        let estimate = (text.len() - prefix) / crate::indexer::FILELIST_ESTIMATED_ROW_BYTES;
+        std::collections::HashSet::with_capacity(
+            estimate.min(crate::indexer::FILELIST_RESERVE_ROWS),
+        )
+    });
     let mut reuse = reuse.unwrap_or_default();
     let mut count = 0;
     put(&mut bytes, prefix);

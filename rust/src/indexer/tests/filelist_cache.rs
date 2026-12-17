@@ -2,6 +2,22 @@ use super::*;
 use crate::indexer::filelist_cache as cache;
 
 #[test]
+fn tc_237_duplicate_after_many_distinct_lines_is_not_cached() {
+    let temp = TempDir::new("late-duplicate");
+    let root = temp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut text = (0..12000)
+        .map(|i| format!("file_{i:05}_example_long_name.txt\n"))
+        .collect::<String>();
+    text.push_str("file_00000_example_long_name.txt\n");
+    fs::write(&list, &text).unwrap();
+    cache::with_test_dir(&root.join("private"), || {
+        assert!(cache::publish(&list, text.as_bytes(), &|| false).is_none());
+        assert!(!cache::location(&list).unwrap().exists());
+    });
+}
+
+#[test]
 fn tc_237_identical_text_from_another_list_cannot_supply_nested_policy() {
     let tmp = TempDir::new("cache-slot");
     let root = tmp.path().canonicalize().unwrap();

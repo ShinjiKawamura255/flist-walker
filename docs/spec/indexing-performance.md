@@ -83,7 +83,7 @@
 - Scenario: 大量 batch を生成する Warm job と Dormant/Evicted tab activation が重なり、shared FIFO/deferred queueまたは全background preemptでactive priorityを作ると、HOL・再index・unbounded memoryが再発する。また FileList case variant 探索で無関係な全項目へ metadata probe すると開始待ちが候補数に比例する。
 - Expected Behavior: request-scoped mailboxはdata 8 batchと順序付きfixed control/terminalを持ち、ActiveをWarm fixed quotaより先にdrainする。Warm activationは同generationをpromoteし、C activationはdeterministic Warm 1件だけcancelする。Full中もcancel/shutdown/terminalが進み、FileList case variantはname一致候補だけをprobeする。
 - Non-goals: background eager indexing、index worker増加、単一active snapshotのhard byte cap、network root完了時間保証。
-- Related Tests: TC-152、TC-154、TC-205、TC-206、TC-208、`non_filelist_neighbors_skip_metadata_probe_regression`、`filelist_case_variant_probes_file_type_once_regression`。
+- Related Tests: TC-152、TC-154、TC-205、TC-206、TC-208、`non_filelist_neighbors_skip_full_path_construction`、`non_filelist_neighbors_skip_metadata_probe_regression`、`filelist_case_variant_probes_file_type_once_regression`。
 - Notes for Future Changes: active priorityをshared unbounded queue、deferred payload、全background cancelへ戻さない。mailboxのStarted/data/Truncated/terminal順序とgeneration settlementを同時に検証し、FileListのname checkとmetadata probe順序を逆転させない。
 
 ### Regression Guard: TUI initial FileList discovery ownership

@@ -13,7 +13,7 @@ pub(super) fn plain(line: &str) -> bool {
 
 // One byte scan on the hot path. A decoded record must never escape root
 // when pushed onto a PathBuf, even if the cache was not produced by us.
-pub(super) fn safe_relative(line: &str) -> bool {
+pub(crate) fn safe_relative(line: &str) -> bool {
     #[cfg(windows)]
     if matches!(
         std::path::Path::new(line).components().next(),
