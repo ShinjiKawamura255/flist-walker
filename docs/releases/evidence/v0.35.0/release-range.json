@@ -1,0 +1,137 @@
+{
+  "previous": "9ef9b48e09f556311a2734c8dd018c9a3e1a3d08",
+  "source": "77c8682dd055cb8b433ed1ef50625d29bb7f0c80",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/9ef9b48e09f556311a2734c8dd018c9a3e1a3d08...77c8682dd055cb8b433ed1ef50625d29bb7f0c80",
+  "commits": [
+    {
+      "sha": "9275c93d2f282620a001df7ca5e3e4367d07ce4f",
+      "subject": "Record v0.34.2 publication, signed assets and release checks",
+      "classification": "previous release record"
+    },
+    {
+      "sha": "bf44ece8b6f59be36a56b48b0e126714e5f8df9b",
+      "subject": "Streamline contract tracing, test guidance and project skills",
+      "classification": "contract and development guidance"
+    },
+    {
+      "sha": "f88cec621a7e188b61e7cca246b84b6cc517d5f1",
+      "subject": "Route owner PR macOS checks to a verified local Apple Silicon checkout",
+      "classification": "owner macOS CI routing"
+    },
+    {
+      "sha": "661d83ce8d3703fbc1f8003fa01276b21a4fa663",
+      "subject": "Document when the PR owner must verify the current head on macOS",
+      "classification": "owner macOS CI policy"
+    },
+    {
+      "sha": "8a5971585b423e97f2b5d05b7b91b83203839417",
+      "subject": "Record the owner PR macOS rollout and verified Guardian restoration",
+      "classification": "trusted policy restoration"
+    },
+    {
+      "sha": "0c5f5a45c2584412ebe48da908e749e0f9dda0c5",
+      "subject": "Revoke retired index requests before closing their mailboxes",
+      "classification": "index request retirement"
+    },
+    {
+      "sha": "26cb70fde41f6a3a8e45e8b2f8e95aee34aa8d3f",
+      "subject": "Record index admission at the start of the successful send attempt",
+      "classification": "index timing measurement"
+    },
+    {
+      "sha": "7769e6e1e4354e42632a14d97caec4618bc1f891",
+      "subject": "Use the settings lock budget for every pending save in dialog tests",
+      "classification": "settings test synchronization"
+    },
+    {
+      "sha": "2da4957dd223acec51714e0abaad25cb29d9878c",
+      "subject": "Keep the initial preview Reload button visible during same-path revalidation",
+      "classification": "preview reload visibility"
+    },
+    {
+      "sha": "211387e79baa6c8584e95ab547dba6fab901235b",
+      "subject": "Prototype FileList cache and measure load-to-ranked-results latency",
+      "classification": "cache benchmark"
+    },
+    {
+      "sha": "6d1c04f4e86a18ae611390baa7dcbdea5249b8dd",
+      "subject": "Accelerate FileList loading and search with verified LZ4 blocks and path bitmaps",
+      "classification": "compressed FileList cache and filtering"
+    },
+    {
+      "sha": "5bc851f42e5ae1549a25ba4035a7c1d3d8df7ed4",
+      "subject": "Load verified FileList cache hits without reading source contents",
+      "classification": "generation-based source validation"
+    },
+    {
+      "sha": "dcbf05f12b4133b01b3015702f2ed8ada4eed526",
+      "subject": "Coordinate opt-in FileList refresh across clients with a 24-hour default",
+      "classification": "shared refresh policy"
+    },
+    {
+      "sha": "6897f1753a6d2fd4931d31cd5c0dc510042271f8",
+      "subject": "Expire abandoned FileList leases and fence stale writers during takeover",
+      "classification": "lease expiry and writer fencing"
+    },
+    {
+      "sha": "5be4dcda2689c8212023164981a6c6fc14fe7585",
+      "subject": "Choose FileList update intervals by storage and show live settings diagnostics",
+      "classification": "interval defaults and diagnostics"
+    },
+    {
+      "sha": "00abd0c48d67b0ce1560918cc514be0a871f510d",
+      "subject": "Measure selective FileList reads, Japanese candidate filtering and directory reuse in an isolated probe",
+      "classification": "search and refresh benchmark"
+    },
+    {
+      "sha": "baaf9ff0c18a36eb2b2351a134d8c625f6fb5222",
+      "subject": "Read selected FileList cache blocks and prefilter Japanese search candidates",
+      "classification": "selective cache reads and Japanese search"
+    },
+    {
+      "sha": "05c2518d61564a06547d7bc5785f137e49929196",
+      "subject": "Probe bounded FileList refresh, directory reuse and stale metadata on simulated shares",
+      "classification": "refresh benchmark"
+    },
+    {
+      "sha": "dbb95a49cecf7c22785674ffb08db79890642910",
+      "subject": "Refresh managed FileLists in bounded parallel batches and reuse verified FWLIST06 blocks",
+      "classification": "bounded enumeration and verified block reuse"
+    },
+    {
+      "sha": "99497261fc1f5ac047098657cfd58f73ff7beab1",
+      "subject": "Probe FileList cache reads on shares without file versions",
+      "classification": "cache validation benchmark"
+    },
+    {
+      "sha": "a6745588720c7247060a6f7ace9c8ad77ec06208",
+      "subject": "Verify FileList cache hits with a streaming digest when change generations are unavailable",
+      "classification": "streaming source verification"
+    },
+    {
+      "sha": "4a63a95c53a4576b10a520cbf57726bb9a1bf336",
+      "subject": "Protect FileList edits and cancellation across shared writes and recovery",
+      "classification": "concurrent editing and recovery"
+    },
+    {
+      "sha": "6661836363077a26db6b38052f534fc667e5765b",
+      "subject": "Derive GUI overwrite consent from the prepared FileList snapshot",
+      "classification": "overwrite confirmation"
+    },
+    {
+      "sha": "89043c6c43a2fb47347da78bf191472f8728c61b",
+      "subject": "Create the FileList probe scratch directory without unused mutability on Windows",
+      "classification": "Windows probe cleanup"
+    },
+    {
+      "sha": "9479571ec18418330199cfb6ca6ad88a6a5274cc",
+      "subject": "Reduce allocations and path construction during FileList creation",
+      "classification": "walker and FileList creation performance"
+    },
+    {
+      "sha": "77c8682dd055cb8b433ed1ef50625d29bb7f0c80",
+      "subject": "Prepare FlistWalker v0.35.0 and verify updates from v0.34.2",
+      "classification": "version, release notes and updater compatibility"
+    }
+  ]
+}
