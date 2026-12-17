@@ -1329,6 +1329,35 @@ fn tc165_invalid_upper_ancestor_preserves_lower_planned_target() {
 }
 
 #[test]
+fn tc165_directory_readonly_attribute_respects_platform_semantics() {
+    let tmp = TempDir::new("tc165-dir-attribute");
+    let root = tmp.path().canonicalize().unwrap();
+    let original = fs::metadata(&root).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&root, readonly).unwrap();
+    let create = write_filelist(&root, &[root.join("first")], "FileList.txt", false);
+    #[cfg(windows)]
+    let replace = write_filelist(&root, &[root.join("second")], "FileList.txt", false);
+    let still_readonly = fs::metadata(&root).unwrap().permissions().readonly();
+    fs::set_permissions(&root, original).unwrap();
+    assert!(still_readonly);
+    #[cfg(windows)]
+    {
+        assert_eq!(fs::read_to_string(create.unwrap()).unwrap(), "second\n");
+        replace.unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(create
+            .unwrap_err()
+            .to_string()
+            .contains("read-only FileList directory"));
+        assert!(!root.join("FileList.txt").exists());
+    }
+}
+
+#[test]
 fn tc165_invalid_ancestor_stops_propagation_but_root_target_remains_strict() {
     let top = test_root("tc165-invalid-readonly");
     let root = top.join("child");

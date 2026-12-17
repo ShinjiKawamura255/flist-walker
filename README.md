@@ -49,11 +49,15 @@ The settings are leading comments in `FileList.txt`. Set an integer interval of 
 
 With change checks enabled, the active tab picks up saved settings automatically. Names and values ignore case and allow spaces around `=` (for example, `UpdateInterval = 6H`). A yellow triangle beside `Source` indicates an unknown setting, which is preserved and ignored. A red × indicates that updates are paused, for example due to an invalid value or duplicate setting. Hover for the reason or click for details and suggested fixes. After saving a correction, select `Recheck` to check immediately.
 
-During a scan the writer renews `.flistwalker-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A check without changes records `.flistwalker-auto.checked`.
+Select `Check FileList settings` to check the settings without closing the menu. The status bar at the bottom shows progress and results.
+
+During a scan the writer renews `.filelist-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A check without changes records `.filelist-auto.checked`.
 
 Automatic updates check the parent folders for other FileLists. If a writer cannot list a parent folder or finds a FileList there, it leaves both the list and the check time unchanged. You can still search and recreate the list manually.
 
-The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. Leave the empty `.flistwalker-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. Each PC keeps its own cache. If a share provides file identity but no reliable change indicator, each PC can use a cache after checking the entire FileList. If identity is unavailable, FlistWalker parses the text as usual.
+Use the same version on all PCs that update a FileList. Older versions may include the new management files in the list. Existing legacy locks and check records are left in place.
+
+The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. Leave the empty `.filelist-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. Each PC keeps its own cache. If a share provides file identity but no reliable change indicator, each PC can use a cache after checking the entire FileList. If identity is unavailable, FlistWalker parses the text as usual.
 
 ## Quick Start
 

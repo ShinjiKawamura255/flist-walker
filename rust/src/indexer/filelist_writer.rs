@@ -919,7 +919,15 @@ fn commit_filelist_write_plan(
     };
     let report =
         execute_filelist_write_plan_with(plan, should_cancel, &mut |target, bytes, phase, fp| {
-            write_filelist_target_cancellable(target, bytes, phase, fp, should_cancel)
+            write_filelist_target_checked(target, bytes, phase, fp, || {
+                if should_cancel() {
+                    return Err(std::io::Error::other(ReplacementCanceled));
+                }
+                if claim.as_ref().is_some_and(|lease| !lease.current()) {
+                    return Err(std::io::Error::other("FileList update lock lost"));
+                }
+                Ok(())
+            })
         });
     drop(claim);
     report
@@ -1037,15 +1045,15 @@ pub(super) fn write_filelist_target_atomically(
     phase: FileListReplacementPhase,
     fingerprint: &mut Option<FileMetadataFingerprint>,
 ) -> std::io::Result<()> {
-    write_filelist_target_cancellable(target, bytes, phase, fingerprint, &|| false)
+    write_filelist_target_checked(target, bytes, phase, fingerprint, || Ok(()))
 }
 
-fn write_filelist_target_cancellable(
+fn write_filelist_target_checked(
     target: &FileListWriteTarget,
     bytes: &[u8],
     phase: FileListReplacementPhase,
     fingerprint: &mut Option<FileMetadataFingerprint>,
-    should_cancel: &impl Fn() -> bool,
+    check_commit: impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     write_bytes_atomic_with_metadata_observed(
         &target.path,
@@ -1053,8 +1061,8 @@ fn write_filelist_target_cancellable(
         filelist_write_metadata(target, phase),
         |tmp| {
             capture_prepared_filelist_target(target, tmp, phase, fingerprint)?;
-            if matches!(phase, FileListReplacementPhase::Commit) && should_cancel() {
-                return Err(std::io::Error::other(ReplacementCanceled));
+            if matches!(phase, FileListReplacementPhase::Commit) {
+                check_commit()?;
             }
             Ok(())
         },
@@ -1204,6 +1212,10 @@ fn inspect_filelist_directory(directory: &Path) -> Result<fs::Metadata> {
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         anyhow::bail!("refusing unsafe FileList directory {}", directory.display());
     }
+    // Windows uses directory READONLY for shell customization. The temporary
+    // file creation and replacement check actual access without changing ACLs.
+    // The read-only bit on an existing FileList file is still enforced below.
+    #[cfg(not(windows))]
     if metadata.permissions().readonly() {
         anyhow::bail!(
             "refusing read-only FileList directory {}",

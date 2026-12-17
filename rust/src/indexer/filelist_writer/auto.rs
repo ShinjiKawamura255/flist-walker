@@ -23,8 +23,11 @@ pub(crate) use policy::Problem;
 mod tests;
 
 const PREFIX: &str = "#@FlistWalker ";
-const LOCK: &str = ".flistwalker-auto.lock";
-const CHECK: &str = ".flistwalker-auto.checked";
+const LOCK: &str = ".filelist-auto.lock";
+const CHECK: &str = ".filelist-auto.checked";
+const LEGACY_LOCK: &str = ".flistwalker-auto.lock";
+const LEGACY_CHECK: &str = ".flistwalker-auto.checked";
+const LEGACY_GUARD: &str = ".flistwalker-auto.guard";
 const LIMIT: usize = filelist_cache::MAX;
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
@@ -65,11 +68,15 @@ pub(super) fn preserve_policy(target: &mut FileListWriteTarget) -> Result<()> {
 // Match the PID, timestamp and sequence from fs_atomic::build_temp_path.
 // Only exclude abandoned management files at the managed root.
 fn management_entry(name: &str) -> bool {
-    if matches!(name, LOCK | GUARD | CHECK) {
+    if matches!(
+        name,
+        LOCK | GUARD | CHECK | LEGACY_LOCK | LEGACY_GUARD | LEGACY_CHECK
+    ) {
         return true;
     }
     let Some(rest) = name
-        .strip_prefix("..flistwalker-auto.")
+        .strip_prefix("..filelist-auto.")
+        .or_else(|| name.strip_prefix("..flistwalker-auto."))
         .and_then(|s| s.strip_suffix(".tmp"))
     else {
         return false;
