@@ -1,10 +1,13 @@
-//! A disposable, private accelerator for canonical writer output. Never
+//! Disposable local and portable accelerators for canonical writer output. Never
 //! discover FileLists through cache files or publish a partially decoded hit.
 mod codec;
 mod encoder;
 mod paths;
 mod reader;
+mod shared;
 mod version;
+use super::filelist_writer::FileSystemObjectIdentity;
+pub(super) use shared::{artifact_name, generated};
 
 use crate::path_bitmap::BLOCK;
 use encoder::{build, Image};
@@ -250,6 +253,7 @@ pub(crate) enum CacheSkip {
     TooLarge,
     SourceUnavailable,
     Storage,
+    SharedStorage,
     UnsupportedRows,
     UnsupportedRow(usize),
     DuplicateRow(usize),
@@ -278,6 +282,27 @@ pub(super) fn publish_detailed(
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
 ) -> Result<(), CacheSkip> {
+    publish_inner(list, text, cancel, reuse, None)
+}
+
+pub(super) fn publish_created(
+    list: &Path,
+    parent: &FileSystemObjectIdentity,
+    text: &[u8],
+    cancel: &impl Fn() -> bool,
+    reuse: Option<Reuse>,
+) -> Result<(), CacheSkip> {
+    publish_inner(list, text, cancel, reuse, Some(parent))
+}
+
+// Read-only inspection may populate a private cache, never the shared folder.
+fn publish_inner(
+    list: &Path,
+    text: &[u8],
+    cancel: &impl Fn() -> bool,
+    reuse: Option<Reuse>,
+    parent: Option<&FileSystemObjectIdentity>,
+) -> Result<(), CacheSkip> {
     use CacheSkip::*;
     if text.len() < MIN {
         return Err(TooSmall);
@@ -295,18 +320,34 @@ pub(super) fn publish_detailed(
     if cancel() {
         return Err(Canceled);
     }
-    version::open(list, text.len()).ok_or(SourceUnavailable)?;
-    let (path, key) = slot(list).ok_or(Storage)?;
-    prepare_store(&path).ok_or(Storage)?;
+    let (_, before) = version::open(list, text.len()).ok_or(SourceUnavailable)?;
+    let local = slot(list).filter(|(path, _)| prepare_store(path).is_some());
+    if local.is_none() && parent.is_none() {
+        return Err(Storage);
+    }
+    let key = local.as_ref().map_or([0; 32], |(_, key)| *key);
     let image = build(list, key, text, cancel, reuse)?;
-    let bytes = seal(list, text, image, cancel).ok_or_else(|| {
+    let mut bytes = seal(list, text, image, cancel).ok_or_else(|| {
         if cancel() {
             Canceled
         } else {
             Verification
         }
     })?;
-    store_image(&path, &bytes, cancel).ok_or_else(|| if cancel() { Canceled } else { Storage })
+    let saved = local.and_then(|(path, _)| store_image(&path, &bytes, cancel));
+    if let Some(parent) = parent {
+        shared::save(list, parent, before, text, &mut bytes, cancel).ok_or_else(|| {
+            if cancel() {
+                Canceled
+            } else if saved.is_some() {
+                SharedStorage
+            } else {
+                Storage
+            }
+        })
+    } else {
+        saved.ok_or_else(|| if cancel() { Canceled } else { Storage })
+    }
 }
 
 fn prepare_store(path: &Path) -> Option<()> {
@@ -328,6 +369,7 @@ fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<
 // A single compact allocation, rather than keeping an extra PathBuf for
 // every entry while streaming to the GUI. Ranges are checked UTF-8 lines.
 pub(super) struct Hit {
+    portable: bool,
     text: String,
     ranges: Vec<std::ops::Range<u32>>,
     pub(super) projected_total: Option<usize>,
@@ -338,7 +380,11 @@ impl Hit {
             let relative = &self.text[r.start as usize..r.end as usize];
             let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + relative.len());
             path.push(root);
-            path.push(relative);
+            if self.portable {
+                path.push(shared::local_spelling(relative).as_ref());
+            } else {
+                path.push(relative);
+            }
             path
         })
     }
@@ -376,7 +422,30 @@ pub(super) fn lookup(
             return None;
         }
         let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
-        reader::Cache::read_index(list, size, cancel)?.lookup(list, size, q, cancel)
+        if !(MIN..=MAX).contains(&size) {
+            return None;
+        }
+        let local = reader::Cache::read_index(list, size, cancel);
+        if let Some(cache) = local {
+            // A legacy content-only slot must not force a full read when a
+            // newer portable index can use this client's change indicator.
+            if cache.needs_digest() && version::observe(list, size).is_some() {
+                if let Some(shared) = reader::Cache::portable(list, size, cancel) {
+                    return shared.lookup_shared(list, size, q, cancel);
+                }
+            }
+            if let Some(result) = cache.lookup(list, size, q, cancel) {
+                return Some(result);
+            }
+            // Do not attempt a second cache with a stale source length.
+            if fs::metadata(list).ok()?.len() != size as u64 {
+                return None;
+            }
+        }
+        if cancel() {
+            return None;
+        }
+        reader::Cache::portable(list, size, cancel)?.lookup_shared(list, size, q, cancel)
     })();
     if cancel() {
         anyhow::bail!("superseded");

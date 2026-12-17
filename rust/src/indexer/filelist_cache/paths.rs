@@ -7,12 +7,24 @@ pub(super) fn plain(line: &str) -> bool {
         && line.len() <= 4096
         && line.trim() == line
         && !line.starts_with(['#', '\'', '"', '\u{feff}'])
-        && safe_relative(line)
+        && relative(line, true)
 }
 
 // One byte scan on the hot path. A decoded record must never escape root
 // when pushed onto a PathBuf, even if the cache was not produced by us.
 pub(crate) fn safe_relative(line: &str) -> bool {
+    relative(line, false)
+}
+
+pub(super) fn relative(line: &str, portable: bool) -> bool {
+    if portable
+        && matches!(
+            line.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+        )
+    {
+        return false;
+    }
     #[cfg(windows)]
     if matches!(
         std::path::Path::new(line).components().next(),
@@ -26,7 +38,9 @@ pub(crate) fn safe_relative(line: &str) -> bool {
         match b {
             0 | b'\n' | b'\r' => return false,
             b'/' | b'\\' => {
-                if b != MAIN_SEPARATOR as u8 || matches!(&bytes[start..i], b"" | b"." | b"..") {
+                if (!portable && b != MAIN_SEPARATOR as u8)
+                    || matches!(&bytes[start..i], b"" | b"." | b"..")
+                {
                     return false;
                 }
                 start = i + 1;
@@ -138,6 +152,12 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(!safe_relative("C:relative"));
+        for valid in ["folder/sub/item", r"folder\sub\item"] {
+            assert!(relative(valid, true));
+        }
+        for invalid in [r"folder\..\other", r"\rooted", "a//b", r"a/\b", "a/../b"] {
+            assert!(!relative(invalid, true));
+        }
         assert!(safe_relative(&format!("a{MAIN_SEPARATOR}..image.png")));
     }
 }

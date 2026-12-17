@@ -10,6 +10,8 @@ use std::{
     ops::Range,
 };
 
+#[path = "peer.rs"]
+mod peer;
 #[path = "sections.rs"]
 mod sections;
 use sections::Sections;
@@ -21,6 +23,7 @@ pub(super) struct Cache {
     payload: Option<usize>,
     stamp: Stamp,
     sections: Option<Sections>,
+    external: Option<PathBuf>,
 }
 
 fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Option<()> {
@@ -58,7 +61,28 @@ impl Cache {
         if !private(path.parent()?) || !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
-        let mut file = fs::File::open(path).ok()?;
+        Self::read_directory(fs::File::open(path).ok()?, key, size, None, cancel)
+    }
+
+    pub(super) fn portable(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
+        let mut file = shared::open(&list.with_file_name(shared::CACHE), shared::PATHS)?;
+        file.rewind().ok()?;
+        Self::read_directory(
+            file,
+            shared::key(list)?,
+            size,
+            Some(list.with_file_name(shared::HEATMAP)),
+            cancel,
+        )
+    }
+
+    fn read_directory(
+        mut file: fs::File,
+        key: [u8; 32],
+        size: usize,
+        external: Option<PathBuf>,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Self> {
         let meta = file.metadata().ok()?;
         let len = usize::try_from(meta.len()).ok()?;
         if !meta.is_file() || len > MAX_IMAGE {
@@ -67,7 +91,11 @@ impl Cache {
         let mut start = [0u8; 12];
         read(&mut file, &mut start, cancel)?;
         let magic = &start[..8];
-        let split = magic == INDEXED || magic == CONTENT;
+        let portable = magic == shared::PATHS;
+        if portable != external.is_some() {
+            return None;
+        }
+        let split = portable || magic == INDEXED || magic == CONTENT;
         if !split && len > MAX {
             return None;
         }
@@ -99,7 +127,14 @@ impl Cache {
                 return None;
             }
             payload = Some(paths);
-            Some(Sections::parse(&mut src, head + paths, len)?)
+            if portable {
+                if head + paths != len {
+                    return None;
+                }
+                Some(Sections::external(&mut src)?)
+            } else {
+                Some(Sections::parse(&mut src, head + paths, len)?)
+            }
         } else {
             None
         };
@@ -118,7 +153,8 @@ impl Cache {
             prefix: pos..pos + prefix_len,
             payload,
             sections,
-            stamp: if magic == CONTENT || magic == INLINE_CONTENT {
+            external,
+            stamp: if portable || magic == CONTENT || magic == INLINE_CONTENT {
                 Stamp::Content(expected)
             } else {
                 Stamp::Generation(expected)
@@ -133,6 +169,10 @@ impl Cache {
                 Some(PolicyHint::VerifiedHeader(self.bytes[self.prefix].to_vec()))
             }),
         }
+    }
+
+    pub(super) fn needs_digest(&self) -> bool {
+        matches!(self.stamp, Stamp::Content(_))
     }
 
     pub(super) fn lookup(
@@ -201,7 +241,7 @@ impl Cache {
             return None;
         }
         let omitted = if flags & LOGICAL_ROWS != 0 {
-            if self.payload.is_none() || !self.prefix.is_empty() {
+            if self.payload.is_none() || (!self.prefix.is_empty() && self.sections.is_none()) {
                 return None;
             }
             let (directory, mut trailer) = src.split_at_checked(src.len().checked_sub(4)?)?;
@@ -228,7 +268,12 @@ impl Cache {
             } else {
                 return None;
             };
-            section.load(&mut self.file, cancel)
+            if let Some(path) = &self.external {
+                let mut file = shared::open(path, shared::MAPS)?;
+                section.load(&mut file, cancel)
+            } else {
+                section.load(&mut self.file, cancel)
+            }
         });
         if cancel() {
             return None;
@@ -237,6 +282,8 @@ impl Cache {
             (ascii.is_some() || jp.is_some()) && (self.sections.is_none() || map.is_some());
         let (mut a_offset, mut j_offset) = (0, 0);
         let mut hit = Hit {
+            portable: self.external.is_some()
+                || (!self.prefix.is_empty() && self.sections.is_some()),
             text: String::with_capacity(if projected { 0 } else { decoded_size }),
             ranges: Vec::new(),
             projected_total: None,
@@ -469,7 +516,7 @@ impl Block {
     fn select(&self, hit: &mut Hit, i: usize, path: &[u8]) -> Option<()> {
         if self.masks.is_empty() || self.masks[i / 64] & (1 << (i % 64)) != 0 {
             let path = std::str::from_utf8(path).ok()?;
-            if !paths::safe_relative(path) {
+            if !paths::relative(path, hit.portable) {
                 return None;
             }
             let begin = hit.text.len();
@@ -544,6 +591,39 @@ mod tests {
     use super::codec::{pack, put};
     use super::*;
     use crate::indexer::tests::TempDir;
+
+    #[test]
+    fn tc_237_shared_frames_accept_peer_separators_but_not_traversal() {
+        let root = Path::new("peer");
+        for path in [
+            "parent/sub/file.txt",
+            r"parent\sub\file.txt",
+            r"parent\..\file.txt",
+        ] {
+            let mut hit = Hit {
+                portable: true,
+                text: String::new(),
+                ranges: Vec::new(),
+                projected_total: None,
+            };
+            let (front, packed) = paths::encode(&[path]);
+            let block = Block {
+                count: 1,
+                front,
+                len: path.len() + 1,
+                masks: Vec::new(),
+            };
+            let result = block.append(&mut hit, &unpack(&mut packed.as_slice()).unwrap());
+            if path.contains("..") {
+                assert!(result.is_none() && hit.ranges.is_empty());
+            } else {
+                assert!(result.is_some());
+                assert!(hit
+                    .paths(root)
+                    .eq([root.join("parent").join("sub").join("file.txt")]));
+            }
+        }
+    }
 
     #[test]
     fn tc_240_legacy_images_keep_their_own_projection_rules() {

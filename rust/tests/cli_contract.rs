@@ -2363,6 +2363,30 @@ fn tc_237_cli_created_filelist_cache_matches_text_across_processes() {
         assert_eq!(hit.stdout, plain.stdout);
         assert_eq!(String::from_utf8(hit.stdout).unwrap().lines().count(), 11);
     }
+    for query in ["xyz !00000", "name:^xyz ext:txt", "XYZ|abc", "xyz !abc"] {
+        let args = [
+            query,
+            "--type",
+            "file",
+            "--source",
+            "filelist",
+            "--sort",
+            "name-desc",
+            "--limit",
+            "11",
+            "--no-ignore",
+        ];
+        let hit = run(&home, &args);
+        let plain = run(&empty, &args);
+        let mut full = args.to_vec();
+        full.push("--progress");
+        let reference = run(&home, &full);
+        assert!(hit.status.success() && plain.status.success() && reference.status.success());
+        assert!(String::from_utf8_lossy(&reference.stderr).contains("Indexed 3200 candidate"));
+        assert_eq!(reference.stdout, hit.stdout);
+        assert_eq!(reference.stdout, plain.stdout);
+        assert_eq!(String::from_utf8(hit.stdout).unwrap().lines().count(), 11);
+    }
     fs::write(cache, b"invalid").unwrap();
     let args = ["xyz", "--source", "filelist", "--no-ignore"];
     assert_eq!(run(&home, &args).stdout, run(&empty, &args).stdout);

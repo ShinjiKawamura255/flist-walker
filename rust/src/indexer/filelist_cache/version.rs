@@ -78,7 +78,14 @@ pub(super) fn open(path: &Path, len: usize) -> Option<(File, Observation)> {
     let generation = platform(&file, &meta, &mut hash);
     let observation = match generation {
         Some(()) => Observation::Generation(hash.finalize().into()),
-        None => identity,
+        None => match change_time(&file) {
+            Some(change) => {
+                hash.update(b"change-time-v1");
+                hash.update(change.to_le_bytes());
+                Observation::Generation(hash.finalize().into())
+            }
+            None => identity,
+        },
     };
     Some((file, observation))
 }
@@ -237,4 +244,78 @@ pub(super) fn wait_after_replace(path: &Path, cancel: &impl Fn() -> bool) {
     {
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+// Shares may lack USN / generation counts. Use the server's file status
+// change time as an additional signal, never last-write time alone. Reject
+// unavailable and coarse values; those volumes keep full-content checks.
+#[cfg(unix)]
+fn change_time(file: &File) -> Option<i128> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    #[cfg(target_os = "linux")]
+    if current_tick(&meta)? {
+        return None;
+    }
+    fine_change(
+        meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
+        meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+    )
+}
+
+#[cfg(windows)]
+fn change_time(file: &File) -> Option<i128> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicInfo {
+        created: i64,
+        accessed: i64,
+        written: i64,
+        changed: i64,
+        attributes: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = BasicInfo::default();
+    // SAFETY: FileBasicInfo (0), synchronous query, live handle and C-layout buffer.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    fine_change(
+        i128::from(info.changed) * 100,
+        i128::from(info.written) * 100,
+    )
+}
+
+fn fine_change(changed: i128, written: i128) -> Option<i128> {
+    // A server may synthesize change time from last-write time.
+    (changed > 0 && changed != written && changed % 1_000_000 != 0).then_some(changed)
+}
+
+#[test]
+fn tc_237_change_time_rejects_absent_or_coarse_values() {
+    let written = 1_123_456_600;
+    assert_eq!(fine_change(0, written), None);
+    assert_eq!(fine_change(written, written), None);
+    assert_eq!(fine_change(1_123_000_000, written), None);
+    assert_ne!(
+        fine_change(1_123_456_700, written),
+        fine_change(1_123_456_800, written)
+    );
 }

@@ -1827,7 +1827,8 @@ mod filelist_worker_tests {
             let paths = crate::indexer::with_test_filelist_cache(&store, || {
                 crate::indexer::test_cached_paths(&list, &root)
             });
-            assert_eq!(paths.len(), 10000);
+            assert_eq!(paths.len(), 10001);
+            assert_eq!(paths[10000], root.join("#notes"));
             assert_eq!(
                 paths[0],
                 root.join("files")

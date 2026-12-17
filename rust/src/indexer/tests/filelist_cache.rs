@@ -425,7 +425,7 @@ fn tc_237_missing_source_still_skips_compression_and_slot_lookup() {
 }
 
 #[test]
-fn tc_237_blocked_cache_directory_skips_build_and_can_recover() {
+fn tc_237_blocked_local_cache_still_publishes_shared_and_can_recover() {
     let tmp = TempDir::new("cache-unavailable");
     let root = tmp.path().canonicalize().unwrap();
     let list = root.join("FileList.txt");
@@ -440,8 +440,13 @@ fn tc_237_blocked_cache_directory_skips_build_and_can_recover() {
         cache::SCANNED_BYTES.set(0);
         write_filelist(&root, &paths, "FileList.txt", false).unwrap();
         assert_eq!(fs::read_to_string(&dir).unwrap(), "occupied");
-        assert_eq!(cache::BUILDS.get(), 0);
-        assert_eq!(cache::SCANNED_BYTES.get(), 0);
+        assert_eq!(cache::BUILDS.get(), 1);
+        assert_eq!(
+            cache::SCANNED_BYTES.get(),
+            list.metadata().unwrap().len() as usize
+        );
+        assert!(root.join("FileList.cache").is_file());
+        assert!(root.join("FileList.heatmap").is_file());
         assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), paths);
         fs::rename(&dir, root.join("moved")).unwrap();
         cache::publish(&list, &fs::read(&list).unwrap(), &|| false).unwrap();
@@ -583,7 +588,7 @@ fn tc_237_manual_cache_matches_text_for_comments_quotes_and_whitespace() {
         });
         // Without a test store this is the ordinary text parser, even on a hit.
         let expected = parse_filelist(&list, &root, true, true).unwrap();
-        assert_eq!(expected.len(), paths.len() - 2);
+        assert_eq!(expected, paths);
         cache::with_test_dir(&private, || {
             cache::NO_VERSION.set(overwrite);
             let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
@@ -682,6 +687,294 @@ fn tc_240_full_read_skips_heatmaps_and_damaged_heatmaps_keep_path_hits() {
                 assert_eq!(hit.projected_total, None);
                 assert!(hit.paths(&root).eq(paths.iter().cloned()));
             }
+        }
+    });
+}
+
+#[test]
+fn tc_237_generated_names_round_trip_in_text_and_cache() {
+    let temp = TempDir::new("generated-names");
+    let root = temp.path().canonicalize().unwrap();
+    let mut paths: Vec<_> = [
+        "#todo.md",
+        "#work",
+        "#work/actual.md",
+        " memo",
+        "memo",
+        "trailing ",
+        "'quoted'",
+        "\"double\"",
+        "\u{feff}bom",
+        "#@FlistWalker AutoUpdate=true",
+    ]
+    .map(|name| root.join(name.replace('/', std::path::MAIN_SEPARATOR_STR)))
+    .to_vec();
+    cache::with_test_dir(&root.join("private"), || {
+        for n in [0, 12000] {
+            paths.extend((0..n).map(|i| root.join(format!("regular_{i:05}_inventory_record.csv"))));
+            let list = write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+            assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), paths);
+            assert_eq!(cache::location(&list).unwrap().is_file(), n != 0);
+        }
+    });
+}
+
+#[test]
+fn tc_237_typed_batch_prunes_before_kind_checks_and_revalidates_live_types() {
+    let temp = TempDir::new("typed-batch");
+    let root = temp.path().canonicalize().unwrap();
+    let hit = root.join("release-001.md");
+    let folder = root.join("release-folder");
+    let other = root.join("budget.csv");
+    fs::write(&hit, []).unwrap();
+    fs::write(&other, []).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let mut paths = vec![
+        other.clone(),
+        hit.clone(),
+        folder.clone(),
+        root.join("release-missing"),
+    ];
+    cache::with_test_dir(&root.join("private"), || {
+        for n in [0, 12000] {
+            paths.extend((0..n).map(|i| root.join(format!("regular_{i:05}_inventory_record.csv"))));
+            let list = write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+            let batch = |query, files| {
+                build_from_discovery(
+                    &root,
+                    true,
+                    Some(list.clone()),
+                    (files, !files),
+                    WalkOptions::default(),
+                    query,
+                    || false,
+                )
+                .unwrap()
+                .0
+                .entries
+                .into_iter()
+                .map(|e| e.path)
+                .collect::<Vec<_>>()
+            };
+            cache::CACHE_BYTES.set(0);
+            assert_eq!(
+                batch(Some("release !old"), true),
+                std::slice::from_ref(&hit)
+            );
+            assert_eq!(cache::CACHE_BYTES.get() > 0, n != 0);
+            assert_eq!(
+                batch(Some("name:^release"), false),
+                std::slice::from_ref(&folder)
+            );
+            assert_eq!(batch(None, true), [other.clone(), hit.clone()]);
+            assert_eq!(
+                batch(Some("budget|release"), true),
+                [other.clone(), hit.clone()]
+            );
+            fs::remove_file(&hit).unwrap();
+            fs::create_dir(&hit).unwrap();
+            assert_eq!(batch(Some("release"), false), [hit.clone(), folder.clone()]);
+            fs::remove_dir(&hit).unwrap();
+            fs::write(&hit, []).unwrap();
+        }
+    });
+}
+
+#[test]
+fn tc_237_typed_batch_keeps_newer_child_even_when_its_name_does_not_match() {
+    let temp = TempDir::new("typed-child");
+    let root = temp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    let old = child.join("needle-old");
+    let new = child.join("needle-new");
+    fs::write(&old, []).unwrap();
+    fs::write(&new, []).unwrap();
+    fs::write(child.join("FileList.txt"), "needle-new\n").unwrap();
+    let mut paths = vec![old, child.join("FileList.txt")];
+    paths.extend((0..12000).map(|i| root.join(format!("regular_{i:05}_inventory_record.csv"))));
+    cache::with_test_dir(&root.join("private"), || {
+        write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(child.join("FileList.txt"))
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        let (batch, _) = build_from_discovery(
+            &root,
+            true,
+            Some(list.clone()),
+            (true, false),
+            WalkOptions::default(),
+            Some("needle"),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>(),
+            [new]
+        );
+    });
+}
+
+#[test]
+fn tc_237_handwritten_comments_stay_comments_in_text_and_cache() {
+    let temp = TempDir::new("handwritten");
+    let root = temp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut text = String::from("#comment\n   #ignored\n\n  bare  \n\"#visible\"\n' spaced '\n");
+    for i in 0..12000 {
+        text.push_str(&format!("section-{i:05}-manual-row.txt\n"));
+    }
+    fs::write(&list, &text).unwrap();
+    let expected = parse_filelist(&list, &root, true, true).unwrap();
+    assert_eq!(expected.len(), 12003);
+    assert_eq!(
+        expected[..3],
+        [
+            root.join("bare"),
+            root.join("#visible"),
+            root.join(" spaced ")
+        ]
+    );
+    cache::with_test_dir(&root.join("private"), || {
+        cache::publish(&list, text.as_bytes(), &|| false).unwrap();
+        let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+        assert!(hit.paths(&root).eq(expected));
+    });
+}
+
+#[test]
+fn tc_237_shared_pair_moves_between_roots_and_validates_once_per_pc() {
+    let tmp = TempDir::new("portable-cache");
+    let root = tmp.path().canonicalize().unwrap();
+    let peer = root.join("peer");
+    fs::create_dir(&peer).unwrap();
+    let names: Vec<_> = (0..12000)
+        .map(|i| format!("資料_{i:05}_manual_record.txt"))
+        .collect();
+    let paths: Vec<_> = names.iter().map(|name| root.join(name)).collect();
+    cache::with_test_dir(&root.join("pc1"), || {
+        write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+    });
+    for file in ["FileList.txt", "FileList.cache", "FileList.heatmap"] {
+        fs::copy(root.join(file), peer.join(file)).unwrap();
+    }
+    let list = peer.join("FileList.txt");
+    let open = |q| cache::load(&list, &peer, q, &|| false).unwrap();
+    cache::with_test_dir(&root.join("pc2"), || {
+        cache::SOURCE_READS.set(0);
+        assert!(open(None)
+            .unwrap()
+            .paths(&peer)
+            .eq(names.iter().map(|s| peer.join(s))));
+        assert_eq!(cache::SOURCE_READS.get(), 1);
+    });
+    cache::with_test_dir(&root.join("pc2"), || {
+        cache::SOURCE_READS.set(0);
+        assert_eq!(
+            open(Some("資料")).unwrap().projected_total,
+            Some(names.len())
+        );
+        assert_eq!(cache::SOURCE_READS.get(), 0);
+        fs::write(peer.join("FileList.heatmap"), b"broken").unwrap();
+        assert_eq!(
+            open(Some("資料")).unwrap().paths(&peer).count(),
+            names.len()
+        );
+        let mtime = list.metadata().unwrap().modified().unwrap();
+        let mut data = fs::read(&list).unwrap();
+        let i = data.len() / 2;
+        data[i..i + 6].copy_from_slice(b"edited");
+        fs::write(&list, data).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&list)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(open(None).is_none());
+    });
+}
+
+#[test]
+fn tc_237_shared_outputs_are_excluded_and_preserve_foreign_files() {
+    let tmp = TempDir::new("portable-write");
+    let root = tmp.path().canonicalize().unwrap();
+    let mut paths: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("regular_{i:05}_inventory_record.csv")))
+        .collect();
+    let cache_path = root.join("FileList.cache");
+    let map_path = root.join("FileList.heatmap");
+    cache::with_test_dir(&root.join("local"), || {
+        let list = write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        assert!(cache_path.is_file() && map_path.is_file());
+        paths.extend([cache_path.clone(), map_path.clone(), list.clone()]);
+        write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        let saved = fs::read_to_string(&list).unwrap();
+        assert_eq!(saved.lines().count(), 12001);
+        assert!(saved.ends_with("FileList.txt\n"));
+        fs::write(&map_path, b"FWMAPS01 unrelated").unwrap();
+        write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        assert_eq!(fs::read(map_path).unwrap(), b"FWMAPS01 unrelated");
+        assert!(fs::read_to_string(list)
+            .unwrap()
+            .contains("FileList.heatmap"));
+    });
+}
+
+#[test]
+fn tc_237_shared_pair_rejects_mismatched_frames_and_links() {
+    let tmp = TempDir::new("shared-tamper");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let path = root.join("FileList.cache");
+    let entries: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("report_{i:06}_from_inventory.txt")))
+        .collect();
+    cache::with_test_dir(&root.join("pc1"), || {
+        write_filelist(&root, &entries, "FileList.txt", false).unwrap();
+    });
+    cache::with_test_dir(&root.join("pc2"), || {
+        let original = fs::read(&path).unwrap();
+        assert!(cache::load(&list, &root, None, &|| true).is_err());
+        assert!(!root.join("pc2").exists());
+        let mut broken = original.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        fs::write(&path, &broken).unwrap();
+        assert!(cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .is_none());
+        assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), entries);
+        // Recomputing the untrusted directory checksum cannot authorize unrelated rows.
+        use sha2::{Digest, Sha256};
+        let mut forged = original.clone();
+        let mut text = fs::read(&list).unwrap();
+        text[0] = b'z';
+        fs::write(&list, &text).unwrap();
+        let end = u32::from_le_bytes(forged[8..12].try_into().unwrap()) as usize;
+        forged[48..80].copy_from_slice(&Sha256::digest(&text));
+        let tag = Sha256::digest(&forged[..end]);
+        forged[end..end + 32].copy_from_slice(&tag);
+        fs::write(&path, &forged).unwrap();
+        assert!(cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .is_none());
+        assert!(!root.join("pc2").exists());
+        #[cfg(unix)]
+        {
+            let other = root.join("unrelated");
+            fs::rename(&path, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            write_filelist(&root, &entries, "FileList.txt", false).unwrap();
+            assert!(path.is_symlink());
+            assert_eq!(fs::read(other).unwrap(), forged);
         }
     });
 }

@@ -10,11 +10,17 @@ pub(super) struct Sections {
 pub(super) struct Section {
     offset: usize,
     pub len: usize,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
     available: bool,
 }
 
 impl Sections {
+    pub fn external(src: &mut &[u8]) -> Option<Self> {
+        let ascii = Section::parse(src, 12, MAX_ASCII, usize::MAX)?;
+        let japanese = Section::parse(src, 12 + ascii.len, MAX_JAPANESE, usize::MAX)?;
+        Some(Self { ascii, japanese })
+    }
+
     pub fn parse(src: &mut &[u8], start: usize, file_len: usize) -> Option<Self> {
         let ascii = Section::parse(src, start, MAX_ASCII, file_len)?;
         let japanese = Section::parse(src, start + ascii.len, MAX_JAPANESE, file_len)?;
