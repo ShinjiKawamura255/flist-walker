@@ -463,7 +463,7 @@ impl FlistWalkerApp {
                 ui.label(&state.message);
             } else if !pending {
                 if let Some(info) = state.info.as_ref().filter(|info| info.enabled && !info.paused) {
-                    ui.label(if info.approved { "This PC can update the FileList" } else { "Updates from this PC are off" })
+                    ui.label(info.permission_status())
                         .on_hover_text(LOCAL_PERMISSION);
                 }
             }

@@ -430,7 +430,10 @@ fn run_cli_with_backend(
             max_depth: args.max_depth(),
             follow_links: args.follow_links,
         },
-        (!args.regex).then(|| args.query.trim()),
+        // A projected kind search cannot report the pre-query count without
+        // checking every path. Keep the complete scan for --progress.
+        (!args.regex && (!args.progress || (include_files && include_dirs)))
+            .then(|| args.query.trim()),
         || cancelled.load(Ordering::Relaxed),
     ) {
         Ok((result, total)) => (result.entries, total),

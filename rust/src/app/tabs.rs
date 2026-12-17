@@ -1392,7 +1392,13 @@ impl FlistWalkerApp {
             return;
         };
         if tab.protected != protected {
+            const SESSION_ONLY: &str = "Tab protected for this session. Enable Restore previous tabs in Settings to keep it after restart.";
             tab.protected = protected;
+            if protected && !Self::restore_tabs_enabled() {
+                self.set_notice(SESSION_ONLY);
+            } else if self.shell.runtime.notice == SESSION_ONLY {
+                self.clear_notice();
+            }
             self.mark_ui_state_dirty();
             self.persist_ui_state_now();
         }

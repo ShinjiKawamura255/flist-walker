@@ -244,7 +244,10 @@ CLI では:
 - `--action print|open|reveal` の既定は `print` です。open/reveal は診断だけを標準エラーへ出し、複数対象には `--action-all` が必要です。これらの action で `--absolute` と `--print0` は使えません。
 - `-x` / `--exec` は以後の引数を command template として受け取り、独立した `{}` 引数1個を post-limit の全結果へ展開します。各パスは正規化済み絶対パスの独立 argv とし、実行環境の command-line 上限まで貪欲にまとめて直列実行します。`--exec-max-args N` で1 batch のパス数をさらに制限でき、`--dry-run` は command を起動せず件数だけを表示します。結果0件では command を起動しません。shell は暗黙起動せず、FlistWalker 側の option はすべて `-x` より前に指定します。
 - child process は FlistWalker のユーザ権限、環境変数、標準 stream を継承します。Windows では暗黙の shell 起動を防ぐため `.bat` / `.cmd` の直接指定を拒否します。shell interpreter と batch script は独自の引数解釈を持つため、`sh -c`、`cmd.exe /C script.cmd`、PowerShell command string の指定はその解釈への明示的な opt-in です。
-- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。対象は 256 KiB～128 MiB の一覧です。キャッシュが元の一覧より大きくても、設定ディレクトリの `filelist-cache` に保存します。相対パスを含み、元のリストを削除しても残ることがあります。このディレクトリは削除できます。変更世代で照合するキャッシュが有効なら原文のデータを読みません。変更世代が取得できない環境で作成したキャッシュは、設定行を含む原文全体を 1 回読んで一致を確認してから使います。手編集などで内容が異なる場合や照合できない場合は、テキストを解析します。対応する旧版のキャッシュも引き続き読めます。FileList を再作成すると新形式に切り替わります。全件読み込みでは検索用のヒートマップを読みません。単発検索で絞り込めるときだけ、英数字用または日本語用のヒートマップを読み込みます。テキストの書式は変わりません。
+- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。対象は 256 KiB～128 MiB、300 万行以内の一覧です。キャッシュが元の一覧より大きくても保存できます。
+- 作成・更新した一覧と同じフォルダーに、圧縮した相対パスを `FileList.cache`、検索用ヒートマップを `FileList.heatmap` として保存します。同じ共有フォルダーを使う別の PC でも利用できます。既存の一覧では `Create File List` で再作成すると生成されます。手作業で項目を選んだ一覧は再作成すると内容が置き換わるためご注意ください。
+- 初めて使う PC は原文と照合します。ファイルの変更を識別できる共有先なら、次回からは変更がない限り原文全体の読み込みを省きます。識別できない場合や破損時は原文を確認します。検索に必要なときだけヒートマップを読みます。
+- 端末側の保存先は Windows では `%LOCALAPPDATA%\flistwalker\filelist-cache`、macOS と Linux では `~/.flistwalker/filelist-cache` です。最大8枠のキャッシュと検証記録を再利用します。共有・端末のキャッシュは一覧を削除しても残ることがあり、相対パスを含むため共有範囲に注意してください。正本の `FileList.txt` を残せば、生成したキャッシュは削除できます。
 - `--create-filelist` は prompt を出さず walker ベースで root の FileList を作成し、標準出力には書き込みません。既存 root FileList の置換には `--overwrite-filelist`、既存 ancestor FileList の更新には `--propagate-ancestors` が必要です。作成時は query/search/output/action の指定を拒否し、成功は exit 0、完全 rollback を伴う clean cancel は 130、read/write/rollback failure は 1 です。
 
 ### 名前付き root と検索 preset
@@ -322,6 +325,7 @@ fw --interactive --root ..
 - リストがない場合は walker で再帰走査します。
 - ファイル選択時は実行または既定アプリでオープン、フォルダ選択時はファイルマネージャでオープンします。
 - GUI の `Create File List` は、同じタブの直前の Walker がファイルとフォルダを深さ無制限で最後まで走査していれば、その結果を使います。走査後の追加・削除も反映したい場合は、先に `Refresh Index` を実行してください。件数上限で打ち切られた場合や `Follow links` を変更した場合などは、同じタブで改めて走査します。
+- 先頭の `#` や前後の空白を含むパスは、作成時に二重引用符で囲んで保存します。改行など一覧で表現できない文字が名前に含まれる場合は、既存の一覧を残して作成を中止します。表示された項目の名前を変更してから再試行してください。
 
 ### オプションチェックボックス
 

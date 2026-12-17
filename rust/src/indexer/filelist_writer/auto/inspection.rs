@@ -184,6 +184,14 @@ pub(super) fn inspect(
 }
 
 impl Info {
+    pub(crate) fn permission_status(&self) -> &'static str {
+        if self.approved {
+            "This PC can update the FileList"
+        } else {
+            "Updates from this PC are off"
+        }
+    }
+
     pub(crate) fn due(&self) -> bool {
         self.enabled
             && self.approved

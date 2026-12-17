@@ -93,11 +93,12 @@ impl FlistWalkerApp {
         use crate::indexer::CacheSkip::*;
         let details;
         let cache = match cache_skip {
-            None => "Cache saved",
+            None => "Cache saved next to FileList.txt",
             Some(TooSmall) => "Cache skipped: under 256 KiB",
             Some(TooLarge) => "Cache skipped: over 128 MiB",
             Some(SourceUnavailable) => "Cache skipped: cannot identify or read FileList",
-            Some(Storage) => "Cache skipped: check filelist-cache location and permissions",
+            Some(Storage) => "Cache skipped: check cache locations and permissions",
+            Some(SharedStorage) => "Local cache saved. Shared cache skipped: check for conflicting files or permissions",
             Some(UnsupportedRows) => "Cache skipped: unsupported FileList format",
             Some(UnsupportedRow(line)) => {
                 details = format!("Cache skipped: unsupported path or length on line {line}");

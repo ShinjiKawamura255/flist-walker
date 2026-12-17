@@ -250,6 +250,9 @@ fn test_settings_paths_are_isolated_before_parallel_app_construction() {
 
 #[test]
 fn save_ui_state_uses_default_root_as_last_root_when_restore_tabs_is_disabled() {
+    // Other settings tests temporarily enable restoration in the same process.
+    let _guard = crate::runtime_config::runtime_config_test_guard();
+    assert!(!FlistWalkerApp::restore_tabs_enabled());
     let default_root = test_root("save-ui-state-default-root");
     let current_root = test_root("save-ui-state-current-root");
     let ui_state_dir = test_root("save-ui-state-dir");
@@ -1107,4 +1110,34 @@ fn protected_tab_survives_close_reorder_and_session_restore() {
     assert_eq!(saved[1]["protected"], true);
     app.close_active_tab();
     assert_eq!(app.current_tab_id(), id);
+}
+
+#[test]
+fn protected_tab_explains_session_only_protection_once() {
+    use crate::runtime_config::{
+        apply_gui_editable_settings, runtime_config_test_guard, EditableSettings, RuntimeConfig,
+    };
+    let _guard = runtime_config_test_guard();
+    let scope = test_settings_scope("protected-session-only");
+    let mut app = scope.app(test_root("session-only"), 30, String::new());
+    let id = app.current_tab_id().unwrap();
+    let mut settings = EditableSettings::from(&RuntimeConfig::default());
+    for restore in [false, true] {
+        settings.restore_tabs_enabled = restore;
+        apply_gui_editable_settings(&settings);
+        app.set_notice("prior notice");
+        app.set_tab_protected(id, true);
+        assert_eq!(
+            app.shell.runtime.notice.contains("Restore previous tabs"),
+            !restore
+        );
+        app.set_tab_protected(id, false);
+        assert!(!app.shell.runtime.notice.contains("Restore previous tabs"));
+        app.set_tab_protected(id, true);
+        app.set_notice("next notice");
+        app.set_tab_protected(id, true);
+        assert_eq!(app.shell.runtime.notice, "next notice");
+        app.set_tab_protected(id, false);
+        assert_eq!(app.shell.runtime.notice, "next notice");
+    }
 }

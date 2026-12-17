@@ -12,7 +12,7 @@ use super::MaxDepth;
 
 const FILELIST_READ_BUFFER_BYTES: usize = 1024 * 1024;
 const FILELIST_VALIDATION_CHUNK_BYTES: usize = 64 * 1024;
-const FILELIST_MAX_LINE_PAYLOAD_BYTES: usize = 1024 * 1024;
+pub(super) const FILELIST_MAX_LINE_PAYLOAD_BYTES: usize = 1024 * 1024;
 const FILELIST_MAX_RAW_LINE_BYTES: usize = FILELIST_MAX_LINE_PAYLOAD_BYTES + 5;
 const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 
@@ -713,6 +713,64 @@ where
     .map(|_| ())
 }
 
+// A single positive literal must occur in order in its field, hence also
+// in the relative path. Drop punctuation (anchors and path separators) and
+// never infer a requirement from exclusions or alternatives. Ranking still
+// applies the complete query after live kind checks.
+fn required_subsequence(query: &str) -> Option<String> {
+    let terms = crate::query::parse_query(query);
+    terms
+        .include_terms
+        .into_iter()
+        .chain(terms.exact_terms)
+        .filter(|term| !term.value.contains('|'))
+        .map(|term| {
+            term.value
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .take(64)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .max_by_key(String::len)
+}
+
+struct EntrySelection {
+    kinds: (bool, bool),
+    required: Option<String>,
+}
+
+impl EntrySelection {
+    fn possible(&self, path: &Path, root: &Path) -> bool {
+        let Some(required) = &self.required else {
+            return true;
+        };
+        // A child list can replace a whole subtree, even if its own name
+        // doesn't match. External paths retain their full resolution rules.
+        if matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("FileList.txt" | "filelist.txt")
+        ) {
+            return true;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            return true;
+        };
+        if relative.as_os_str().is_empty() {
+            return true;
+        }
+        let mut bytes = relative.as_os_str().as_encoded_bytes().iter();
+        required
+            .bytes()
+            .all(|b| bytes.any(|c| c.eq_ignore_ascii_case(&b)))
+    }
+
+    fn live_kind(&self, path: &Path) -> Option<bool> {
+        let meta = path.metadata().ok()?;
+        ((self.kinds.0 && meta.is_file()) || (self.kinds.1 && meta.is_dir())).then(|| meta.is_dir())
+    }
+}
+
 fn read_stream(
     filelist_path: &Path,
     root: &Path,
@@ -723,16 +781,36 @@ fn read_stream(
     mut on_entry: impl FnMut(PathBuf, Option<bool>),
 ) -> Result<Option<usize>> {
     use super::filelist_cache::{lookup, Lookup};
-    if include_files && include_dirs && max_depth.is_unlimited() {
-        match lookup(filelist_path, root, batch_query, &should_cancel)? {
+    let both = include_files && include_dirs;
+    let selection = EntrySelection {
+        kinds: (include_files, include_dirs),
+        required: if both {
+            None
+        } else {
+            batch_query.and_then(required_subsequence)
+        },
+    };
+    if (both || selection.required.is_some()) && max_depth.is_unlimited() {
+        let projection = if both {
+            batch_query
+        } else {
+            selection.required.as_deref()
+        };
+        match lookup(filelist_path, root, projection, &should_cancel)? {
             Some(Lookup::Cached(hit)) => {
                 for path in hit.paths(root) {
                     if should_cancel() {
                         anyhow::bail!("superseded");
                     }
-                    on_entry(path, None);
+                    if both {
+                        on_entry(path, None);
+                    } else if selection.possible(&path, root) {
+                        if let Some(is_dir) = selection.live_kind(&path) {
+                            on_entry(path, Some(is_dir));
+                        }
+                    }
                 }
-                return Ok(hit.projected_total);
+                return Ok(if both { hit.projected_total } else { None });
             }
             Some(Lookup::Text(bytes)) => {
                 let reader = preflight(std::io::Cursor::new(bytes), filelist_path, &should_cancel)?;
@@ -740,7 +818,7 @@ fn read_stream(
                     reader,
                     filelist_path,
                     root,
-                    (include_files, include_dirs),
+                    &selection,
                     max_depth,
                     should_cancel,
                     on_entry,
@@ -755,7 +833,7 @@ fn read_stream(
         reader,
         filelist_path,
         root,
-        (include_files, include_dirs),
+        &selection,
         max_depth,
         should_cancel,
         on_entry,
@@ -772,7 +850,7 @@ fn stream_text(
     mut reader: impl BufRead,
     filelist_path: &Path,
     root: &Path,
-    (include_files, include_dirs): (bool, bool),
+    selection: &EntrySelection,
     max_depth: MaxDepth,
     should_cancel: impl Fn() -> bool,
     mut on_entry: impl FnMut(PathBuf, Option<bool>),
@@ -805,10 +883,18 @@ fn stream_text(
         let Some(line) = entry_line(validated.logical) else {
             continue;
         };
-        let candidates = resolve_filelist_entry_candidates(line, filelist_base, root)
+        let candidates = resolve_filelist_entry_candidates(line, filelist_base, root);
+        // Multiple spellings are tried in order, stopping at the first live
+        // target of the requested kind. Filtering must not change that choice.
+        if let [path] = candidates.as_slice() {
+            if !selection.possible(path, root) {
+                continue;
+            }
+        }
+        let candidates = candidates
             .into_iter()
             .filter(|path| max_depth.includes_path(root, path));
-        if include_files && include_dirs {
+        if selection.kinds == (true, true) {
             // Keep FileList indexing on the current control fast path: choose the
             // platform-preferred lexical candidate and avoid per-line existence probes
             // in the initial stream.
@@ -821,20 +907,9 @@ fn stream_text(
         }
 
         for candidate in candidates {
-            let Ok(meta) = candidate.metadata() else {
+            let Some(is_dir) = selection.live_kind(&candidate) else {
                 continue;
             };
-            let is_dir = meta.is_dir();
-            let is_file = meta.is_file();
-            if is_file && !include_files {
-                continue;
-            }
-            if is_dir && !include_dirs {
-                continue;
-            }
-            if !is_file && !is_dir {
-                continue;
-            }
             if seen.insert(candidate.clone()) {
                 on_entry(candidate, Some(is_dir));
             }
@@ -856,7 +931,10 @@ pub(super) fn probe_text(
         preflight(file, filelist_path, cancel)?,
         filelist_path,
         root,
-        (true, true),
+        &EntrySelection {
+            kinds: (true, true),
+            required: None,
+        },
         MaxDepth::unlimited(),
         cancel,
         |path, _| paths.push(path),

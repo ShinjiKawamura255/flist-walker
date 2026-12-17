@@ -463,7 +463,11 @@ fn tc161_bulk_filelist_keeps_first_spelling_after_lexical_normalization() {
             let line =
                 super::filelist_writer::filelist_line_for_entry(entry, &basis, Some(&resolved));
             if seen.insert(line.clone()) {
-                expected.push_str(&line);
+                if line.ends_with(" spaced ") {
+                    expected.push_str(&format!("\"{line}\""));
+                } else {
+                    expected.push_str(&line);
+                }
                 expected.push('\n');
             }
         }
@@ -2954,4 +2958,35 @@ fn tc165_explicit_linked_root_writes_relative_rows_and_rejects_retargeting() {
     assert!(report.committed.is_empty());
     assert_eq!(fs::read_to_string(list).unwrap(), "entry.txt\n");
     assert!(!other.join("FileList.txt").exists());
+}
+
+#[test]
+fn tc_161_generated_unrepresentable_name_preserves_existing_filelist() {
+    let temp = TempDir::new("unsafe-row");
+    let root = temp.path();
+    let list = root.join("FileList.txt");
+    fs::write(&list, "keep\n").unwrap();
+    for name in ["split\nrow", "embedded\rreturn"] {
+        let error = write_filelist(root, &[root.join(name)], "FileList.txt", false).unwrap_err();
+        assert!(error.to_string().contains("cannot represent"), "{error}");
+        assert_eq!(fs::read(&list).unwrap(), b"keep\n");
+    }
+}
+
+#[test]
+fn tc_161_generated_child_reference_quotes_comment_prefix_once() {
+    let temp = TempDir::new("quoted-child");
+    let root = temp.path().join("#child");
+    fs::create_dir(&root).unwrap();
+    let list = temp.path().join("FileList.txt");
+    fs::write(&list, "original\n").unwrap();
+    for _ in 0..2 {
+        write_filelist(&root, &[root.join("entry")], "FileList.txt", true).unwrap();
+        let text = fs::read_to_string(&list).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(
+            parse_filelist(&list, temp.path(), true, true).unwrap(),
+            [temp.path().join("original"), root.join("FileList.txt")]
+        );
+    }
 }

@@ -263,7 +263,9 @@ fn run_with(
             } else if permitted(&permit) {
                 fs::remove_file(&permit)?;
             }
-            return finish(status()?, false, "Local participation saved");
+            let info = status()?;
+            let message = info.permission_status();
+            return finish(info, false, message);
         }
         _ => {}
     }
@@ -466,8 +468,15 @@ fn run_with(
     );
     drop(claim);
     // Publication is best effort, after the transaction and outside the lease.
-    if reuse.is_some() && !cancel() {
-        filelist_cache::publish_with(&list, &plan.targets[0].content, cancel, reuse);
+    if !cancel() {
+        let target = &plan.targets[0];
+        let _ = filelist_cache::publish_created(
+            &list,
+            &target.parent_identity,
+            &target.content,
+            cancel,
+            reuse,
+        );
     }
     drop(plan);
     // Inspect also seeds the cache on eligible volumes, including for peers.

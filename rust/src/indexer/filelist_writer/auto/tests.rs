@@ -1364,3 +1364,108 @@ fn tc_165_rollback_preserves_edits_made_while_preparing_restore() -> Result<()> 
     assert_eq!(report.rollback_failed.len(), 1);
     Ok(())
 }
+
+#[test]
+fn tc_238_permission_result_names_the_saved_state() {
+    let tmp = TempDir::new("local-permission");
+    let (file, pc) = fixture(&tmp);
+    for (allow, message) in [
+        (false, "Updates from this PC are off"),
+        (true, "This PC can update the FileList"),
+    ] {
+        let out = run(&file, &pc, Action::Permit(allow), &|| false).unwrap();
+        assert_eq!(out.info.approved, allow);
+        assert_eq!(out.message, message);
+    }
+}
+
+#[test]
+fn tc_241_refresh_preserves_quoted_names_without_repeated_changes() -> Result<()> {
+    let tmp = TempDir::new("quoted-update");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    let dir = root.join("#work");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("memo.txt"), [])?;
+    fs::write(root.join(" memo.txt"), [])?;
+    fs::write(root.join("#todo"), [])?;
+    let changes = refresh::scan(&root, "", &|| false)?;
+    assert_eq!(changes.added, 4);
+    fs::write(&list, &changes.body)?;
+    let mut got = crate::indexer::parse_filelist(&list, &root, true, true)?;
+    got.sort();
+    let mut expected = vec![
+        dir.clone(),
+        dir.join("memo.txt"),
+        root.join(" memo.txt"),
+        root.join("#todo"),
+    ];
+    expected.sort();
+    assert_eq!(got, expected);
+    let same = refresh::scan(&root, &changes.body, &|| false)?;
+    assert!(same.removed.is_empty() && same.added == 0);
+    fs::remove_file(dir.join("memo.txt"))?;
+    let fewer = refresh::scan(&root, &changes.body, &|| false)?;
+    assert_eq!(fewer.removed.len(), 1);
+    assert_eq!(fewer.added, 0);
+    Ok(())
+}
+
+#[test]
+fn tc_238_shared_pair_managed_quotes_and_refresh() {
+    let tmp = TempDir::new("shared-managed-quoted");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut paths: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("record_{i:06}_annual_inventory.txt")))
+        .collect();
+    paths.push(root.join("#special"));
+    filelist_cache::with_test_dir(&root.join("private"), || {
+        let plan =
+            managed_plan(plan_filelist_write(&root, &paths, Default::default()).unwrap()).unwrap();
+        assert_eq!(
+            execute_filelist_write_plan_with_cache(&plan, &|| false).1,
+            None
+        );
+        assert!(root.join("FileList.cache").is_file());
+        assert!(root.join("FileList.heatmap").is_file());
+        let out = refresh::scan(&root, "", &|| false).unwrap();
+        assert!(!out.body.contains("FileList.cache") && !out.body.contains("FileList.heatmap"));
+    });
+    filelist_cache::with_test_dir(&root.join("peer"), || {
+        let hit = filelist_cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(hit.paths(&root).eq(paths));
+    });
+}
+
+#[test]
+fn tc_238_shared_pair_survives_update_with_mixed_separators() -> Result<()> {
+    let tmp = TempDir::new("shared-separators");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    let body = (0..12000)
+        .map(|i| {
+            let sep = if i % 2 == 0 { "/" } else { "\\" };
+            format!("dir{sep}record_{i:06}_inventory.csv\n")
+        })
+        .collect::<String>();
+    let text = Policy::default().render(&root, true, b"", body.as_bytes())?;
+    fs::write(&list, &text)?;
+    let parent = filelist_directory_identity(&root)?;
+    let verify = || {
+        let hit = filelist_cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(hit.paths(&root).eq((0..12000).map(|i| root
+            .join("dir")
+            .join(format!("record_{i:06}_inventory.csv")))));
+    };
+    filelist_cache::with_test_dir(&root.join("writer"), || {
+        filelist_cache::publish_created(&list, &parent, &text, &|| false, None).unwrap();
+        verify();
+    });
+    filelist_cache::with_test_dir(&root.join("reader"), verify);
+    Ok(())
+}

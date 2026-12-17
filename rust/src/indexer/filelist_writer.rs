@@ -218,8 +218,14 @@ impl FileListWritePlan {
 }
 
 pub fn build_filelist_text(entries: &[PathBuf], root: &Path) -> String {
-    build_filelist_text_cancellable(entries, root, &|| false)
-        .expect("build_filelist_text without cancellation should not fail")
+    // Keep the infallible lexical API usable with arbitrary paths. All disk
+    // writes and the fallible builder check representability before publishing.
+    serialize_filelist(entries.iter(), root, &|| false, |text, line, _| {
+        append_path(text, "", line);
+        Ok(())
+    })
+    .expect("infallible lexical formatting")
+    .0
 }
 
 pub fn build_filelist_text_cancellable<C>(
@@ -230,13 +236,15 @@ pub fn build_filelist_text_cancellable<C>(
 where
     C: Fn() -> bool,
 {
-    serialize_filelist(entries.iter(), root, should_cancel).map(|(text, _)| text)
+    serialize_filelist(entries.iter(), root, should_cancel, append_checked_line)
+        .map(|(text, _)| text)
 }
 
 fn serialize_filelist<'a>(
     entries: impl Iterator<Item = &'a PathBuf>,
     root: &Path,
     should_cancel: &impl Fn() -> bool,
+    append: impl Fn(&mut String, &str, &Path) -> Result<()>,
 ) -> Result<(String, usize)> {
     let root_canonical = root.canonicalize().ok();
     let prefix = root.to_str().filter(|_| root.is_absolute()).map(|s| {
@@ -281,13 +289,48 @@ fn serialize_filelist<'a>(
             )),
         };
         let start = text.len();
-        text.push_str(&line);
+        append(&mut text, &line, entry)?;
         text.push('\n');
         if !seen.insert(line) {
             text.truncate(start);
         }
     }
     Ok((text, seen.len()))
+}
+
+// The reader trims and skips comments before removing one pair of quotes.
+// Quoting the entire spelling also preserves literal matching quote pairs.
+fn needs_quotes(dir: &str, name: &str) -> bool {
+    let start = if dir.is_empty() { name } else { dir };
+    start.starts_with(['#', '\u{feff}', '\'', '"'])
+        || start.trim_start() != start
+        || name.trim_end() != name
+}
+
+pub(super) fn append_path(text: &mut String, dir: &str, name: &str) {
+    let quote = needs_quotes(dir, name);
+    if quote {
+        text.push('"');
+    }
+    text.push_str(dir);
+    text.push_str(name);
+    if quote {
+        text.push('"');
+    }
+}
+
+fn append_checked_line(text: &mut String, line: &str, entry: &Path) -> Result<()> {
+    let start = text.len();
+    append_path(text, "", line);
+    anyhow::ensure!(
+        !line.is_empty()
+            && !line.contains(['\n', '\r', '\0'])
+            && !(cfg!(unix) && line.contains('\\'))
+            && entry.to_str().is_some()
+            && text.len() - start <= super::filelist_reader::FILELIST_MAX_LINE_PAYLOAD_BYTES,
+        "FileList cannot represent path {entry:?}. Rename the item and retry."
+    );
+    Ok(())
 }
 
 fn already_normalized(line: &str) -> bool {
@@ -525,7 +568,9 @@ fn child_filelist_reference_keys(parent_dir: &Path, child_filelist: &Path) -> Ha
     let mut keys = HashSet::new();
     let parent_canonical = parent_dir.canonicalize().ok();
     let relative = filelist_line_for_entry(child_filelist, parent_dir, parent_canonical.as_deref());
-    if let Some(key) = normalize_filelist_entry_for_text_compare(&relative) {
+    let mut encoded = String::new();
+    append_path(&mut encoded, "", &relative);
+    if let Some(key) = normalize_filelist_entry_for_text_compare(&encoded) {
         keys.insert(key);
     }
     if let Some(key) =
@@ -645,11 +690,8 @@ fn plan_ancestor_append(
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&filelist_line_for_entry(
-        child,
-        path.parent().context("Missing ancestor")?,
-        None,
-    ));
+    let relative = filelist_line_for_entry(child, path.parent().context("Missing ancestor")?, None);
+    append_checked_line(&mut text, &relative, child)?;
     text.push('\n');
     target.content = text.into_bytes();
     Ok(Some(target))
@@ -763,18 +805,25 @@ where
         return Err(missing_consent());
     }
 
-    let (root_text, entry_count) = serialize_filelist(entries.into_iter(), root, should_cancel)
-        .map_err(|error| {
-            if should_cancel() {
-                Box::new(FileListWriteReport::canceled(root_target.clone()))
-            } else {
-                Box::new(FileListWriteReport::preflight_failed(
-                    root_target.clone(),
-                    root_target.clone(),
-                    error,
-                ))
-            }
-        })?;
+    let (root_text, entry_count) = serialize_filelist(
+        entries
+            .into_iter()
+            .filter(|entry| !super::filelist_cache::generated(entry)),
+        root,
+        should_cancel,
+        append_checked_line,
+    )
+    .map_err(|error| {
+        if should_cancel() {
+            Box::new(FileListWriteReport::canceled(root_target.clone()))
+        } else {
+            Box::new(FileListWriteReport::preflight_failed(
+                root_target.clone(),
+                root_target.clone(),
+                error,
+            ))
+        }
+    })?;
     let mut root_write_target = prepare_filelist_target(
         root_target.clone(),
         FileListWriteTargetKind::Root,
@@ -886,8 +935,9 @@ pub(crate) fn execute_filelist_write_plan_with_cache(
             .iter()
             .find(|t| t.kind == FileListWriteTargetKind::Root)
         {
-            cache_skip = super::filelist_cache::publish_detailed(
+            cache_skip = super::filelist_cache::publish_created(
                 &target.path,
+                &target.parent_identity,
                 &target.content,
                 should_cancel,
                 None,
@@ -1340,7 +1390,7 @@ fn windows_file_system_object_identity(path: &Path) -> std::io::Result<FileSyste
     })
 }
 
-fn file_metadata_fingerprint(
+pub(super) fn file_metadata_fingerprint(
     path: &Path,
     metadata: &fs::Metadata,
 ) -> Result<FileMetadataFingerprint> {
@@ -1361,11 +1411,11 @@ fn file_metadata_fingerprint(
     })
 }
 
-fn filelist_directory_identity(directory: &Path) -> Result<FileSystemObjectIdentity> {
+pub(super) fn filelist_directory_identity(directory: &Path) -> Result<FileSystemObjectIdentity> {
     file_system_object_identity(directory, &inspect_filelist_directory(directory)?)
 }
 
-fn inspect_filelist_target(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(super) fn inspect_filelist_target(path: &Path) -> Result<Option<fs::Metadata>> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("FileList target has no parent: {}", path.display()))?;

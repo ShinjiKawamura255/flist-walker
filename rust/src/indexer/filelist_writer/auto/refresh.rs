@@ -49,16 +49,12 @@ impl Listing {
         if exclude && !descend {
             return Ok(());
         }
-        let len = dir.len() + name.len() + 1;
+        let len = dir.len() + name.len() + 1 + 2 * usize::from(needs_quotes(dir, name));
         ensure!(
             budget.count.fetch_add(1, Relaxed) < filelist_cache::MAX_ROWS
                 && budget.bytes.fetch_add(len, Relaxed).saturating_add(len) <= LIMIT
                 && !name.contains(['\r', '\n', '\\', '/'])
-                && !name.is_empty()
-                && name.trim_end() == name
-                && (!dir.is_empty()
-                    || (name.trim_start() == name
-                        && !name.starts_with(['#', '\'', '"', '\u{feff}']))),
+                && !name.is_empty(),
             "Unsupported path or automatic update limit reached"
         );
         // Only the management row is excluded. A lookalike directory
@@ -100,6 +96,12 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
         };
         let name = entry.file_name();
         let name = name.to_str().context("Non-UTF-8 path")?;
+        if !descend
+            && filelist_cache::artifact_name(name)
+            && filelist_cache::generated(&entry.path())
+        {
+            continue;
+        }
         if name.eq_ignore_ascii_case("FileList.txt")
             || classify_walker_entry(Path::new(name), ty, true, true).is_some()
         {
@@ -126,10 +128,12 @@ impl<'a> Merge<'a> {
         for row in text.split_inclusive('\n') {
             let start = offset;
             offset += row.len();
-            let line = row.trim_start();
-            if line.is_empty() || line.starts_with('#') {
+            let Some(line) = crate::indexer::filelist_reader::entry_line(row) else {
                 continue;
-            }
+            };
+            // Group by decoded paths, retaining original byte offsets for
+            // unchanged rows and the cache's incremental update.
+            let line = strip_wrapping_quotes(line);
             if previous % 1024 == 0 {
                 ensure!(!stop(), "Canceled");
             }
@@ -138,7 +142,7 @@ impl<'a> Merge<'a> {
                 previous < filelist_cache::MAX_ROWS + DELETE_LIMIT,
                 "Previous FileList exceeds update limit"
             );
-            let prefix = &row[..row.rfind('/').map_or(0, |p| p + 1)];
+            let prefix = &line[..line.rfind('/').map_or(0, |p| p + 1)];
             folders
                 .entry(prefix)
                 .or_default()
@@ -177,10 +181,8 @@ impl<'a> Merge<'a> {
                 if i % 1024 == 0 {
                     ensure!(!stop(), "Canceled");
                 }
-                let raw = &self.text[row.start as usize + dir.len()..row.end as usize];
-                let name = raw
-                    .strip_suffix('\n')
-                    .map_or(raw, |s| s.strip_suffix('\r').unwrap_or(s));
+                let raw = &self.text[row.start as usize..row.end as usize];
+                let name = &strip_wrapping_quotes(raw.trim())[dir.len()..];
                 if !current.remove(name) {
                     self.remove(row)?;
                 }
@@ -193,8 +195,7 @@ impl<'a> Merge<'a> {
                     ensure!(!stop(), "Canceled");
                 }
                 if current.contains(name) {
-                    self.changes.body.push_str(dir);
-                    self.changes.body.push_str(name);
+                    append_path(&mut self.changes.body, dir, name);
                     self.changes.body.push('\n');
                 }
             }

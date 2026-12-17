@@ -3,8 +3,8 @@
 use super::{
     block_limit, checksum,
     codec::{pack, put},
-    paths, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, LOGICAL_ROWS, MAX_ASCII,
-    MAX_DIRECTORY, MAX_JAPANESE, MAX_PATHS, MAX_ROWS, NESTED, SECTION_HEADER,
+    paths, shared, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, LOGICAL_ROWS,
+    MAX_ASCII, MAX_DIRECTORY, MAX_JAPANESE, MAX_PATHS, MAX_ROWS, NESTED, SECTION_HEADER,
 };
 #[cfg(test)]
 use super::{BUILDS, REUSED};
@@ -70,8 +70,6 @@ pub(super) fn build(
     bytes.extend([0; 32 + SECTION_HEADER]);
     let mut ascii = Vec::new();
     let mut jp = Vec::new();
-    // The writer deduplicates entries, but an embedded newline in a Unix
-    // filename could still produce duplicate logical lines.
     // A completed full enumeration has already checked uniqueness per directory.
     // Manual creation and peer imports still validate all rows.
     let mut seen = reuse.is_none().then(|| {
@@ -158,14 +156,26 @@ pub(super) fn build(
                 path
             } else if paths::plain(raw) {
                 raw
+            } else if raw.starts_with('"') && raw.ends_with('"') && raw.len() > 2 {
+                // A quoted managed row changes decoded offsets. LOGICAL_ROWS
+                // below prevents reuse of raw spans on the next update.
+                let path = &raw[1..raw.len() - 1];
+                if !paths::relative(path, true) {
+                    return Err(CacheSkip::UnsupportedRow(line_no));
+                }
+                omitted += 2;
+                path
             } else {
                 return Err(CacheSkip::UnsupportedRow(line_no));
             };
-            if seen.as_mut().is_some_and(|set| !set.insert(line)) {
+            if seen
+                .as_mut()
+                .is_some_and(|set| !set.insert(shared::local_spelling(line)))
+            {
                 return Err(CacheSkip::DuplicateRow(line_no));
             }
             if matches!(
-                line.rsplit(std::path::MAIN_SEPARATOR).next(),
+                line.rsplit(['/', '\\']).next(),
                 Some("FileList.txt" | "filelist.txt")
             ) && list.file_name().ok_or(UnsupportedRows)? != line
             {
@@ -177,29 +187,15 @@ pub(super) fn build(
         if rows.is_empty() {
             continue;
         }
-        let mut bits = Bitmap::new(rows.len());
-        let mut japanese = None;
-        for (i, line) in rows.iter().enumerate() {
-            bits.add(i, line.as_bytes());
-            if !line.is_ascii() {
-                japanese
-                    .get_or_insert_with(|| JapaneseBitmap::new(rows.len()))
-                    .add(i, line);
-            }
-        }
         put(&mut bytes, rows.len());
         put(&mut bytes, len);
         let (front, packed) = paths::encode(&rows);
         bytes.push(front.into());
-        let map = pack(&bits.encode());
+        let (map, japanese) = heatmaps(&rows);
         put(&mut bytes, map.len());
         ascii.extend(map);
-        let start = jp.len();
-        if let Some(map) = japanese.filter(|m| m.summary.iter().any(|&b| b != 0)) {
-            jp.extend(map.summary);
-            jp.extend(pack(&map.planes));
-        }
-        put(&mut bytes, jp.len() - start);
+        put(&mut bytes, japanese.len());
+        jp.extend(japanese);
         put(&mut bytes, packed.len());
         bytes.extend(Sha256::digest(&packed));
         frames.extend(packed);
@@ -266,4 +262,23 @@ impl Image {
         }
         Some(bytes)
     }
+}
+
+pub(super) fn heatmaps(rows: &[&str]) -> (Vec<u8>, Vec<u8>) {
+    let mut bits = Bitmap::new(rows.len());
+    let mut japanese = None;
+    for (i, line) in rows.iter().enumerate() {
+        bits.add(i, line.as_bytes());
+        if !line.is_ascii() {
+            japanese
+                .get_or_insert_with(|| JapaneseBitmap::new(rows.len()))
+                .add(i, line);
+        }
+    }
+    let mut jp = Vec::new();
+    if let Some(map) = japanese.filter(|m| m.summary.iter().any(|&b| b != 0)) {
+        jp.extend(map.summary);
+        jp.extend(pack(&map.planes));
+    }
+    (pack(&bits.encode()), jp)
 }

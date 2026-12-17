@@ -164,7 +164,15 @@ where
     fs::create_dir_all(parent)?;
     let tmp = build_temp_path(path);
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Do not expose bytes under a broader umask while writing a file
+        // that should inherit restrictive permissions from its source.
+        #[cfg(unix)]
+        if metadata.permissions.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(bytes)?;
         if let Some(permissions) = metadata.permissions {
             file.set_permissions(permissions)?;
