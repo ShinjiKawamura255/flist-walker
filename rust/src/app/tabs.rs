@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const SESSION_ONLY: &str = "Tab protected for this session. Enable Restore previous tabs in Settings to keep it after restart.";
+const PROTECTED_CLOSE: &str =
+    "Tab protected. Right-click its title and choose Unprotect tab to close it.";
+
 pub(super) struct BackgroundIndexResponseEffect {
     pub(super) trigger_search: bool,
     pub(super) cleanup_request_id: Option<u64>,
@@ -1387,17 +1391,46 @@ impl FlistWalkerApp {
         self.enforce_tab_resource_budget();
     }
 
+    fn show_protection_notice(&mut self, owner: u64, message: &str) {
+        let active = self.shell.tabs.active_tab_index();
+        if let Some(tab) = self.shell.tabs.get_mut(active) {
+            tab.protection_notice_owner = Some(owner);
+        }
+        self.set_notice(message);
+    }
+
+    fn clear_protection_notices(&mut self, owner: u64) {
+        let active = self.shell.tabs.active_tab_index();
+        let mut clear_active = false;
+        for (index, tab) in self.shell.tabs.iter_mut().enumerate() {
+            if tab.protection_notice_owner != Some(owner) {
+                continue;
+            }
+            tab.protection_notice_owner = None;
+            if index == active {
+                clear_active = matches!(
+                    self.shell.runtime.notice.as_str(),
+                    SESSION_ONLY | PROTECTED_CLOSE
+                );
+            } else if matches!(tab.notice.as_str(), SESSION_ONLY | PROTECTED_CLOSE) {
+                tab.notice.clear();
+            }
+        }
+        if clear_active {
+            self.clear_notice();
+        }
+    }
+
     pub(super) fn set_tab_protected(&mut self, tab_id: u64, protected: bool) {
         let Some(tab) = self.shell.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
             return;
         };
         if tab.protected != protected {
-            const SESSION_ONLY: &str = "Tab protected for this session. Enable Restore previous tabs in Settings to keep it after restart.";
             tab.protected = protected;
             if protected && !Self::restore_tabs_enabled() {
-                self.set_notice(SESSION_ONLY);
-            } else if self.shell.runtime.notice == SESSION_ONLY {
-                self.clear_notice();
+                self.show_protection_notice(tab_id, SESSION_ONLY);
+            } else if !protected {
+                self.clear_protection_notices(tab_id);
             }
             self.mark_ui_state_dirty();
             self.persist_ui_state_now();
@@ -1512,10 +1545,8 @@ impl FlistWalkerApp {
             }
             return;
         }
-        if self.shell.tabs.get(index).is_some_and(|tab| tab.protected) {
-            self.set_notice(
-                "Tab protected. Right-click its title and choose Unprotect tab to close it.",
-            );
+        if let Some(tab) = self.shell.tabs.get(index).filter(|tab| tab.protected) {
+            self.show_protection_notice(tab.id, PROTECTED_CLOSE);
             return;
         }
         let closing_active = index == self.shell.tabs.active_tab_index();

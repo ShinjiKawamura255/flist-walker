@@ -772,6 +772,7 @@ impl FlistWalkerApp {
             reclaim_build_request_id,
         } = self.apply_background_index_response(tab_index, msg);
 
+        let mut restored_filelist_notice = false;
         if terminal && cleanup_request_id.is_some() {
             let owner = self
                 .shell
@@ -785,6 +786,7 @@ impl FlistWalkerApp {
                     {
                         if let Some(tab) = self.shell.tabs.get_mut(tab_index) {
                             tab.notice = notice;
+                            restored_filelist_notice = true;
                         }
                     }
                 }
@@ -798,6 +800,11 @@ impl FlistWalkerApp {
         }
         if trigger_search {
             self.enqueue_search_request_for_tab_index(tab_index);
+            if restored_filelist_notice {
+                if let Some(tab) = self.shell.tabs.get_mut(tab_index) {
+                    tab.filelist_notice_search_id = tab.pending_request_id;
+                }
+            }
         }
         if let Some(request_id) = cleanup_request_id {
             self.shell.indexing.cleanup_request(request_id);
@@ -1993,6 +2000,10 @@ impl FlistWalkerApp {
         if let Some(notice) =
             self.take_filelist_index_completion_notice(request_id, current_tab_id, &current_root)
         {
+            let active = self.shell.tabs.active_tab_index();
+            if let Some(tab) = self.shell.tabs.get_mut(active) {
+                tab.filelist_notice_search_id = self.shell.search.pending_request_id();
+            }
             self.set_notice(notice);
         } else if !preserve_sort_failed {
             self.clear_notice();

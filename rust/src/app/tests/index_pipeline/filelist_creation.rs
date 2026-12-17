@@ -701,6 +701,75 @@ fn regression_filelist_completion_notice_survives_reindex_settlement() {
 }
 
 #[test]
+fn filelist_completion_survives_only_the_refresh_search_in_either_tab() {
+    for background in [false, true] {
+        let root = test_root("completion-search");
+        fs::create_dir_all(&root).unwrap();
+        let mut app = FlistWalkerApp::new(root.clone(), 50, "needle".into());
+        reset_index_request_state_for_test(&mut app);
+        let owner = app.current_tab_id().unwrap();
+        let (index_tx, index_rx) = bounded_request_channel::<IndexRequest>(2);
+        app.shell.indexing.tx = index_tx;
+        let (tx, rx) = mpsc::channel();
+        app.shell.indexing.rx = rx;
+        let (search_tx, search_rx) = mpsc::channel();
+        app.shell.search.tx = search_tx;
+        app.request_index_refresh();
+        let req = index_rx.try_recv().unwrap();
+        seed_filelist_completion_notice(&mut app, req.request_id, owner, &root);
+        if background {
+            app.create_new_tab();
+        }
+        tx.send(IndexResponse::Finished {
+            request_id: req.request_id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        })
+        .unwrap();
+        app.poll_index_response();
+        let id = if background {
+            app.shell.tabs.get(0).unwrap().pending_request_id
+        } else {
+            app.shell.search.pending_request_id()
+        }
+        .expect("reindex must search for needle");
+        assert!(search_rx.try_iter().any(|request| request.request_id == id));
+        let (sender, receiver) = mpsc::channel();
+        app.shell.search.rx = receiver;
+        let respond = |request_id| {
+            sender
+                .send(SearchResponse {
+                    request_id,
+                    results: vec![],
+                    total_match_count: 0,
+                    sort_mode: ResultSortMode::Score,
+                    sort_scope: ResultSortScope::ShownResults,
+                    error: None,
+                })
+                .unwrap()
+        };
+        respond(id);
+        app.poll_search_response();
+        let message = if background {
+            &app.shell.tabs.get(0).unwrap().notice
+        } else {
+            &app.shell.runtime.notice
+        };
+        assert_eq!(
+            message, "Created FileList.txt: 5 entries",
+            "background={background}"
+        );
+        if !background {
+            app.shell.runtime.query_state.query = "new".into();
+            app.update_results();
+            respond(app.shell.search.pending_request_id().unwrap());
+            app.poll_search_response();
+            assert!(app.shell.runtime.notice.is_empty());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
 fn regression_filelist_completion_notice_is_not_cleared_by_another_tab_refresh() {
     let root = test_root("filelist-completion-notice-cross-tab-refresh");
     fs::create_dir_all(&root).expect("create dir");

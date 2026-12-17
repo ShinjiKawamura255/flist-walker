@@ -1141,3 +1141,41 @@ fn protected_tab_explains_session_only_protection_once() {
         assert_eq!(app.shell.runtime.notice, "next notice");
     }
 }
+
+#[test]
+fn unprotect_clears_the_blocked_close_notice() {
+    let scope = test_settings_scope("unprotect-after-close");
+    let mut app = scope.app(test_root("unprotect-after-close"), 30, String::new());
+    app.create_new_tab();
+    let id = app.current_tab_id().unwrap();
+    app.set_tab_protected(id, true);
+    app.close_tab_index(app.shell.tabs.active_tab_index());
+    assert!(app.shell.runtime.notice.contains("Unprotect tab"));
+    app.set_tab_protected(id, false);
+    assert!(!app.shell.runtime.notice.contains("Unprotect tab"));
+}
+
+#[test]
+fn unprotect_targets_only_its_own_guidance_after_a_tab_switch() {
+    let scope = test_settings_scope("unprotect-owner");
+    let mut app = scope.app(test_root("unprotect-owner"), 30, String::new());
+    let first = app.current_tab_id().unwrap();
+    app.set_tab_protected(first, true);
+    app.create_new_tab();
+    let second = app.current_tab_id().unwrap();
+    app.set_tab_protected(second, true);
+    app.close_tab_index(0);
+    app.set_tab_protected(second, false);
+    assert!(app.shell.runtime.notice.contains("Unprotect tab"));
+    app.switch_to_tab_index(0);
+    app.set_notice("Newer notice");
+    app.set_tab_protected(first, false);
+    assert_eq!(app.shell.runtime.notice, "Newer notice");
+    assert!(!app
+        .shell
+        .tabs
+        .get(1)
+        .unwrap()
+        .notice
+        .contains("Unprotect tab"));
+}
