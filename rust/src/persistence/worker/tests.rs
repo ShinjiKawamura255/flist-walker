@@ -583,17 +583,25 @@ fn tc_167_persistence_merges_two_writers_and_preserves_unknown_json_fields() {
         Duration::from_millis(50),
     );
 
+    // Both writers must already exist before either writes. Only one gate
+    // can own this path, so observe their successful generations in turn.
+    let first = WriteGate::after_generation(path.clone(), 1);
     writer_a.enqueue_patch_for_test(
         UiStatePatch::from_json(json!({"window": {"width": 800.0}})),
         vec!["alpha".into()],
     );
+    first.wait_entered();
+    drop(first);
     writer_a
         .flush(Duration::from_secs(1))
         .expect("flush writer a");
+    let second = WriteGate::after_generation(path.clone(), 1);
     writer_b.enqueue_patch_for_test(
         UiStatePatch::from_json(json!({"show_preview": false})),
         vec!["beta".into()],
     );
+    second.wait_entered();
+    drop(second);
     writer_b
         .flush(Duration::from_secs(1))
         .expect("flush writer b");
@@ -610,33 +618,29 @@ fn tc_167_persistence_merges_two_writers_and_preserves_unknown_json_fields() {
     writer_b
         .shutdown(Duration::from_secs(1))
         .expect("shutdown writer b");
-    let _ = fs::remove_dir_all(&base);
+    fs::remove_dir_all(&base).expect("remove joined two-writer fixture");
 }
 
 #[test]
 fn tc_167_persistence_keeps_ordered_a_b_a_deltas_as_b_a() {
     let base = temp_dir("history-burst");
     let path = base.join("ui-state.json");
-    let writer = AsyncHistoryPersistence::new_with_lock_timeout(
-        path.clone(),
-        false,
-        Duration::from_millis(50),
-    );
+    let fixture =
+        HistorySemanticFixture::after_generation(path.clone(), false, Duration::from_millis(50), 3);
+    let writer = &fixture.writer;
 
     writer.enqueue_patch_for_test(UiStatePatch::default(), vec!["A".into()]);
     writer.enqueue_patch_for_test(UiStatePatch::default(), vec!["B".into()]);
     writer.enqueue_patch_for_test(UiStatePatch::default(), vec!["A".into()]);
-    writer
-        .flush(Duration::from_secs(1))
-        .expect("flush history burst");
+    fixture.flush_after_entry().expect("flush history burst");
 
     let written: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("read state")).expect("parse state");
     assert_eq!(written["query_history"], json!(["B", "A"]));
-    writer
-        .shutdown(Duration::from_secs(1))
+    fixture
+        .finish(Duration::from_secs(1))
         .expect("shutdown writer");
-    let _ = fs::remove_dir_all(&base);
+    fs::remove_dir_all(&base).expect("remove joined history burst fixture");
 }
 
 #[test]
@@ -701,11 +705,9 @@ fn tc_167_persistence_retries_lock_timeout_without_losing_generations() {
     let path = base.join("ui-state.json");
     fs::create_dir_all(&base).expect("create base");
     let lock = acquire_sidecar_lock(&path, Duration::from_millis(10)).expect("hold lock");
-    let writer = AsyncHistoryPersistence::new_with_lock_timeout(
-        path.clone(),
-        false,
-        Duration::from_millis(10),
-    );
+    let fixture =
+        HistorySemanticFixture::after_generation(path.clone(), false, Duration::from_millis(10), 2);
+    let writer = &fixture.writer;
 
     writer.enqueue_patch_for_test(
         UiStatePatch::from_json(json!({"first": 1})),
@@ -717,19 +719,17 @@ fn tc_167_persistence_retries_lock_timeout_without_losing_generations() {
         vec!["B".into()],
     );
     drop(lock);
-    writer
-        .flush(Duration::from_secs(1))
-        .expect("retry after release");
+    fixture.flush_after_entry().expect("retry after release");
 
     let written: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("read state")).expect("parse state");
     assert_eq!(written["first"], 1);
     assert_eq!(written["second"], 2);
     assert_eq!(written["query_history"], json!(["A", "B"]));
-    writer
-        .shutdown(Duration::from_secs(1))
+    fixture
+        .finish(Duration::from_secs(1))
         .expect("shutdown writer");
-    let _ = fs::remove_dir_all(&base);
+    fs::remove_dir_all(&base).expect("remove joined retry fixture");
 }
 
 #[test]
