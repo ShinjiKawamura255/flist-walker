@@ -93,6 +93,7 @@
 - God Object 解消の第一段として、Create File List は `app/filelist/` 内の FileList 専用 reducer/manager 境界へ寄せ、FileList worker request/response の lifecycle と stale/cancel 判定だけを manager 側で所有する。
 - FileList 系の副作用は `UiCommand`、`WorkerCommand`、`FileListAppCommand` のようなカテゴリ化した戻り値で表現し、単一巨大 enum や `&mut FlistWalkerApp` への直接依存を増やさない。
 - `pending_after_index`、tab/root 切替時の再インデックス判断、active/background tab への反映は orchestration として `FlistWalkerApp` 側に残し、manager は必要な app command を返すだけに留める。
+- GUI の手動作成では、完全な Walker 走査の開始時に実体パスとディレクトリ識別情報を取得する。子プロセスでもこれらをパスのネイティブ表現を保って完了時のスナップショットに含める。対象タブの走査結果とともに書き込みワーカーへ渡し、計画時に選択ルートと一致しなければ中止する。ロック取得前と確定前に選択ルートを再照合し、復旧には固定した実体側の対象を使う。祖先探索は選択したルートから開始し、実体側の祖先へ変更範囲を広げない。
 - [書き込み処理](../../rust/src/indexer/filelist_writer.rs) は祖先への追記案と復旧用の原文を同じ読み取りから作る。置換前の照合では原文のコピーを増やさず、64 KiB 以下の単位で全バイトと終端を比較し、前後のファイル属性・識別情報と親の識別情報を検査する。一時ファイルの同期後にも、確定時は計画時の正本と、復旧時はこの処理が直前に書いた内容・識別情報と照合する。確定時は照合後にも取消を確認する。取消が続いても復旧は行い、復旧の失敗は別途報告する。
 - FileList 候補の探索では名前が一致した項目だけフルパスを組み立てる。読み込み時はファイルかを確認し、書き込み時は同名のディレクトリなども候補に残して上書き可否を判定する。
 - 本文生成では、ルート配下の正規化済み相対パスを入力から借用し、それ以外は従来の字句正規化と実パス解決を使う。両方を同じ集合で重複判定し、初出順に改行付きで本文へ書く。本文と重複判定用の集合は最大 100 万行分を先に確保し、必要に応じて拡張する。キャッシュ作成時の行数見積もりにも同じ上限を使い、手動作成時は改行を含む名前も考慮して本文の各行を再検査する。
@@ -137,7 +138,8 @@
 - 結果ペイン上部に `Sort` ドロップダウンを配置し、`Score` / `Name (A-Z)` / `Name (Z-A)` / `Path (A-Z)` / `Path (Z-A)` / `Modified (New)` / `Modified (Old)` / `Created (New)` / `Created (Old)` / `Size (Large)` / `Size (Small)` を選択可能にする。併せて `Scope` ドロップダウンを配置し、`Shown results` / `All matches` を選択可能にする。
 - `Created` 属性は取得失敗を正常系として扱い、notice ではなく並び順の末尾送りだけで吸収する。
 - `Size` 属性は通常ファイルだけを値ありとして扱い、フォルダや取得不可項目は notice ではなく並び順の末尾送りだけで吸収する。
-- タブ復元は runtime config の `restore_tabs_enabled` が有効で、root/query/depth の明示起動値がないときだけ有効化する。`restore_queries_enabled` が無効なら起動時の復元用intentのqueryだけを空にし、保存済みqueryと履歴・同一プロセスのclosed-tab restoreには手を加えない。永続化対象は `root/query/use_filelist/use_regex/ignore_case/include_files/include_dirs/max_depth/tab_accent/active_tab` の intent に限定し、entry/result snapshot と closed-tab history は保存しない。
+- タブ保護は `AppTabState` が所有し、タブ ID で切り替える。閉じる操作は要求の取消や履歴への移動より前に保護を確認する。`SavedTabState.protected` は旧データで省略されていれば false とする。
+- タブ復元は runtime config の `restore_tabs_enabled` が有効で、root/query/depth の明示起動値がないときだけ有効化する。`restore_queries_enabled` が無効なら起動時の復元用intentのqueryだけを空にし、保存済みqueryと履歴・同一プロセスのclosed-tab restoreには手を加えない。永続化対象は `root/query/use_filelist/use_regex/ignore_case/include_files/include_dirs/max_depth/follow_links/tab_accent/protected/active_tab` の intent に限定し、entry/result snapshot と closed-tab history は保存しない。
 - 起動優先順位は、明示 root >（明示 query/depth を含む session 抑止時）`Set as default` > last root > 通常 root、有効 session restore 時は saved active root > last root > default > 通常 root、Restore Tabs 有効だが有効 session がない場合は last root > default > 通常 root とする。
 - runtime config の `restore_tabs_enabled` が有効な間は root 行の `Set as default` を disabled + logic no-op とする。tooltip は `Unavailable while Restore Tabs is enabled. The last session takes priority at startup, so the default root is not used.`、notice は `Set as default is unavailable while Restore Tabs is enabled because the last session takes priority at startup.` とする。
 - tab model は intent、lifecycle（Dormant/Loading/Ready/Refreshing/Failed/Evicted）、optional committed snapshot、building snapshot、最終 activation sequence を所有する。request_id は generation token とし、一致する Finished だけが building を committed へ ownership swap する。refresh failure は committed を保持し、scheduler cancel は committed 有りなら Ready、無しなら Dormant へ戻す。
@@ -230,7 +232,7 @@
 - required profile は通常の unit test に含め、scheduled profile は `#[ignore]` entrypoint と専用 workflow で実行する。実 worker profile は一時 root のみを使い、外部 action、updater、network、利用者設定を対象にしない。
 
 ## Linked-root candidate projection (DES-009)
-GUI index worker は内部の canonical Root を discovery・hierarchy・depth 判定に維持し、応答sinkで Batch/ReplaceAll の候補を requested Root 配下へ字句的に投影する。Root外の候補は維持し、Windowsの通常/verbatim drive・UNC namespaceをfilesystem probeなしで揃える。UI・検索・highlightは同じ投影済みEntry.pathを共有するため、表示時のmetadata取得や解決Root用のUI状態を追加しない。
+GUI index worker は内部の canonical Root を discovery・hierarchy・depth 判定に維持し、FileList は応答先で Batch/ReplaceAll の候補を requested Root 配下へ字句的に投影する。Walker は実際の列挙ルートが一致するときは変換を省き、異なるときだけ列挙時の接頭辞を直接置き換えてからバッチに格納する。Root外の候補は維持し、Windowsの通常/verbatim drive・UNC namespaceをfilesystem probeなしで揃える。UI・検索・highlightは同じ投影済みEntry.pathを共有するため、表示時のmetadata取得や解決Root用のUI状態を追加しない。
 
 ## DES-006 / DES-009: Indexing contention observations
 `app/tests/indexing_perf/` owns fixture, independent oracle,16ms real-worker driver and paired release observations (TC-228, SP-007/SP-010). `index_mailbox` / `index_worker` expose opt-in request-local batch/phase/Full-wait observations only under `cfg(test)`, enabled before dispatch. Full wait covers first observed Full to successful publish or abort, with retry and blocked-batch counts separately retained. GUI production requests use the isolated process adapter described in DES-029. The in-process test hooks continue to measure algorithm/coordination behavior; they are not proof of process startup or IPC overhead. TC-235 separately exercises the production supervisor and actual executable.

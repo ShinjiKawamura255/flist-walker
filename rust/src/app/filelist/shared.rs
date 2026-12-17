@@ -2,6 +2,7 @@
 //! checks are on the worker, even when the server is unreachable.
 use crate::app::{
     freshness::{FileListChange, FileObservation},
+    render::action_button,
     FlistWalkerApp, TabResourceLifecycle,
 };
 use crate::indexer::{
@@ -334,7 +335,7 @@ impl FlistWalkerApp {
 
     pub(in crate::app) fn shared_filelist_menu(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
-        let button = ui.button("Auto-update…");
+        let button = ui.add(action_button("Auto-update…"));
         let menu = egui::Popup::menu(&button)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         menu.show(|ui| {
@@ -364,7 +365,7 @@ impl FlistWalkerApp {
                             .suffix(" h");
                         ui.add(interval);
                         let dirty = state.interval_draft != info.hours;
-                        if ui.add_enabled(dirty, egui::Button::new("Apply")).clicked() {
+                        if ui.add_enabled(dirty, action_button("Apply")).clicked() {
                             action = Some(Action::SetInterval {
                                 hours: state.interval_draft,
                                 expected: info.clone(),
@@ -378,7 +379,7 @@ impl FlistWalkerApp {
                 if !enabled && info.paused {
                     ui.label("Fix the FileList settings before enabling updates.");
                 } else if !enabled && info.reviewed.is_none() {
-                    if ui.button("Review FileList before enabling updates").clicked() {
+                    if ui.add(action_button("Review FileList before enabling updates")).clicked() {
                         action = Some(Action::Review);
                     }
                 } else if ui.checkbox(&mut enabled, "Enable automatic updates for everyone").changed() {
@@ -391,16 +392,16 @@ impl FlistWalkerApp {
                 }
                 if info.paused {
                     ui.label("Select the icon beside Source for details.");
-                    if info.enabled && info.reviewed.is_some() && ui.button("Accept edits and resume").clicked() {
+                    if info.enabled && info.reviewed.is_some() && ui.add(action_button("Accept edits and resume")).clicked() {
                         action = Some(Action::Configure { enable: true, reviewed: info.reviewed });
                     }
                 }
                 let ready = info.enabled && approved && !info.paused;
-                if ui.add_enabled(ready, egui::Button::new("Update Now")).clicked() {
+                if ui.add_enabled(ready, action_button("Update Now")).clicked() {
                     action = Some(Action::Update { now: true, expected: info.clone() });
                 }
             }
-            if ui.button("Check shared settings").clicked() {
+            if ui.add(action_button("Check shared settings")).clicked() {
                 action = Some(Action::Inspect);
             }
             if action.is_some() {

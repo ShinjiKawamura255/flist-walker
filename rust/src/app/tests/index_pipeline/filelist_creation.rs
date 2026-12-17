@@ -1038,3 +1038,54 @@ fn closing_tab_discards_its_filelist_completion_notice() {
         .is_empty());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn create_filelist_through_linked_gui_root_uses_the_completed_walker_snapshot() {
+    let scope = test_settings_scope("walker-linked-settings");
+    let top = test_root("walker-linked-gui");
+    let original = top.join("physical");
+    let root = top.join("selected");
+    fs::create_dir_all(&original).unwrap();
+    fs::write(original.join("entry.txt"), "sample").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&original, &root).unwrap();
+    #[cfg(windows)]
+    assert!(std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&root)
+        .arg(&original)
+        .status()
+        .unwrap()
+        .success());
+    let mut app = scope.app(root.clone(), 50, String::new());
+    app.shell.runtime.use_filelist = false;
+    app.create_filelist();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let list = original.join("FileList.txt");
+    while !list.exists() || app.shell.features.filelist.workflow.in_progress {
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_filelist_response();
+        if app
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_ancestor_confirmation
+            .is_some()
+        {
+            app.skip_pending_filelist_ancestor_propagation();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            app.shell.runtime.notice
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(fs::read_to_string(list).unwrap(), "entry.txt\n");
+    drop(app);
+    #[cfg(windows)]
+    fs::remove_dir(root).unwrap();
+    fs::remove_dir_all(top).unwrap();
+}

@@ -305,6 +305,7 @@ impl FlistWalkerApp {
                             .collect()
                     },
                     tab_accent: tab.tab_accent,
+                    protected: tab.protected,
                 })
             })
             .collect();

@@ -2869,3 +2869,60 @@ fn alignment_nested_filelist_variants_do_not_replace_subtree() {
         assert!(!contains_path(&out.entries, &root.join("child/new.txt")));
     }
 }
+
+#[test]
+fn tc165_explicit_linked_root_writes_relative_rows_and_rejects_retargeting() {
+    let tmp = TempDir::new("tc165-linked-root");
+    let original = tmp.path().join("original");
+    let other = tmp.path().join("other");
+    let link = tmp.path().join("chosen");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&other).unwrap();
+    let point_at = |target: &Path| {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(target)
+            .status()
+            .unwrap()
+            .success());
+    };
+    point_at(&original);
+    let walked = WalkedRoot::capture(&link.canonicalize().unwrap()).unwrap();
+    let plan_for_link = |entries: &[PathBuf], options| {
+        plan_walked_filelist(&link, entries, options, Some(&walked), &|| false)
+    };
+    assert!(plan_filelist_write(&link, &[], FileListWriteOptions::default()).is_err());
+    assert!(
+        plan_walked_filelist(&link, &[], FileListWriteOptions::default(), None, &|| false).is_err()
+    );
+    let plan = plan_for_link(&[link.join("entry.txt")], FileListWriteOptions::default()).unwrap();
+    assert_eq!(
+        execute_filelist_write_plan(&plan, &|| false).status,
+        FileListWriteStatus::Completed
+    );
+    let list = original.join("FileList.txt");
+    assert_eq!(fs::read_to_string(&list).unwrap(), "entry.txt\n");
+    assert!(plan_for_link(&[], FileListWriteOptions::default()).is_err());
+    let plan = plan_for_link(
+        &[],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&link).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&link).unwrap();
+    point_at(&other);
+    let report = execute_filelist_write_plan(&plan, &|| false);
+    assert_eq!(report.status, FileListWriteStatus::Failed);
+    assert!(report.committed.is_empty());
+    assert_eq!(fs::read_to_string(list).unwrap(), "entry.txt\n");
+    assert!(!other.join("FileList.txt").exists());
+}

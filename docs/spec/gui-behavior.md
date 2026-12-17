@@ -126,6 +126,7 @@
 - MUST: `Apply` / `OK` と `Set as default` は filesystem write と path canonicalize を persistence worker へ委譲し、UI frame は完了を待ってはならない。保存成功を受信してから live saved-root/default-root state と成功 notice を更新し、保存失敗または request identity 不一致では live state を維持して理由を表示する。`Manage list` の draft と管理ウィンドウは失敗後も再試行できる状態で保持する。
 - SHOULD: タブ復元時は active tab のみ起動直後に Loading とし、background tab は Dormant のまま初回 activate 時に遅延 load する。
 - MUST: 起動時復元された background tab は初回 activate まで index/search 候補を構築しない。初回 activate した generation は Active mailbox として Warm より先に処理し、Warm の Full data lane や stale terminal によって開始・応答適用を待たせてはならない。
+- MUST: タブの右クリックメニューで `Protect tab` を選ぶと × を鍵に替え、`Unprotect tab` を選ぶまで中クリックや閉じるショートカットでも閉じない。保護はタブごとに設定し、並べ替えやセッション復元で維持する。新規タブと旧形式のタブは未保護とする。ウィンドウの終了、タブ復元設定、検索結果の PIN 操作には影響しない（TC-040）。
 - MUST: 現在のプロセス中に閉じた GUI タブは in-memory の直近順スタックとして保持し、`Ctrl+Shift+T`（macOS では `Cmd+Shift+T`）で最後に閉じたタブから active tab として復元できなければならない。
 - MUST: 閉じたタブを復元する際は、閉じた時点の tab index を優先し、現在の tab 数を超える場合のみ末尾へ復元しなければならない。
 - MUST: 閉じたタブ復元スタックは直近 25 件の lightweight intent（root/query/history、filter/source/depth、accent、元位置、sort mode/scope、PIN、選択 path）を保持する。closed heavy snapshot と Recent Inactive 以外の open-inactive heavy snapshot は共通の LRU soft cache（count 2、deterministic weight 1,000,000 entry-unit）内だけで保持し、active、sole Warm、猶予中の Recent Inactive は soft cache 外とする。hard 上限はこれらを含む inactive/closed owner 全体へ適用する。heavy snapshot が Evicted の closed tab は intent を即時表示して Loading を開始し、旧 request/routing を引き継いではならない。
@@ -239,6 +240,7 @@
 - 長い1行、UTF-16 surrogate、マルチバイト文字、改行直前のbyte上限でも次ページに正しく継続する。外部コマンド・構文検査・リモート資源取得は行わない。
 
 ## SP-026 Snapshotの取得情報とroot FileListの変更確認
+- 検索欄の下には選択操作、FileList 作成・自動更新、インデックス更新・停止、プリセット・ヘルプの順に並べる。PIN 一覧は選択解除の隣に置く。履歴検索では適用・取消・ヘルプだけを表示する。[描画試験](../../rust/src/app/tests/text_geometry.rs) の `top_toolbar_geometry_preserves_order_baselines_and_query_space` と `auto_update_shares_button_baseline_with_create_even_with_font_offset` で表示順と文字位置を確認する。
 - `Auto-update…` で共有設定とこの PC の参加許可を別々に変更する。GUI の変更確認が有効で、前面タブのルート FileList 読込が成功し、入力・検索終了から 3 秒経過後に期限を確認する。変更検出時は管理対象の検証済み一覧だけを自動再読込する。更新には通知からの再読込と同じ状態保持を使う。`Update Now` も間隔以外の検査を行う。更新中は進行状態を表示し、タブ変更・停止・終了で取消を要求し、失効した応答を破棄する（TC-238）。
 - 変更通知を保持している間も次の保存を検出し、保存された共有設定をチェック状態と間隔に反映する。各 PC の許可は独立に保つ。自動更新が有効で本文検証済みなら `Interval` と `Apply` で共有の間隔を変更できる（TC-239）。
 - 設定の問題は `Source` 横のアイコンで示す。未知キーは黄色い三角に !、記法エラーや本文の変更による停止は赤い丸に × とし、停止を優先する。ホバーで概要、クリックで正本パス、該当する行番号と原文、理由、修正方法を英語で示す。利用者のパス・原文はそのまま表示する。`Recheck` で再確認し、問題解消後はアイコンを消す。変更通知と停止が重なる場合は詳細内に `Refresh Index` を置く（TC-239）。

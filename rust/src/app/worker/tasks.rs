@@ -19,8 +19,8 @@ use crate::actions::{
 use crate::app::SortMetadata;
 use crate::entry::EntryKind;
 use crate::indexer::{
-    execute_filelist_write_plan, plan_filelist_write_cancellable, FileListWriteOptions,
-    FileListWritePlan, FileListWriteStatus, FileListWriteTargetKind,
+    execute_filelist_write_plan, plan_walked_filelist, FileListWriteOptions, FileListWritePlan,
+    FileListWriteStatus, FileListWriteTargetKind,
 };
 use crate::path_utils::{normalize_windows_path_buf, path_key};
 use crate::search::{rank_search_results_cancellable, SearchPrefixCache, SearchRunOutcome};
@@ -747,13 +747,14 @@ pub(in crate::app) fn spawn_filelist_worker(
                         continue;
                     };
                     let entry_count = entries.len();
-                    match plan_filelist_write_cancellable(
+                    match plan_walked_filelist(
                         &req.root,
                         &entries,
                         FileListWriteOptions {
                             allow_root_overwrite: true,
                             propagate_to_ancestors: true,
                         },
+                        req.walked_root.as_ref(),
                         &cancellation_requested,
                     ) {
                         Ok(plan) => {
@@ -1509,6 +1510,10 @@ mod filelist_worker_tests {
         canceled: bool,
     ) -> FileListRequest {
         FileListRequest {
+            walked_root: root
+                .canonicalize()
+                .ok()
+                .and_then(|p| crate::indexer::WalkedRoot::capture(&p).ok()),
             request_id,
             tab_id,
             root,
@@ -1529,6 +1534,55 @@ mod filelist_worker_tests {
         shutdown.store(true, Ordering::Release);
         drop(tx);
         handle.join().expect("join FileList worker");
+    }
+
+    #[test]
+    fn filelist_worker_rejects_root_retargeted_between_walk_and_preflight() {
+        let top = test_root("walker-link-race");
+        let root = top.join("chosen");
+        let old = top.join("a");
+        let new = top.join("b");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let link = |target: &Path| {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &root).unwrap();
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&root)
+                .arg(target)
+                .status()
+                .unwrap()
+                .success());
+        };
+        link(&old);
+        let preflight = request(
+            1,
+            9,
+            root.clone(),
+            FileListRequestPhase::Preflight,
+            Some(vec![root.join("private.txt")]),
+            None,
+            false,
+        );
+        #[cfg(unix)]
+        std::fs::remove_file(&root).unwrap();
+        #[cfg(windows)]
+        std::fs::remove_dir(&root).unwrap();
+        link(&new);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx, handle) = spawn_filelist_worker(Arc::clone(&shutdown));
+        tx.send(preflight).unwrap();
+        let response = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stop_worker(&shutdown, tx, handle);
+        assert!(!new.join("FileList.txt").exists());
+        #[cfg(windows)]
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::remove_dir_all(top).unwrap();
+        assert!(
+            matches!(response, FileListResponse::Failed { error, .. } if error.contains("Walker root changed"))
+        );
     }
 
     #[test]

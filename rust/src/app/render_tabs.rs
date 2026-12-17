@@ -73,6 +73,8 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                                 let is_drop_target =
                                     drag_state.is_some_and(|state| state.hover_index == i);
                                 let is_active = app.shell.tabs.active_tab_index() == i;
+                                let protected =
+                                    app.shell.tabs.get(i).is_some_and(|tab| tab.protected);
                                 let tab_accent: Option<TabAccentColor> =
                                     app.shell.tabs.get(i).and_then(|tab| tab.tab_accent);
                                 let accent_palette =
@@ -171,14 +173,26 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                                                 })
                                                 .unwrap_or_default(),
                                         );
-                                        let close_response = render_tab_close_button(
-                                            ui,
-                                            tab_control_height,
-                                            app.shell.tabs.len() > 1,
-                                            is_active,
-                                            accent_palette,
-                                        )
-                                        .on_hover_text("Close tab");
+                                        let close_response = if protected {
+                                            render_tab_lock(
+                                                ui,
+                                                tab_control_height,
+                                                accent_palette,
+                                                is_active,
+                                            )
+                                            .on_hover_text(
+                                                "Protected. Right-click the tab to unprotect it.",
+                                            )
+                                        } else {
+                                            render_tab_close_button(
+                                                ui,
+                                                tab_control_height,
+                                                app.shell.tabs.len() > 1,
+                                                is_active,
+                                                accent_palette,
+                                            )
+                                            .on_hover_text("Close tab")
+                                        };
 
                                         if title_response.drag_started() {
                                             drag_state = Some(TabDragState {
@@ -409,6 +423,34 @@ pub(super) fn tab_close_button_visuals(
     }
 }
 
+fn render_tab_lock(
+    ui: &mut egui::Ui,
+    height: f32,
+    accent: Option<TabAccentPalette>,
+    active: bool,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(TAB_CLOSE_WIDTH, height), egui::Sense::hover());
+    let color = tab_close_button_visuals(
+        ui.visuals().dark_mode,
+        true,
+        false,
+        active,
+        accent,
+        ui.visuals().text_color(),
+    )
+    .text;
+    let center = rect.center();
+    let body = egui::Rect::from_center_size(center + egui::vec2(0.0, 2.5), egui::vec2(11.0, 8.0));
+    ui.painter().circle_stroke(
+        center - egui::vec2(0.0, 2.5),
+        3.5,
+        egui::Stroke::new(1.6, color),
+    );
+    ui.painter().rect_filled(body, 1.5, color);
+    response
+}
+
 fn render_tab_close_button(
     ui: &mut egui::Ui,
     height: f32,
@@ -511,6 +553,30 @@ pub(super) fn render_tab_accent_menu(
     current_accent: Option<TabAccentColor>,
 ) {
     ui.set_min_width(220.0);
+    if let Some(tab) = app.shell.tabs.get(index) {
+        let label = if tab.protected {
+            "Unprotect tab"
+        } else {
+            "Protect tab"
+        };
+        if ui
+            .add(action_button(label))
+            .on_hover_text(
+                "Enable Restore previous tabs in Settings to keep protected tabs after restart.",
+            )
+            .clicked()
+        {
+            app.queue_render_command(RenderCommand::TabBar(
+                RenderTabBarCommand::SetTabProtection {
+                    tab_id: tab.id,
+                    protected: !tab.protected,
+                },
+            ));
+            ui.close();
+            return;
+        }
+        ui.separator();
+    }
     ui.label("Tab Color");
     if ui.add(action_button("Clear")).clicked() {
         app.queue_render_command(RenderCommand::TabBar(RenderTabBarCommand::ClearTabAccent(

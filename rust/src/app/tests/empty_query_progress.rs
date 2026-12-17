@@ -19,6 +19,7 @@ fn restored_index_app(mode: usize) -> (FlistWalkerApp, PathBuf, u64) {
             query: "file".into(),
             query_history: Vec::new(),
             tab_accent: None,
+            protected: false,
         }],
         0,
     );

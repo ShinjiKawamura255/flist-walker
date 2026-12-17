@@ -240,6 +240,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
             source: Source::Walker,
         },
         Event::Snapshot {
+            walked_root: None,
             source: Source::Walker,
             baseline: FileObservation::Unavailable,
             current: FileObservation::Unavailable,

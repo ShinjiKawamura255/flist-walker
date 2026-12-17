@@ -589,8 +589,23 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         app.render_query_assistance(ui);
 
         ui.horizontal_wrapped(|ui| {
+            let count = app.shell.runtime.pinned_paths.len();
             for label in app.top_action_labels() {
-                let count = app.shell.runtime.pinned_paths.len();
+                // Selection, list maintenance, indexing, then reference tools.
+                if label == "Clear Selected" && count > 0
+                    && ui.add(action_button(format!("Pinned ({count})..."))).clicked()
+                {
+                    app.open_selection_inspector();
+                }
+                if label.starts_with("Create File List")
+                    || matches!(label, "Refresh Index" | "Presets...")
+                {
+                    ui.add_space(ui.spacing().item_spacing.x);
+                }
+                if label == "Auto-update…" {
+                    app.shared_filelist_menu(ui);
+                    continue;
+                }
                 let caption = match (label, count) {
                     ("Open / Execute", n) if n > 0 => format!("Open selected ({n})"),
                     ("Copy Path(s)", n) if n > 0 => format!("Copy selected ({n})"),
@@ -636,14 +651,6 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 if let Some(command) = FlistWalkerApp::top_action_command(label) {
                     app.queue_render_command(crate::app::render::RenderCommand::TopAction(command));
                 }
-            }
-            app.shared_filelist_menu(ui);
-            let count = app.shell.runtime.pinned_paths.len();
-            if count > 0
-                && !app.shell.runtime.query_state.history_search_active
-                && ui.add(action_button(format!("Pinned ({count})..."))).clicked()
-            {
-                app.open_selection_inspector();
             }
         });
     });

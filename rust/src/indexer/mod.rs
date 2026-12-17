@@ -1,4 +1,6 @@
-pub(crate) use filelist_writer::auto;
+pub(crate) use filelist_writer::{
+    auto, plan_walked_filelist, FileSystemObjectIdentity, WalkedRoot,
+};
 mod depth;
 mod filelist_cache;
 mod filelist_hierarchy;
