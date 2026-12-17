@@ -40,7 +40,8 @@ fn seed(list: &Path, bytes: &[u8]) -> Result<()> {
     ensure!(TEST_DIR.with(|d| d.borrow().is_some()) && NO_VERSION.get());
     ensure!((MIN..=MAX).contains(&bytes.len()));
     let (path, key) = slot(list).context("no test slot")?;
-    let image = build(list, key, bytes, &|| false, None).context("not cacheable")?;
+    let image = build(list, key, bytes, &|| false, None)
+        .map_err(|reason| anyhow::anyhow!("not cacheable: {reason:?}"))?;
     let image = image
         .finish(Stamp::Generation(Sha256::digest(bytes).into()), &|| false)
         .unwrap();

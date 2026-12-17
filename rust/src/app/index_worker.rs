@@ -41,7 +41,11 @@ pub(crate) mod process;
 mod root_projection;
 
 trait IndexResponseSink {
-    fn record_walked_root(&self, _root: crate::indexer::WalkedRoot) -> Result<(), ()> {
+    fn record_walked_root(
+        &self,
+        _root: crate::indexer::WalkedRoot,
+        _reusable_follow_links: Option<bool>,
+    ) -> Result<(), ()> {
         Ok(())
     }
     fn send(&self, response: IndexResponse) -> Result<(), ()>;
@@ -160,9 +164,14 @@ pub(super) fn mailbox_response_sink_for_test(
 }
 
 impl IndexResponseSink for MailboxResponseSink {
-    fn record_walked_root(&self, root: crate::indexer::WalkedRoot) -> Result<(), ()> {
+    fn record_walked_root(
+        &self,
+        root: crate::indexer::WalkedRoot,
+        reusable_follow_links: Option<bool>,
+    ) -> Result<(), ()> {
         let mut snapshot = self.mailbox.snapshot().ok_or(())?;
         snapshot.walked_root = Some(root);
+        snapshot.reusable_walker_follow_links = reusable_follow_links;
         self.mailbox.set_snapshot(snapshot);
         Ok(())
     }
@@ -788,12 +797,15 @@ fn stream_walker_index(
     };
     let mut stream_err: Option<String> = None;
 
-    if req.complete_walker_snapshot {
-        let walked = crate::indexer::WalkedRoot::capture(root).map_err(|e| e.to_string())?;
-        tx_res
-            .record_walked_root(walked)
-            .map_err(|_| "Cannot record Walker root")?;
-    }
+    // Capture before enumeration so a retargeted alias cannot authorize a write.
+    // Ordinary search must still work on read-only or unidentifiable roots.
+    let walked = if req.complete_walker_snapshot {
+        Some(crate::indexer::WalkedRoot::capture(root).map_err(|e| e.to_string())?)
+    } else if req.covers_full_tree() {
+        crate::indexer::WalkedRoot::capture(root).ok()
+    } else {
+        None
+    };
     let projection = root_projection::WalkerProjection::new(root, &req.root);
     let mut handle_entry = |path: PathBuf, file_type: FileType| -> bool {
         cancel_check_budget = cancel_check_budget.saturating_add(1);
@@ -866,6 +878,12 @@ fn stream_walker_index(
         return Err(err);
     }
 
+    let reusable = req.covers_full_tree() && !truncated && metrics.read_dir_errors == 0;
+    if let Some(root) = walked.filter(|_| req.complete_walker_snapshot || reusable) {
+        tx_res
+            .record_walked_root(root, reusable.then_some(req.follow_links))
+            .map_err(|_| "Cannot record Walker root")?;
+    }
     if !flush_walker_batch(tx_res, req.request_id, &mut buffer, &mut metrics) {
         if settings.metrics_enabled {
             log_walker_metrics(req, &metrics, "receiver_closed", &settings.metrics_log_path);

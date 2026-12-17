@@ -985,6 +985,7 @@ fn filelist_finished_for_previous_root_does_not_trigger_reindex() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: None,
             request_id: 51,
             root: root_old.clone(),
             path: root_old.join("FileList.txt"),
@@ -1051,6 +1052,7 @@ fn filelist_finished_for_stale_requested_root_is_ignored() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: None,
             request_id: 53,
             root: root_response.clone(),
             path: root_response.join("FileList.txt"),

@@ -3,6 +3,7 @@
 use crate::app::{
     freshness::{FileListChange, FileObservation},
     render::action_button,
+    render_panels::aligned_checkbox,
     FlistWalkerApp, TabResourceLifecycle,
 };
 use crate::indexer::{
@@ -319,12 +320,12 @@ impl FlistWalkerApp {
             .create
             .as_ref()
             .is_some_and(|(t, r)| *t == tab && r == root);
-        if ui
-            .checkbox(
-                &mut enabled,
-                "Enable shared auto-update on next Create File List",
-            )
-            .changed()
+        if aligned_checkbox(
+            ui,
+            &mut enabled,
+            "Enable shared auto-update on next Create File List",
+        )
+        .changed()
         {
             state.create = enabled.then(|| (tab, root.clone()));
         }
@@ -337,9 +338,11 @@ impl FlistWalkerApp {
         let mut action = None;
         let button = ui.add(action_button("Auto-update…"));
         let menu = egui::Popup::menu(&button)
+            .layout(egui::Layout::top_down(egui::Align::Min))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         menu.show(|ui| {
             ui.set_max_width(340.0);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             self.shared_creation_toggle(ui);
             ui.separator();
             if !self.filelist_auto_check_enabled {
@@ -382,12 +385,12 @@ impl FlistWalkerApp {
                     if ui.add(action_button("Review FileList before enabling updates")).clicked() {
                         action = Some(Action::Review);
                     }
-                } else if ui.checkbox(&mut enabled, "Enable automatic updates for everyone").changed() {
+                } else if aligned_checkbox(ui, &mut enabled, "Enable automatic updates for everyone").changed() {
                     action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
                 }
                 ui.label("Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
                 let mut approved = info.approved;
-                if ui.checkbox(&mut approved, "Allow this PC to update this folder").changed() {
+                if aligned_checkbox(ui, &mut approved, "Allow this PC to update this folder").changed() {
                     action = Some(Action::Permit(approved));
                 }
                 if info.paused {
@@ -752,5 +755,165 @@ mod tests {
         assert!(written.contains("UpdateInterval=8h") && written.ends_with("資料.txt\n"));
         drop(app);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_update_menu_keeps_wrapped_text_and_actions_left_aligned() {
+        let scope = test_settings_scope("auto-menu-layout");
+        let root = test_root("auto-menu-layout");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("FileList.txt"), "entry.txt\n").unwrap();
+        let mut app = scope.app(root.clone(), 30, String::new());
+        app.filelist_auto_check_enabled = false;
+        let end = Instant::now() + Duration::from_secs(5);
+        while app.shared_owner().is_none() {
+            app.poll_index_response();
+            app.poll_search_response();
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+        app.shell.features.filelist.shared.owner = app.shared_owner();
+        for (scale, enabled, offset) in [
+            (1.0, false, 0.),
+            (1., true, -3.),
+            (1.25, true, 3.),
+            (2.0, true, 0.),
+        ] {
+            app.shell.features.filelist.shared.info = Some(Info {
+                enabled,
+                approved: enabled,
+                hours: 1,
+                ..Default::default()
+            });
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut fonts = egui::FontDefinitions::default();
+            for font in fonts.font_data.values_mut() {
+                Arc::make_mut(font).tweak.y_offset = offset;
+            }
+            ctx.set_fonts(fonts);
+            ctx.all_styles_mut(|style| {
+                style
+                    .text_styles
+                    .insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+            });
+            let mut frame = |events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(640.0, 620.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.shared_filelist_menu(ui),
+                )
+            };
+            let text = |output: &egui::FullOutput, label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            Some((t.clone(), s.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"))
+            };
+            let click = |pos, pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(vec![]);
+            let open = text(&frame(vec![]), "Auto-update…")
+                .0
+                .visual_bounding_rect()
+                .center();
+            frame(click(open, true));
+            frame(click(open, false));
+            frame(vec![]);
+            let output = frame(vec![]);
+            let (warning, clip) = text(&output,"Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
+            assert!(warning.galley.rows.len() > 1);
+            assert!(
+                !warning.galley.job.justify,
+                "wrapped menu text stretches between the edges"
+            );
+            assert!(clip.contains_rect(warning.visual_bounding_rect()));
+            for caption in ["Update Now", "Check shared settings"] {
+                let (label, clip) = text(&output, caption);
+                assert!(
+                    (warning.pos.x - label.pos.x).abs() <= 5.0,
+                    "{}: {:?} vs {:?}",
+                    caption,
+                    label.pos,
+                    warning.pos
+                );
+                assert!(clip.contains_rect(label.visual_bounding_rect()));
+            }
+            let checkbox = |caption: &str| {
+                let (label, clip) = text(&output, caption);
+                let row = &label.galley.rows[0];
+                let ink = row
+                    .visuals
+                    .mesh_bounds
+                    .translate(label.pos.to_vec2() + row.pos.to_vec2());
+                let icon = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(r)
+                            if r.rect.width() < 22.
+                                && r.rect.height() < 22.
+                                && r.rect.right() <= ink.left()
+                                && ink.left() - r.rect.right() < 20. =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .min_by(|a, b| {
+                        (a.center().y - ink.center().y)
+                            .abs()
+                            .total_cmp(&(b.center().y - ink.center().y).abs())
+                    })
+                    .unwrap_or_else(|| panic!("missing checkbox for {caption}"));
+                assert!(
+                    clip.contains_rect(label.visual_bounding_rect()) && clip.contains_rect(icon)
+                );
+                assert!(
+                    (icon.center().y - ink.center().y).abs() * scale <= 1.,
+                    "{caption} {scale}x, offset={offset}, icon={icon:?} ink={ink:?}"
+                );
+                (icon.center(), label)
+            };
+            if enabled {
+                checkbox("Enable automatic updates for everyone");
+            }
+            checkbox("Allow this PC to update this folder");
+            let (icon, toggle) = checkbox("Enable shared auto-update on next Create File List");
+            if offset != 0. {
+                assert!(toggle.galley.rows.len() > 1);
+            }
+            let pos = if enabled {
+                icon
+            } else {
+                toggle.pos + toggle.galley.rows.last().unwrap().rect().center().to_vec2()
+            };
+            frame(click(pos, true));
+            frame(click(pos, false));
+            assert!(app.shell.features.filelist.shared.create.take().is_some());
+        }
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

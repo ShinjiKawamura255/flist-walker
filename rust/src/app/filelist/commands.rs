@@ -1,4 +1,4 @@
-use super::super::{FileListRequest, FileListRequestPhase, FlistWalkerApp};
+use super::super::{FileListInput, FileListRequest, FileListRequestPhase, FlistWalkerApp};
 // FileList reducer command surface. FileListManager owns the workflow state,
 // and this module bridges those commands back into FlistWalkerApp.
 pub(super) enum FileListUiCommand {
@@ -40,7 +40,8 @@ impl FlistWalkerApp {
                 FileListCommand::Worker(FileListWorkerCommand::Start(req)) => {
                     let discard_only = matches!(req.phase, FileListRequestPhase::Discard);
                     if let Err(error) = self.shell.worker_bus.filelist.tx.send(req) {
-                        if let Some(entries) = error.0.entries {
+                        // A reused snapshot is still held by the active tab.
+                        if let Some(FileListInput::Paths(entries)) = error.0.entries {
                             self.stage_filelist_snapshot_reclaim(entries);
                         }
                         if discard_only {

@@ -227,6 +227,8 @@ pub(super) enum Event {
     Snapshot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         walked_root: Option<(NativePath, crate::indexer::FileSystemObjectIdentity)>,
+        #[serde(default)]
+        reusable_walker: bool,
         source: Source,
         baseline: FileObservation,
         current: FileObservation,
@@ -295,6 +297,7 @@ pub(super) struct Protocol {
     source: Option<Source>,
     terminal: bool,
     snapshot: bool,
+    truncated: bool,
     pending_terminal: Option<IndexResponse>,
 }
 impl Protocol {
@@ -304,6 +307,7 @@ impl Protocol {
             source: None,
             terminal: false,
             snapshot: false,
+            truncated: false,
             pending_terminal: None,
         }
     }
@@ -374,6 +378,7 @@ impl Protocol {
                     .collect::<Result<_, _>>()?,
             },
             Event::Snapshot {
+                reusable_walker,
                 walked_root,
                 source,
                 baseline,
@@ -389,8 +394,16 @@ impl Protocol {
                     baseline,
                     current,
                 );
+                if reusable_walker {
+                    if self.truncated || !req.covers_full_tree() || walked_root.is_none() {
+                        return Err("incomplete Walker snapshot".into());
+                    }
+                    snapshot.reusable_walker_follow_links = Some(req.follow_links);
+                }
                 if let Some((path, identity)) = walked_root {
-                    if !req.complete_walker_snapshot || source != Source::Walker {
+                    if (!req.complete_walker_snapshot && !reusable_walker)
+                        || source != Source::Walker
+                    {
                         return Err("unexpected Walker root".into());
                     }
                     snapshot.walked_root = Some(crate::indexer::WalkedRoot {
@@ -423,9 +436,16 @@ impl Protocol {
                 }
             }
             Event::Truncated { limit } => {
-                if self.source.is_none() || limit == 0 {
+                if self.source.is_none()
+                    || limit == 0
+                    || sink
+                        .mailbox
+                        .snapshot()
+                        .is_some_and(|s| s.reusable_walker_follow_links.is_some())
+                {
                     return Err("invalid index IPC truncation".into());
                 }
+                self.truncated = true;
                 IndexResponse::Truncated {
                     request_id: id,
                     limit,

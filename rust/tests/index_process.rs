@@ -160,3 +160,28 @@ fn complete_walker_returns_the_scanned_root_identity_even_when_empty() {
     assert!(identity[1].is_object());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn ordinary_walker_only_offers_complete_untruncated_results_for_reuse() {
+    let root = fixture("reuse-walker");
+    std::fs::create_dir(root.join("dir")).unwrap();
+    std::fs::write(root.join("file.txt"), "").unwrap();
+    let reusable = |req| {
+        let frames = run(&root, req);
+        assert_eq!(frames.last().unwrap()["event"]["type"], "finished");
+        frames
+            .iter()
+            .any(|frame| !frame["event"]["walked_root"].is_null())
+    };
+    assert!(reusable(request(2)));
+    assert!(!reusable(request(1)));
+    for flag in ["include_files", "include_dirs"] {
+        let mut partial = request(50);
+        partial[flag] = false.into();
+        assert!(!reusable(partial));
+    }
+    let mut limited = request(50);
+    limited["max_depth"] = 1.into();
+    assert!(!reusable(limited));
+    std::fs::remove_dir_all(root).unwrap();
+}

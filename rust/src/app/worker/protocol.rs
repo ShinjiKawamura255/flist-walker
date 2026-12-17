@@ -61,6 +61,12 @@ pub(in crate::app) struct IndexRequest {
     pub(in crate::app) complete_walker_snapshot: bool,
 }
 
+impl IndexRequest {
+    pub(in crate::app) fn covers_full_tree(&self) -> bool {
+        self.include_files && self.include_dirs && self.max_depth.is_unlimited()
+    }
+}
+
 pub(in crate::app) enum IndexResponse {
     Started {
         request_id: u64,
@@ -186,12 +192,21 @@ pub(in crate::app) struct KindResolveResponse {
     pub(in crate::app) kind: Option<EntryKind>,
 }
 
+pub(in crate::app) enum FileListInput {
+    Paths(Vec<PathBuf>),
+    Walker {
+        entries: Arc<Vec<Entry>>,
+        ignore_terms: Option<Arc<Vec<String>>>,
+        ignore_case: bool,
+    },
+}
+
 pub(in crate::app) struct FileListRequest {
     pub(in crate::app) walked_root: Option<crate::indexer::WalkedRoot>,
     pub(in crate::app) request_id: u64,
     pub(in crate::app) tab_id: u64,
     pub(in crate::app) root: PathBuf,
-    pub(in crate::app) entries: Option<Vec<PathBuf>>,
+    pub(in crate::app) entries: Option<FileListInput>,
     pub(in crate::app) prepared_request_id: Option<u64>,
     pub(in crate::app) phase: FileListRequestPhase,
     pub(in crate::app) managed: bool,
@@ -217,6 +232,7 @@ pub(in crate::app) enum FileListResponse {
         request_id: u64,
         root: PathBuf,
         path: PathBuf,
+        cache_skip: Option<crate::indexer::CacheSkip>,
         count: usize,
     },
     Failed {

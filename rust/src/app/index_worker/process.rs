@@ -472,7 +472,7 @@ impl<W: Write> ChildWriter<W> {
 const DATA_FRAME_TRAILER: &[u8] = b"]}}";
 
 struct ChildSink {
-    walked_root: OnceLock<crate::indexer::WalkedRoot>,
+    walked_root: OnceLock<(crate::indexer::WalkedRoot, bool)>,
     writer: Mutex<ChildWriter<std::io::Stdout>>,
 }
 impl ChildSink {
@@ -508,12 +508,16 @@ impl ChildSink {
         let walked_root = self
             .walked_root
             .get()
-            .map(|root| {
+            .map(|(root, _)| {
                 wire::NativePath::encode(&root.path).map(|path| (path, root.identity.clone()))
             })
             .transpose()
             .map_err(|_| ())?;
         self.emit(Event::Snapshot {
+            reusable_walker: self
+                .walked_root
+                .get()
+                .is_some_and(|(_, reusable)| *reusable),
             walked_root,
             source: wire,
             baseline,
@@ -534,8 +538,14 @@ impl ChildSink {
     }
 }
 impl IndexResponseSink for ChildSink {
-    fn record_walked_root(&self, root: crate::indexer::WalkedRoot) -> Result<(), ()> {
-        self.walked_root.set(root).map_err(|_| ())
+    fn record_walked_root(
+        &self,
+        root: crate::indexer::WalkedRoot,
+        reusable_follow_links: Option<bool>,
+    ) -> Result<(), ()> {
+        self.walked_root
+            .set((root, reusable_follow_links.is_some()))
+            .map_err(|_| ())
     }
     fn send(&self, response: IndexResponse) -> Result<(), ()> {
         match response {

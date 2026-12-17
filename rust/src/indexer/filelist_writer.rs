@@ -228,6 +228,14 @@ pub fn build_filelist_text_cancellable<C>(
 where
     C: Fn() -> bool,
 {
+    serialize_filelist(entries.iter(), root, should_cancel)
+}
+
+fn serialize_filelist<'a>(
+    entries: impl Iterator<Item = &'a PathBuf>,
+    root: &Path,
+    should_cancel: &impl Fn() -> bool,
+) -> Result<String> {
     let root_canonical = root.canonicalize().ok();
     let prefix = root.to_str().filter(|_| root.is_absolute()).map(|s| {
         let mut prefix = s.to_owned();
@@ -236,7 +244,11 @@ where
         }
         prefix
     });
-    let capacity = entries.len().min(super::FILELIST_RESERVE_ROWS);
+    let capacity = entries
+        .size_hint()
+        .1
+        .unwrap_or(0)
+        .min(super::FILELIST_RESERVE_ROWS);
     let mut seen = HashSet::with_capacity(capacity);
     let mut text = String::with_capacity(capacity * super::FILELIST_ESTIMATED_ROW_BYTES);
     for entry in entries {
@@ -656,9 +668,9 @@ where
     plan_filelist_write_cancellable_inner(root, entries, options, None, None, should_cancel)
 }
 
-pub(crate) fn plan_walked_filelist(
+pub(crate) fn plan_walked_filelist<'a>(
     root: &Path,
-    entries: &[PathBuf],
+    entries: impl IntoIterator<Item = &'a PathBuf>,
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
     should_cancel: &impl Fn() -> bool,
@@ -667,7 +679,7 @@ pub(crate) fn plan_walked_filelist(
         return Err(Box::new(FileListWriteReport::preflight_failed(
             root.join("FileList.txt"),
             root.to_owned(),
-            "Walker root unavailable. Retry Create File List.",
+            "Walker root unavailable. Run Refresh Index, then retry Create File List.",
         )));
     };
     plan_filelist_write_cancellable_inner(root, entries, options, Some(walked), None, should_cancel)
@@ -694,9 +706,9 @@ where
     )
 }
 
-fn plan_filelist_write_cancellable_inner<C>(
+fn plan_filelist_write_cancellable_inner<'a, C>(
     root: &Path,
-    entries: &[PathBuf],
+    entries: impl IntoIterator<Item = &'a PathBuf>,
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
     exclusive_ancestor_boundary: Option<&Path>,
@@ -725,7 +737,7 @@ where
             || filelist_directory_identity(&resolved).map_err(preflight_error)? != walked.identity
         {
             return Err(preflight_error(anyhow::anyhow!(
-                "Walker root changed. Retry Create File List."
+                "Walker root changed. Run Refresh Index, then retry Create File List."
             )));
         }
         resolved
@@ -750,7 +762,7 @@ where
     }
 
     let root_text =
-        build_filelist_text_cancellable(entries, root, should_cancel).map_err(|error| {
+        serialize_filelist(entries.into_iter(), root, should_cancel).map_err(|error| {
             if should_cancel() {
                 Box::new(FileListWriteReport::canceled(root_target.clone()))
             } else {
@@ -778,7 +790,7 @@ where
     if let Some(walked) = walked {
         if walked.identity != root_write_target.parent_identity {
             return Err(preflight_error(anyhow::anyhow!(
-                "FileList root changed during planning"
+                "FileList root changed during planning. Run Refresh Index, then retry Create File List."
             )));
         }
         root_write_target.requested_root = Some(root.to_owned());
@@ -853,6 +865,39 @@ pub fn execute_filelist_write_plan<C>(
 where
     C: Fn() -> bool,
 {
+    execute_filelist_write_plan_with_cache(plan, should_cancel).0
+}
+
+pub(crate) fn execute_filelist_write_plan_with_cache(
+    plan: &FileListWritePlan,
+    should_cancel: &impl Fn() -> bool,
+) -> (FileListWriteReport, Option<super::CacheSkip>) {
+    let report = commit_filelist_write_plan(plan, should_cancel);
+    // Only seed the disposable cache after a successful commit and releasing
+    // the write claim. A cache failure never changes the transaction result.
+    let mut cache_skip = None;
+    if report.status == FileListWriteStatus::Completed {
+        if let Some(target) = plan
+            .targets
+            .iter()
+            .find(|t| t.kind == FileListWriteTargetKind::Root)
+        {
+            cache_skip = super::filelist_cache::publish_detailed(
+                &target.path,
+                &target.content,
+                should_cancel,
+                None,
+            )
+            .err();
+        }
+    }
+    (report, cache_skip)
+}
+
+fn commit_filelist_write_plan(
+    plan: &FileListWritePlan,
+    should_cancel: &impl Fn() -> bool,
+) -> FileListWriteReport {
     for target in &plan.targets {
         if let Err(error) = validate_requested_root(target) {
             return FileListWriteReport::preflight_failed(
@@ -877,17 +922,6 @@ where
             write_filelist_target_cancellable(target, bytes, phase, fp, should_cancel)
         });
     drop(claim);
-    // Only a successful root commit may seed the disposable cache. A cache
-    // miss or late cancellation must never change the transaction report.
-    if report.status == FileListWriteStatus::Completed {
-        if let Some(target) = plan
-            .targets
-            .iter()
-            .find(|t| t.kind == FileListWriteTargetKind::Root)
-        {
-            super::filelist_cache::publish(&target.path, &target.content, should_cancel);
-        }
-    }
     report
 }
 
@@ -1360,7 +1394,7 @@ fn validate_requested_root(target: &FileListWriteTarget) -> std::io::Result<()> 
                 != target.parent_identity
         {
             return Err(std::io::Error::other(
-                "FileList root changed after planning",
+                "FileList root changed after planning. Run Refresh Index, then retry Create File List.",
             ));
         }
     }

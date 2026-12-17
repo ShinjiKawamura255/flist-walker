@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::FileListInput;
 use crate::app::{
     BackgroundIndexFinalizeIdentity, BackgroundIndexFinalizeInputs, BackgroundIndexFinalizePolicy,
     PendingBackgroundIndexFinalize,
@@ -86,7 +87,7 @@ fn deferred_filelist_starts_after_index_finished() {
         });
     assert_eq!(req.tab_id, tab_id);
     assert_eq!(req.root, root);
-    assert_eq!(req.entries, Some(vec![path]));
+    assert!(matches!(req.entries, Some(FileListInput::Paths(paths)) if paths == vec![path]));
     assert_eq!(req.phase, FileListRequestPhase::Preflight);
     assert!(app
         .shell
@@ -164,7 +165,7 @@ fn active_filelist_finalization_waits_when_both_finalizer_slots_are_full() {
         .try_recv()
         .expect("capacity release should resume FileList preflight");
     assert_eq!(preflight.phase, FileListRequestPhase::Preflight);
-    assert_eq!(preflight.entries.as_ref().map(Vec::len), Some(1));
+    assert!(matches!(preflight.entries, Some(FileListInput::Paths(ref paths)) if paths.len() == 1));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -353,6 +354,7 @@ fn filelist_finish_reindexes_original_tab_after_tab_switch() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: None,
             request_id: 1,
             root: root_a.clone(),
             path: root_a.join("FileList.txt"),
@@ -410,6 +412,7 @@ fn filelist_finish_ignores_original_tab_when_its_root_changed() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: None,
             request_id: 2,
             root: root_old.clone(),
             path: root_old.join("FileList.txt"),

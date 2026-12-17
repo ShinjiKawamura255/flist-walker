@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::FileListInput;
 
 #[test]
 fn create_filelist_replaces_in_progress_index_with_complete_walker_snapshot() {
@@ -118,7 +119,7 @@ fn create_filelist_forces_files_and_dirs_before_reindex() {
 }
 
 #[test]
-fn create_filelist_with_ready_walker_requests_paced_snapshot_finalization() {
+fn create_filelist_without_proof_of_completeness_requests_paced_snapshot_finalization() {
     let root = test_root("filelist-ready-walker-paced-snapshot");
     fs::create_dir_all(&root).expect("create dir");
     let path = root.join("main.rs");
@@ -227,6 +228,7 @@ fn filelist_finished_updates_state_and_notice() {
 
     let filelist = root.join("FileList.txt");
     tx.send(FileListResponse::Finished {
+        cache_skip: None,
         request_id: 11,
         root: root.clone(),
         path: filelist.clone(),
@@ -248,6 +250,7 @@ fn filelist_finished_updates_state_and_notice() {
     assert!(app.shell.runtime.use_filelist);
     assert!(app.shell.runtime.notice.contains("Created"));
     assert!(app.shell.runtime.notice.contains("3 entries"));
+    assert!(app.shell.runtime.notice.contains("Cache saved"));
     assert!(app
         .shell
         .runtime
@@ -273,6 +276,7 @@ fn filelist_finished_enables_use_filelist_for_creator_tab() {
     app.shell.features.filelist.workflow.in_progress = true;
 
     tx.send(FileListResponse::Finished {
+        cache_skip: None,
         request_id: 101,
         root: root.clone(),
         path: root.join("FileList.txt"),
@@ -367,7 +371,7 @@ fn request_filelist_creation_schedules_filesystem_preflight_on_worker() {
         .expect("FileList worker should own filesystem preflight");
     assert_eq!(request.tab_id, tab_id);
     assert_eq!(request.root, root);
-    assert_eq!(request.entries, Some(entries));
+    assert!(matches!(request.entries, Some(FileListInput::Paths(paths)) if paths == entries));
     assert_eq!(request.phase, FileListRequestPhase::Preflight);
     assert!(app.shell.features.filelist.workflow.in_progress);
     let _ = fs::remove_dir_all(&root);
@@ -438,7 +442,7 @@ fn confirm_pending_overwrite_starts_filelist_creation() {
         .expect("filelist request should be sent");
     assert_eq!(req.tab_id, tab_id);
     assert_eq!(req.root, root);
-    assert_eq!(req.entries, None);
+    assert!(req.entries.is_none());
     assert_eq!(req.prepared_request_id, Some(71));
     assert_eq!(req.phase, FileListRequestPhase::Write);
     assert!(app.shell.features.filelist.workflow.in_progress);
@@ -620,6 +624,7 @@ fn filelist_finished_triggers_reindex_when_enabled() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: None,
             request_id: 12,
             root: root.clone(),
             path: root.join("FileList.txt"),
@@ -658,6 +663,7 @@ fn regression_filelist_completion_notice_survives_reindex_settlement() {
     let filelist = root.join("FileList.txt");
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: Some(crate::indexer::CacheSkip::TooSmall),
             request_id: 13,
             root: root.clone(),
             path: filelist.clone(),
@@ -679,6 +685,11 @@ fn regression_filelist_completion_notice_survives_reindex_settlement() {
 
     app.poll_index_response();
 
+    assert!(app
+        .shell
+        .runtime
+        .notice
+        .contains("Cache skipped: under 256 KiB"));
     assert!(app.shell.runtime.notice.contains("Created"));
     assert!(app.shell.runtime.notice.contains("5 entries"));
     assert!(app
@@ -801,6 +812,7 @@ fn filelist_completion_notice_is_restored_after_background_reindex_finishes() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: None,
             request_id: 14,
             root: root.clone(),
             path: filelist.clone(),
@@ -862,6 +874,7 @@ fn filelist_completion_notice_follows_creator_when_tab_switch_precedes_response(
 
     filelist_tx
         .send(FileListResponse::Finished {
+            cache_skip: None,
             request_id: 15,
             root: root.clone(),
             path: filelist.clone(),
@@ -1088,4 +1101,108 @@ fn create_filelist_through_linked_gui_root_uses_the_completed_walker_snapshot() 
     #[cfg(windows)]
     fs::remove_dir(root).unwrap();
     fs::remove_dir_all(top).unwrap();
+}
+
+fn settled_walker_for_creation(name: &str) -> (FlistWalkerApp, PathBuf) {
+    let scope = test_settings_scope(name);
+    let root = test_root(name);
+    fs::create_dir_all(root.join("dir")).unwrap();
+    fs::write(root.join("alpha.txt"), "a").unwrap();
+    fs::write(root.join("ignored.txt"), "i").unwrap();
+    let mut app = scope.app(root.clone(), 1, "alpha".into());
+    app.shell.runtime.use_filelist = false;
+    app.request_index_refresh();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.indexing.in_progress || app.shell.indexing.pending_finish.is_some() {
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_search_response();
+        assert!(Instant::now() < deadline, "Walker did not settle");
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.all_entries.len(), 3);
+    (app, root)
+}
+
+#[test]
+fn create_filelist_reuses_complete_walker_without_index_request() {
+    let (mut app, root) = settled_walker_for_creation("reuse-walker");
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.shell.ui.ignore_list_enabled = true;
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".into()]);
+    fs::write(root.join("added-after-walk.txt"), "later").unwrap();
+    app.create_filelist();
+    assert!(rx.try_recv().is_err(), "unexpected second walk");
+    assert!(app.shell.features.filelist.workflow.in_progress);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.features.filelist.workflow.in_progress {
+        app.poll_filelist_response();
+        if app
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_ancestor_confirmation
+            .is_some()
+        {
+            app.skip_pending_filelist_ancestor_propagation();
+        }
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        thread::yield_now();
+    }
+    let text = fs::read_to_string(root.join("FileList.txt")).unwrap();
+    let mut rows: Vec<_> = text.lines().collect();
+    rows.sort();
+    assert_eq!(rows, ["alpha.txt", "dir"]);
+    // The post-write refresh reads the new FileList, not another Walker snapshot.
+    let reload = rx.try_recv().expect("reload created list");
+    assert!(reload.use_filelist);
+    assert!(!reload.complete_walker_snapshot);
+    assert!(rx.try_recv().is_err());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn create_filelist_rewalks_after_follow_links_change() {
+    let (mut app, root) = settled_walker_for_creation("reuse-walker-follow");
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.shell.runtime.follow_links = !app.shell.runtime.follow_links;
+    app.create_filelist();
+    assert!(rx.try_recv().unwrap().complete_walker_snapshot);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn create_filelist_shares_large_walker_snapshot_and_keeps_cancelable_preflight() {
+    let (mut app, root) = settled_walker_for_creation("reuse-large");
+    let entries = Arc::new(
+        (0..100_000)
+            .map(|i| file_entry(root.join(format!("entry-{i}.txt"))))
+            .collect::<Vec<_>>(),
+    );
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&entries), Arc::clone(&entries));
+    let (tx, rx) = mpsc::channel::<FileListRequest>();
+    app.shell.worker_bus.filelist.tx = tx;
+    let start = Instant::now();
+    app.create_filelist();
+    let request = rx.try_recv().expect("send directly to preflight");
+    eprintln!(
+        "100k Walker entries, GUI dispatch to FileList worker {:?}",
+        start.elapsed()
+    );
+    assert_eq!(request.phase, FileListRequestPhase::Preflight);
+    assert!(
+        matches!(request.entries, Some(FileListInput::Walker { entries: ref shared, .. }) if Arc::ptr_eq(shared, &entries))
+    );
+    assert!(request.walked_root.is_some());
+    app.cancel_create_filelist();
+    assert!(request.cancel.load(std::sync::atomic::Ordering::Relaxed));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
 }

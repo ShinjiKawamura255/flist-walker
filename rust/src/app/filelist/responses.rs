@@ -72,6 +72,7 @@ impl FlistWalkerApp {
         root: PathBuf,
         path: PathBuf,
         count: usize,
+        cache_skip: Option<crate::indexer::CacheSkip>,
     ) {
         if matches!(
             context.root_scope,
@@ -89,10 +90,32 @@ impl FlistWalkerApp {
             )]);
         }
 
+        use crate::indexer::CacheSkip::*;
+        let details;
+        let cache = match cache_skip {
+            None => "Cache saved",
+            Some(TooSmall) => "Cache skipped: under 256 KiB",
+            Some(TooLarge) => "Cache skipped: over 128 MiB",
+            Some(SourceUnavailable) => "Cache skipped: cannot identify or read FileList",
+            Some(Storage) => "Cache skipped: check filelist-cache location and permissions",
+            Some(UnsupportedRows) => "Cache skipped: unsupported FileList format",
+            Some(UnsupportedRow(line)) => {
+                details = format!("Cache skipped: unsupported path or length on line {line}");
+                &details
+            }
+            Some(DuplicateRow(line)) => {
+                details = format!("Cache skipped: duplicate path on line {line}");
+                &details
+            }
+            Some(TooManyRows) => "Cache skipped: over 3 million rows",
+            Some(NotSmaller) => "Cache skipped: compressed index exceeds size budget",
+            Some(Verification) => "Cache skipped: could not verify saved FileList",
+            Some(Canceled) => "Cache creation canceled",
+        };
         match context.root_scope {
             FileListResponseScope::PreviousRoot => {
                 let completion_notice = format!(
-                    "Created {}: {} entries (previous root)",
+                    "Created {}: {} entries (previous root) · {cache}",
                     path.display(),
                     count
                 );
@@ -114,7 +137,8 @@ impl FlistWalkerApp {
                 }
             }
             FileListResponseScope::CurrentRoot => {
-                let completion_notice = format!("Created {}: {} entries", path.display(), count);
+                let completion_notice =
+                    format!("Created {}: {} entries · {cache}", path.display(), count);
                 if let Some(tab_index) = target_tab_index {
                     self.set_filelist_completion_notice_for_tab(
                         tab_index,
@@ -241,6 +265,7 @@ impl FlistWalkerApp {
                     root,
                     path,
                     count,
+                    cache_skip,
                 } => {
                     let Some((context, commands)) = self
                         .shell
@@ -251,7 +276,7 @@ impl FlistWalkerApp {
                         continue;
                     };
                     self.dispatch_filelist_commands(commands);
-                    self.handle_filelist_finished_response(context, root, path, count);
+                    self.handle_filelist_finished_response(context, root, path, count, cache_skip);
                 }
                 FileListResponse::Failed {
                     request_id,

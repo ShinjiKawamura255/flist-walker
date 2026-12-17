@@ -241,6 +241,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
         },
         Event::Snapshot {
             walked_root: None,
+            reusable_walker: false,
             source: Source::Walker,
             baseline: FileObservation::Unavailable,
             current: FileObservation::Unavailable,
@@ -618,4 +619,59 @@ fn tc_235_large_replace_all_splits_by_bytes_without_reordering() {
     }
     assert_eq!(count, 1024);
     assert!(frames > 1);
+}
+
+#[test]
+fn walker_reuse_requires_an_untruncated_full_request_across_ipc() {
+    let root = std::env::temp_dir().canonicalize().unwrap();
+    let walked = crate::indexer::WalkedRoot::capture(&root).unwrap();
+    for (files, truncated, valid) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        let mut req = request(5);
+        req.root = root.clone();
+        req.include_files = files;
+        req.follow_links = true;
+        let sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        let mut protocol = Protocol::new();
+        let mut sequence = 0;
+        let mut send = |event| {
+            let frame = Frame {
+                version: 1,
+                request_id: 5,
+                tab_id: 5,
+                sequence,
+                event,
+            };
+            sequence += 1;
+            protocol.accept(frame, &req, &sink)
+        };
+        send(Event::Started {
+            source: Source::Walker,
+        })
+        .unwrap();
+        sink.mailbox.try_recv().unwrap();
+        if truncated {
+            send(Event::Truncated { limit: 10 }).unwrap();
+            sink.mailbox.try_recv().unwrap();
+        }
+        let result = send(Event::Snapshot {
+            reusable_walker: true,
+            walked_root: Some((
+                wire::NativePath::encode(&root).unwrap(),
+                walked.identity.clone(),
+            )),
+            source: Source::Walker,
+            baseline: FileObservation::Unavailable,
+            current: FileObservation::Unavailable,
+        });
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            let snapshot = sink.mailbox.snapshot().unwrap();
+            assert_eq!(snapshot.walked_root.as_ref(), Some(&walked));
+            assert_eq!(snapshot.reusable_walker_follow_links, Some(true));
+        }
+    }
 }
