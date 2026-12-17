@@ -24,6 +24,28 @@
 ### Known issues
 - なし。
 
+## [0.35.0] - 2026-12-17
+### Added
+- 大きな FileList の読み込みと検索を速くする圧縮キャッシュを PC ごとに保存する。日本語の候補絞り込みと単発検索時の部分読み込みに対応する。
+- GUI の `Auto-update…` から FileList の自動更新を有効にできる。共有する一覧の更新間隔と、更新を担当する PC を指定できる。既存の一覧は手動管理のまま使える。
+- 自動更新の設定に問題があるときは `Source` 横に印を表示し、原因と修正方法を確認できる。
+
+### Changed
+- FileList 作成時のパス変換とメモリ確保を減らし、大量のファイルを一覧に保存する時間を短縮する。
+- 更新間隔の既定値はローカルで 1 時間、リモートまたは場所を判定できない場合は 24 時間。本文を手編集すると自動更新を一時停止し、確認後に再開できる。
+- 変更世代でキャッシュを照合できる場合は原文の読み込みを省く。ファイルを識別できても変更世代が取れない場合は、原文全体を 1 回照合してからキャッシュを使用する。
+
+### Fixed
+- 同じパスの索引を更新している間に、プレビューの `Reload` ボタンが消える問題を修正する。
+- 索引の取得を打ち切った後も古い要求が処理中と判定される場合がある問題を修正する。
+
+### Security
+- 圧縮キャッシュには相対パスが含まれ、元の一覧を削除しても残ることがある。不要になったキャッシュは設定ディレクトリの `filelist-cache` から削除できる。
+
+### Known issues
+- 自動更新は全件走査で一覧を置き換える。選別した一覧や階層リストには手動管理を使う。走査中に確認済みの場所へファイルを移動した場合は、移動後に `Update Now` で再確認できる。
+- macOS 向け配布物は Apple の公証を受けていない。
+
 ## [0.34.2] - 2026-12-13
 ### Changed
 - TUI で入力、索引の進捗、検索結果の更新時に画面全体を消去せず、結果とプレビューで変化した行だけを描画してちらつきを抑える。全角文字や連結絵文字を含む行が短くなったときも、末尾に古い表示を残さない。
@@ -2441,7 +2463,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.2...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.35.0...HEAD
+[0.35.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.2...v0.35.0
 [0.34.2]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.1...v0.34.2
 [0.34.1]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.33.1...v0.34.0
