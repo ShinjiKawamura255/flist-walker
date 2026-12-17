@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const UPDATE_SCOPE: &str = "Auto-update and its interval apply to all PCs using this FileList. Each PC needs separate permission to update it.";
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Owner {
     tab: u64,
@@ -320,12 +322,11 @@ impl FlistWalkerApp {
             .create
             .as_ref()
             .is_some_and(|(t, r)| *t == tab && r == root);
-        if aligned_checkbox(
-            ui,
-            &mut enabled,
-            "Enable shared auto-update on next Create File List",
-        )
-        .changed()
+        if aligned_checkbox(ui, &mut enabled, "Enable auto-update on creation")
+            .on_hover_text(format!(
+                "Takes effect the next time you use Create File List. {UPDATE_SCOPE}"
+            ))
+            .changed()
         {
             state.create = enabled.then(|| (tab, root.clone()));
         }
@@ -346,15 +347,15 @@ impl FlistWalkerApp {
             self.shared_creation_toggle(ui);
             ui.separator();
             if !self.filelist_auto_check_enabled {
-                ui.label("Enable FileList change checks in Settings → Search to run scheduled updates.");
+                ui.label(r#"For scheduled updates, enable "Check root FileList for changes" under Search in Settings."#);
             }
             let owner = self.shared_owner();
             let state = &mut self.shell.features.filelist.shared;
             let Some(owner) = owner.filter(|o| Some(o) == state.owner.as_ref()) else {
-                ui.label("Load a FileList to manage shared updates.");
+                ui.label("Load a FileList to manage auto-update.");
                 return;
             };
-            ui.label(format!("Shared settings for {}", owner.path.display()));
+            ui.label(format!("FileList settings for {}", owner.path.display())).on_hover_text(UPDATE_SCOPE);
             if state.pending.is_some() {
                 ui.spinner();
                 return;
@@ -362,13 +363,13 @@ impl FlistWalkerApp {
             if let Some(info) = &state.info {
                 if info.enabled && !info.paused {
                     ui.horizontal(|ui| {
-                        ui.label("Interval");
+                        ui.label("Interval").on_hover_text(UPDATE_SCOPE);
                         let interval = egui::DragValue::new(&mut state.interval_draft)
                             .range(1..=8760)
                             .suffix(" h");
-                        ui.add(interval);
+                        ui.add(interval).on_hover_text(UPDATE_SCOPE);
                         let dirty = state.interval_draft != info.hours;
-                        if ui.add_enabled(dirty, action_button("Apply")).clicked() {
+                        if ui.add_enabled(dirty, action_button("Apply")).on_hover_text(UPDATE_SCOPE).clicked() {
                             action = Some(Action::SetInterval {
                                 hours: state.interval_draft,
                                 expected: info.clone(),
@@ -376,7 +377,7 @@ impl FlistWalkerApp {
                         }
                     });
                 } else if !info.paused {
-                    ui.label(format!("Interval: {} h", info.hours));
+                    ui.label(format!("Interval: {} h", info.hours)).on_hover_text(UPDATE_SCOPE);
                 }
                 let mut enabled = info.enabled;
                 if !enabled && info.paused {
@@ -385,12 +386,16 @@ impl FlistWalkerApp {
                     if ui.add(action_button("Review FileList before enabling updates")).clicked() {
                         action = Some(Action::Review);
                     }
-                } else if aligned_checkbox(ui, &mut enabled, "Enable automatic updates for everyone").changed() {
+                } else if aligned_checkbox(ui, &mut enabled, "Enable auto-update")
+                    .on_hover_text(UPDATE_SCOPE)
+                    .changed() {
                     action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
                 }
                 ui.label("Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
                 let mut approved = info.approved;
-                if aligned_checkbox(ui, &mut approved, "Allow this PC to update this folder").changed() {
+                if aligned_checkbox(ui, &mut approved, "Allow updates from this PC")
+                    .on_hover_text("This permission applies only to this PC and this folder.")
+                    .changed() {
                     action = Some(Action::Permit(approved));
                 }
                 if info.paused {
@@ -404,7 +409,7 @@ impl FlistWalkerApp {
                     action = Some(Action::Update { now: true, expected: info.clone() });
                 }
             }
-            if ui.add(action_button("Check shared settings")).clicked() {
+            if ui.add(action_button("Check FileList settings")).clicked() {
                 action = Some(Action::Inspect);
             }
             if action.is_some() {
@@ -447,7 +452,7 @@ impl FlistWalkerApp {
                     ui.label(if job.updating {
                         "Updating FileList in background…"
                     } else {
-                        "Checking shared FileList…"
+                        "Checking FileList…"
                     });
                 });
             }
@@ -456,14 +461,15 @@ impl FlistWalkerApp {
         } else if let Some(info) = &state.info {
             if info.enabled && !info.paused {
                 ui.label(format!(
-                    "Shared auto-update · {} h · {}",
+                    "Auto-update · {} h · {}",
                     info.hours,
                     if info.approved {
                         "This PC can update"
                     } else {
                         "Read only on this PC"
                     }
-                ));
+                ))
+                .on_hover_text(UPDATE_SCOPE);
             }
         }
     }
@@ -793,13 +799,19 @@ mod tests {
             }
             ctx.set_fonts(fonts);
             ctx.all_styles_mut(|style| {
+                // Keep a wrapped first line even with the shorter creation label.
+                let size = if offset == 0. { 16. } else { 24. };
                 style
                     .text_styles
-                    .insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+                    .insert(egui::TextStyle::Button, egui::FontId::proportional(size));
             });
+            // Let the click suppression and hover delay expire without sleeping.
+            let mut time = 0.0;
             let mut frame = |events| {
+                time += 0.4;
                 ctx.run_ui(
                     egui::RawInput {
+                        time: Some(time),
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
                             egui::vec2(640.0, 620.0),
@@ -842,6 +854,11 @@ mod tests {
             frame(click(open, false));
             frame(vec![]);
             let output = frame(vec![]);
+            let (hint, clip) = text(
+                &output,
+                r#"For scheduled updates, enable "Check root FileList for changes" under Search in Settings."#,
+            );
+            assert!(clip.contains_rect(hint.visual_bounding_rect()));
             let (warning, clip) = text(&output,"Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
             assert!(warning.galley.rows.len() > 1);
             assert!(
@@ -849,7 +866,7 @@ mod tests {
                 "wrapped menu text stretches between the edges"
             );
             assert!(clip.contains_rect(warning.visual_bounding_rect()));
-            for caption in ["Update Now", "Check shared settings"] {
+            for caption in ["Update Now", "Check FileList settings"] {
                 let (label, clip) = text(&output, caption);
                 assert!(
                     (warning.pos.x - label.pos.x).abs() <= 5.0,
@@ -896,11 +913,29 @@ mod tests {
                 );
                 (icon.center(), label)
             };
+            let mut hover = |pos, expected: &str| {
+                frame(vec![egui::Event::PointerMoved(pos)]);
+                frame(vec![]);
+                frame(vec![]);
+                let tooltip = frame(vec![]);
+                assert!(
+                    tooltip.shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::Text(t) if t.galley.text().contains(expected)
+                    )),
+                    "missing tooltip: {expected}"
+                );
+            };
+            let scope = "apply to all PCs using this FileList";
             if enabled {
-                checkbox("Enable automatic updates for everyone");
+                hover(checkbox("Enable auto-update").0, scope);
+                hover(
+                    text(&output, "Interval").0.visual_bounding_rect().center(),
+                    scope,
+                );
             }
-            checkbox("Allow this PC to update this folder");
-            let (icon, toggle) = checkbox("Enable shared auto-update on next Create File List");
+            hover(checkbox("Allow updates from this PC").0, "only to this PC");
+            let (icon, toggle) = checkbox("Enable auto-update on creation");
+            hover(icon, scope);
             if offset != 0. {
                 assert!(toggle.galley.rows.len() > 1);
             }

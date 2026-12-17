@@ -447,7 +447,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         if let Some(message) = freshness_warning {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(message).color(ui.visuals().warn_fg_color))
-                    .on_hover_text("Only the loaded root FileList is checked. Verified shared updates reload automatically.");
+                    .on_hover_text("Only the loaded root FileList is checked. Verified updates reload automatically.");
                 if ui.add(action_button("Refresh Index")).clicked() {
                     app.refresh_changed_filelist();
                 }

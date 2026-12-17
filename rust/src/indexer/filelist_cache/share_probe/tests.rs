@@ -208,7 +208,7 @@ fn directory_only_uses_verified_text_and_never_reads_a_path_frame() -> Result<()
     with_list("share-index-only", |_, list, source| {
         seed(&list, source.as_bytes())?;
         let image = fs::read(location(&list).unwrap())?;
-        let header = u32::from_le_bytes(image[8..12].try_into()?) as usize + 32;
+        let [frames, ascii, jp] = test_sections(&image);
         for query in [
             None,
             Some("改訂"),
@@ -221,7 +221,12 @@ fn directory_only_uses_verified_text_and_never_reads_a_path_frame() -> Result<()
             let mut input = Source::open(&list)?;
             let direct = probe(&mut input, Mode::Directory, query, &|| false)?;
             assert_eq!(input.bytes, source.len());
-            assert_eq!(CACHE_BYTES.get(), header);
+            let map_bytes = match query {
+                Some("623" | "missing") => ascii.len(),
+                Some("改訂" | "資料") => jp.len(),
+                _ => 0,
+            };
+            assert_eq!(CACHE_BYTES.get(), frames.start + map_bytes);
             assert!(reference.reused && direct.reused);
             assert_eq!(direct.paths, reference.paths);
             assert_eq!(direct.total, reference.total);
@@ -317,8 +322,9 @@ fn damaged_cache_miss_or_invalid_source_never_returns_partial_candidates() -> Re
         seed(&list, source.as_bytes())?;
         let path = location(&list).unwrap();
         let mut image = fs::read(&path)?;
-        for pos in [8, 44, image.len() - 1] {
-            let damaged_frame = pos == image.len() - 1;
+        let last_path = test_sections(&image)[0].end - 1;
+        for pos in [8, 44, last_path] {
+            let damaged_frame = pos == last_path;
             image[pos] ^= 1;
             fs::write(&path, &image)?;
             for mode in [
@@ -578,7 +584,7 @@ fn tc_237_content_cache_verifies_before_emitting_and_recovers_from_corruption() 
         .is_err());
         assert_eq!(SCANNED_BYTES.get(), CHUNK);
         assert_eq!(callbacks, 0);
-        for (at, scanned) in [(16, 0), (image.len() - 1, 2 * size)] {
+        for (at, scanned) in [(16, 0), (test_sections(&image)[0].end - 1, 2 * size)] {
             let mut broken = image.clone();
             broken[at] ^= 1;
             fs::write(&slot, broken)?;

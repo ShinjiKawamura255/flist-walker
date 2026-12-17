@@ -31,9 +31,9 @@ GUIのSource表示には、FileListを読み込んだ時刻／Walkerで取得し
 
 GUIの `Refresh Index` は現在のタブを再試行します。応答待ちの探索を止めるには `Stop Indexing`、全タブを止めるには `Stop All Indexing` を使います。停止後も直前の確定結果は残り、明示的なRefreshで対象タブだけを再開できます。全停止後は新規タブも自動で探索を始めません。サーバ停止中は読み取りに失敗します。OSが子処理を終了できず資源上限に達した場合は、理由を表示して再試行を停止します。
 
-### 共有する FileList の自動更新
+### FileList の自動更新
 
-既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable automatic updates for everyone` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。新規作成時は同じメニューで次の `Create File List` に設定できます。全項目を読める更新担当の PC でだけ `Allow this PC to update this folder` を選びます。GUI で対象タブを表示している間に更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
+既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable auto-update` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。次の `Create File List` で有効にするには、同じメニューの `Enable auto-update on creation` を選びます。自動更新の有効・無効と更新間隔は、同じ一覧を使うすべての PC に適用されます。全項目を読める更新担当の PC でだけ `Allow updates from this PC` を選びます。GUI で対象タブを表示している間に更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
 
 自動更新は毎回全フォルダーを並列で確認します。上限は 300 万件、FileList のサイズは 128 MiB です。上限を超えた場合や読み取れないフォルダーがある場合は、前回の一覧を保持します。走査中にファイルを確認済みの場所へ移動した場合は、移動が終わってから `Update Now` で再確認できます。
 
@@ -238,7 +238,7 @@ CLI では:
 - `--action print|open|reveal` の既定は `print` です。open/reveal は診断だけを標準エラーへ出し、複数対象には `--action-all` が必要です。これらの action で `--absolute` と `--print0` は使えません。
 - `-x` / `--exec` は以後の引数を command template として受け取り、独立した `{}` 引数1個を post-limit の全結果へ展開します。各パスは正規化済み絶対パスの独立 argv とし、実行環境の command-line 上限まで貪欲にまとめて直列実行します。`--exec-max-args N` で1 batch のパス数をさらに制限でき、`--dry-run` は command を起動せず件数だけを表示します。結果0件では command を起動しません。shell は暗黙起動せず、FlistWalker 側の option はすべて `-x` より前に指定します。
 - child process は FlistWalker のユーザ権限、環境変数、標準 stream を継承します。Windows では暗黙の shell 起動を防ぐため `.bat` / `.cmd` の直接指定を拒否します。shell interpreter と batch script は独自の引数解釈を持つため、`sh -c`、`cmd.exe /C script.cmd`、PowerShell command string の指定はその解釈への明示的な opt-in です。
-- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。256 KiB～128 MiB の一覧で、圧縮した検索索引が元の一覧より小さくなる場合に、設定ディレクトリの `filelist-cache` に保存できます。相対パスを含み、元のリストを削除しても残ることがあります。このディレクトリは削除できます。変更世代で照合するキャッシュが有効なら原文のデータを読みません。変更世代が取得できない環境で作成したキャッシュは、設定行を含む原文全体を 1 回読んで一致を確認してから使います。手編集などで内容が異なる場合や照合できない場合は、テキストを解析します。対応する旧版のキャッシュも引き続き読めます。FileList を再作成すると、新しいキャッシュで日本語の候補絞り込みや単発検索時の部分読み込みが使えます。テキストの書式は変わりません。
+- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。対象は 256 KiB～128 MiB の一覧です。キャッシュが元の一覧より大きくても、設定ディレクトリの `filelist-cache` に保存します。相対パスを含み、元のリストを削除しても残ることがあります。このディレクトリは削除できます。変更世代で照合するキャッシュが有効なら原文のデータを読みません。変更世代が取得できない環境で作成したキャッシュは、設定行を含む原文全体を 1 回読んで一致を確認してから使います。手編集などで内容が異なる場合や照合できない場合は、テキストを解析します。対応する旧版のキャッシュも引き続き読めます。FileList を再作成すると新形式に切り替わります。全件読み込みでは検索用のヒートマップを読みません。単発検索で絞り込めるときだけ、英数字用または日本語用のヒートマップを読み込みます。テキストの書式は変わりません。
 - `--create-filelist` は prompt を出さず walker ベースで root の FileList を作成し、標準出力には書き込みません。既存 root FileList の置換には `--overwrite-filelist`、既存 ancestor FileList の更新には `--propagate-ancestors` が必要です。作成時は query/search/output/action の指定を拒否し、成功は exit 0、完全 rollback を伴う clean cancel は 130、read/write/rollback failure は 1 です。
 
 ### 名前付き root と検索 preset

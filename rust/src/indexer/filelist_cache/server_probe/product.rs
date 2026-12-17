@@ -1,5 +1,5 @@
 //! Same share, page waits and oracle as the serial probe. Substitute only
-//! directory I/O. Use the real merge, previous index and FWLIST06 encoder.
+//! directory I/O. Use the real merge, previous index and FWLIST08 encoder.
 use super::*;
 use crate::indexer::{auto::refresh, tests::TempDir};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

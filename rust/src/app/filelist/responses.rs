@@ -108,7 +108,7 @@ impl FlistWalkerApp {
                 &details
             }
             Some(TooManyRows) => "Cache skipped: over 3 million rows",
-            Some(NotSmaller) => "Cache skipped: compressed index exceeds size budget",
+            Some(CacheLimit) => "Cache skipped: cache size limit exceeded",
             Some(Verification) => "Cache skipped: could not verify saved FileList",
             Some(Canceled) => "Cache creation canceled",
         };

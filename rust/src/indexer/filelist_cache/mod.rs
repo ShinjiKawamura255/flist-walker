@@ -16,9 +16,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// Same directory as FWLIST06. The stamp is a full source digest, never an OS version.
-const CONTENT: &[u8; 8] = b"FWLIST07";
-const INDEXED: &[u8; 8] = b"FWLIST06";
+// The even versions use a filesystem generation, the odd ones a full
+// content digest (FWLIST05 predates this convention).
+const INDEXED: &[u8; 8] = b"FWLIST08";
+const CONTENT: &[u8; 8] = b"FWLIST09";
+const INLINE_INDEXED: &[u8; 8] = b"FWLIST06";
+const INLINE_CONTENT: &[u8; 8] = b"FWLIST07";
+
+// Bound each section before allocation, independently of compression ratio.
+// 128 MiB + at most 7 extra bytes per path, and 18 + 8 bitmap bytes
+// per row rounded to 64-row groups, plus block and checksum overhead.
+const MAX_DIRECTORY: usize = 1024 * 1024;
+const MAX_PATHS: usize = 160 * 1024 * 1024;
+const MAX_ASCII: usize = 64 * 1024 * 1024;
+const MAX_JAPANESE: usize = 32 * 1024 * 1024;
+const MAX_IMAGE: usize = MAX_DIRECTORY + MAX_PATHS + MAX_ASCII + MAX_JAPANESE;
+const SECTION_HEADER: usize = 4 + 2 * (4 + 32);
 const MAGIC: &[u8] = b"FWLIST04";
 const MANAGED: &[u8] = b"FWLIST05";
 
@@ -51,6 +64,19 @@ thread_local! {
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::indexer) static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+// Independently locate the three section boundaries in test images.
+#[cfg(test)]
+pub(super) fn test_sections(image: &[u8]) -> [std::ops::Range<usize>; 3] {
+    let field =
+        |start: usize| u32::from_le_bytes(image[start..start + 4].try_into().unwrap()) as usize;
+    let paths = field(8) + 32;
+    let ascii = paths + field(80);
+    let japanese = ascii + field(84);
+    let end = japanese + field(120);
+    assert_eq!(end, image.len());
+    [paths..ascii, ascii..japanese, japanese..end]
+}
+
 #[cfg(test)]
 pub(crate) fn test_cached_paths(list: &Path, root: &Path) -> Vec<PathBuf> {
     load(list, root, None, &|| false)
@@ -148,12 +174,16 @@ struct Span {
     count: usize,
     index: std::ops::Range<usize>,
     packed: std::ops::Range<usize>,
+    ascii: std::ops::Range<usize>,
+    japanese: std::ops::Range<usize>,
 }
 
 #[derive(Default)]
 pub(super) struct Reuse {
     index: Vec<u8>,
     data: Vec<u8>,
+    ascii: Vec<u8>,
+    japanese: Vec<u8>,
     spans: std::collections::VecDeque<Span>,
 }
 
@@ -224,7 +254,7 @@ pub(crate) enum CacheSkip {
     UnsupportedRow(usize),
     DuplicateRow(usize),
     TooManyRows,
-    NotSmaller,
+    CacheLimit,
     Verification,
     Canceled,
 }

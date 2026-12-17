@@ -1,11 +1,18 @@
 //! FWLIST04/05 contain interleaved frames and a whole-file checksum.
-//! FWLIST06/07 check the directory first, then verify every selected
+//! FWLIST06 through FWLIST09 check the directory first, then verify every selected
 //! path frame before exposing any candidate to the caller.
 use super::codec::{number, take, unpack};
 use super::*;
 use crate::japanese_bitmap::{JapaneseQuery, SUMMARY_BYTES};
 use crate::path_bitmap::Bitmap;
-use std::{io::Seek, ops::Range};
+use std::{
+    io::{Seek, SeekFrom},
+    ops::Range,
+};
+
+#[path = "sections.rs"]
+mod sections;
+use sections::Sections;
 
 pub(super) struct Cache {
     file: fs::File,
@@ -13,6 +20,7 @@ pub(super) struct Cache {
     prefix: Range<usize>,
     payload: Option<usize>,
     stamp: Stamp,
+    sections: Option<Sections>,
 }
 
 fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Option<()> {
@@ -53,13 +61,17 @@ impl Cache {
         let mut file = fs::File::open(path).ok()?;
         let meta = file.metadata().ok()?;
         let len = usize::try_from(meta.len()).ok()?;
-        if !meta.is_file() || len >= size {
+        if !meta.is_file() || len > MAX_IMAGE {
             return None;
         }
         let mut start = [0u8; 12];
         read(&mut file, &mut start, cancel)?;
         let magic = &start[..8];
-        let (head, payload) = if magic == INDEXED || magic == CONTENT {
+        let split = magic == INDEXED || magic == CONTENT;
+        if !split && len > MAX {
+            return None;
+        }
+        let (head, mut payload) = if split || magic == INLINE_INDEXED || magic == INLINE_CONTENT {
             let head = number(&mut &start[8..])?.checked_add(32)?;
             (head, Some(len.checked_sub(head)?))
         } else if magic == MAGIC || magic == MANAGED {
@@ -67,7 +79,8 @@ impl Cache {
         } else {
             return None;
         };
-        if head < start.len() + 32 {
+        let header_limit = if split { MAX_DIRECTORY } else { MAX };
+        if !(start.len() + 32..=header_limit).contains(&head) {
             return None;
         }
         let mut bytes = vec![0; head];
@@ -80,6 +93,16 @@ impl Cache {
             return None;
         }
         let expected: [u8; 32] = take(&mut src, 32)?.try_into().ok()?;
+        let sections = if split {
+            let paths = number(&mut src)?;
+            if paths > MAX_PATHS || paths > payload? {
+                return None;
+            }
+            payload = Some(paths);
+            Some(Sections::parse(&mut src, head + paths, len)?)
+        } else {
+            None
+        };
         let prefix_len = if magic == MAGIC { 0 } else { number(&mut src)? };
         if prefix_len > 4096 || prefix_len > size {
             return None;
@@ -94,7 +117,8 @@ impl Cache {
             bytes,
             prefix: pos..pos + prefix_len,
             payload,
-            stamp: if magic == CONTENT {
+            sections,
+            stamp: if magic == CONTENT || magic == INLINE_CONTENT {
                 Stamp::Content(expected)
             } else {
                 Stamp::Generation(expected)
@@ -155,12 +179,17 @@ impl Cache {
 
     fn decode(mut self, size: usize, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
         let (mut hit, blocks, offset) = self.parse(size, q, cancel)?;
+        if self.sections.is_some() && q.is_some() && !blocks.is_empty() {
+            self.file
+                .seek(SeekFrom::Start(self.bytes.len() as u64))
+                .ok()?;
+        }
         read_frames(&mut self.file, &blocks, offset, &mut hit, cancel)?;
         (!cancel()).then_some(hit)
     }
 
     fn parse(
-        &self,
+        &mut self,
         size: usize,
         q: Option<&str>,
         cancel: &impl Fn() -> bool,
@@ -189,7 +218,24 @@ impl Cache {
         let jp = query
             .filter(|_| self.payload.is_some())
             .and_then(JapaneseQuery::new);
-        let projected = ascii.is_some() || jp.is_some();
+        // Only supported projections need a map. A missing or corrupt section
+        // expands the candidate set to all rows, without a source reread.
+        let map = self.sections.as_ref().and_then(|sections| {
+            let section = if ascii.is_some() {
+                &sections.ascii
+            } else if jp.is_some() {
+                &sections.japanese
+            } else {
+                return None;
+            };
+            section.load(&mut self.file, cancel)
+        });
+        if cancel() {
+            return None;
+        }
+        let projected =
+            (ascii.is_some() || jp.is_some()) && (self.sections.is_none() || map.is_some());
+        let (mut a_offset, mut j_offset) = (0, 0);
         let mut hit = Hit {
             text: String::with_capacity(if projected { 0 } else { decoded_size }),
             ranges: Vec::new(),
@@ -220,38 +266,28 @@ impl Cache {
                 [1] => true,
                 _ => return None,
             };
-            let mut masks = if let Some(q) = ascii {
-                let bits = unpack(&mut src)?;
-                Bitmap::decode(&bits, count)?.masks(q).collect::<Vec<_>>()
+            let (ascii_range, japanese_range, masks) = if let Some(sections) = &self.sections {
+                let a = sections.ascii.block(&mut a_offset, number(&mut src)?)?;
+                let j = sections.japanese.block(&mut j_offset, number(&mut src)?)?;
+                let masks = if let Some(data) = &map {
+                    let range = if ascii.is_some() {
+                        a.clone()
+                    } else {
+                        j.clone()
+                    };
+                    sections::masks(data.get(range)?, count, ascii, jp.as_ref())?
+                } else {
+                    Vec::new()
+                };
+                (a, j, masks)
             } else {
-                codec::skip(&mut src)?;
-                vec![u64::MAX; count.div_ceil(64)]
+                (
+                    0..0,
+                    0..0,
+                    inline_masks(&mut src, count, ascii, jp.as_ref(), self.payload.is_some())?,
+                )
             };
-            if self.payload.is_some() {
-                match take(&mut src, 1)? {
-                    [0] => {
-                        if jp.is_some() {
-                            masks.fill(0);
-                        }
-                    }
-                    [1] => {
-                        let summary: &[u8; SUMMARY_BYTES] =
-                            take(&mut src, SUMMARY_BYTES)?.try_into().ok()?;
-                        if let Some(q) = &jp {
-                            if q.possible(summary) {
-                                masks = q.masks(&unpack(&mut src)?, count.div_ceil(64))?;
-                            } else {
-                                codec::skip(&mut src)?;
-                                masks.fill(0);
-                            }
-                        } else {
-                            codec::skip(&mut src)?;
-                        }
-                    }
-                    _ => return None,
-                }
-            }
-            let needed = masks.iter().any(|&word| word != 0);
+            let needed = masks.is_empty() || masks.iter().any(|&word| word != 0);
             let block = Block {
                 count,
                 len,
@@ -266,6 +302,8 @@ impl Cache {
                 let digest = take(&mut src, 32)?;
                 if needed {
                     blocks.push(Frame {
+                        ascii_range,
+                        japanese_range,
                         raw_start: raw - len,
                         block,
                         range: offset..offset + packed,
@@ -278,6 +316,11 @@ impl Cache {
                 block.append(&mut hit, &unpack(&mut src)?)?;
             } else {
                 codec::skip(&mut src)?;
+            }
+        }
+        if let Some(sections) = &self.sections {
+            if a_offset != sections.ascii.len || j_offset != sections.japanese.len {
+                return None;
             }
         }
         if raw != decoded_size || self.payload.is_some_and(|total| total != offset) {
@@ -305,14 +348,22 @@ impl Cache {
         if !matches {
             return None;
         }
-        let mut data = vec![0; self.payload?];
+        let sections = self.sections.as_ref()?;
         if self.prefix.is_empty()
             || self.bytes[self.prefix.clone()] != *original.get(..self.prefix.len())?
             || self.bytes[self.prefix.end] != 0
         {
             return None;
         }
+        // Refresh needs both maps to copy unchanged spans. Never transplant
+        // inline metadata from an older format into a split directory.
+        let ascii = sections.ascii.load(&mut self.file, cancel)?;
+        let japanese = sections.japanese.load(&mut self.file, cancel)?;
         let (_, blocks, _) = self.parse(original.len(), None, cancel)?;
+        self.file
+            .seek(SeekFrom::Start(self.bytes.len() as u64))
+            .ok()?;
+        let mut data = vec![0; self.payload?];
         read(&mut self.file, &mut data, cancel)?;
         let old = &original[self.prefix.len()..];
         let new = changes.body.as_bytes();
@@ -336,12 +387,16 @@ impl Cache {
                     start,
                     len: frame.block.len,
                     count: frame.block.count,
+                    ascii: frame.ascii_range,
+                    japanese: frame.japanese_range,
                     index: frame.index,
                     packed: frame.range,
                 });
             }
         }
         Some(Reuse {
+            ascii,
+            japanese,
             index: self.bytes,
             data,
             spans,
@@ -349,10 +404,52 @@ impl Cache {
     }
 }
 
+// FWLIST04..07 embed the maps inside the checksummed directory.
+fn inline_masks(
+    src: &mut &[u8],
+    count: usize,
+    ascii: Option<&str>,
+    jp: Option<&JapaneseQuery<'_>>,
+    indexed: bool,
+) -> Option<Vec<u64>> {
+    let mut masks = if let Some(q) = ascii {
+        let bits = unpack(src)?;
+        Bitmap::decode(&bits, count)?.masks(q).collect::<Vec<_>>()
+    } else {
+        codec::skip(src)?;
+        vec![u64::MAX; count.div_ceil(64)]
+    };
+    if indexed {
+        match take(src, 1)? {
+            [0] => {
+                if jp.is_some() {
+                    masks.fill(0);
+                }
+            }
+            [1] => {
+                let summary: &[u8; SUMMARY_BYTES] = take(src, SUMMARY_BYTES)?.try_into().ok()?;
+                if let Some(q) = jp {
+                    if q.possible(summary) {
+                        masks = q.masks(&unpack(src)?, count.div_ceil(64))?;
+                    } else {
+                        codec::skip(src)?;
+                        masks.fill(0);
+                    }
+                } else {
+                    codec::skip(src)?;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(masks)
+}
+
 struct Block {
     count: usize,
     len: usize,
     front: bool,
+    // No filter on a full load, including a skipped or unavailable map.
     masks: Vec<u64>,
 }
 
@@ -370,7 +467,7 @@ impl Block {
     }
 
     fn select(&self, hit: &mut Hit, i: usize, path: &[u8]) -> Option<()> {
-        if self.masks[i / 64] & (1 << (i % 64)) != 0 {
+        if self.masks.is_empty() || self.masks[i / 64] & (1 << (i % 64)) != 0 {
             let path = std::str::from_utf8(path).ok()?;
             if !paths::safe_relative(path) {
                 return None;
@@ -384,6 +481,8 @@ impl Block {
 }
 
 struct Frame {
+    ascii_range: Range<usize>,
+    japanese_range: Range<usize>,
     raw_start: usize,
     index: Range<usize>,
     block: Block,
@@ -459,6 +558,8 @@ mod tests {
         with_test_dir(&dir, || {
             for (magic, header) in [
                 (MAGIC, ""),
+                (INLINE_INDEXED, ""),
+                (INLINE_CONTENT, ""),
                 (
                     MANAGED,
                     "#@FlistWalker AutoUpdate=false\n#@FlistWalker UpdateInterval=6h\n",
@@ -468,6 +569,11 @@ mod tests {
                 fs::write(&list, &text).unwrap();
                 let (path, key) = slot(&list).unwrap();
                 let mut bytes = magic.to_vec();
+                let indexed = magic == INLINE_INDEXED || magic == INLINE_CONTENT;
+                let mut frames = Vec::new();
+                if indexed {
+                    put(&mut bytes, 0);
+                }
                 put(&mut bytes, text.len());
                 bytes.extend(key);
                 // Linux deliberately rejects ctime values in the current clock
@@ -483,15 +589,22 @@ mod tests {
                     );
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 };
-                bytes.extend(version);
-                if magic == MANAGED {
+                let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                bytes.extend(if magic == INLINE_CONTENT {
+                    digest
+                } else {
+                    version
+                });
+                if magic != MAGIC {
                     put(&mut bytes, header.len());
                     bytes.extend(header.as_bytes());
                 }
                 bytes.push(0);
                 for chunk in rows.chunks(BLOCK) {
                     let mut map = Bitmap::new(chunk.len());
+                    let mut jp = crate::japanese_bitmap::JapaneseBitmap::new(chunk.len());
                     for (i, s) in chunk.iter().enumerate() {
+                        jp.add(i, s);
                         map.add(i, s.as_bytes());
                     }
                     let (front, packed) =
@@ -500,27 +613,47 @@ mod tests {
                     put(&mut bytes, chunk.iter().map(|s| s.len() + 1).sum());
                     bytes.push(front.into());
                     bytes.extend(pack(&map.encode()));
-                    bytes.extend(packed);
+                    if indexed {
+                        bytes.push(1);
+                        bytes.extend(jp.summary);
+                        bytes.extend(pack(&jp.planes));
+                        put(&mut bytes, packed.len());
+                        bytes.extend(Sha256::digest(&packed));
+                        frames.extend(packed);
+                    } else {
+                        bytes.extend(packed);
+                    }
+                }
+                if indexed {
+                    let len = bytes.len() as u32;
+                    bytes[8..12].copy_from_slice(&len.to_le_bytes());
                 }
                 bytes.extend(Sha256::digest(&bytes));
+                bytes.extend(frames);
                 prepare_store(&path).unwrap();
                 store_image(&path, &bytes, &|| false).unwrap();
                 SOURCE_READS.set(0);
-                let Some(PolicyHint::VerifiedHeader(saved)) =
-                    policy_hint(&list, text.len(), &|| false)
-                else {
-                    panic!("missing verified legacy header");
-                };
-                assert_eq!(saved, header.as_bytes());
+                match policy_hint(&list, text.len(), &|| false).unwrap() {
+                    PolicyHint::ContentDigest(saved) if magic == INLINE_CONTENT => {
+                        assert_eq!(saved, digest)
+                    }
+                    PolicyHint::VerifiedHeader(saved) if magic != INLINE_CONTENT => {
+                        assert_eq!(saved, header.as_bytes())
+                    }
+                    _ => panic!("incorrect legacy policy hint"),
+                }
                 let hit = load(&list, &root, Some("資料"), &|| false)
                     .unwrap()
                     .unwrap();
-                assert_eq!(hit.projected_total, None);
+                assert_eq!(hit.projected_total, indexed.then_some(rows.len()));
                 assert!(hit.paths(&root).eq(rows.iter().map(|r| root.join(r))));
                 let hit = load(&list, &root, Some("xyz"), &|| false).unwrap().unwrap();
                 assert_eq!(hit.projected_total, Some(rows.len()));
                 assert_eq!(hit.paths(&root).count(), 0);
-                assert_eq!(SOURCE_READS.get(), 0);
+                assert_eq!(
+                    SOURCE_READS.get(),
+                    if magic == INLINE_CONTENT { 2 } else { 0 }
+                );
                 *bytes.last_mut().unwrap() ^= 1;
                 fs::write(&path, bytes).unwrap();
                 assert!(load(&list, &root, None, &|| false).unwrap().is_none());

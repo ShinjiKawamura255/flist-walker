@@ -89,3 +89,70 @@ fn perf_filelist_cache_ranked_100k() {
         });
     }
 }
+
+/// Full FileList read through the production parser, including source checks
+/// and path construction. Exclude publication, fixture setup and result drop.
+#[test]
+#[ignore = "release comparison on a local filesystem with a change generation"]
+fn perf_filelist_cache_load_100k() {
+    use std::hash::{DefaultHasher, Hasher};
+    for (name, rows) in [
+        ("regular", fixture::rows(false)),
+        ("varied", fixture::rows(true)),
+        (
+            "hex",
+            (0..100_000u64)
+                .map(|i| {
+                    let mut h = DefaultHasher::new();
+                    h.write_u64(i);
+                    format!("{:016x}", h.finish())
+                })
+                .collect(),
+        ),
+    ] {
+        let tmp = TempDir::new("load-100k");
+        let root = tmp.path().canonicalize().unwrap();
+        let list = root.join("FileList.txt");
+        let source = rows.join("\n") + "\n";
+        fs::write(&list, &source).unwrap();
+        let expected = rows.iter().map(|s| root.join(s)).collect::<Vec<_>>();
+        for digest in [false, true] {
+            cache::with_test_dir(
+                &root.join(if digest { "digest" } else { "generation" }),
+                || {
+                    cache::NO_VERSION.set(digest);
+                    let saved = cache::publish(&list, source.as_bytes(), &|| false).is_some();
+                    assert!(saved || name == "hex");
+                    let size = cache::location(&list)
+                        .unwrap()
+                        .metadata()
+                        .map_or(0, |m| m.len());
+                    let mut times = Vec::new();
+                    for rep in 0..23 {
+                        cache::CACHE_BYTES.set(0);
+                        cache::SOURCE_READS.set(0);
+                        let start = Instant::now();
+                        let got = parse_filelist(&list, &root, true, true).unwrap();
+                        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                        assert_eq!(got, expected);
+                        assert_eq!(cache::CACHE_BYTES.get() > 0, saved);
+                        if saved {
+                            assert_eq!(cache::SOURCE_READS.get(), usize::from(digest));
+                        }
+                        if rep >= 2 {
+                            times.push(elapsed);
+                        }
+                    }
+                    times.sort_by(f64::total_cmp);
+                    println!(
+                        "LOAD,{name},{digest},{},{size},{},{:.3},{:.3}",
+                        source.len(),
+                        cache::CACHE_BYTES.get(),
+                        times[10],
+                        times[19]
+                    );
+                },
+            );
+        }
+    }
+}
