@@ -225,6 +225,8 @@ pub(super) enum Event {
         entries: Vec<Entry>,
     },
     Snapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        walked_root: Option<(NativePath, crate::indexer::FileSystemObjectIdentity)>,
         source: Source,
         baseline: FileObservation,
         current: FileObservation,
@@ -372,6 +374,7 @@ impl Protocol {
                     .collect::<Result<_, _>>()?,
             },
             Event::Snapshot {
+                walked_root,
                 source,
                 baseline,
                 current,
@@ -379,13 +382,23 @@ impl Protocol {
                 if self.source.as_ref() != Some(&source) {
                     return Err("index IPC snapshot source mismatch".into());
                 }
-                sink.mailbox.set_snapshot(SnapshotFreshness::acquired(
+                let mut snapshot = SnapshotFreshness::acquired(
                     id,
                     req.root.clone(),
                     source.decode()?,
                     baseline,
                     current,
-                ));
+                );
+                if let Some((path, identity)) = walked_root {
+                    if !req.complete_walker_snapshot || source != Source::Walker {
+                        return Err("unexpected Walker root".into());
+                    }
+                    snapshot.walked_root = Some(crate::indexer::WalkedRoot {
+                        path: path.decode()?,
+                        identity,
+                    });
+                }
+                sink.mailbox.set_snapshot(snapshot);
                 self.snapshot = true;
                 return Ok(());
             }

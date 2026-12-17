@@ -1,6 +1,37 @@
 use super::{IndexResponse, IndexResponseSink};
 use std::path::{Component, Path, PathBuf};
 
+/// Walker emits only descendants built from the exact read_dir root. Strip
+/// that prefix directly, even for verbatim drive and UNC paths. Unlike FileList
+/// rows, these cannot be external absolute paths or contain parent components.
+pub(super) struct WalkerProjection<'a> {
+    resolved: &'a Path,
+    requested: &'a Path,
+    unchanged: bool,
+}
+
+impl<'a> WalkerProjection<'a> {
+    pub(super) fn new(resolved: &'a Path, requested: &'a Path) -> Self {
+        Self {
+            resolved,
+            requested,
+            unchanged: resolved.as_os_str() == requested.as_os_str(),
+        }
+    }
+
+    pub(super) fn project(&self, path: &Path) -> Option<PathBuf> {
+        if self.unchanged {
+            return None;
+        }
+        let suffix = path.strip_prefix(self.resolved).ok()?;
+        let mut result =
+            PathBuf::with_capacity(self.requested.as_os_str().len() + 1 + suffix.as_os_str().len());
+        result.push(self.requested);
+        result.push(suffix);
+        Some(result)
+    }
+}
+
 /// Keep index internals on the resolved root while exposing the user's lexical
 /// root to every GUI path consumer. Projection is lexical and runs in the worker;
 /// resolving each result here would lose descendant link aliases and add I/O.
@@ -103,6 +134,61 @@ mod tests {
     use crate::path_utils::display_path_with_mode;
 
     #[test]
+    #[ignore = "release measurement of the GUI path projection used by Walker"]
+    fn perf_walker_root_projection() {
+        #[cfg(not(windows))]
+        let resolved = Path::new("physical/storage/projects/production/docs");
+        #[cfg(windows)]
+        let resolved = Path::new(r"\\?\C:\physical\storage\projects\production\docs");
+        let requested = Path::new("chosen/link");
+        let paths: Vec<_> = (0..100_000)
+            .map(|i| resolved.join("reports").join(format!("資料-{i}.txt")))
+            .collect();
+        let walker = super::WalkerProjection::new(resolved, requested);
+        let general = RootProjectionSink::new(&(), resolved, requested);
+        for path in &paths {
+            assert_eq!(walker.project(path), general.project(path));
+        }
+        let measure = |project: &dyn Fn(&Path) -> Option<PathBuf>| {
+            let start = Instant::now();
+            for path in &paths {
+                std::hint::black_box(project(path).unwrap());
+            }
+            start.elapsed()
+        };
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..8 {
+            for index in [round % 2, 1 - round % 2] {
+                times[index].push(if index == 0 {
+                    measure(&|p| general.project(p))
+                } else {
+                    measure(&|p| walker.project(p))
+                });
+            }
+        }
+        let [general, walker] = times.map(|mut t| {
+            t.sort();
+            (t[3] + t[4]) / 2
+        });
+        eprintln!("100k linked Walker paths, warm median general={general:?} walker={walker:?}");
+    }
+
+    #[test]
+    fn walker_projection_matches_linked_root_and_retains_unmodified_paths() {
+        let root = Path::new("physical/root");
+        let requested = Path::new("chosen/link");
+        let path = root.join("資料/alias-a/child.txt");
+        assert_eq!(
+            super::WalkerProjection::new(root, root).project(&path),
+            None
+        );
+        assert_eq!(
+            super::WalkerProjection::new(root, requested).project(&path),
+            RootProjectionSink::new(&(), root, requested).project(&path)
+        );
+    }
+
+    #[test]
     fn root_projection_preserves_aliases_and_unrelated_absolute_paths_without_io() {
         let resolved = Path::new("physical/root");
         let requested = Path::new("chosen/link");
@@ -173,6 +259,25 @@ mod tests {
                 source: actual,
             } => assert_eq!(actual, source),
             _ => panic!("source identity changed"),
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn walker_projects_verbatim_drive_and_unc_roots_without_unicode_conversion() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        let name = OsString::from_wide(&[0xd800]);
+        for (resolved, requested) in [
+            (r"\\?\C:\Physical", r"D:\Linked"),
+            (r"\\?\UNC\server\share\Physical", r"\\server\share\Linked"),
+        ] {
+            let root = Path::new(resolved);
+            let alias = Path::new(requested);
+            assert_eq!(
+                super::WalkerProjection::new(root, alias).project(&root.join("資料").join(&name)),
+                Some(alias.join("資料").join(&name))
+            );
         }
     }
 

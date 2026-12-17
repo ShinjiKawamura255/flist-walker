@@ -30,11 +30,12 @@ impl FileListManager {
         tab_id: u64,
         root: PathBuf,
         entries: Vec<PathBuf>,
+        walked_root: Option<crate::indexer::WalkedRoot>,
     ) -> Vec<FileListCommand> {
         self.start_request_commands_for_phase(
             tab_id,
             root,
-            Some(entries),
+            Some((entries, walked_root)),
             None,
             FileListRequestPhase::Preflight,
             false,
@@ -45,14 +46,18 @@ impl FileListManager {
         &mut self,
         tab_id: u64,
         root: PathBuf,
-        entries: Option<Vec<PathBuf>>,
+        snapshot: Option<(Vec<PathBuf>, Option<crate::indexer::WalkedRoot>)>,
         prepared_request_id: Option<u64>,
         phase: FileListRequestPhase,
         propagate_to_ancestors: bool,
     ) -> Vec<FileListCommand> {
         let cancel = Arc::new(AtomicBool::new(false));
         let request_id = self.begin_request(tab_id, root.clone(), Arc::clone(&cancel));
+        let (entries, walked_root) = snapshot
+            .map(|(entries, root)| (Some(entries), root))
+            .unwrap_or_default();
         let req = FileListRequest {
+            walked_root,
             request_id,
             tab_id,
             managed: phase == FileListRequestPhase::Write
@@ -80,6 +85,7 @@ impl FileListManager {
                 tab_id: 0,
                 root: PathBuf::new(),
                 entries: None,
+                walked_root: None,
                 prepared_request_id: Some(prepared_request_id),
                 phase: FileListRequestPhase::Discard,
                 managed: false,

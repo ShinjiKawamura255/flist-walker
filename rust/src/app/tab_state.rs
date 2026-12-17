@@ -291,6 +291,7 @@ pub(crate) struct AppTabState {
     pub(super) id: u64,
     pub(super) root: PathBuf,
     pub(super) tab_accent: Option<TabAccentColor>,
+    pub(super) protected: bool,
     pub(super) use_filelist: bool,
     pub(super) use_regex: bool,
     pub(super) ignore_case: bool,
@@ -605,6 +606,11 @@ impl AppTabState {
         Self {
             id,
             root: shell.shell.runtime.root.clone(),
+            protected: shell
+                .shell
+                .tabs
+                .get(shell.shell.tabs.active_tab_index())
+                .is_some_and(|tab| tab.protected),
             tab_accent: shell
                 .shell
                 .tabs
@@ -636,6 +642,7 @@ impl AppTabState {
             id,
             root: normalize_windows_path_buf(PathBuf::from(&saved.root)),
             tab_accent: saved.tab_accent,
+            protected: saved.protected,
             use_filelist: saved.use_filelist,
             use_regex: saved.use_regex,
             ignore_case: saved.ignore_case,
@@ -707,6 +714,7 @@ impl AppTabState {
             id,
             root: shell.shell.runtime.root.clone(),
             tab_accent: None,
+            protected: false,
             use_filelist: true,
             use_regex: shell.shell.runtime.use_regex,
             ignore_case: shell.shell.runtime.ignore_case,
@@ -883,6 +891,7 @@ impl AppTabState {
                 self.query_state.query_history.iter().cloned().collect()
             },
             tab_accent: self.tab_accent,
+            protected: self.protected,
         }
     }
 
@@ -912,6 +921,11 @@ impl AppTabState {
                     .cloned()
                     .collect()
             },
+            protected: shell
+                .shell
+                .tabs
+                .get(shell.shell.tabs.active_tab_index())
+                .is_some_and(|tab| tab.protected),
             tab_accent: shell
                 .shell
                 .tabs

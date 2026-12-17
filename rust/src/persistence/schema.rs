@@ -84,6 +84,8 @@ pub(crate) struct SavedTabState {
     pub(crate) query_history: Vec<String>,
     #[serde(default)]
     pub(crate) tab_accent: Option<TabAccentColor>,
+    #[serde(default)]
+    pub(crate) protected: bool,
 }
 
 fn default_ignore_case() -> bool {

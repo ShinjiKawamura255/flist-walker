@@ -41,6 +41,9 @@ pub(crate) mod process;
 mod root_projection;
 
 trait IndexResponseSink {
+    fn record_walked_root(&self, _root: crate::indexer::WalkedRoot) -> Result<(), ()> {
+        Ok(())
+    }
     fn send(&self, response: IndexResponse) -> Result<(), ()>;
     #[cfg(test)]
     fn observe_nested_input(&self, _reused: bool) {}
@@ -157,6 +160,12 @@ pub(super) fn mailbox_response_sink_for_test(
 }
 
 impl IndexResponseSink for MailboxResponseSink {
+    fn record_walked_root(&self, root: crate::indexer::WalkedRoot) -> Result<(), ()> {
+        let mut snapshot = self.mailbox.snapshot().ok_or(())?;
+        snapshot.walked_root = Some(root);
+        self.mailbox.set_snapshot(snapshot);
+        Ok(())
+    }
     #[cfg(test)]
     fn observe_nested_input(&self, reused: bool) {
         self.mailbox.record_nested_input_reused(reused);
@@ -779,6 +788,13 @@ fn stream_walker_index(
     };
     let mut stream_err: Option<String> = None;
 
+    if req.complete_walker_snapshot {
+        let walked = crate::indexer::WalkedRoot::capture(root).map_err(|e| e.to_string())?;
+        tx_res
+            .record_walked_root(walked)
+            .map_err(|_| "Cannot record Walker root")?;
+    }
+    let projection = root_projection::WalkerProjection::new(root, &req.root);
     let mut handle_entry = |path: PathBuf, file_type: FileType| -> bool {
         cancel_check_budget = cancel_check_budget.saturating_add(1);
         if cancel_check_budget >= 64 {
@@ -798,7 +814,7 @@ fn stream_walker_index(
             return false;
         }
         buffer.push(IndexEntry {
-            path,
+            path: projection.project(&path).unwrap_or(path),
             kind,
             kind_known,
         });
@@ -923,7 +939,6 @@ fn build_index_request(
         return Ok(IndexSource::None);
     }
     let root = resolve_root(&req.root);
-    let projected = root_projection::RootProjectionSink::new(sink, &root, &req.root);
     // Discovery uses the inverse of the freshness predicate. Recheck after
     // potentially blocking canonicalization before entering any further I/O.
     if !request_is_current() {
@@ -933,7 +948,7 @@ fn build_index_request(
         match find_filelist_in_first_level_cancellable(&root, || !request_is_current()) {
             Err(_) => Err("superseded".into()),
             Ok(Some(filelist)) => stream_filelist_index(
-                &projected,
+                &root_projection::RootProjectionSink::new(sink, &root, &req.root),
                 req,
                 &root,
                 filelist,
@@ -941,10 +956,10 @@ fn build_index_request(
                 latest_request_ids,
             ),
             Ok(None) if !request_is_current() => Err("superseded".into()),
-            Ok(None) => stream_walker_index(&projected, req, &root, shutdown, latest_request_ids),
+            Ok(None) => stream_walker_index(sink, req, &root, shutdown, latest_request_ids),
         }
     } else {
-        stream_walker_index(&projected, req, &root, shutdown, latest_request_ids)
+        stream_walker_index(sink, req, &root, shutdown, latest_request_ids)
     }
 }
 

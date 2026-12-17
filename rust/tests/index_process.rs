@@ -140,3 +140,23 @@ fn hidden_index_worker_reports_non_directory_root_as_failure() {
     assert_eq!(frames.last().unwrap()["event"]["type"], "failed");
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn complete_walker_returns_the_scanned_root_identity_even_when_empty() {
+    let root = fixture("complete-walker");
+    let mut req = request(50);
+    req["complete_walker_snapshot"] = true.into();
+    let frames = run(&root, req);
+    assert_eq!(frames.last().unwrap()["event"]["type"], "finished");
+    let snapshot = frames
+        .iter()
+        .rev()
+        .find(|f| f["event"]["type"] == "snapshot")
+        .unwrap();
+    let identity = &snapshot["event"]["walked_root"];
+    assert!(identity[0]
+        .as_array()
+        .is_some_and(|units| !units.is_empty()));
+    assert!(identity[1].is_object());
+    std::fs::remove_dir_all(root).unwrap();
+}

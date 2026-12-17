@@ -35,11 +35,24 @@ impl FlistWalkerApp {
         root: PathBuf,
         entries: Vec<PathBuf>,
     ) {
-        let commands = self
-            .shell
-            .features
-            .filelist
-            .start_preflight_commands(tab_id, root, entries);
+        let snapshot = if self.current_tab_id() == Some(tab_id) {
+            self.shell.runtime.freshness.as_ref()
+        } else {
+            self.shell
+                .tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .and_then(|tab| tab.result_state.committed.freshness.as_ref())
+        };
+        let walked_root = snapshot
+            .filter(|s| s.root == root)
+            .and_then(|s| s.walked_root.clone());
+        let commands = self.shell.features.filelist.start_preflight_commands(
+            tab_id,
+            root,
+            entries,
+            walked_root,
+        );
         self.dispatch_filelist_commands(commands);
     }
 

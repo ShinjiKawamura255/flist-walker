@@ -284,6 +284,10 @@ pub(super) enum RenderRootListDialogCommand {
 pub(super) enum RenderTabBarCommand {
     CreateNewTab,
     CloseTab(usize),
+    SetTabProtection {
+        tab_id: u64,
+        protected: bool,
+    },
     MoveTab {
         from_index: usize,
         to_index: usize,
@@ -617,6 +621,7 @@ impl FlistWalkerApp {
             "Copy Path(s)",
             "Clear Selected",
             create_label,
+            "Auto-update…",
             "Refresh Index",
             "Stop Indexing",
             "Stop All Indexing",
@@ -991,6 +996,12 @@ impl FlistWalkerApp {
                 }
                 RenderCommand::TabBar(RenderTabBarCommand::CreateNewTab) => {
                     self.create_new_tab();
+                }
+                RenderCommand::TabBar(RenderTabBarCommand::SetTabProtection {
+                    tab_id,
+                    protected,
+                }) => {
+                    self.set_tab_protected(tab_id, protected);
                 }
                 RenderCommand::TabBar(RenderTabBarCommand::CloseTab(index)) => {
                     self.close_tab_index(index);

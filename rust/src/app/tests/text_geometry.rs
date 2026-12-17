@@ -411,6 +411,7 @@ fn top_toolbar_geometry_preserves_order_baselines_and_query_space() {
         "Copy Path(s)",
         "Clear Selected",
         "Create File List",
+        "Auto-update…",
         "Refresh Index",
         "Stop Indexing",
         "Stop All Indexing",
@@ -732,4 +733,123 @@ fn ordinary_buttons_keep_a_common_baseline_and_center_cap_height() {
         );
         assert_vertical_ink_visible(apply, clip);
     }
+}
+
+#[test]
+fn auto_update_shares_button_baseline_with_create_even_with_font_offset() {
+    let scope = test_settings_scope("auto-update-ink");
+    let mut app = scope.app(test_root("auto-update-ink"), 30, String::new());
+    for (scale, offset) in [(1.0, -4.0), (1.25, 0.0), (2.0, 4.0)] {
+        let ctx = typography_context(scale, 16.0, offset);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 800.0));
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::app::render_panels::render_top_panel(&mut app, ui);
+                },
+            );
+        }
+        assert_toolbar_run(
+            &output,
+            &["Create File List", "Auto-update…"],
+            screen,
+            scale,
+        );
+        let (text, _) = painted_text(&output, "Auto-update…");
+        let ink = text.visual_bounding_rect();
+        let frame = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.contains(ink.center()) => Some(r.rect),
+                _ => None,
+            })
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .unwrap();
+        assert!(frame.contains_rect(ink), "ink={ink:?} button={frame:?}");
+        assert!(
+            (frame.center().y - ink.center().y).abs() * scale <= 1.5,
+            "ink={ink:?} button={frame:?}"
+        );
+    }
+}
+
+#[test]
+fn tab_menu_protection_blocks_middle_click_and_shortcut_until_unprotected() {
+    let scope = test_settings_scope("protect-menu");
+    let mut app = scope.app(test_root("protect-menu").join("Reports"), 30, String::new());
+    app.create_new_tab();
+    let ctx = egui::Context::default();
+    let frame = |app: &mut FlistWalkerApp, events| {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                render_tabs::render_tab_bar(app, ui);
+            },
+        );
+        app.dispatch_render_commands(&ctx);
+        output
+    };
+    let click = |app: &mut FlistWalkerApp, pos, button| {
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    frame(&mut app, vec![]);
+    for (label, protected) in [("Protect tab", true), ("Unprotect tab", false)] {
+        let output = frame(&mut app, vec![]);
+        let title = painted_text(&output, "Reports")
+            .0
+            .visual_bounding_rect()
+            .center();
+        click(&mut app, title, egui::PointerButton::Secondary);
+        frame(&mut app, vec![]);
+        let menu = frame(&mut app, vec![]);
+        let item = painted_text(&menu, label).0.visual_bounding_rect().center();
+        click(&mut app, item, egui::PointerButton::Primary);
+        assert_eq!(app.shell.tabs.get(0).unwrap().protected, protected);
+        app.switch_to_tab_index(0);
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let title = painted_text(&output, "Reports")
+            .0
+            .visual_bounding_rect()
+            .center();
+        click(&mut app, title, egui::PointerButton::Middle);
+        if protected {
+            assert_eq!(app.shell.tabs.len(), 2);
+            run_shortcuts_frame(
+                &mut app,
+                false,
+                vec![egui::Event::Key {
+                    key: egui::Key::W,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: gui_shortcut_modifiers(false),
+                }],
+            );
+            assert_eq!(app.shell.tabs.len(), 2);
+        }
+    }
+    assert_eq!(app.shell.tabs.len(), 1);
 }

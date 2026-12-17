@@ -1387,6 +1387,17 @@ impl FlistWalkerApp {
         self.enforce_tab_resource_budget();
     }
 
+    pub(super) fn set_tab_protected(&mut self, tab_id: u64, protected: bool) {
+        let Some(tab) = self.shell.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if tab.protected != protected {
+            tab.protected = protected;
+            self.mark_ui_state_dirty();
+            self.persist_ui_state_now();
+        }
+    }
+
     pub(super) fn set_tab_accent(&mut self, index: usize, accent: Option<TabAccentColor>) {
         let Some(tab) = self.shell.tabs.get_mut(index) else {
             return;
@@ -1493,6 +1504,12 @@ impl FlistWalkerApp {
             if self.shell.tabs.len() <= 1 {
                 self.set_notice("Cannot close the last tab");
             }
+            return;
+        }
+        if self.shell.tabs.get(index).is_some_and(|tab| tab.protected) {
+            self.set_notice(
+                "Tab protected. Right-click its title and choose Unprotect tab to close it.",
+            );
             return;
         }
         let closing_active = index == self.shell.tabs.active_tab_index();

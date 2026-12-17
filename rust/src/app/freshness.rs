@@ -82,6 +82,7 @@ impl FileListChange {
 
 #[derive(Clone, Debug)]
 pub(super) struct SnapshotFreshness {
+    pub(super) walked_root: Option<crate::indexer::WalkedRoot>,
     pub(super) request_id: u64,
     pub(super) root: PathBuf,
     pub(super) source: IndexSource,
@@ -106,6 +107,7 @@ impl SnapshotFreshness {
             request_id,
             root,
             source,
+            walked_root: None,
             acquired_at: SystemTime::now(),
             baseline,
             latest: current,

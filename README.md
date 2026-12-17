@@ -119,6 +119,7 @@ Tab switching still uses `Ctrl+Tab` / `Ctrl+Shift+Tab` on macOS.
 
 ## Session Restore
 
+- Right-click a tab and choose **Protect tab** to replace its close button with a lock and block middle-click and Ctrl+W (Cmd+W on macOS). Choose **Unprotect tab** to close it again. Enable **Restore previous tabs** in Settings to keep protected tabs across restarts.
 - Set `restore_tabs_enabled` to `true` in the runtime config file to restore the previous tab state on the next launch. Under Restore previous tabs in Settings, turn off Restore search queries (`restore_queries_enabled`, default `true`) to reopen tabs with empty search boxes.
 - Settings also offers System, Dark and Light themes (`theme`: `system` / `dark` / `light`, default `system`). The theme applies immediately after Save; query restoration applies on the next launch.
 - Restored fields include `root`, `query`, `Use FileList`, `Regex`, `Files`, `Folders`, and the active tab.

@@ -472,6 +472,7 @@ impl<W: Write> ChildWriter<W> {
 const DATA_FRAME_TRAILER: &[u8] = b"]}}";
 
 struct ChildSink {
+    walked_root: OnceLock<crate::indexer::WalkedRoot>,
     writer: Mutex<ChildWriter<std::io::Stdout>>,
 }
 impl ChildSink {
@@ -504,7 +505,16 @@ impl ChildSink {
                 .map(|(_, b)| b.clone())
                 .ok_or(())?
         };
+        let walked_root = self
+            .walked_root
+            .get()
+            .map(|root| {
+                wire::NativePath::encode(&root.path).map(|path| (path, root.identity.clone()))
+            })
+            .transpose()
+            .map_err(|_| ())?;
         self.emit(Event::Snapshot {
+            walked_root,
             source: wire,
             baseline,
             current,
@@ -524,6 +534,9 @@ impl ChildSink {
     }
 }
 impl IndexResponseSink for ChildSink {
+    fn record_walked_root(&self, root: crate::indexer::WalkedRoot) -> Result<(), ()> {
+        self.walked_root.set(root).map_err(|_| ())
+    }
     fn send(&self, response: IndexResponse) -> Result<(), ()> {
         match response {
             IndexResponse::Started { source, .. } => {
@@ -569,6 +582,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         .into_request(root)
         .map_err(anyhow::Error::msg)?;
     let sink = ChildSink {
+        walked_root: OnceLock::new(),
         writer: Mutex::new(ChildWriter::new(
             std::io::stdout(),
             req.request_id,

@@ -40,6 +40,7 @@ impl FlistWalkerApp {
             "".to_string(),
             "Tabs and roots".to_string(),
             tab_shortcuts,
+            "Right-click a tab — Protect or unprotect it. Restore previous tabs keeps protection after restart.".to_string(),
             format!("{primary}+Shift+T — Restore the most recently closed tab"),
             "Ctrl+Tab / Ctrl+Shift+Tab — Switch tabs".to_string(),
             format!("{primary}+1 … {primary}+9 — Switch to a numbered tab"),

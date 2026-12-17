@@ -131,8 +131,8 @@ struct PriorFileState {
     accessed: Option<SystemTime>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileSystemObjectIdentity {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileSystemObjectIdentity {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -162,6 +162,7 @@ pub struct FileListWriteTarget {
     content: Vec<u8>,
     prior: PriorFileState,
     parent_identity: FileSystemObjectIdentity,
+    requested_root: Option<PathBuf>,
     preserve_mtime_on_success: bool,
 }
 
@@ -170,6 +171,21 @@ pub struct FileListWritePlan {
     root: PathBuf,
     root_target: PathBuf,
     targets: Vec<FileListWriteTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WalkedRoot {
+    pub(crate) path: PathBuf,
+    pub(crate) identity: FileSystemObjectIdentity,
+}
+
+impl WalkedRoot {
+    pub(crate) fn capture(resolved: &Path) -> Result<Self> {
+        Ok(Self {
+            path: resolved.to_owned(),
+            identity: filelist_directory_identity(resolved)?,
+        })
+    }
 }
 
 impl FileListWritePlan {
@@ -637,7 +653,24 @@ pub fn plan_filelist_write_cancellable<C>(
 where
     C: Fn() -> bool,
 {
-    plan_filelist_write_cancellable_inner(root, entries, options, None, should_cancel)
+    plan_filelist_write_cancellable_inner(root, entries, options, None, None, should_cancel)
+}
+
+pub(crate) fn plan_walked_filelist(
+    root: &Path,
+    entries: &[PathBuf],
+    options: FileListWriteOptions,
+    walked: Option<&WalkedRoot>,
+    should_cancel: &impl Fn() -> bool,
+) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
+    let Some(walked) = walked else {
+        return Err(Box::new(FileListWriteReport::preflight_failed(
+            root.join("FileList.txt"),
+            root.to_owned(),
+            "Walker root unavailable. Retry Create File List.",
+        )));
+    };
+    plan_filelist_write_cancellable_inner(root, entries, options, Some(walked), None, should_cancel)
 }
 
 #[cfg(test)]
@@ -655,6 +688,7 @@ where
         root,
         entries,
         options,
+        None,
         Some(exclusive_ancestor_boundary),
         should_cancel,
     )
@@ -664,6 +698,7 @@ fn plan_filelist_write_cancellable_inner<C>(
     root: &Path,
     entries: &[PathBuf],
     options: FileListWriteOptions,
+    walked: Option<&WalkedRoot>,
     exclusive_ancestor_boundary: Option<&Path>,
     should_cancel: &C,
 ) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>>
@@ -674,20 +709,32 @@ where
     if should_cancel() {
         return Err(Box::new(FileListWriteReport::canceled(fallback_target)));
     }
-    validate_filelist_directory(root).map_err(|error| {
+    // Only the explicitly selected root may be a directory link. Pin the
+    // physical destination before discovery, consent, locking and replacement.
+    // Keep list rows and ancestor references relative to the selected alias.
+    let preflight_error = |error: anyhow::Error| {
         Box::new(FileListWriteReport::preflight_failed(
             fallback_target.clone(),
             root.to_path_buf(),
             error,
         ))
-    })?;
-    let root_target = preferred_root_filelist_write_target(root).map_err(|error| {
-        Box::new(FileListWriteReport::preflight_failed(
-            fallback_target.clone(),
-            root.to_path_buf(),
-            error,
-        ))
-    })?;
+    };
+    let destination = if let Some(walked) = walked {
+        let resolved = root.canonicalize().map_err(|e| preflight_error(e.into()))?;
+        if resolved != walked.path
+            || filelist_directory_identity(&resolved).map_err(preflight_error)? != walked.identity
+        {
+            return Err(preflight_error(anyhow::anyhow!(
+                "Walker root changed. Retry Create File List."
+            )));
+        }
+        resolved
+    } else {
+        validate_filelist_directory(root).map_err(preflight_error)?;
+        root.to_path_buf()
+    };
+    let root_target = preferred_root_filelist_write_target(&destination)
+        .map_err(|e| preflight_error(e.into()))?;
     let missing_consent = || {
         Box::new(FileListWriteReport::preflight_failed(
             root_target.clone(),
@@ -728,6 +775,15 @@ where
             error,
         ))
     })?;
+    if let Some(walked) = walked {
+        if walked.identity != root_write_target.parent_identity {
+            return Err(preflight_error(anyhow::anyhow!(
+                "FileList root changed during planning"
+            )));
+        }
+        root_write_target.requested_root = Some(root.to_owned());
+        validate_requested_root(&root_write_target).map_err(|e| preflight_error(e.into()))?;
+    }
     // A peer may have created the list while we serialized the entries.
     if !options.allow_root_overwrite && root_write_target.prior.bytes.is_some() {
         return Err(missing_consent());
@@ -735,6 +791,7 @@ where
     let mut targets = Vec::new();
 
     if options.propagate_to_ancestors {
+        let child_reference = root.join(root_target.file_name().expect("selected FileList name"));
         let mut ancestor = root.parent();
         'ancestors: while let Some(directory) = ancestor {
             // Regression guard: tests inject an exclusive fixture boundary so
@@ -751,11 +808,17 @@ where
                 if should_cancel() {
                     return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
                 }
-                let planned = plan_ancestor_append(parent_filelist, &root_target, should_cancel);
+                let planned =
+                    plan_ancestor_append(parent_filelist, &child_reference, should_cancel);
                 if should_cancel() {
                     return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
                 }
                 match planned {
+                    Ok(Some(target))
+                        if target.parent_identity == root_write_target.parent_identity =>
+                    {
+                        break 'ancestors
+                    }
                     Ok(Some(target)) => targets.push(target),
                     Ok(None) => {}
                     Err(_) => break 'ancestors,
@@ -774,7 +837,7 @@ where
     targets.push(root_write_target);
 
     Ok(FileListWritePlan {
-        root: root.to_path_buf(),
+        root: destination,
         root_target,
         targets,
     })
@@ -790,6 +853,15 @@ pub fn execute_filelist_write_plan<C>(
 where
     C: Fn() -> bool,
 {
+    for target in &plan.targets {
+        if let Err(error) = validate_requested_root(target) {
+            return FileListWriteReport::preflight_failed(
+                plan.root_target.clone(),
+                target.path.clone(),
+                error,
+            );
+        }
+    }
     let claim = match auto::reserve_write(plan) {
         Ok(claim) => claim,
         Err(error) => {
@@ -1280,7 +1352,23 @@ fn matches_filelist_bytes(
     Ok(reader.read(&mut [0])? == 0)
 }
 
+fn validate_requested_root(target: &FileListWriteTarget) -> std::io::Result<()> {
+    if let Some(link) = &target.requested_root {
+        let resolved = link.canonicalize()?;
+        if Some(resolved.as_path()) != target.path.parent()
+            || filelist_directory_identity(&resolved).map_err(std::io::Error::other)?
+                != target.parent_identity
+        {
+            return Err(std::io::Error::other(
+                "FileList root changed after planning",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn revalidate_filelist_target(target: &FileListWriteTarget) -> std::io::Result<()> {
+    validate_requested_root(target)?;
     revalidate_filelist_state(
         target,
         target.prior.bytes.as_deref(),
@@ -1435,6 +1523,7 @@ fn prepare_filelist_target(
         content,
         prior,
         parent_identity,
+        requested_root: None,
         preserve_mtime_on_success: kind == FileListWriteTargetKind::Ancestor,
     })
 }
@@ -1557,6 +1646,7 @@ where
             allow_root_overwrite: true,
             propagate_to_ancestors,
         },
+        None,
         exclusive_ancestor_boundary,
         should_cancel,
     )

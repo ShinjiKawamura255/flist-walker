@@ -187,6 +187,7 @@ pub(in crate::app) struct KindResolveResponse {
 }
 
 pub(in crate::app) struct FileListRequest {
+    pub(in crate::app) walked_root: Option<crate::indexer::WalkedRoot>,
     pub(in crate::app) request_id: u64,
     pub(in crate::app) tab_id: u64,
     pub(in crate::app) root: PathBuf,
