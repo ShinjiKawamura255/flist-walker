@@ -146,7 +146,9 @@ pub(super) fn apply_background_search_response(
     );
     tab.query_state.search_error = update.search_error;
     let response_failed = update.failed;
-    tab.notice = update.notice;
+    if tab.filelist_notice_search_id.take() != Some(response.request_id) || response_failed {
+        tab.notice = update.notice;
+    }
     let response_total_match_count = update.total_match_count;
     let local_sort = update.visible_results.is_none();
     let preserve_visible_until_local_sort = local_sort;
@@ -234,7 +236,17 @@ pub(super) fn apply_active_search_response(
     );
     app.shell.runtime.query_state.search_error = update.search_error;
     let response_failed = update.failed;
-    app.set_notice(update.notice);
+    // Completing the refresh search must not clear the save result or
+    // restore it over a more recent notice. A search error takes priority.
+    let active = app.shell.tabs.active_tab_index();
+    let refresh = app
+        .shell
+        .tabs
+        .get_mut(active)
+        .and_then(|tab| tab.filelist_notice_search_id.take());
+    if refresh != Some(response.request_id) || response_failed {
+        app.set_notice(update.notice);
+    }
     let response_total_match_count = update.total_match_count;
     app.shell.runtime.result_sort_mode = update.sort_mode;
     app.shell.runtime.result_sort_scope = update.sort_scope;
