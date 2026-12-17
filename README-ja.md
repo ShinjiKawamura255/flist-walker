@@ -33,7 +33,9 @@ GUIの `Refresh Index` は現在のタブを再試行します。応答待ちの
 
 ### FileList の自動更新
 
-既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable auto-update` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。次の `Create File List` で有効にするには、同じメニューの `Enable auto-update on creation` を選びます。自動更新の有効・無効と更新間隔は、同じ一覧を使うすべての PC に適用されます。全項目を読める更新担当の PC でだけ `Allow updates from this PC` を選びます。GUI で対象タブを表示している間に更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
+既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable auto-update` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。次の `Create File List` で有効にするには、同じメニューの `Enable auto-update on creation` を選びます。自動更新の有効・無効と更新間隔は、同じ一覧を使うすべての PC に適用されます。
+
+定期更新と `Update Now` には、対象フォルダーごとに `Let this PC update the FileList` をオンにします。この許可は操作中の PC にだけ適用されます。更新時はフォルダー全体を走査して一覧を置き換えるため、全項目を読める PC でだけオンにしてください。GUI で対象タブを表示している間に更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
 
 自動更新は毎回全フォルダーを並列で確認します。上限は 300 万件、FileList のサイズは 128 MiB です。上限を超えた場合や読み取れないフォルダーがある場合は、前回の一覧を保持します。走査中にファイルを確認済みの場所へ移動した場合は、移動が終わってから `Update Now` で再確認できます。
 

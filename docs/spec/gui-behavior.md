@@ -242,7 +242,8 @@
 ## SP-026 Snapshotの取得情報とroot FileListの変更確認
 - 検索欄の下には選択操作、FileList 作成・自動更新、インデックス更新・停止、プリセット・ヘルプの順に並べる。PIN 一覧は選択解除の隣に置く。履歴検索では適用・取消・ヘルプだけを表示する。[描画試験](../../rust/src/app/tests/text_geometry.rs) の `top_toolbar_geometry_preserves_order_baselines_and_query_space` と `auto_update_shares_button_baseline_with_create_even_with_font_offset` で表示順と文字位置を確認する。
 - `Auto-update…` で一覧の自動更新設定とこの PC の更新許可を別々に変更する。ツールチップで、自動更新の有効・無効と更新間隔は同じ一覧を使う全 PC に適用され、更新許可はこの PC の対象フォルダーに限ることを示す。メニューの操作と説明文は左揃えにし、折り返した行も単語間を引き伸ばさない。チェックボックスの中心はラベル1行目の字形の中央に揃える。GUI の変更確認が有効で、前面タブのルート FileList 読込が成功し、入力・検索終了から 3 秒経過後に期限を確認する。変更検出時は管理対象の検証済み一覧だけを自動再読込する。更新には通知からの再読込と同じ状態保持を使う。`Update Now` も間隔以外の検査を行う。`Check FileList settings` はメニューを開いたまま設定を再確認する。確認・更新の進行状況やエラーは既存のステータスバーに表示し、検索欄の上に行を追加しない。タブ変更・停止・終了で取消を要求し、失効した応答を破棄する（TC-238）。
-- 変更通知を保持している間も次の保存を検出し、保存された共有設定をチェック状態と間隔に反映する。各 PC の許可は独立に保つ。自動更新が有効で本文検証済みなら `Interval` と `Apply` で共有の間隔を変更できる（TC-239）。
+- 変更通知を保持している間も次の保存を検出し、保存された共有設定をチェック状態と間隔に反映する。各 PC の許可は独立に保つ。自動更新が有効で本文検証済みなら `Interval (hours)` と `Apply` で共有の間隔を変更できる（TC-239）。
+- 更新間隔のラベル、数値、`Apply` の文字の基準線を揃える。`Let this PC update the FileList` の下に、全件走査で一覧を置き換えるため全項目を読める PC で有効にするよう説明する。ツールチップには、この許可が定期更新と `Update Now` の両方に必要なことを示す。[メニュー描画試験](../../rust/src/app/filelist/shared.rs) の `auto_update_menu_keeps_wrapped_text_and_actions_left_aligned` で確認する。
 - 設定の問題は `Source` 横のアイコンで示す。未知キーは黄色い三角に !、記法エラーや本文の変更による停止は赤い丸に × とし、停止を優先する。ホバーで概要、クリックで正本パス、該当する行番号と原文、理由、修正方法を英語で示す。利用者のパス・原文はそのまま表示する。`Recheck` で再確認し、問題解消後はアイコンを消す。変更通知と停止が重なる場合は詳細内に `Refresh Index` を置く（TC-239）。
 ### Requirements
 - MUST: 成功したsnapshotがない初回index要求では、受付からsnapshot公開までSource欄に `Indexing…` を表示する。source確定前は `Detecting…`、workerのStarted応答後は選択されたFileList名またはWalkerを表示し、取得成功前のLoaded/Indexedや取得時刻は表示しない。未取得かつindex要求がない場合は `None · Not loaded` とする。

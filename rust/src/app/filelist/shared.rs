@@ -2,7 +2,7 @@
 //! checks are on the worker, even when the server is unreachable.
 use crate::app::{
     freshness::{FileListChange, FileObservation},
-    render::action_button,
+    render::{action_button, baseline_control},
     render_panels::aligned_checkbox,
     FlistWalkerApp, TabResourceLifecycle,
 };
@@ -21,6 +21,8 @@ use std::{
 };
 
 const UPDATE_SCOPE: &str = "Auto-update and its interval apply to all PCs using this FileList. Each PC needs separate permission to update it.";
+const LOCAL_PERMISSION: &str =
+    "Applies only to this PC and this folder. Required for scheduled updates and Update Now.";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Owner {
@@ -130,6 +132,39 @@ fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
         })();
         let _ = job.reply.try_send(result.map_err(|e| e.to_string()));
     }
+}
+
+fn interval_editor(ui: &mut egui::Ui, draft: &mut u64, hours: u64) -> bool {
+    let style = egui::TextStyle::Button;
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&style) + 2. * ui.spacing().button_padding.y);
+    ui.horizontal(|ui| {
+        ui.style_mut().drag_value_text_style = style.clone();
+        ui.spacing_mut().interact_size.y = height;
+        let label = baseline_control(ui, |ui| {
+            let caption = egui::RichText::new("Interval (hours)").text_style(style.clone());
+            ui.add_sized([0., height], egui::Label::new(caption).extend())
+        })
+        .on_hover_text(UPDATE_SCOPE);
+        let interval = egui::DragValue::new(&mut *draft).range(1..=8760);
+        // While typing, let the editor position text, selection and caret together.
+        let value = if ui.memory(|m| m.has_focus(ui.next_auto_id())) {
+            ui.add(interval)
+        } else {
+            baseline_control(ui, |ui| ui.add(interval))
+        };
+        value.labelled_by(label.id).on_hover_text(UPDATE_SCOPE);
+        ui.add_enabled(
+            *draft != hours,
+            action_button(egui::RichText::new("Apply").text_style(style)),
+        )
+        .on_hover_text(UPDATE_SCOPE)
+        .clicked()
+    })
+    .inner
 }
 
 impl FlistWalkerApp {
@@ -345,7 +380,7 @@ impl FlistWalkerApp {
             state.create = enabled.then(|| (tab, root.clone()));
         }
         if enabled {
-            ui.label("Default: 1 h locally, 24 h on remote or unknown storage. Allow this PC separately.");
+            ui.label("Default: 1 h locally, 24 h on remote or unknown storage. Grant permission separately on each PC.");
         }
     }
 
@@ -374,20 +409,12 @@ impl FlistWalkerApp {
             if let Some(info) = &state.info {
                 ui.add_enabled_ui(!pending, |ui| {
                     if info.enabled && !info.paused {
-                        ui.horizontal(|ui| {
-                            ui.label("Interval").on_hover_text(UPDATE_SCOPE);
-                            let interval = egui::DragValue::new(&mut state.interval_draft)
-                                .range(1..=8760)
-                                .suffix(" h");
-                            ui.add(interval).on_hover_text(UPDATE_SCOPE);
-                            let dirty = state.interval_draft != info.hours;
-                            if ui.add_enabled(dirty, action_button("Apply")).on_hover_text(UPDATE_SCOPE).clicked() {
-                                action = Some(Action::SetInterval {
-                                    hours: state.interval_draft,
-                                    expected: info.clone(),
-                                });
-                            }
-                        });
+                        if interval_editor(ui, &mut state.interval_draft, info.hours) {
+                            action = Some(Action::SetInterval {
+                                hours: state.interval_draft,
+                                expected: info.clone(),
+                            });
+                        }
                     } else if !info.paused {
                         ui.label(format!("Interval: {} h", info.hours)).on_hover_text(UPDATE_SCOPE);
                     }
@@ -403,13 +430,13 @@ impl FlistWalkerApp {
                         .changed() {
                         action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
                     }
-                    ui.label("Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
                     let mut approved = info.approved;
-                    if aligned_checkbox(ui, &mut approved, "Allow updates from this PC")
-                        .on_hover_text("This permission applies only to this PC and this folder.")
+                    if aligned_checkbox(ui, &mut approved, "Let this PC update the FileList")
+                        .on_hover_text(LOCAL_PERMISSION)
                         .changed() {
                         action = Some(Action::Permit(approved));
                     }
+                    ui.label("When enabled, this PC scans the whole folder and replaces the FileList. It must be able to read every entry.");
                     if info.paused {
                         ui.label("Select the icon beside Source for details.");
                         if info.enabled && info.reviewed.is_some() && ui.add(action_button("Accept edits and resume")).clicked() {
@@ -436,8 +463,8 @@ impl FlistWalkerApp {
                 ui.label(&state.message);
             } else if !pending {
                 if let Some(info) = state.info.as_ref().filter(|info| info.enabled && !info.paused) {
-                    ui.label(if info.approved { "This PC can update" } else { "Read only on this PC" })
-                        .on_hover_text(UPDATE_SCOPE);
+                    ui.label(if info.approved { "This PC can update the FileList" } else { "Updates from this PC are off" })
+                        .on_hover_text(LOCAL_PERMISSION);
                 }
             }
             if action.is_some() && !matches!(action, Some(Action::Inspect)) {
@@ -846,7 +873,7 @@ mod tests {
         frame(&mut app, vec![]);
         let after = frame(&mut app, vec![]);
         assert!(text_rect(&after, "Enable auto-update").is_some());
-        assert!(text_rect(&after, "Allow updates from this PC").is_some());
+        assert!(text_rect(&after, "Let this PC update the FileList").is_some());
         assert!(text_rect(&after, "Check FileList settings").is_some());
         frame(&mut app, click(button));
         let state = &mut app.shell.features.filelist.shared;
@@ -889,12 +916,14 @@ mod tests {
             std::thread::yield_now();
         }
         app.shell.features.filelist.shared.owner = app.shared_owner();
-        for (scale, enabled, offset) in [
-            (1.0, false, 0.),
-            (1., true, -3.),
-            (1.25, true, 3.),
-            (2.0, true, 0.),
+        for (scale, enabled, offset, hours) in [
+            (1.0, false, 0., 1),
+            (1., true, 0., 24),
+            (1., true, -3., 1),
+            (1.25, true, 3., 8760),
+            (2.0, true, 0., 1),
         ] {
+            app.shell.features.filelist.shared.interval_draft = hours;
             app.shell.features.filelist.shared.info = Some(Info {
                 enabled,
                 approved: enabled,
@@ -964,12 +993,32 @@ mod tests {
             frame(click(open, false));
             frame(vec![]);
             let output = frame(vec![]);
+            if enabled {
+                let baseline = |caption: &str| {
+                    let (shape, clip) = text(&output, caption);
+                    let row = &shape.galley.rows[0];
+                    assert_eq!(shape.galley.rows.len(), 1);
+                    assert!(
+                        clip.contains_rect(shape.visual_bounding_rect()),
+                        "{caption}"
+                    );
+                    shape.pos.y + row.pos.y + row.glyphs[0].pos.y
+                };
+                let reference = baseline("Apply");
+                for caption in ["Interval (hours)", &hours.to_string()] {
+                    let delta = (baseline(caption) - reference) * scale;
+                    assert!(
+                        delta.abs() <= 1.,
+                        "{caption} vs Apply: {delta}px at {scale}x, offset={offset}"
+                    );
+                }
+            }
             let (hint, clip) = text(
                 &output,
                 r#"For scheduled updates, enable "Check root FileList for changes" under Search in Settings."#,
             );
             assert!(clip.contains_rect(hint.visual_bounding_rect()));
-            let (warning, clip) = text(&output,"Authorized PCs replace this list from a full scan. Only allow PCs with access to all entries.");
+            let (warning, clip) = text(&output,"When enabled, this PC scans the whole folder and replaces the FileList. It must be able to read every entry.");
             assert!(warning.galley.rows.len() > 1);
             assert!(
                 !warning.galley.job.justify,
@@ -1039,11 +1088,16 @@ mod tests {
             if enabled {
                 hover(checkbox("Enable auto-update").0, scope);
                 hover(
-                    text(&output, "Interval").0.visual_bounding_rect().center(),
+                    text(&output, "Interval (hours)")
+                        .0
+                        .visual_bounding_rect()
+                        .center(),
                     scope,
                 );
             }
-            hover(checkbox("Allow updates from this PC").0, "only to this PC");
+            let permission = checkbox("Let this PC update the FileList").0;
+            hover(permission, "only to this PC and this folder");
+            hover(permission, "scheduled updates and Update Now");
             let (icon, toggle) = checkbox("Enable auto-update on creation");
             hover(icon, scope);
             if offset != 0. {

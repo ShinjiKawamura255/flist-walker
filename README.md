@@ -34,7 +34,9 @@ Use `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexi
 
 ### Automatic FileList updates
 
-Existing lists stay manual. For a folder whose entire contents may be listed, select `Auto-update…` → `Enable auto-update` in the GUI. For large lists, select `Review FileList before enabling updates` if shown, then reopen the menu. Choose `Enable auto-update on creation` to enable it the next time you use `Create File List`. The auto-update setting and interval apply to all PCs using that FileList. Select `Allow updates from this PC` only on computers with access to every entry. Keep the GUI and tab active for scheduled updates. Use `Update Now` to scan sooner.
+Existing lists stay manual. For a folder whose entire contents may be listed, select `Auto-update…` → `Enable auto-update` in the GUI. For large lists, select `Review FileList before enabling updates` if shown, then reopen the menu. Choose `Enable auto-update on creation` to enable it the next time you use `Create File List`. The auto-update setting and interval apply to all PCs using that FileList.
+
+For scheduled updates and `Update Now`, select `Let this PC update the FileList`. This permission applies only to this PC and this folder. Each update replaces the list with a full scan, so enable it only on PCs that can read every entry. Keep the GUI and tab active for scheduled updates. Use `Update Now` to scan sooner.
 
 Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList exceeds 128 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
 
