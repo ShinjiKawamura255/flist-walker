@@ -34,6 +34,7 @@ SHIPPED_FAMILY_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "0.34.0": ("FlistWalker-", "fw-"),
     "0.34.1": ("FlistWalker-", "fw-"),
     "0.34.2": ("FlistWalker-", "fw-"),
+    "0.35.0": ("FlistWalker-", "fw-"),
 }
 
 
