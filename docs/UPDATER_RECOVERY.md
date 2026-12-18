@@ -10,7 +10,7 @@ Once the updater has finished, reopen FlistWalker once to check the result. If *
 
 Use it when startup or update refuses a new update because transaction evidence is incomplete, inconsistent, or still present. Typical evidence includes updater marker, lock, acknowledgement, helper, new, backup, failed, or temporary files in the installation directory.
 
-When **Previous Update Failed** says recovery could not be verified, closing the warning leaves updates blocked for that session. Do not use `fw --update` to bypass the warning. The diagnostic record remains in place while recovery is pending. If an updater is still running, let it finish before assessing the installation.
+When **Previous Update Failed** says recovery could not be verified, closing the warning leaves updates blocked for that session. Do not use `fw --update` to bypass the warning. The diagnostic record remains in place while recovery is pending. This also applies when another process starts updating after this window opened. If an updater is still running, let it finish before assessing the installation.
 
 ## Stop And Preserve
 

@@ -9,6 +9,7 @@ mod manifest;
 mod release;
 mod staging;
 mod transaction;
+pub(crate) use transaction::{check_install_idle, TransactionBlocked};
 
 const SELF_UPDATE_DISABLE_FLAG_NAME: &str = "FLISTWALKER_DISABLE_SELF_UPDATE";
 const FORCE_UPDATE_CHECK_FAILURE_FLAG_NAME: &str = "FLISTWALKER_FORCE_UPDATE_CHECK_FAILURE";

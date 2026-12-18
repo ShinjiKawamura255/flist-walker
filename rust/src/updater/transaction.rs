@@ -27,6 +27,34 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+// Retain a conflict even if a peer completes before the worker reports it.
+#[derive(Debug)]
+pub(crate) struct TransactionBlocked(&'static str);
+
+impl std::fmt::Display for TransactionBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+fn require_idle(dir: &Path) -> Result<()> {
+    reject_existing(&dir.join(MARKER_FILE_NAME), "transaction marker").context(
+        TransactionBlocked("cannot rule out a pending update marker"),
+    )?;
+    reject_existing(&dir.join(LOCK_FILE_NAME), "transaction lock")
+        .context(TransactionBlocked("cannot rule out a pending update lock"))
+}
+
+pub(crate) fn check_install_idle(current_exe: &Path) -> Result<()> {
+    validate_regular_file(current_exe, "current executable")?;
+    let canonical = current_exe.canonicalize()?;
+    require_idle(
+        canonical
+            .parent()
+            .context("current executable has no parent")?,
+    )
+}
+
 const FAILURE_RECORD_FILE_NAME: &str = ".flistwalker-update-failure.json";
 const FAILURE_RECORD_VERSION: u32 = 1;
 const FAILURE_RECORD_MAX_BYTES: u64 = 16 * 1024;
@@ -164,8 +192,7 @@ pub(super) fn prepare_transaction_with_id_for_variant(
     };
     let marker_path = install_dir.join(MARKER_FILE_NAME);
     let lock_path = install_dir.join(LOCK_FILE_NAME);
-    reject_existing(&marker_path, "transaction marker")?;
-    reject_existing(&lock_path, "transaction lock")?;
+    require_idle(&install_dir)?;
     reject_existing(
         &ack_path(&install_dir, transaction_id),
         "helper acknowledgement",
@@ -181,7 +208,9 @@ pub(super) fn prepare_transaction_with_id_for_variant(
         &lock_path,
         format!("{transaction_id}\n{parent_pid}\n").as_bytes(),
     )
-    .context("failed to acquire updater transaction lock")?;
+    .context(TransactionBlocked(
+        "failed to acquire updater transaction lock",
+    ))?;
     owned.paths.push(lock_path.clone());
 
     let helper_path = helper_path(&install_dir, transaction_id);

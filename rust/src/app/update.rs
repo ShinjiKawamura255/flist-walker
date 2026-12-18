@@ -272,6 +272,23 @@ impl UpdateManager {
                     }),
                 ]
             }
+            UpdateResponse::RecoveryRequired { request_id, error } => {
+                if !self.settle_response(request_id) {
+                    return Vec::new();
+                }
+                self.state.prompt = None;
+                self.state.install_failure = None;
+                self.state.recovery_required = true;
+                self.state.previous_update_failure = Some(format!(
+                    "Wait for any other updater to finish before checking recovery. {}",
+                    normalize_text_for_display(&error)
+                ));
+                let mut commands = vec![UpdateCommand::Ui(UpdateUiCommand::SetNotice(
+                    "Update blocked. Leave the installation unchanged.".into(),
+                ))];
+                self.append_deferred_close_command(&mut commands);
+                commands
+            }
             UpdateResponse::Failed { request_id, error } => {
                 if !self.settle_response(request_id) {
                     return Vec::new();
