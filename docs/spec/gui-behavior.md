@@ -239,6 +239,8 @@
 - タブごとに表示中の文書と読書位置を関連付ける。別タブで別の文書を読んだ後やタブを並べ替えた後も、元のタブで同じ本文を保持していれば元の位置へ戻る。背景で検索・並べ替えが完了した場合は、選択パスが同じでも復帰時に再確認する。Preview をオフにすると表示中の要求を無効化し、オンに戻すとその時点の現在行を表示する。[描画・非同期回帰試験](../../rust/src/app/tests/paged_preview.rs) の `preview_reading_position_is_per_tab_and_document`、`background_search_rechecks_retained_preview_on_return`、`preview_checkbox_reopens_current_row_and_discards_hidden_response` で確認する。
 - MUST: 更新中も確定済み本文を維持する。追加読込に失敗した場合は背景タブでも本文を変更せず、理由をそのタブだけに表示し、binary/復号失敗/ファイル変更/上限到達後の続行は停止する。明示的な再読込は先頭から開始する。空ファイル、権限不足、削除、on-demand、I/O失敗を区別する。
 - MUST: UTF-8、BOM付きUTF-16 LE/BE、Shift-JIS、EUC-JP、Windows-1252を既存の優先順位で扱い、後続ページで最初に選んだ復号方式を変更しない。UTF-8 判定試料の末尾が未完の文字なら最大3 byte の有効な継続を先読みしてから方式を確定し、不正な継続は legacy 候補へ戻す。文字・CRLF・行途中のページ境界で重複や欠落を生じさせない。
+- 行末やファイル終端で判定用の末尾を切り捨てない。バイト上限が文字の途中に来たときだけ、その文字を検証するための続きも使う。[文字コードの境界試験](../../rust/src/ui_model/paged_preview.rs) `legacy_detection_keeps_the_entire_sample_at_eof_and_line_limits`、`legacy_sample_boundary_validates_only_the_split_character`。
+- Unix ではプレビュー対象が名前付きパイプに差し替わっても、初回・追加読込・同一性の再確認で書き手の接続を待たない。[差し替え試験](../../rust/src/ui_model/paged_preview.rs) `fifo_replacement_does_not_wait_for_a_writer_on_any_reopen`。
 - MUST: 追加要求は実行中1件と最新待機1件までとし、古い要求や別タブの応答を本文へ混入させない。ファイルの取得可能なID、size、mtimeの変化は `Changed` として拒否する。Windows の on-demand 判定は初回と追加時の両方で行う。
 - MUST: 拡張子に応じて Rust、Python、JavaScript、TypeScript、JSON、TOML、YAML、Markdown、shell、PowerShell、C、C++、HTML、CSV、TSV を色分けする。`.h` は C、正確な `.C` は C++ とする。CSV/TSV は表形式へ整形せず、セルの値の種類によらず同じ列を同じ色で本文上に色分けし、区切り文字は中立色で表示する。色数を超える列は8色の列色を循環して使う。空セルも列位置に数える。引用フィールド内の区切り文字と改行、および `""` による引用符エスケープを正しく扱い、引用フィールド内の改行では列位置を維持する。未対応形式、分類上限超過、解析失敗ではプレーン本文を維持する。HTML を実行・資源取得しない。
 - MUST: 色分けは初期ONとし、プレビュー内の切替は全タブ共通の当該GUIセッションにだけ適用する。OFFでも本文、行番号、コピー結果を変えない。色だけを状態の唯一の手掛かりにしない。
