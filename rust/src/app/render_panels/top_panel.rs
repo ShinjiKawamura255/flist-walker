@@ -417,10 +417,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             }
             let mut show_preview = app.shell.ui.show_preview();
             if centered_checkbox(ui, &mut show_preview, "Preview").changed() {
-                app.shell.ui.set_show_preview(show_preview);
-                if !show_preview {
-                    app.clear_preview_cache();
-                }
+                app.set_preview_visible(show_preview);
                 app.mark_ui_state_dirty();
                 app.persist_ui_state_now();
             }

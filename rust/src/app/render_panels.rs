@@ -357,7 +357,7 @@ fn render_paged_preview(
         view.scroll_offset = 0.0;
         view.scroll_generation = generation;
     }
-    let mut scroll = egui::ScrollArea::both().id_salt(("paged-preview", generation));
+    let mut scroll = egui::ScrollArea::both().id_salt(("paged-preview", view.tab_id, generation));
     if view.scroll_pages != 0 {
         scroll = scroll.vertical_scroll_offset(
             (view.scroll_offset + view.scroll_pages as f32 * body_height).max(0.0),
@@ -494,6 +494,7 @@ pub(super) fn render_results_and_preview(app: &mut FlistWalkerApp, ui: &mut egui
                             egui::ScrollArea::vertical()
                                 .id_salt((
                                     "preview-details",
+                                    app.paged_preview_view.tab_id,
                                     app.paged_preview_view.display_generation,
                                 ))
                                 .max_height(preview_height)

@@ -465,6 +465,10 @@ impl AppRuntimeState {
         Ok(())
     }
 
+    pub(super) fn set_preview_display_id(&mut self, request_id: u64) {
+        self.committed.preview_display_id = request_id;
+    }
+
     pub(super) fn set_preview_page_error(
         &mut self,
         error: Option<crate::ui_model::PreviewPageError>,

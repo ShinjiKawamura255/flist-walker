@@ -39,7 +39,7 @@ pub(super) struct PagedPreviewView {
     pub(super) busy: bool,
     pub(super) revalidate_pending: bool,
     pub(super) display_generation: u64,
-    tab_id: Option<u64>,
+    pub(super) tab_id: Option<u64>,
     path: Option<std::path::PathBuf>,
     request_id: Option<u64>,
     pub(super) color_enabled: bool,
@@ -232,6 +232,7 @@ impl FlistWalkerApp {
         // A settled document can be retained without an in-flight request or reload flag.
         if let Some(document) = self.paged_preview_for_current() {
             let path = document.header.path.clone();
+            self.paged_preview_view.display_generation = self.shell.runtime.preview_display_id;
             self.paged_preview_view.tab_id = self.current_tab_id();
             self.paged_preview_view.path = Some(path);
             self.paged_preview_view.error = self.shell.runtime.preview_page_error;
@@ -311,8 +312,7 @@ impl FlistWalkerApp {
         self.paged_preview_view.tab_id = self.current_tab_id();
         self.paged_preview_view.path = Some(path.to_path_buf());
         self.paged_preview_view.request_id = Some(request_id);
-        self.paged_preview_view.display_generation =
-            self.paged_preview_view.display_generation.saturating_add(1);
+        self.paged_preview_view.display_generation = request_id;
     }
 
     pub(super) fn request_paged_preview_more(&mut self) {
@@ -386,6 +386,12 @@ impl FlistWalkerApp {
                         .runtime
                         .set_preview_document(Arc::clone(document))
                         .expect("preview response replacement admitted before apply");
+                    if !response.is_more {
+                        self.shell
+                            .runtime
+                            .set_preview_display_id(response.request_id);
+                        self.paged_preview_view.display_generation = response.request_id;
+                    }
                     self.paged_preview_view.error = None;
                 }
             }
