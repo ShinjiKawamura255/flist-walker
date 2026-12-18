@@ -348,6 +348,69 @@ fn tc_174_named_roots_and_search_presets_round_trip_without_reserving_query_word
 }
 
 #[test]
+fn tc_174_save_preset_rejects_custom_ignore_before_writing_catalog() {
+    let root = test_root("preset-custom-ignore");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("visible.md"), "").unwrap();
+    fs::write(root.join("excluded.md"), "").unwrap();
+    let ignore = root.join("ignore.txt");
+    fs::write(&ignore, "excluded\n").unwrap();
+    let (mut direct, settings) = cli_command_with_settings("preset-custom-ignore");
+    let home = settings.parent().unwrap();
+    let catalog = settings.join(".flistwalker_search_catalog.json");
+    let query = ["--cli", "--source", "walker", "ext:md", "--root"];
+    let rejected = || {
+        let result = cli_command_in_settings(home)
+            .args(query)
+            .arg(&root)
+            .args(["--save-preset", "md", "--ignore-file"])
+            .arg(&ignore)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8_lossy(&result.stderr);
+        for message in ["--ignore-file", "--save-preset", "directly"] {
+            assert!(error.contains(message), "{error}");
+        }
+    };
+    rejected();
+    assert!(!catalog.exists());
+    assert_eq!(fs::read_dir(home).unwrap().count(), 0);
+    let filtered = direct
+        .args(query)
+        .arg(&root)
+        .arg("--ignore-file")
+        .arg(&ignore)
+        .output()
+        .unwrap();
+    assert!(filtered.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&filtered.stdout).trim(),
+        "visible.md"
+    );
+
+    let saved = cli_command_in_settings(home)
+        .args(query)
+        .arg(&root)
+        .args(["--save-preset", "md", "--no-ignore"])
+        .output()
+        .unwrap();
+    assert!(saved.status.success());
+    let before = fs::read(&catalog).unwrap();
+    rejected();
+    assert_eq!(fs::read(&catalog).unwrap(), before);
+    let applied = cli_command_in_settings(home)
+        .args(["--cli", "--preset", "md"])
+        .output()
+        .unwrap();
+    assert!(applied.status.success());
+    assert!(String::from_utf8_lossy(&applied.stdout).contains("excluded.md"));
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn tc_174_cli_resave_preserves_preset_search_text_and_name_only_lookup() {
     let root = test_root("preset-search-text-cli");
     fs::create_dir_all(&root).unwrap();

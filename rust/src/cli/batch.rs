@@ -14,7 +14,7 @@ use crate::actions::{
     AuthorizedActionGuard, AuthorizedActionOutcome, AuthorizedActionReport,
     AuthorizedActionRequest,
 };
-use crate::cli_tui::{run_cli_tui, CliTuiOptions, CliTuiOutcome};
+use crate::cli_tui::{run_cli_tui_with_ignore_source, CliTuiOptions, CliTuiOutcome};
 use crate::command_exec::{execute_external_command, ExecOptions, ExecOutcome, ExecReport};
 use crate::ignore_list::{
     ensure_ignore_list_sample, load_ignore_terms_from_current_exe_result,
@@ -296,7 +296,8 @@ fn run_interactive(args: &Args) -> Result<ExitCode> {
         }
     };
     let options = cli_tui_options(args, load_cli_tui_ignore_terms(args)?);
-    Ok(match run_cli_tui(&root, &options)? {
+    let outcome = run_cli_tui_with_ignore_source(&root, &options, args.ignore_file.is_some())?;
+    Ok(match outcome {
         CliTuiOutcome::Selected { paths, root } => {
             if let Some(template) = parse_exec_template(args).expect("validated --exec") {
                 let cancelled = install_cli_signal_handler()?;

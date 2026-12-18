@@ -331,8 +331,14 @@ pub(super) fn handle_preset_key(state: &mut TuiState, key: KeyEvent) -> KeyActio
             KeyCode::Char('n') | KeyCode::Char('N')
                 if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
             {
-                modal.phase = PresetPhase::Name;
-                modal.error = None;
+                if state.custom_ignore_file && modal.snapshot.ignore_enabled {
+                    modal.error = Some(
+                        "Cannot save --ignore-file. Run directly or turn Ignore off in F2.".into(),
+                    );
+                } else {
+                    modal.phase = PresetPhase::Name;
+                    modal.error = None;
+                }
             }
             KeyCode::Up => modal.selected = modal.selected.saturating_sub(1),
             KeyCode::Down => {
@@ -438,7 +444,7 @@ pub(super) fn render_presets<W: super::render::Rows>(
     match &modal.phase {
         PresetPhase::List => {
             if let Some(catalog) = &modal.catalog {
-                if catalog.presets.is_empty() {
+                if catalog.presets.is_empty() && modal.error.is_none() {
                     lines.push("No presets — press N to save the current search".into());
                 }
                 let visible = (height as usize).saturating_sub(lines.len());
@@ -487,6 +493,45 @@ pub(super) fn render_presets<W: super::render::Rows>(
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn tc_174_tui_custom_ignore_blocks_only_saving_with_ignore_enabled() {
+        let mut state = TuiState::new("ext:md");
+        state.root = std::env::temp_dir();
+        state.custom_ignore_file = true;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        state.open_presets();
+        state.preset_modal.as_mut().unwrap().catalog = Some(Arc::new(SearchCatalog::default()));
+        handle_preset_key(&mut state, key(KeyCode::Char('n')));
+        let modal = state.preset_modal.as_ref().unwrap();
+        assert!(matches!(modal.phase, PresetPhase::List));
+        assert!(modal.error.as_deref().unwrap().contains("--ignore-file"));
+        let mut output = Vec::new();
+        render_presets(&mut output, modal, false, false, 80, 6).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(rendered.contains("--ignore-file"));
+        assert!(!rendered.contains("press N to save"));
+        assert!(matches!(
+            handle_preset_key(&mut state, key(KeyCode::Enter)),
+            KeyAction::Continue
+        ));
+        assert!(state.pending_preset.is_none());
+        handle_preset_key(&mut state, key(KeyCode::Esc));
+        assert_eq!(state.query, "ext:md");
+
+        state.runtime_options.ignore_enabled = false;
+        state.open_presets();
+        handle_preset_key(&mut state, key(KeyCode::Char('N')));
+        handle_preset_key(&mut state, key(KeyCode::Char('m')));
+        let KeyAction::PresetOperation(PresetOperation::Create(snapshot)) =
+            handle_preset_key(&mut state, key(KeyCode::Enter))
+        else {
+            panic!("expected to save with Ignore off");
+        };
+        assert_eq!(snapshot.name, "m");
+        assert!(!snapshot.ignore_enabled);
+    }
+
     #[test]
     fn alignment_preset_modal_consumes_actions_and_keeps_failed_draft() {
         let mut state = TuiState::new("main");

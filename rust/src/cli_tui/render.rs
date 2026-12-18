@@ -258,6 +258,7 @@ pub(super) fn render_at<W: Rows>(
             state.emacs_keybindings_enabled,
             width,
             height,
+            &mut state.help_scroll,
         )?;
     } else if let Some(options_overlay) = state.options_overlay.as_ref() {
         render_options_overlay(
@@ -669,48 +670,75 @@ pub(super) fn render_help_overlay<W: Rows>(
     emacs_keybindings_enabled: bool,
     width: u16,
     height: u16,
+    scroll: &mut usize,
 ) -> Result<()> {
     let close_help = if emacs_keybindings_enabled {
         "Enter / Esc / Ctrl+G close help | Ctrl+C exit"
     } else {
         "Enter / Esc close help | Ctrl+C exit"
     };
-    let mut lines = vec!["Help".to_string(), close_help.to_string()];
-    match context {
-        HelpContext::Normal if emacs_keybindings_enabled => lines.extend([
-            "Enter/Ctrl+J/Ctrl+M output | Tab/Shift+Tab/Ctrl+I pin".to_string(),
-            "arrows/Ctrl+P/Ctrl+N move | PageUp/Alt+V and PageDown/Ctrl+V".to_string(),
-            "Ctrl+O open current | Shift+Enter reveal current".to_string(),
-            "Ctrl+G clear query and pins | Ctrl+R search history".to_string(),
-            "F2 options | F3 sort | F4 roots | F5 refresh | F6 FileList | F7 presets | Alt+P preview | F1 help".to_string(),
-        ]),
-        HelpContext::Normal => lines.extend([
-            "Enter output selection | Tab/Shift+Tab pin | arrows/Page move".to_string(),
-            "Emacs shortcuts disabled by runtime config".to_string(),
-            "Ctrl+O open current | Shift+Enter reveal current".to_string(),
-            "F2 options | F3 sort | F4 roots | F5 refresh | F6 FileList | F7 presets | Alt+P preview | F1 help".to_string(),
-        ]),
-        HelpContext::History => lines.extend([
-            "History search is paused while help is open.".to_string(),
+    let lines: &[&str] = match context {
+        HelpContext::Normal if emacs_keybindings_enabled => &[
+            "Enter/Ctrl+J/Ctrl+M output | Tab/Shift+Tab/Ctrl+I pin",
+            "arrows/Ctrl+P/Ctrl+N move | PageUp/Alt+V and PageDown/Ctrl+V",
+            "Ctrl+O open current | Shift+Enter reveal current",
+            "Ctrl+G clear query and pins | Ctrl+R search history",
+            "F2 options | F3 sort | F4 roots | F5 refresh | F6 FileList | F7 presets | Alt+P preview | F1 help",
+        ],
+        HelpContext::Normal => &[
+            "Enter output selection | Tab/Shift+Tab pin | arrows/Page move",
+            "Emacs shortcuts disabled by runtime config",
+            "Ctrl+O open current | Shift+Enter reveal current",
+            "F2 options | F3 sort | F4 roots | F5 refresh | F6 FileList | F7 presets | Alt+P preview | F1 help",
+        ],
+        HelpContext::History => &[
+            "History search is paused while help is open.",
             if emacs_keybindings_enabled {
                 "Close help to use Enter, Esc/Ctrl+G, edit, or navigation."
             } else {
                 "Close help to use Enter, Esc, edit, or navigation."
-            }
-            .to_string(),
-        ]),
-        HelpContext::FileList => lines.extend([
-            "FileList creation is settling; no result is accepted before it finishes.".to_string(),
+            },
+        ],
+        HelpContext::FileList => &[
+            "FileList creation is settling; no result is accepted before it finishes.",
             if emacs_keybindings_enabled {
                 "Enter selects after cancellation, F4 chooses a root, Esc/Ctrl+G/Ctrl+C exits after settlement."
             } else {
                 "Enter selects after cancellation, F4 chooses a root, Esc/Ctrl+C exits after settlement."
-            }
-            .to_string(),
-        ]),
+            },
+        ],
+    };
+    let width = usize::from(width).max(1);
+    let height = usize::from(height);
+    let mut rows = Vec::new();
+    for line in std::iter::once(close_help).chain(lines.iter().copied()) {
+        // Keep each shortcut with its description when it fits. These are
+        // static ASCII help strings, never paths or user input.
+        let mut rest = line;
+        while rest.len() > width {
+            let prefix = &rest[..width];
+            let end = prefix
+                .rfind(" |")
+                .or_else(|| prefix.rfind(' '))
+                .unwrap_or(width);
+            rows.push(&rest[..end]);
+            rest = rest[end..].trim_start_matches([' ', '|']);
+        }
+        rows.push(rest);
     }
-    for (row, line) in lines.into_iter().take(height as usize).enumerate() {
-        terminal_output.text(row as u16, &clip_to_width(&line, width as usize))?;
+    let visible = height.saturating_sub(1);
+    let last = rows.len().saturating_sub(visible);
+    *scroll = (*scroll).min(last);
+    if height > 0 {
+        let title = if last > 0 {
+            "Help | Up/Down scroll | Esc close"
+        } else {
+            "Help"
+        };
+        terminal_output.text(0, &clip_to_width(title, width))?;
+    }
+    for (row, line) in rows.into_iter().skip(*scroll).take(visible).enumerate() {
+        terminal_output.text(row as u16 + 1, line)?;
     }
     Ok(())
 }
@@ -752,7 +780,7 @@ pub(super) fn print_highlighted<W: Rows>(
     color_enabled: bool,
 ) -> Result<()> {
     let marker = clip_to_width(marker, width as usize);
-    let text = clip_to_width(text, width.saturating_sub(2) as usize);
+    let (text, gap) = result_label(text, width.saturating_sub(2) as usize);
     let terminal_output = terminal_output.at(0, row, cells(&marker) + cells(&text))?;
     terminal_output.extend_from_slice(marker.as_bytes());
     if !color_enabled || positions.is_empty() {
@@ -761,10 +789,16 @@ pub(super) fn print_highlighted<W: Rows>(
     }
     let mut highlighted = false;
     let mut offset = 0;
-    for cluster in text.graphemes(true) {
+    for (byte, cluster) in text.grapheme_indices(true) {
         let end = offset + cluster.chars().count();
-        let next = (offset..end).any(|i| positions.contains(&i));
-        offset = end;
+        let next = if let Some((_, resume)) = gap.filter(|(at, _)| *at == byte) {
+            offset = resume;
+            false
+        } else {
+            let hit = (offset..end).any(|i| positions.contains(&i));
+            offset = end;
+            hit
+        };
         if next != highlighted {
             if next {
                 queue!(terminal_output, SetForegroundColor(Color::Yellow))?;
@@ -779,6 +813,38 @@ pub(super) fn print_highlighted<W: Rows>(
         queue!(terminal_output, ResetColor)?;
     }
     Ok(())
+}
+
+// The gap maps the ellipsis byte in the rendered label to the original
+// character offset of the suffix used by the query highlighter.
+fn result_label(path: &str, width: usize) -> (String, Option<(usize, usize)>) {
+    if width < 2 || path.len() <= width {
+        return (clip_to_width(path, width), None);
+    }
+    let safe;
+    let path = if path.chars().any(char::is_control) {
+        safe = path.chars().map(terminal_safe_char).collect::<String>();
+        safe.as_str()
+    } else {
+        path
+    };
+    if !path.is_ascii() && cells(path) <= width {
+        return (path.to_owned(), None);
+    }
+    let mut label = clip_to_width(path, (width - 1) / 3);
+    let mut budget = width - 1 - cells(&label);
+    let mut start = path.len();
+    for (byte, cluster) in path.grapheme_indices(true).rev() {
+        let Some(left) = budget.checked_sub(cluster_width(cluster)) else {
+            break;
+        };
+        start = byte;
+        budget = left;
+    }
+    let gap = (label.len(), path[..start].chars().count());
+    label.push('…');
+    label.push_str(&path[start..]);
+    (label, Some(gap))
 }
 
 // Count control replacements as printed cells, including both halves of CRLF.
