@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use encoding_rs::{EUC_JP, SHIFT_JIS, WINDOWS_1252};
+use encoding_rs::{DecoderResult, EUC_JP, SHIFT_JIS, WINDOWS_1252};
 
 use super::preview_time::format_local_system_time;
 use super::{
@@ -280,8 +280,7 @@ impl PagedTextPreview {
         if !path_metadata.is_file() {
             return Err(PreviewPageError::ReadFailed);
         }
-        let mut file = File::open(path).map_err(classify_io_error)?;
-        let metadata = file.metadata().map_err(classify_io_error)?;
+        let (mut file, metadata) = open_preview_file(path)?;
         if metadata.len() == 0 {
             return Err(PreviewPageError::Empty);
         }
@@ -291,26 +290,19 @@ impl PagedTextPreview {
             return Err(PreviewPageError::Canceled);
         }
         let header = PreviewHeader::from_metadata(path, Some(&metadata), symlink_metadata.as_ref());
-        // Keep the page budget at 64 KiB while probing at most the remainder of
-        // one UTF-8 scalar beyond the encoding sample.
-        let sample_size = metadata.len().min((INITIAL_BYTE_LIMIT + 3) as u64) as usize;
-        let mut sample = vec![0u8; sample_size];
-        file.read_exact(&mut sample).map_err(classify_io_error)?;
-        if sample.is_empty() {
-            return Err(PreviewPageError::Empty);
-        }
-        let sample_cap = sample.len().min(INITIAL_BYTE_LIMIT);
-        let sample_window = &sample[..sample_cap];
+        let sample_cap = metadata.len().min(INITIAL_BYTE_LIMIT as u64) as usize;
+        let mut sample_window = vec![0u8; sample_cap];
+        file.read_exact(&mut sample_window)
+            .map_err(classify_io_error)?;
+        let mut lookahead = (&mut file).take(metadata.len() - sample_cap as u64);
         let sample_boundary = sample_window
             .iter()
             .enumerate()
             .filter(|(_, byte)| **byte == b'\n')
             .nth(max_lines.saturating_sub(1))
             .map_or(sample_cap, |(index, _)| index + 1);
-        let (mut encoding, bom_len) = detect_encoding(
-            &sample_window[..sample_boundary],
-            &sample[sample_boundary..],
-        )?;
+        let (mut encoding, bom_len) =
+            detect_encoding(&sample_window[..sample_boundary], &mut lookahead)?;
         if encoding == PreviewEncoding::Utf8
             && sample_window[..sample_boundary].iter().all(u8::is_ascii)
             && sample_boundary < sample_cap
@@ -319,7 +311,7 @@ impl PagedTextPreview {
             // identify Japanese text on the next page without accepting late NULs
             // or treating an isolated invalid byte as Windows-1252.
             if let Ok((candidate @ (PreviewEncoding::ShiftJis | PreviewEncoding::EucJp), _)) =
-                detect_encoding(sample_window, &sample[sample_cap..])
+                detect_encoding(&sample_window, &mut lookahead)
             {
                 encoding = candidate;
             }
@@ -358,10 +350,7 @@ impl PagedTextPreview {
         if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) || canceled() {
             return false;
         }
-        let Ok(file) = File::open(path) else {
-            return false;
-        };
-        let Ok(metadata) = file.metadata() else {
+        let Ok((file, metadata)) = open_preview_file(path) else {
             return false;
         };
         FileIdentity::from_file(&file, &metadata) == self.cursor.identity
@@ -384,8 +373,7 @@ impl PagedTextPreview {
         if canceled() {
             return Err(PreviewPageError::Canceled);
         }
-        let mut file = File::open(path).map_err(classify_io_error)?;
-        let metadata = file.metadata().map_err(classify_io_error)?;
+        let (mut file, metadata) = reopen_preview_file(path)?;
         let identity = FileIdentity::from_file(&file, &metadata);
         if identity != self.cursor.identity {
             return Err(PreviewPageError::Changed);
@@ -483,11 +471,8 @@ impl PagedTextPreview {
 
     fn verify_identity(&self, path: &Path, file: &File) -> Result<(), PreviewPageError> {
         let handle = FileIdentity::from_file(file, &file.metadata().map_err(classify_io_error)?);
-        let current_file = File::open(path).map_err(classify_io_error)?;
-        let current = FileIdentity::from_file(
-            &current_file,
-            &current_file.metadata().map_err(classify_io_error)?,
-        );
+        let (current_file, metadata) = reopen_preview_file(path)?;
+        let current = FileIdentity::from_file(&current_file, &metadata);
         if handle != self.cursor.identity || current != self.cursor.identity {
             return Err(PreviewPageError::Changed);
         }
@@ -704,6 +689,35 @@ enum RawAvailability {
     TotalBudget,
 }
 
+// Skip known special files before opening. The handle check below remains
+// necessary for replacements between metadata and open.
+fn reopen_preview_file(path: &Path) -> Result<(File, Metadata), PreviewPageError> {
+    if !std::fs::metadata(path)
+        .map_err(classify_io_error)?
+        .is_file()
+    {
+        return Err(PreviewPageError::Changed);
+    }
+    open_preview_file(path)
+}
+
+fn open_preview_file(path: &Path) -> Result<(File, Metadata), PreviewPageError> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // A FIFO may replace a regular file between any path check and open.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(classify_io_error)?;
+    let metadata = file.metadata().map_err(classify_io_error)?;
+    if !metadata.is_file() {
+        return Err(PreviewPageError::Changed);
+    }
+    Ok((file, metadata))
+}
+
 fn classify_io_error(error: std::io::Error) -> PreviewPageError {
     match error.kind() {
         std::io::ErrorKind::NotFound => PreviewPageError::NotFound,
@@ -714,7 +728,7 @@ fn classify_io_error(error: std::io::Error) -> PreviewPageError {
 
 fn detect_encoding(
     bytes: &[u8],
-    boundary_lookahead: &[u8],
+    lookahead: &mut impl Read,
 ) -> Result<(PreviewEncoding, usize), PreviewPageError> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Ok((PreviewEncoding::Utf8, 3));
@@ -728,9 +742,44 @@ fn detect_encoding(
     if bytes.contains(&0) {
         return Err(PreviewPageError::Binary);
     }
+    // EOF and complete lines must decode in full. Only a scalar cut by the
+    // byte budget may use more input. Share that prefix across codec probes.
+    let mut extra = [0u8; 3];
+    let mut filled = 0;
+    let mut completes = |encoding, partial: &[u8]| -> Result<bool, PreviewPageError> {
+        if bytes.len() != INITIAL_BYTE_LIMIT || partial.is_empty() {
+            return Ok(false);
+        }
+        if encoding == PreviewEncoding::EucJp
+            && matches!(partial, [0x8f, second] if !(0xa1..=0xfe).contains(second))
+        {
+            return Ok(false);
+        }
+        let width = scalar_width(encoding, partial[0])?;
+        if width <= partial.len() {
+            return Ok(false);
+        }
+        let missing = width - partial.len();
+        while filled < missing {
+            let n = lookahead
+                .read(&mut extra[filled..missing])
+                .map_err(classify_io_error)?;
+            if n == 0 {
+                return Ok(false);
+            }
+            filled += n;
+        }
+        let mut scalar = [0u8; 4];
+        scalar[..partial.len()].copy_from_slice(partial);
+        scalar[partial.len()..width].copy_from_slice(&extra[..missing]);
+        Ok(decode_scalar(encoding, &scalar[..width]).is_ok())
+    };
     match std::str::from_utf8(bytes) {
         Ok(_) => return Ok((PreviewEncoding::Utf8, 0)),
-        Err(error) if valid_utf8_boundary(bytes, boundary_lookahead, &error) => {
+        Err(error)
+            if error.error_len().is_none()
+                && completes(PreviewEncoding::Utf8, &bytes[error.valid_up_to()..])? =>
+        {
             return Ok((PreviewEncoding::Utf8, 0));
         }
         Err(_) => {}
@@ -740,44 +789,27 @@ fn detect_encoding(
         (PreviewEncoding::EucJp, EUC_JP),
         (PreviewEncoding::Windows1252, WINDOWS_1252),
     ] {
-        for trim in 0..=2usize.min(bytes.len().saturating_sub(1)) {
-            if codec
-                .decode_without_bom_handling_and_without_replacement(&bytes[..bytes.len() - trim])
-                .is_some()
-            {
-                return Ok((encoding, 0));
+        let mut decoder = codec.new_decoder_without_bom_handling();
+        let mut output = [0u8; 4096];
+        let mut input = bytes;
+        loop {
+            let (result, read, _) =
+                decoder.decode_to_utf8_without_replacement(input, &mut output, true);
+            input = &input[read..];
+            match result {
+                DecoderResult::OutputFull => continue,
+                DecoderResult::InputEmpty => return Ok((encoding, 0)),
+                DecoderResult::Malformed(count, 0)
+                    if input.is_empty()
+                        && completes(encoding, &bytes[bytes.len() - usize::from(count)..])? =>
+                {
+                    return Ok((encoding, 0));
+                }
+                DecoderResult::Malformed(..) => break,
             }
         }
     }
     Err(PreviewPageError::DecodeFailed)
-}
-
-fn valid_utf8_boundary(bytes: &[u8], lookahead: &[u8], error: &std::str::Utf8Error) -> bool {
-    if error.error_len().is_some() {
-        return false;
-    }
-    let Some(partial) = bytes.get(error.valid_up_to()..) else {
-        return false;
-    };
-    let width: usize = match partial.first() {
-        Some(0xC2..=0xDF) => 2,
-        Some(0xE0..=0xEF) => 3,
-        Some(0xF0..=0xF4) => 4,
-        _ => return false,
-    };
-    let Some(missing) = width.checked_sub(partial.len()) else {
-        return false;
-    };
-    if missing == 0 {
-        return false;
-    }
-    let Some(completion) = lookahead.get(..missing) else {
-        return false;
-    };
-    let mut scalar = [0u8; 4];
-    scalar[..partial.len()].copy_from_slice(partial);
-    scalar[partial.len()..width].copy_from_slice(completion);
-    std::str::from_utf8(&scalar[..width]).is_ok()
 }
 
 fn scalar_width(encoding: PreviewEncoding, first: u8) -> Result<usize, PreviewPageError> {
@@ -907,6 +939,151 @@ mod tests {
         let path = std::env::temp_dir().join(format!("flistwalker-paged-{name}-{nonce}.txt"));
         fs::write(&path, bytes).expect("write preview fixture");
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_replacement_does_not_wait_for_a_writer_on_any_reopen() {
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use std::{sync::mpsc, time::Duration};
+
+        let path = fixture("fifo-swap", &b"line\n".repeat(101));
+        let original = File::open(&path).unwrap();
+        let first = PagedTextPreview::initial(&path, &|| false).unwrap();
+        assert_eq!(first.state(), PreviewPageState::More);
+        let (tx, rx) = mpsc::channel();
+        let target = path.clone();
+        let worker = std::thread::spawn(move || {
+            // Swap after the path metadata check, before opening the handle.
+            let checks = std::cell::Cell::new(0);
+            let head = PagedTextPreview::initial(&target, &|| {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    fs::remove_file(&target).unwrap();
+                    let fifo = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: fifo is a live, NUL-terminated path.
+                    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+                }
+                false
+            });
+            let more = first.read_more(&target, &|| false);
+            let verify = first.verify_identity(&target, &original);
+            let unchanged = first.unchanged(&target, &|| false);
+            let _ = tx.send((head.map(|_| ()), more.map(|_| ()), verify, unchanged));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            // Release a regressed blocking open without blocking the test itself.
+            let _writer = File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+        }
+        fs::remove_file(path).unwrap();
+        let (head, more, verify, unchanged) = result.expect("FIFO open waited for a writer");
+        worker.join().unwrap();
+        assert_eq!(head, Err(PreviewPageError::Changed));
+        assert_eq!(more, Err(PreviewPageError::Changed));
+        assert_eq!(verify, Err(PreviewPageError::Changed));
+        assert!(!unchanged);
+    }
+
+    #[test]
+    fn legacy_detection_keeps_the_entire_sample_at_eof_and_line_limits() {
+        for (raw, text, encoding) in [
+            (&b"1: \xce\xe3"[..], "1: 例", PreviewEncoding::EucJp),
+            (&b"caf\xe9"[..], "café", PreviewEncoding::Windows1252),
+        ] {
+            for (head, lines) in [
+                (
+                    PagedTextPreview::initial as fn(&Path, &dyn Fn() -> bool) -> _,
+                    INITIAL_LINE_LIMIT,
+                ),
+                (PagedTextPreview::tui_head, 20),
+            ] {
+                for (prefix, suffix) in [(0, ""), (0, "\n"), (0, "\r\n"), (lines - 1, "\nnext\n")] {
+                    let bytes = [b"x\n".repeat(prefix).as_slice(), raw, suffix.as_bytes()].concat();
+                    let path = fixture("legacy-tail", &bytes);
+                    let result = head(&path, &|| false);
+                    fs::remove_file(path).unwrap();
+                    let page = result.expect("legacy preview");
+                    assert_eq!(page.encoding(), encoding);
+                    assert_eq!(page.line(prefix), Some(text));
+                    assert_eq!(page.line_count(), prefix + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_sample_boundary_validates_only_the_split_character() {
+        // A malformed EUC-JP prefix cannot be completed by any third byte.
+        let mut invalid = vec![b'a'; INITIAL_BYTE_LIMIT - 2];
+        invalid.extend_from_slice(&[0x8f, 0xff]);
+        let mut rest = b"next".as_slice();
+        assert_eq!(
+            detect_encoding(&invalid, &mut rest),
+            Ok((PreviewEncoding::Windows1252, 0))
+        );
+        assert_eq!(rest, b"next");
+
+        for (start, tail, split, encoding, first_end, end) in [
+            (
+                &b""[..],
+                &b"\xe9\n"[..],
+                1,
+                PreviewEncoding::Windows1252,
+                "é",
+                "é\n",
+            ),
+            (
+                b"",
+                b"\x93\xfa\n",
+                1,
+                PreviewEncoding::ShiftJis,
+                "a",
+                "日\n",
+            ),
+            (
+                b"\xce\xe3\n",
+                b"\x8f\xa2\xaf\n",
+                1,
+                PreviewEncoding::EucJp,
+                "a",
+                "˘\n",
+            ),
+            (
+                b"\xce\xe3\n",
+                b"\x8f\xa2\xaf\n",
+                2,
+                PreviewEncoding::EucJp,
+                "a",
+                "˘\n",
+            ),
+        ] {
+            let mut bytes = start.to_vec();
+            bytes.resize(INITIAL_BYTE_LIMIT - split, b'a');
+            bytes.extend_from_slice(tail);
+            let (sample, mut rest) = bytes.split_at(INITIAL_BYTE_LIMIT);
+            assert_eq!(detect_encoding(sample, &mut rest), Ok((encoding, 0)));
+            if encoding != PreviewEncoding::Windows1252 {
+                assert_eq!(rest, b"\n", "read past the split character");
+            }
+            let path = fixture("legacy-split", &bytes);
+            for first in [
+                PagedTextPreview::initial(&path, &|| false),
+                PagedTextPreview::tui_head(&path, &|| false),
+            ] {
+                let first = first.unwrap();
+                assert_eq!(first.encoding(), encoding);
+                assert!(first.body().ends_with(first_end));
+                let next = first.read_more(&path, &|| false).unwrap();
+                assert!(next.body().ends_with(end));
+            }
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
