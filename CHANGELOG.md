@@ -24,6 +24,30 @@
 ### Known issues
 - なし。
 
+## [0.36.1] - 2026-12-18
+### Added
+- 大きな一覧でも、`File List...` で `Review FileList before enabling updates` を選んで原文を確認した後、メニューを開き直さずに `Enable auto-update` をオンにできる。設定の保存時は一覧を再作成せず、パスやコメント、改行を維持する。
+
+### Changed
+- 一覧の作成と自動更新を `File List...` に、インデックスの更新と停止を `Index...` にまとめた。操作できない項目は薄く表示し、更新を担当する PC の許可についてはツールチップで説明する。
+- 自動更新の対象となる一覧とキャッシュを作成できる原文の上限を 128 MiB から 256 MiB に引き上げた。自動更新では設定行もサイズに含める。300 万件の上限は変わらない。
+
+### Fixed
+- なし。
+
+### Breaking
+- なし。
+
+### Deprecated
+- なし。
+
+### Security
+- なし。
+
+### Known issues
+- 128 MiB を超える一覧を共有する場合は、自動更新を担当するすべての PC を v0.36.1 以降に更新する。旧版ではこのサイズの一覧を自動更新できない。
+- macOS 向け配布物は Apple の公証を受けていない。
+
 ## [0.36.0] - 2026-12-18
 ### Added
 - `FileList.txt` の作成・更新時に、同じフォルダーに `FileList.cache` と検索用の `FileList.heatmap` を保存する。対象は 256 KiB～128 MiB、300 万行以内の一覧。別の PC でも初回に原文と照合して再利用できる。
@@ -2487,7 +2511,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.0...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.1...HEAD
+[0.36.1]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.0...v0.36.1
 [0.36.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.2...v0.35.0
 [0.34.2]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.34.1...v0.34.2
