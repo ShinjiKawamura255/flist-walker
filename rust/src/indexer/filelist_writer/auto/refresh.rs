@@ -107,6 +107,9 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
         };
         let name = entry.file_name();
         let name = name.to_str().context("Non-UTF-8 path")?;
+        if dir.is_empty() && !descend && management_alias(root, name) {
+            continue;
+        }
         if !descend
             && filelist_cache::artifact_name(name)
             && filelist_cache::generated(&entry.path())

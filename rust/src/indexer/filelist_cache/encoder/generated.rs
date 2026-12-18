@@ -67,7 +67,7 @@ impl Generator {
                 {
                     self.image.bytes[FLAGS] |= NESTED;
                 }
-                self.needs_filter |= crate::indexer::auto::excluded(raw);
+                self.needs_filter |= crate::indexer::auto::excluded(list, raw);
                 rows.push(path);
                 logical += path.len() + 1;
                 len += row.len();
@@ -210,7 +210,7 @@ impl Generated {
         let digest = self.image.replay(
             |chunk| {
                 for line in chunk.lines() {
-                    if !crate::indexer::auto::excluded(line) {
+                    if !crate::indexer::auto::excluded(list, line) {
                         kinds[kept] = kinds[source];
                         kept += 1;
                         text.push_str(line);
