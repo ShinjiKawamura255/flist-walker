@@ -684,6 +684,9 @@ fn tc_216_gui_history_checkbox_inverts_persist_disabled() {
             _ => None,
         }
     }
+    assert!(output.shapes.iter().any(|shape| find_text(&shape.shape,
+        "Existing history is kept. Even with both options off, each tab's last query can remain on disk. Turning off query restore opens tabs with blank search boxes."
+    ).is_some()), "settings must explain the on-disk tab snapshot");
     let label = output
         .shapes
         .iter()
@@ -1650,6 +1653,71 @@ fn settings_choice_text_colors_match_standard_widgets_in_interaction_states() {
                     colors(theme, false, radio, enabled, hover, pressed),
                     "radio={radio}, enabled={enabled}, hover={hover}, pressed={pressed}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn tc_216_history_and_query_restore_are_independent_of_tab_snapshot() {
+    if isolated_settings_process("tc_216_history_and_query_restore_are_independent_of_tab_snapshot")
+    {
+        return;
+    }
+    let _guard = crate::runtime_config::runtime_config_test_guard();
+    for history in [false, true] {
+        for restore in [false, true] {
+            let settings = crate::runtime_config::EditableSettings {
+                history_persist_disabled: !history,
+                restore_tabs_enabled: true,
+                restore_queries_enabled: restore,
+                ..Default::default()
+            };
+            crate::runtime_config::apply_gui_editable_settings(&settings);
+            let scope = test_settings_scope("tab-query-snapshot").with_strict_cleanup();
+            let root = scope.runtime_config_path().parent().unwrap().join("root");
+            fs::create_dir_all(&root).unwrap();
+            let mut app = scope.app(root.clone(), 30, String::new());
+            let path = app.persistence_ui_state_file_path().unwrap();
+            fs::write(&path, r#"{"query_history":["keep"],"future":{"value":17}}"#).unwrap();
+            let queries = ["fixture-alpha", "fixture-beta"];
+            for (index, query) in queries.iter().enumerate() {
+                if index == 1 {
+                    app.create_new_tab();
+                }
+                app.shell.runtime.query_state.query = (*query).to_owned();
+                app.mark_query_edited();
+                app.update_results();
+                commit_query_history_for_test(&mut app);
+            }
+            app.persist_state_and_shutdown("tab-query-snapshot");
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved["future"]["value"], 17);
+            let expected_history = if history {
+                serde_json::json!(["keep", queries[0], queries[1]])
+            } else {
+                serde_json::json!(["keep"])
+            };
+            assert_eq!(saved["query_history"], expected_history);
+            assert_eq!(saved["tabs"].as_array().unwrap().len(), 2);
+            for (index, query) in queries.iter().enumerate() {
+                assert_eq!(saved["tabs"][index]["query"], *query);
+            }
+            let launch = FlistWalkerApp::load_launch_settings_from_path(&path);
+            let (tabs, active) = FlistWalkerApp::sanitize_saved_tabs(
+                &launch.restore_tabs,
+                launch.restore_active_tab,
+                crate::runtime_config::current_runtime_config().restore_queries_enabled,
+            )
+            .unwrap();
+            assert_eq!(active, 1);
+            let mut reopened = scope.app(root, 30, String::new());
+            reopened.initialize_tabs_from_saved(tabs, active);
+            let restored = reopened.saved_tabs_for_ui_state();
+            assert_eq!(restored.len(), 2);
+            for (index, tab) in restored.iter().enumerate() {
+                assert_eq!(tab.query, if restore { queries[index] } else { "" });
             }
         }
     }

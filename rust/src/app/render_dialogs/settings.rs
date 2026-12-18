@@ -95,7 +95,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                     {
                         draft.history_persist_disabled = !persist_history;
                     }
-                    ui.label("Turning this off does not delete existing history. Restored tab queries are stored separately.");
+                    ui.label("Existing history is kept. Even with both options off, each tab's last query can remain on disk. Turning off query restore opens tabs with blank search boxes.");
                     ui.add_space(10.0);
                     ui.heading("Appearance");
                     ui.horizontal_wrapped(|ui| {

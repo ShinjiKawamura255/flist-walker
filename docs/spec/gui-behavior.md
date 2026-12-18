@@ -49,6 +49,7 @@
 - MUST: query 履歴は全タブ共通で最大 100 件まで保持し、空文字は保存しない。同一 query を再登録すると既存項目を除去して最新位置へ移動する。
 - MUST: query 履歴はセッション復元ファイルへ永続化し、後方互換を保ったまま復元できる。
 - MUST: runtime config の `history_persist_disabled` が有効なとき、query 履歴は読み込み・保存の両方を行わない。
+- MUST: 設定画面で履歴とタブの保存範囲を区別する。`Save search history` をオフにすると、既存の `query_history` を残して新しい履歴の追加を止める。`Restore search queries` をオフにすると復元したタブの検索欄は空になる。両方をオフにしても各タブの最終入力はセッションファイルの `tabs[].query` に残り得る。[TC-216](../../rust/src/app/tests/settings_dialog.rs) の `tc_216_gui_history_checkbox_inverts_persist_disabled` と `tc_216_history_and_query_restore_are_independent_of_tab_snapshot` で画面表示・保存内容・復元結果を確認する。
 - MUST: `Ctrl+R` で履歴検索モードを開始し、同じ検索欄で query history をファジー検索できる。
 - MUST: 履歴検索モード中は履歴検索中であることがわかる表記を行い、結果一覧は履歴候補一覧へ切り替える。
 - MUST: 履歴、preset picker、Named Root一覧はkeyboardで選択が変わるたびに選択行をviewportへ最小scrollで可視化する。同じ選択のままの手動scrollを打ち消してはならない。
