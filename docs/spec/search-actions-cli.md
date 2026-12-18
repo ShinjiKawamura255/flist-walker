@@ -129,6 +129,7 @@
 - 入力変更から対応する検索結果が届くまでは、旧行を確定・実行・PIN できない。結果表示後に再操作する。既存 PIN の出力は可能。画面には Enter の出力対象となる PIN 総数と、現在の結果に含まれない数を示す。スクロールで画面外にあるだけの行は非表示数に含めない（[TC-162](../../rust/src/cli_tui/tests.rs) の `tc_162_paste_requires_matching_results_before_row_actions` と `tc_162_enter_hint_counts_filtered_pins_not_scrolled_rows`）。
 - F5 で同じルートを更新する場合、選択パスを増分結果から探し、見つかった時点で復元する。途中の仮の先頭行は確定・PIN できない。利用者が移動したらその選択を優先し、検索条件やルートを変更したら復元を打ち切る。最終結果に元のパスがなければ先頭行を選ぶ。途中で索引作成に失敗した場合や端でカーソルが動かなかった場合は、仮の行を自動で確定対象にしない。PIN は維持する（[TC-162](../../rust/src/cli_tui/tests.rs) の `tc_162_f5_restores_only_the_same_path_until_the_user_moves` と `tc_162_failed_f5_never_confirms_an_intermediate_fallback`）。
 - TUI の長い結果は表示幅に合わせて途中を省略し、末尾の一致強調と出力する元のパスを維持する。F1 は折り返して表示し、上下キーまたは PageUp / PageDown でヘルプだけをスクロールする（[TC-162](../../rust/src/cli_tui/tests.rs) の `tc_162_long_result_keeps_distinct_suffix_and_original_highlights` と `tc_162_narrow_help_wraps_and_scrolls_without_moving_the_selection`）。
+- F1 の `Ctrl+R` は Emacs キーと履歴検索がともに有効なときだけ表示する。[ヘルプ試験](../../rust/src/cli_tui/tests.rs) `tc_162_help_only_advertises_available_history`。
 - F6 の存在確認中も、受理した終了取消を出力やルート変更より優先する。存在確認だけを止める内部処理と区別し、終了処理は応答の確定を待つ（[TC-166](../../rust/src/cli_tui/tests.rs) の `tc_166_discovery_cancel_supersedes_selection_until_settlement`）。
 - MUST: `Esc` / `Ctrl-C` は worker cancellation を要求し、terminal 復旧後に選択結果を出力せず exit 130 とする。batch CLI の Ctrl-C も FileList/walker の cancellable index path を停止して exit 130 とする。
 - MUST: `Tab` は現在行の pin を切り替え、pin がある場合の `Enter` は現在の filter 結果に含まれない pin も pin 順で出力する。選択可能な結果も pin もない `Enter` は終了してはならない。

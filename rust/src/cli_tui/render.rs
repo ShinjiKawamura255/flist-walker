@@ -256,6 +256,7 @@ pub(super) fn render_at<W: Rows>(
             terminal_output,
             context,
             state.emacs_keybindings_enabled,
+            state.history_enabled,
             width,
             height,
             &mut state.help_scroll,
@@ -668,6 +669,7 @@ pub(super) fn render_help_overlay<W: Rows>(
     terminal_output: &mut W,
     context: HelpContext,
     emacs_keybindings_enabled: bool,
+    history_enabled: bool,
     width: u16,
     height: u16,
     scroll: &mut usize,
@@ -682,7 +684,11 @@ pub(super) fn render_help_overlay<W: Rows>(
             "Enter/Ctrl+J/Ctrl+M output | Tab/Shift+Tab/Ctrl+I pin",
             "arrows/Ctrl+P/Ctrl+N move | PageUp/Alt+V and PageDown/Ctrl+V",
             "Ctrl+O open current | Shift+Enter reveal current",
-            "Ctrl+G clear query and pins | Ctrl+R search history",
+            if history_enabled {
+                "Ctrl+G clear query and pins | Ctrl+R search history"
+            } else {
+                "Ctrl+G clear query and pins"
+            },
             "F2 options | F3 sort | F4 roots | F5 refresh | F6 FileList | F7 presets | Alt+P preview | F1 help",
         ],
         HelpContext::Normal => &[
