@@ -256,7 +256,7 @@
 - MUST: 読込に選ばれたroot直下のFileListについて、取得時のfile ID・size・mtimeをworkerで記録し、foregroundのactive tabで約5秒間隔に比較する。child FileList、未選択の新規FileList、tree内の増減は監視対象としない。最新性の保証とは表現しない。
 - MUST: 変更・置換・削除は変更通知を一度表示して保持する。確認失敗は確認不能と表示する。通知はmodalを開かず、手動管理ではRefresh Indexからだけ更新する。通知からの更新ではquery・filters・sortを保持し、同じpathが残る場合は選択を復元する。
 - MUST: workerは1本、request/resultは各1件までとする。tab/root/index generation/path/確認request IDを照合し、旧応答は破棄する。確認が2秒を超えたsnapshotは確認不能として監視を停止し、遅れて届いた応答は採用しない。OS I/O自体の強制中断は保証せず、占有workerに追加要求を積まない。
-- MUST: `filelist_auto_check_enabled`は既定trueとし、SettingsのSearchで無効にできる。保存は他のGUI設定同様、次回起動から反映する。
+- MUST: `filelist_auto_check_enabled`は既定trueとし、SettingsのSearchで無効にできる。GUI での保存成功応答を受け取った時点で、ウィンドウが非表示でも有効・無効を反映する（[設定の保存](operations-release-config.md)、[TC-238](../../rust/src/app/tests/settings_dialog.rs) の `tc_238_hidden_window_applies_saved_check_setting_in_both_directions`）。
 ### Edge / Error
 - 初回fingerprintを取得できない場合、後続の成功だけで未変更とは判定しない。同一ID・size・mtimeを保つ書換えの完全検知は保証しない。
 - 更新中は監視応答を適用せず、成功した次のsnapshotから新しい基準を使う。失敗は旧取得時刻を保つ。

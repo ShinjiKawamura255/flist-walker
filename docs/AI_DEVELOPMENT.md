@@ -78,6 +78,7 @@ Prefer eligible local results as the primary technical evidence for locally repr
 Use `.github/pull_request_template.md`. Select checks from the [validation routing](#validation-routing), then apply [release evidence reuse](testplan/release-validation.md#evidence-reuse) when applicable. Link durable evidence rather than copying the same judgment across records; retain original results and identity. A PR must preserve enough context for a fresh reviewer to reconstruct the task without chat history:
 
 - objective, non-goals, and observable acceptance criteria;
+- for product behavior, name the [affected use cases](testplan/validation-matrix.md#product-use-cases) or new journey under Acceptance criteria, state when the outcome must hold, and match each to a result or gap under Validation evidence;
 - exact base/head or old-parent/task range;
 - responsibility and source-of-truth documents;
 - selected VM IDs and executed evidence;
