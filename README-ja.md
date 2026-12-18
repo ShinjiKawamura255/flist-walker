@@ -17,6 +17,7 @@ GUIのResultsではCtrl＋クリック（macOSはCommand＋クリック）でTab
 
 - マルチタブ
 - `FileList.txt` / `filelist.txt` 優先読み込み（ルート直下のみ）
+- 通常検索では、かなの濁点・半濁点が別の文字として保存されていても一致します。正規表現は元の表記に対して照合します。
 - File / Folder の高速インデックスと検索
 - 検索演算子: `'`（完全一致）, `!`（除外）, `^`（先頭）, `$`（末尾）
 - 結果ハイライト、非一致非表示、ピン留め複数選択
@@ -261,7 +262,7 @@ CLI では:
 - `--ignore-file PATH` は実行ファイル横の ignore list を置き換え、`--no-ignore` は ignore を無効化します。両者は同時指定できません。
 - プリセットには独自の除外ファイルを保存できません。`--ignore-file` を使う検索は毎回そのパスを指定してください。`--save-preset` との併用と、独自の除外が有効な間の TUI での保存はできません。
 - ignore fileはUTF-8で、先頭UTF-8 BOMとCRLFを許容します。rule内の `/` と `\\` は同じpath separatorとして扱います。既定sidecarが無ければruleなしで継続し、存在するfileが読めない／UTF-8不正ならCLI/TUIは明示errorにします。
-- batch モードの `--progress` は indexing 開始、候補件数と時間、一致/返却件数と時間だけを標準エラー出力へ表示します。`--limit` が一致結果を切り詰めた場合は返却件数と全一致件数をwarningとして明示し、`--progress` なしの既定実行は静かなままです。batch 専用の `--fail-no-match` は一致なしを exit 0 から exit 1 に変更し、interactive モードでは両 option を拒否します。キャンセルは exit 130 です。
+- batch モードの `--progress` は indexing 開始、候補件数と時間、一致/返却件数と時間だけを標準エラー出力へ表示します。`--limit` が一致結果を切り詰めた場合は返却件数と全一致件数をwarningとして明示し、`--progress` なしの既定実行は静かなままです。batch 専用の `--fail-no-match` は上限適用後の結果が空なら exit 1 を返します。`--limit 0` では一致があっても exit 1 です。存在確認には `--limit 1` を使ってください。interactive モードでは両 option を拒否します。キャンセルは exit 130 です。
 - `--sort score|name-asc|name-desc|path-asc|path-desc|modified-desc|modified-asc|created-desc|created-asc|size-desc|size-asc` は `--limit` より先にソートします。nameは末尾のfile/folder名、pathは正規化済みの完全pathをキーにします。`--type` は `all` に加えて `file|files|f` と `folder|folders|directory|directories|dir|d` を受理します。保存済み root は `--use-default-root`、`--saved-root INDEX`、`--list-saved-roots` で明示的に利用でき、一覧は `--print0` に対応します。
 - 名前付き root と純粋な検索 preset は CLI/TUI と GUI picker 内で管理・適用できます。作成から適用までの手順は[名前付き root と検索 preset](#名前付き-root-と検索-preset)を参照してください。
 - termごとに `name:`、`path:`、`dir:`、`ext:` で対象fieldを限定できます。fieldなしtermは従来どおりvisible path全体を検索します。fieldは `!`、`'`、`^`、`$`、token内 `|`、regex modeと併用できます。shell解釈を安定させるため、1 tokenだけでもQUERY全体を引用してください。対話型Bash/Zshで `!` を含む場合は、履歴展開がFlistWalker起動前に行われるため、QUERY全体をシングルクォートで囲みます（例: `fw '!.git'`）。ダブルクォートではBashの履歴展開を抑止できません。
@@ -356,6 +357,7 @@ PIN があると、画面上部に Enter で渡す合計と、現在の結果に
 
 - `FileList.txt` または `filelist.txt` がルート直下にある場合はそれを優先して読み込みます。
 - ルート直下の `FileList.txt` / `filelist.txt` に含まれる配下の `FileList.txt` / `filelist.txt` も必要に応じて展開します。
+- 子の一覧名は `FileList.txt` または `filelist.txt` にしてください。`FILELIST.TXT` などはルート直下で使えても、親一覧からは展開されません。
 - リストがない場合は walker で再帰走査します。
 - ファイル選択時は実行または既定アプリでオープン、フォルダ選択時はファイルマネージャでオープンします。
 - GUI の `Create File List` は、同じタブの直前の Walker がファイルとフォルダを深さ無制限で最後まで走査していれば、その結果を使います。走査後の追加・削除も反映したい場合は、先に `Refresh Index` を実行してください。件数上限で打ち切られた場合や `Follow links` を変更した場合などは、同じタブで改めて走査します。

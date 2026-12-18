@@ -317,7 +317,7 @@ fn catalog_version() -> u32 {
 }
 
 fn names_equal(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
+    left.trim().eq_ignore_ascii_case(right.trim())
 }
 
 pub fn validate_catalog_name(name: &str) -> Result<String> {
@@ -425,8 +425,7 @@ fn validate_catalog(catalog: &SearchCatalog) -> Result<()> {
     }
     let mut seen_roots = Vec::<String>::new();
     for root in &catalog.named_roots {
-        validate_catalog_name(&root.name)?;
-        let key = root.name.to_ascii_lowercase();
+        let key = validate_catalog_name(&root.name)?.to_ascii_lowercase();
         if seen_roots.contains(&key) {
             return Err(anyhow!("duplicate named root: {}", root.name));
         }
@@ -434,8 +433,7 @@ fn validate_catalog(catalog: &SearchCatalog) -> Result<()> {
     }
     let mut seen_presets = Vec::<String>::new();
     for preset in &catalog.presets {
-        validate_catalog_name(&preset.name)?;
-        let key = preset.name.to_ascii_lowercase();
+        let key = validate_catalog_name(&preset.name)?.to_ascii_lowercase();
         if seen_presets.contains(&key) {
             return Err(anyhow!("duplicate search preset: {}", preset.name));
         }
@@ -491,6 +489,44 @@ mod tests {
         assert_eq!(catalog.presets, [original]);
         bad.regex = false;
         catalog.add_preset(bad).unwrap();
+    }
+
+    #[test]
+    fn tc_174_rejects_ambiguous_saved_names() {
+        let root = test_root("ambiguous");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(SEARCH_CATALOG_FILE_NAME);
+        for roots in [true, false] {
+            let mut c = SearchCatalog::default();
+            if roots {
+                c.add_named_root("a", root.join("a")).unwrap();
+                c.add_named_root("work", root.join("b")).unwrap();
+                c.named_roots[0].name = " WORK ".into();
+            } else {
+                c.presets = vec![
+                    preset(" WORK ", &root.join("a")),
+                    preset("work", &root.join("b")),
+                ];
+            }
+            let original = serde_json::to_vec(&c).unwrap();
+            fs::write(&path, &original).unwrap();
+            assert!(load_search_catalog_from_path(&path).is_err());
+            assert!(update_search_catalog(&path, |_| Ok(())).is_err());
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tc_174_catalog_lookup_trims_names_only() {
+        let root = test_root("spaced").join("path ");
+        let mut c = SearchCatalog::default();
+        c.add_named_root(" work ", root.clone()).unwrap();
+        c.add_preset(preset(" docs ", &root)).unwrap();
+        assert_eq!(c.named_root(" WORK ").unwrap().path, root);
+        assert_eq!(c.preset(" docs ").unwrap().name, "docs");
+        c.remove_preset(" docs ").unwrap();
+        c.remove_named_root(" work ").unwrap();
     }
 
     #[test]

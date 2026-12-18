@@ -61,7 +61,9 @@ impl SearchPrefixCache {
         if !Self::is_cacheable_query(prefix) || !Self::is_cacheable_query(query) {
             return false;
         }
-        query.starts_with(prefix) && query.len() > prefix.len()
+        query.strip_prefix(prefix).is_some_and(|suffix| {
+            !suffix.is_empty() && !suffix.starts_with(['\u{3099}', '\u{309a}'])
+        })
     }
 
     pub(crate) fn lookup_candidates(

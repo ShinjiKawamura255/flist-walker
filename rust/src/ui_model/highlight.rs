@@ -229,4 +229,25 @@ mod tests {
             .collect();
         assert_eq!(highlighted, "日本語.a");
     }
+
+    #[test]
+    fn tc_155_kana_matches_keep_original_positions() {
+        let root = Path::new("/tmp");
+        for (file, query) in [
+            ("カ\u{3099}イト\u{3099}", "ガイド"),
+            ("ガイド", "カ\u{3099}イト\u{3099}"),
+            ("は\u{309a}ん", "ぱん"),
+        ] {
+            let path = root.join(format!("{file}.md"));
+            for q in [
+                query.to_owned(),
+                format!("name:'{query}"),
+                format!("path:{query}"),
+            ] {
+                let positions = match_positions_for_path(&path, root, &q, true, false, true);
+                assert_eq!(positions, (0..file.chars().count()).collect(), "{q}");
+            }
+            assert!(match_positions_for_path(&path, root, query, true, true, true).is_empty());
+        }
+    }
 }

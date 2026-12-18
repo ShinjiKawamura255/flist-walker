@@ -1,6 +1,8 @@
 ﻿# Search, Actions, CLI, Errors, and Testability Specification
 
 ## SP-003 ファジー検索
+
+- 正規表現が無効のとき、ひらがな・カタカナの濁音・半濁音は合成済み文字と結合濁点・半濁点を使う表記を同一視する。元のパスを保持し、強調には結合文字も含める。正規表現と半角カナの扱いは変えない。[TC-155](../../rust/src/ui_model/highlight.rs)
 ### Requirements
 - MUST: 通常語はファジー検索（AND 条件）で評価する。
 - SHOULD: 通常語の各トークンは、subsequence 一致だけの候補よりもリテラル一致する候補を高く順位付けする。
@@ -87,6 +89,8 @@
 - コマンド不在時は明示的なエラーを返す。
 
 ## SP-006 CLI 契約
+
+- `--absolute` で色付き表示を選んでも、検索した相対パス上の一致箇所だけを強調する。先頭に加えたルートは強調しない。[TC-172・TC-006](../../rust/tests/cli_contract.rs)
 ### Requirements
 - MUST: TUIの通常footerは狭幅でも`F1 Help`を先頭に表示し、操作一覧へ到達する手段を隠さない。
 - MUST: TUIの旧候補・検索結果・catalog snapshotの最終heavy payload解放はinput loop外で行う。bounded retirementの空きを待つのはproducerだけとし、UIに公開する前にworker側の保持guardを確立する。
@@ -113,7 +117,7 @@
 - MUST: batch CLI の既定出力は root 相対 path の改行区切りとし、スコアや ANSI 装飾を付加してはならない。既定の一致なしは stdout 空・exit 0 とする。
 - 診断ログを有効にしてもログは標準エラーに出力する。専用版と統合版で、`--print0` の出力と該当なしの空出力を維持する。[出力契約試験](../../rust/tests/cli_contract.rs) `tc_193_tracing_never_contaminates_print0_results`。
 - Compatibility: query 指定時に `[score] absolute-path` を出力していた旧形式は、script-safe な単一path形式へ意図的に置き換える。旧 invocation は維持するが旧出力 framing は維持せず、絶対pathが必要なconsumerは `--absolute` へ移行する。score出力はCLI契約に含めない。
-- MUST: batch CLI は `--absolute`、`--print0`、`--fail-no-match`、`--type all|file|files|f|folder|folders|directory|directories|dir|d`、`--regex`、`--case-sensitive`、`--source auto|filelist|walker`、`--ignore-file PATH`、`--no-ignore`、`--progress` を受理する。`files|f` は `file`、`folders|directory|directories|dir|d` は `folder` と同じ候補集合を選ぶ。`--absolute` は path 形式だけ、`--print0` は delimiter だけを変更し、`--fail-no-match` は一致なしを exit 1 にする。
+- MUST: batch CLI は `--absolute`、`--print0`、`--fail-no-match`、`--type all|file|files|f|folder|folders|directory|directories|dir|d`、`--regex`、`--case-sensitive`、`--source auto|filelist|walker`、`--ignore-file PATH`、`--no-ignore`、`--progress` を受理する。`files|f` は `file`、`folders|directory|directories|dir|d` は `folder` と同じ候補集合を選ぶ。`--absolute` は path 形式だけ、`--print0` は delimiter だけを変更し、`--fail-no-match` は上限適用後の結果が空なら exit 1 にする。`--limit 0` は全一致件数にかかわらず空になる。
 - MUST: batch CLI の `--progress` は indexing 開始、候補件数と所要時間、全一致件数・返却件数と検索所要時間を stderr へ出力し、stdout framing を変更してはならない。返却件数が全一致件数より少ない場合は `--limit` による切り詰めを明示する warning とし、既定の `--progress` なし実行はこの warning を出さない。path 出力は全出力を別 buffer に複製せず、上限付き writer で逐次書き込む。
 - MUST: `--ignore-file` と `--no-ignore` は同時指定を拒否する。`--source filelist` は root 直下に FileList がなければ非ゼロ終了し、`auto` は FileList 優先、`walker` は FileList を使用しない。
 - MUST: CLI 専用 option は `--cli` を必要とし、`--interactive` 単独指定は GUI を起動せず引数エラーとする。
@@ -157,7 +161,7 @@
 
 ### Edge / Error
 - 引数契約違反、root/source/ignore/regex/index error は非ゼロ終了する。
-- `--fail-no-match` なしの一致なしは正常終了、指定時は exit 1 とする。
+- 上限適用後に結果が空の場合、`--fail-no-match` なしでは正常終了、指定時は exit 1 とする。
 - stdout が pipe でも stdin+stderr が TTY なら interactive mode を許可する。stdin または stderr が非 TTY なら terminal setup 前に拒否する。
 - Unicode 列幅は `unicode-width` の幅計算と terminal 幅に従って clip し、combining/emoji/East Asian ambiguous width の端末固有差を完全には保証しない。
 
@@ -183,6 +187,8 @@
 - Preconditions: モジュール境界が定義済み。
 - Postconditions: 主要仕様を unit/integration で検証可能。
 ## SP-019 Named roots and search presets
+
+- 登録名は追加・参照・変更・削除とも前後の空白を除いて比較する。パスの空白は保持する。保存済みの同種の名前が空白の除去と ASCII 大文字・小文字の同一視で重複する場合、読み込みと変更を中止する。[TC-174](../../rust/src/search_catalog.rs)
 
 ### Requirements
 - MUST: catalog 管理は positional subcommand を予約せず、`--list-named-roots`、`--add-named-root NAME=PATH`、`--remove-named-root NAME`、`--list-presets`、`--save-preset NAME`、`--remove-preset NAME`、`--preset NAME` の明示 long option で提供する。

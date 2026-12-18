@@ -1,6 +1,7 @@
 use std::path::Path;
 
 mod compiled;
+pub(crate) use compiled::has_kana_decomposition;
 
 #[cfg(test)]
 pub(crate) use compiled::{ignore_compile_count, query_compile_count, reset_compile_counts};

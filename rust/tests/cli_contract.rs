@@ -2690,3 +2690,109 @@ fn tc_174_invalid_regex_does_not_replace_saved_preset() {
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn tc_155_kana_search_preserves_path_bytes() {
+    let root = test_root("kana-equivalence");
+    fs::create_dir_all(&root).unwrap();
+    let name = "カ\u{3099}イト\u{3099}.md";
+    fs::write(root.join(name), "").unwrap();
+    fs::write(root.join("FileList.txt"), format!("{name}\n")).unwrap();
+    for source in ["walker", "filelist"] {
+        let out = cli_command("kana")
+            .args(["--cli", "--root"])
+            .arg(&root)
+            .args(["--source", source, "--type", "file", "ガイド"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), name);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_172_absolute_regex_highlights_only_relative_match() {
+    let root = test_root("relative-regex");
+    fs::create_dir_all(root.join("開発")).unwrap();
+    fs::write(root.join("開発/item.txt"), "").unwrap();
+    for absolute in [true, false] {
+        let mut cmd = cli_command("relative-regex");
+        if absolute {
+            cmd.arg("--absolute");
+        }
+        let out = cmd
+            .args(["--cli", "--root"])
+            .arg(&root)
+            .args([
+                "--color",
+                "always",
+                "--type",
+                "file",
+                "--regex",
+                r"^開発[/\\].*",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("\x1b[38;5;11m開発") && text.trim().ends_with("item.txt\x1b[0m"),
+            "{text:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_006_limit_zero_explains_post_limit_status() {
+    let root = test_root("zero-status");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("match.txt"), "").unwrap();
+    for (limit, code) in [("0", 1), ("1", 0)] {
+        let out = cli_command("zero-status")
+            .args(["--cli", "--root"])
+            .arg(&root)
+            .args(["--limit", limit, "--progress", "--fail-no-match", "match"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        if limit == "0" {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("0 of 1"));
+            assert!(out.stdout.is_empty());
+        }
+    }
+    let help = cli_command("zero-status").arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--limit 0"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_165_nonstandard_child_name_reports_expansion_limit() {
+    for (name, warn) in [
+        ("FILELIST.TXT", true),
+        ("FileList.txt", false),
+        ("filelist.txt", false),
+    ] {
+        let root = test_root("list-name");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(name), "").unwrap();
+        fs::write(root.join("new.txt"), "").unwrap();
+        let out = cli_command("list-name")
+            .args(["--cli", "--root"])
+            .arg(&root)
+            .args(["--create-filelist", "--overwrite-filelist"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(fs::read_to_string(root.join(name))
+            .unwrap()
+            .contains("new.txt"));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).contains("Parent lists"),
+            warn,
+            "{out:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

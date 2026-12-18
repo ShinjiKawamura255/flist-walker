@@ -720,6 +720,9 @@ where
 // never infer a requirement from exclusions or alternatives. Ranking still
 // applies the complete query after live kind checks.
 fn required_subsequence(query: &str) -> Option<String> {
+    if query.contains(['\u{3099}', '\u{309a}']) {
+        return None;
+    }
     let terms = crate::query::parse_query(query);
     terms
         .include_terms
@@ -729,7 +732,7 @@ fn required_subsequence(query: &str) -> Option<String> {
         .map(|term| {
             term.value
                 .chars()
-                .filter(|c| c.is_alphanumeric())
+                .filter(|c| c.is_alphanumeric() && !crate::query::has_kana_decomposition(*c))
                 .take(64)
                 .collect::<String>()
         })
