@@ -100,6 +100,7 @@ Use `Apply` or `Cancel` to finish editing `Depth`. If sorting changes the select
 - `Shift+Enter`: open the containing folder
 - `Tab` / `Shift+Tab` / `Ctrl+I`: toggle pin on the current row
 - `Ctrl+Shift+C`: copy selected paths
+  - This also copies paths when preview controls have focus. Use the regular Copy shortcut for selected text. If results change before the target is drawn, check the new selection and repeat the path shortcut.
 - `Esc` / `Ctrl+G`: cancel the active picker/modal; in the main view, clear query and pinned items
 - `Ctrl+A` / `Ctrl+E`, `Ctrl+B` / `Ctrl+F`, `Ctrl+H` / `Ctrl+D`, `Ctrl+K` / `Ctrl+U`, `Ctrl+Y`: edit the focused GUI/TUI text field with the shared Emacs reducer
 - `Ctrl+L`: toggle search-box focus; return to search when preview controls are active

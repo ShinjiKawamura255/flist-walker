@@ -3175,3 +3175,90 @@ fn preview_checkbox_reopens_current_row_and_discards_hidden_response() {
     assert_eq!(app.shell.worker_bus.preview.next_request_id, before + 1);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn input_ownership_preview_path_copy_preserves_body_selection_and_focus() {
+    use super::support::{copied, key_event};
+    use egui::{Event, Key, Modifiers as M};
+
+    let settings = test_settings_scope("preview-copy");
+    let (mut app, root) = comparison_preview_fixture(&settings);
+    let ctx = egui::Context::default();
+    let frame = |app: &mut FlistWalkerApp, events: Vec<Event>, modifiers: M| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 900.),
+                )),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ui| app.run_ui_frame(ui),
+        )
+    };
+    let primary = M {
+        command: true,
+        ..gui_shortcut_modifiers(false)
+    };
+    let shifted = M {
+        shift: true,
+        ..primary
+    };
+    for _ in 0..2 {
+        frame(&mut app, vec![], M::NONE);
+    }
+    let out = frame(&mut app, vec![], M::NONE);
+    let line = |n: usize| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == format!("b-line-{n}") => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let down = line(2).left_center() + egui::vec2(1., 0.);
+    let up = line(6).right_center();
+    let hit = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: M::NONE,
+    };
+    for event in [
+        Event::PointerMoved(down),
+        hit(down, true),
+        Event::PointerMoved(up),
+        hit(up, false),
+    ] {
+        frame(&mut app, vec![event], M::NONE);
+    }
+    let body = copied(frame(&mut app, vec![Event::Copy], primary));
+    assert_eq!(body.len(), 1);
+    assert!(body[0].contains("b-line-3"));
+    preview_key_frame(&mut app, &ctx, Key::L, shifted, false);
+    for (events, modifiers) in [
+        (vec![Event::Copy], shifted),
+        (vec![key_event(Key::C, shifted)], shifted),
+        (vec![key_event(Key::C, shifted), Event::Copy], shifted),
+        // Shift can be released after the key event but before rendering.
+        (vec![key_event(Key::C, shifted), Event::Copy], primary),
+    ] {
+        assert_eq!(
+            copied(frame(&mut app, events, modifiers)),
+            vec![normalize_path_for_display(&root.join("b.txt"))]
+        );
+        assert_eq!(copied(frame(&mut app, vec![Event::Copy], primary)), body);
+        assert!(app.paged_preview_view.controls_focused);
+    }
+    app.shell.runtime.pinned_paths.insert(root.join("a.txt"));
+    assert_eq!(
+        copied(frame(&mut app, vec![Event::Copy], shifted)),
+        vec![normalize_path_for_display(&root.join("a.txt"))]
+    );
+    fs::remove_dir_all(root).unwrap();
+}

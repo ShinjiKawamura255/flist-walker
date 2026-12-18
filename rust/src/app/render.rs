@@ -290,6 +290,11 @@ pub(super) enum RenderRootListDialogCommand {
 #[derive(Clone, Copy)]
 pub(super) enum RenderTabBarCommand {
     CreateNewTab,
+    RestoreClosedTab,
+    CloseActiveTab,
+    NextTab,
+    PreviousTab,
+    NumberedTab(usize),
     CloseTab(usize),
     SetTabProtection {
         tab_id: u64,
@@ -805,6 +810,15 @@ impl FlistWalkerApp {
             render_dialogs::render_manage_root_list_dialog(self, &ctx);
         }
         self.dispatch_render_commands(&ctx);
+        // egui resolves Tab traversal using the modal layer of the previous
+        // pass. Only constrain focus while a popup is still open.
+        if egui::Popup::is_any_open(&ctx) {
+            if let Some(layer) = ctx.memory(|m| m.areas().top_layer_id(egui::Order::Foreground)) {
+                if egui::Popup::is_id_open(&ctx, layer.id) {
+                    ctx.memory_mut(|m| m.set_modal_layer(layer));
+                }
+            }
+        }
         self.maybe_save_ui_state(false);
     }
 
@@ -1014,34 +1028,40 @@ impl FlistWalkerApp {
                 RenderCommand::RootListDialog(RenderRootListDialogCommand::Cancel) => {
                     self.cancel_manage_root_list();
                 }
-                RenderCommand::TabBar(RenderTabBarCommand::CreateNewTab) => {
-                    self.create_new_tab();
-                }
-                RenderCommand::TabBar(RenderTabBarCommand::SetTabProtection {
-                    tab_id,
-                    protected,
-                }) => {
-                    self.set_tab_protected(tab_id, protected);
-                }
-                RenderCommand::TabBar(RenderTabBarCommand::CloseTab(index)) => {
-                    self.close_tab_index(index);
-                }
-                RenderCommand::TabBar(RenderTabBarCommand::MoveTab {
-                    from_index,
-                    to_index,
-                }) => {
-                    self.move_tab(from_index, to_index);
-                }
-                RenderCommand::TabBar(RenderTabBarCommand::SwitchToTab(index)) => {
-                    self.switch_to_tab_index(index);
-                }
-                RenderCommand::TabBar(RenderTabBarCommand::ClearTabAccent(index)) => {
-                    self.set_tab_accent(index, None);
-                }
-                RenderCommand::TabBar(RenderTabBarCommand::SetTabAccent { index, accent }) => {
-                    self.set_tab_accent(index, Some(accent));
+                RenderCommand::TabBar(command) => {
+                    let source = self.current_tab_id();
+                    let composing = self.query_composing(ctx);
+                    self.dispatch_tab_bar_command(command);
+                    if composing && self.current_tab_id() != source {
+                        // The query widget ID is shared. The former preedit
+                        // selection must not replace text on the next tab.
+                        ctx.memory_mut(|m| m.interrupt_ime());
+                        egui::text_edit::TextEditState::default()
+                            .store(ctx, self.shell.ui.query_input_id);
+                    }
                 }
             }
+        }
+    }
+
+    pub(super) fn dispatch_tab_bar_command(&mut self, command: RenderTabBarCommand) {
+        use RenderTabBarCommand::*;
+        match command {
+            CreateNewTab => self.create_new_tab(),
+            RestoreClosedTab => self.restore_recently_closed_tab(),
+            CloseActiveTab => self.close_active_tab(),
+            NextTab => self.activate_next_tab(),
+            PreviousTab => self.activate_previous_tab(),
+            NumberedTab(number) => self.activate_tab_shortcut(number),
+            SetTabProtection { tab_id, protected } => self.set_tab_protected(tab_id, protected),
+            CloseTab(index) => self.close_tab_index(index),
+            MoveTab {
+                from_index,
+                to_index,
+            } => self.move_tab(from_index, to_index),
+            SwitchToTab(index) => self.switch_to_tab_index(index),
+            ClearTabAccent(index) => self.set_tab_accent(index, None),
+            SetTabAccent { index, accent } => self.set_tab_accent(index, Some(accent)),
         }
     }
 }

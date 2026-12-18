@@ -8,6 +8,14 @@ pub(super) struct PaintedResultRow {
     pub(super) path: std::path::PathBuf,
 }
 
+pub(super) struct QueryPreedit {
+    pub(super) tab_id: Option<u64>,
+    pub(super) committed: String,
+    pub(super) cursor: egui::text::CCursorRange,
+    pub(super) displayed: String,
+    pub(super) history_dirty_since: Option<Instant>,
+}
+
 pub(super) struct RuntimeUiState {
     pub(super) search_assist: super::search_assist::SearchAssist,
     pub(super) selection_inspector: Option<super::selection_ux::SelectionInspector>,
@@ -36,6 +44,8 @@ pub(super) struct RuntimeUiState {
     pub(super) last_memory_sample: Instant,
     pub(super) memory_usage_bytes: Option<u64>,
     pub(super) ime_composition_active: bool,
+    pub(super) query_preedit: Option<QueryPreedit>,
+    pub(super) held_accept_keys: std::collections::HashSet<egui::Key>,
     pub(super) prev_space_down: bool,
     pub(super) query_input_id: egui::Id,
     pub(super) tab_drag_state: Option<TabDragState>,
@@ -74,6 +84,8 @@ impl RuntimeUiState {
             last_memory_sample: Instant::now(),
             memory_usage_bytes: None,
             ime_composition_active: false,
+            query_preedit: None,
+            held_accept_keys: Default::default(),
             prev_space_down: false,
             query_input_id: egui::Id::new("query-input"),
             tab_drag_state: None,
