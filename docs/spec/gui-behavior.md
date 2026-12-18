@@ -239,12 +239,15 @@
 
 ## SP-025 段階的テキストプレビューと色分け
 
+- 先頭の行だけで Shift-JIS と EUC-JP を区別できない場合は、取得済みの先頭最大 64 KiB も判定に使う。追加読込と同一パスの再確認では、時刻とサイズが変わらなくても文字コード判定の先読みを含む既読部分が変わっていれば変更として扱う。[TC-219](../../rust/src/ui_model/paged_preview.rs)
+- Rust の `&'static str` などのライフタイムは文字リテラルとして色付けしない。コメント開始記号 `/*` やエスケープした引用符がページ境界をまたいでも後続の色を維持する。[字句の試験](../../rust/src/ui_model/syntax_preview.rs)
+
 - 追加読込の境界で CRLF やコメント終端が分かれても、次の行の列番号とコメント終了後の色を連続読込と一致させる。[TC-219](../../rust/src/ui_model/paged_preview.rs)
 ### Requirements
 - MUST: GUIのファイル情報は初回本文成否と独立し、binary・empty・本文権限エラー・削除・リンク切れでも取得可能な `Size:` / `Created:` / `Updated:` と本文の理由を表示する。取得不能は `<unavailable>` とし、作成日時へ ctime を代用しない。リンクには既存の `Target ` 接頭辞と `Target:` を維持する。日時は SP-010 のシステムタイムゾーン表示を共用する。初回失敗にも明示Reloadを提供し、情報を再取得する。同じタブ・パスの初回失敗表示を自動で再確認する間は、[Reload を同じ位置に表示したまま無効にする](../../rust/src/app/tests/paged_preview.rs)（`initial_error_reload_stays_visible_but_disabled_during_same_path_refresh`）。メタデータだけを既存preview workerで取得し、本文と同じrequest/tab/path identityで反映する。情報表示のためにon-demand本文を開かず、UI I/O・再帰サイズ計算・独立cacheを追加しない。
 - MUST: GUI のファイルプレビューは最初に100論理行または64 KiBの先着上限まで読み、利用者が `Load more` を選ぶたびに最大500追加行または256 KiBを読み込む。累計は5,000行または1 MiBの先着上限とし、終端と上限を区別する。全体行数の事前走査は行わない。
 - MUST: 本文、行番号、ファイル情報、追加操作を別の表示要素とする。本文は読み取り専用で選択可能とし、コピーに行番号・色分け・省略記号を含めない。長い行の画面表示は先頭4,096文字で省略を明示し、元データの表示範囲を誤認させない。
-- MUST: Index/search/sortの結果再適用で同じtab/pathに留まる場合は、確定済みPreviewと既読ページ・scroll identityを維持して既存workerで再確認する。同じfile ID・size・mtimeと表示メタデータなら文書を再構築しない。実変更・削除は反映し、directory/error表示も更新確認する。対象変更・空結果・preview非表示で旧応答を採用せず、読込中の再確認は最後の要求を読込完了後に1回へまとめる。UI threadでfilesystem確認しない。
+- MUST: Index/search/sortの結果再適用で同じtab/pathに留まる場合は、確定済みPreviewと既読ページ・scroll identityを維持して既存workerで再確認する。file ID・size・mtime、表示メタデータ、既読バイトがすべて同じなら文書を再構築しない。実変更・削除は反映し、directory/error表示も更新確認する。対象変更・空結果・preview非表示で旧応答を採用せず、読込中の再確認は最後の要求を読込完了後に1回へまとめる。UI threadでfilesystem確認しない。
 - タブごとに表示中の文書と読書位置を関連付ける。別タブで別の文書を読んだ後やタブを並べ替えた後も、元のタブで同じ本文を保持していれば元の位置へ戻る。背景で検索・並べ替えが完了した場合は、選択パスが同じでも復帰時に再確認する。Preview をオフにすると表示中の要求を無効化し、オンに戻すとその時点の現在行を表示する。[描画・非同期回帰試験](../../rust/src/app/tests/paged_preview.rs) の `preview_reading_position_is_per_tab_and_document`、`background_search_rechecks_retained_preview_on_return`、`preview_checkbox_reopens_current_row_and_discards_hidden_response` で確認する。
 - MUST: 更新中も確定済み本文を維持する。追加読込に失敗した場合は背景タブでも本文を変更せず、理由をそのタブだけに表示し、binary/復号失敗/ファイル変更/上限到達後の続行は停止する。明示的な再読込は先頭から開始する。空ファイル、権限不足、削除、on-demand、I/O失敗を区別する。
 - MUST: UTF-8、BOM付きUTF-16 LE/BE、Shift-JIS、EUC-JP、Windows-1252を既存の優先順位で扱い、後続ページで最初に選んだ復号方式を変更しない。UTF-8 判定試料の末尾が未完の文字なら最大3 byte の有効な継続を先読みしてから方式を確定し、不正な継続は legacy 候補へ戻す。文字・CRLF・行途中のページ境界で重複や欠落を生じさせない。
