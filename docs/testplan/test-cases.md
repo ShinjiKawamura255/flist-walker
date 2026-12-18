@@ -292,6 +292,12 @@
 
 ### 入力順と保存対象の境界
 
+- TC-010・200 — [画面入力](../../rust/src/app/tests/ux_contracts.rs) の `input_ownership_pointer_release_precedes_enter`、`input_ownership_toolbar_checks_pinned_targets`、`input_ownership_deferred_tab_cannot_retarget_open`、`input_ownership_multiple_tab_switches`、`input_ownership_update_details_copy_is_confined_to_the_modal` で押下順・PIN の入替・連続切替・更新失敗 3 画面のコピーを確認する。
+- TC-238・180 — [許可先のリンク変更](../../rust/src/app/filelist/shared.rs) `tc_238_permission_must_stay_bound_to_inspected_root` と [階層一覧の深さと種類](../../rust/src/indexer/tests/mod.rs) `tc_180_nested_filters_do_not_retarget_entries` で別の対象に切り替わらないことを確認する。
+- TC-155・240 — [強調位置](../../rust/src/ui_model/highlight.rs)、[事前絞り込み](../../rust/src/japanese_bitmap.rs)、[Walker と一覧の出力](../../rust/tests/cli_contract.rs) の `kana` 試験で濁点・半濁点と実パスの一致を確認する。
+- TC-006・165・172・174 — [CLI](../../rust/tests/cli_contract.rs) の `tc_006_limit_zero_explains_post_limit_status`、`tc_165_nonstandard_child_name_reports_expansion_limit`、`tc_172_absolute_regex_highlights_only_relative_match` と [登録名](../../rust/src/search_catalog.rs) `tc_174_catalog_lookup_trims_names_only`、`tc_174_rejects_ambiguous_saved_names` を確認する。
+- TC-219 — [ページ境界](../../rust/src/ui_model/paged_preview.rs) で初回末尾の EUC-JP、同じ更新時刻の上書き、コメント開始と引用符の分割を、[Rust の色分け](../../rust/src/ui_model/syntax_preview.rs) でライフタイムと文字リテラルを確認する。
+
 - TC-010・018・200 — [GUI の画面試験](../../rust/src/app/tests/ux_contracts.rs) の `input_ownership_page_movement_precedes_activation_and_pin`、`input_ownership_edit_before_tab_switch_stays_in_source`、`input_ownership_copy_uses_pins_and_row_at_shortcut`、`input_ownership_update_details_copy_is_confined_to_the_modal` で実行要求、各タブの検索語、コピー出力を比較する。
 - TC-162 — [端末試験](../../rust/src/cli_tui/tests.rs) の `tc_162_no_row_space_blocks_selection_navigation_and_actions_until_redrawn` と `tc_162_no_space_` 系で全角名の3〜5列、4行と5行、F6 実行中の確定・取消とヘルプのページ移動を比較する。
 - TC-174・192 — [CLI](../../rust/tests/cli_contract.rs) の `tc_174_named_root_preserves_trailing_space_before_creation` と `tc_174_invalid_regex_does_not_replace_saved_preset`、[GUI の編集](../../rust/src/app/tests/preset_picker.rs)、[ルート一覧](../../rust/src/app/tests/root_list_manager.rs)、[保存処理](../../rust/src/search_catalog.rs) で末尾空白のあるルートとないルートの保存・再読込・書込先の違いと検証失敗時の旧設定を確認する。
