@@ -215,6 +215,7 @@
 ## 共有一覧の更新と監視（SP-001・SP-026）
 
 - PC ごとの更新許可は、許可ファイルが存在しないと確認できた場合だけオフと表示する。読めない、形式が不正、解除に失敗した場合はエラーを表示し、更新しない。アクセス復旧後に `Check FileList settings` で状態を確認し、まだ許可されていれば改めて解除する。
+- この PC に更新許可があり、共有先の確認記録（`.filelist-auto.checked` または旧名 `.flistwalker-auto.checked`）が読めないか不正な場合、定期更新と `Update Now` を停止する。走査中に異常を検出した場合も、一覧と確認記録を置き換えない。`File List...` で対象の記録名と停止状態を確認でき、`Let this PC update the FileList` で許可を解除できる。アクセス復旧または記録の修復後に `Check FileList settings` で再確認する。解除した許可は自動で復元しない。[TC-238 書き込み防止](../../rust/src/indexer/filelist_writer/auto/tests.rs) と [メニューでの解除](../../rust/src/app/filelist/shared.rs) の `tc_238_bad_check_record_` で確認する。
 - `Update Now` の直前に同じ本文の確認記録だけが変わっても、走査を見送る。未走査の旨と、設定を再確認して再実行する手順を示す。[TC-238 許可解除と他 PC の確認](../../rust/src/indexer/filelist_writer/auto/tests.rs)。
-- 子フォルダーの列挙に失敗したら一覧を維持し、停止理由と対象フォルダーを表示する。並列走査では、最初に失敗したフォルダーと原因を、他の走査の取消後も表示する。同じタブで原因を解消後、`Check FileList settings` で再確認する。確認設定・共有設定・この PC の許可が有効であれば、期限に従って再開する。[TC-238 停止と再開](../../rust/src/app/filelist/shared.rs)、[TC-241 並列走査の失敗と原本保全](../../rust/src/indexer/filelist_writer/auto/tests.rs)。
+- 子フォルダーの列挙に失敗したら一覧を維持し、停止理由と対象フォルダーを表示する。並列走査では、最初に失敗したフォルダーと原因を、他の走査の取消後も表示する。別タブから戻ったり、同じタブで同じ一覧を再読込したりしても停止を維持する。原因を解消後、`Check FileList settings` で再確認する。確認設定・共有設定・この PC の許可が有効であれば、期限に従って再開する。この停止状態は別のタブやアプリの再起動後には引き継がない。[TC-238 停止と再開](../../rust/src/app/filelist/shared.rs) の `tc_238_failed_child_scan_pauses_until_explicit_check_then_resumes`、[TC-241 並列走査の失敗と原本保全](../../rust/src/indexer/filelist_writer/auto/tests.rs)。
 - 別の監視要求がタイムアウト後も処理中で、選択タブの確認期限を過ぎた場合、Source に遅延とこのタブの直近の確認時刻（UTC、未取得なら `Unavailable`）を示す。監視の同時要求は 1 件に保ち、処理終了後に選択中の対象を確認する。[TC-239 他の共有先からの監視再開](../../rust/src/app/freshness/worker.rs)。
