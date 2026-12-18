@@ -329,7 +329,7 @@ fn run_with(
         !body_text.contains('\0') && !body_text.lines().any(|s| policy::directive(s).is_some()),
         "Invalid or misplaced FileList directive"
     );
-    let updating = matches!(action, Action::Update { .. });
+    let mut scan_check = None;
     let message: String;
     let mut reuse = None;
     if let Action::SetInterval { hours, expected } = action {
@@ -372,13 +372,18 @@ fn run_with(
         let Action::Update { now, expected } = action else {
             unreachable!()
         };
+        let checked = match last_check(&root, p.digest.as_deref().unwrap_or_default()) {
+            Ok(time) => time,
+            Err(reason) => return finish(status()?, false, reason),
+        };
         let current = Info {
             enabled: p.enabled,
             approved: permitted(&permit)?,
             paused: p.invalid || !p.matches(original),
             hours: p.hours(&root),
             problems: p.problems.clone(),
-            checked: last_check(&root, p.digest.as_deref().unwrap_or_default())?,
+            checked,
+            check_error: None,
             modified: target.prior.modified,
             digest: p.digest.clone(),
             reviewed: None,
@@ -444,12 +449,13 @@ fn run_with(
                 },
             )?;
             let info = Info {
-                checked: last_check(&root, &digest)?,
+                checked: last_check(&root, &digest).map_err(anyhow::Error::msg)?,
                 ..current
             };
             return finish(info, false, "Checked — no changes");
         }
         target.content = p.render(&root, true, original, changes.body.as_bytes())?;
+        scan_check = Some((p.digest.context("Missing FileList digest")?, checked));
         reuse = Some(
             filelist_cache::prepare_reuse(&list, original, &changes, &|| {
                 cancel() || claim.stopped()
@@ -473,14 +479,21 @@ fn run_with(
                 filelist_write_metadata(target, phase),
                 |tmp| {
                     let committing = matches!(phase, FileListReplacementPhase::Commit);
-                    if committing && updating {
+                    if let Some((digest, checked)) = scan_check.as_ref().filter(|_| committing) {
                         check_ancestors(&root)?;
+                        // A replacement, like an unchanged scan, requires the
+                        // same verified check record at publication time.
+                        if last_check(&root, digest).ok() != Some(*checked) {
+                            return Err(std::io::Error::other(
+                                "FileList check record changed or unavailable",
+                            ));
+                        }
                     }
                     capture_prepared_filelist_target(target, tmp, phase, fp)?;
                     if committing
                         && (cancel()
                             || !claim.current()
-                            || (updating && !permitted(&permit).unwrap_or(false)))
+                            || (scan_check.is_some() && !permitted(&permit).unwrap_or(false)))
                     {
                         return Err(std::io::Error::other("Update canceled or lock lost"));
                     }

@@ -48,6 +48,8 @@ Open `File List...` to see `Last checked` and `Next update`. The menu shows `No 
 
 If another PC checked the list before `Update Now` could scan, select `Check FileList settings` and try again. Use the same check after fixing a paused scan or a failed permission change. Revoke permission again if still enabled. `Change check delayed` means another check is taking longer than expected. The time shown is the last successful observation for this tab.
 
+A scan failure pauses updates in that tab, even when you switch away and back. If the shared check record cannot be read, updates pause and you can still revoke a verified local permission. After restoring access or repairing the record, select `Check FileList settings` to check again.
+
 Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList including its settings exceeds 256 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
 
 When you create or enable a managed list, FlistWalker fills in a missing `UpdateInterval` with **1 hour on local storage** or **24 hours on remote or unidentified storage**. All PCs use the saved value, including an existing `24h`. To change it, edit `Interval (hours)` in `File List...` and select `Apply`, or edit the file directly.

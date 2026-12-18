@@ -241,6 +241,76 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
 }
 
 #[test]
+fn tc_238_bad_check_record_blocks_updates_but_allows_revocation() -> Result<()> {
+    for marker in [CHECK, LEGACY_CHECK] {
+        let tmp = TempDir::new("broken-check");
+        let (file, pc) = fixture(&tmp);
+        let root = file.parent().unwrap();
+        let before = fs::read(&file)?;
+        let inspect = || run(&file, &pc, Action::Inspect, &|| false).map(|out| out.info);
+        let expected = inspect()?;
+        assert!(expected.due());
+        fs::write(root.join(marker), "broken")?;
+        let paused = inspect()?;
+        assert!(paused.approved && paused.paused && !paused.due());
+        assert!(paused
+            .problems
+            .iter()
+            .any(|p| p.error && p.reason.contains(marker)));
+        for now in [false, true] {
+            let action = Action::Update {
+                now,
+                expected: expected.clone(),
+            };
+            let result = run_with(&file, &pc, action, &|| false, |_, _, _| {
+                panic!("unsafe scan")
+            })?;
+            assert_eq!(result.info, paused);
+            assert!(!result.refresh);
+        }
+        assert_eq!(fs::read(root.join(marker))?, b"broken");
+        fs::remove_file(root.join(marker))?;
+        assert_eq!(inspect()?, expected);
+        fs::create_dir(root.join(marker))?;
+        assert_eq!(inspect()?, paused);
+        let off = run(&file, &pc, Action::Permit(false), &|| false)?;
+        assert!(!off.info.approved && !inspect()?.approved);
+        assert_eq!(fs::read(&file)?, before);
+        fs::remove_dir(root.join(marker))?;
+        assert!(!inspect()?.approved);
+        assert!(run(&file, &pc, Action::Permit(true), &|| false)?.info.due());
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_bad_check_record_during_scan_prevents_replacement() -> Result<()> {
+    let tmp = TempDir::new("broken-during-scan");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let before = fs::read(&file)?;
+    let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    let action = Action::Update {
+        now: false,
+        expected,
+    };
+    let result = run_with(&file, &pc, action, &|| false, |_, _, _| {
+        fs::write(root.join(CHECK), "broken")?;
+        Ok(refresh::Changes {
+            added: 1,
+            body: "one\ntwo\n".into(),
+            ..Default::default()
+        })
+    });
+    assert_eq!(fs::read(&file)?, before);
+    assert_eq!(fs::read(root.join(CHECK))?, b"broken");
+    assert!(result.is_err());
+    let info = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    assert!(info.approved && info.paused && !info.due());
+    Ok(())
+}
+
+#[test]
 fn tc_238_manual_edits_errors_cancellation_and_permission_do_not_publish() {
     let tmp = TempDir::new("shared-edits");
     let (file, pc) = fixture(&tmp);

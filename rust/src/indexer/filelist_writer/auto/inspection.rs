@@ -9,6 +9,7 @@ pub(crate) struct Info {
     pub paused: bool,
     pub hours: u64,
     pub checked: Option<SystemTime>,
+    pub check_error: Option<&'static str>,
     pub modified: Option<SystemTime>,
     pub digest: Option<String>,
     pub problems: Vec<Problem>,
@@ -33,10 +34,12 @@ pub(super) fn permitted(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-pub(super) fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>> {
+pub(super) fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>, &'static str> {
     // Both records describe a successful scan of the exact same body.
-    let current = read_check(&root.join(CHECK), digest)?;
-    let legacy = read_check(&root.join(LEGACY_CHECK), digest)?;
+    let current = read_check(&root.join(CHECK), digest)
+        .map_err(|_| "Cannot verify .filelist-auto.checked.")?;
+    let legacy = read_check(&root.join(LEGACY_CHECK), digest)
+        .map_err(|_| "Cannot verify .flistwalker-auto.checked.")?;
     Ok(current.max(legacy))
 }
 
@@ -146,12 +149,22 @@ pub(super) fn inspect(
         reviewed,
     } = read_policy(path, usize::try_from(meta.len())?, review, cancel)?;
     let approved = permitted(permit).context("Cannot verify update permission on this PC")?;
-    let checked = if approved && p.enabled {
-        last_check(root, p.digest.as_deref().unwrap_or_default())?
+    // A shared check record cannot invalidate the independent local permission.
+    let check = if approved && p.enabled {
+        last_check(root, p.digest.as_deref().unwrap_or_default())
     } else {
-        None
+        Ok(None)
     };
     let mut problems = p.problems.clone();
+    if let Err(reason) = check {
+        problems.push(Problem {
+            line: None,
+            text: String::new(),
+            reason,
+            fix: "Restore access or have the folder owner repair the check record, then choose Check FileList settings. You can still revoke this PC's permission.",
+            error: true,
+        });
+    }
     if p.enabled && !verified {
         let (reason, fix) = if meta.len() > LIMIT as u64 {
             (
@@ -181,9 +194,10 @@ pub(super) fn inspect(
         problems,
         enabled: p.enabled,
         approved,
-        paused: p.invalid || (p.enabled && !verified),
+        paused: check.is_err() || p.invalid || (p.enabled && !verified),
         hours: p.hours(root),
-        checked,
+        checked: check.ok().flatten(),
+        check_error: check.err(),
         modified: Some(meta.modified()?),
         digest: p.digest,
         reviewed,
@@ -192,7 +206,9 @@ pub(super) fn inspect(
 
 impl Info {
     pub(crate) fn permission_status(&self) -> &'static str {
-        if self.approved {
+        if self.check_error.is_some() {
+            "This PC has permission, but updates are paused"
+        } else if self.approved {
             "This PC can update the FileList"
         } else {
             "Updates from this PC are off"

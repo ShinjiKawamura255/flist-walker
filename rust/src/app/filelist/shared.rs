@@ -366,6 +366,15 @@ impl FlistWalkerApp {
         let changed = observation.is_some();
         let closing = ctx.input(|i| i.viewport().close_requested());
         let busy = self.shell.search.in_progress();
+        let active = self.shell.tabs.active_tab_index();
+        // Failed operations belong to the loaded list in this tab, across
+        // switches and reloads. Stop Indexing has separate admission gates.
+        let pause = self
+            .shell
+            .tabs
+            .get(active)
+            .and_then(|tab| tab.filelist_pause.as_ref())
+            .filter(|(path, _)| owner.as_ref().is_some_and(|o| o.path == *path));
         let shared = &mut self.shell.features.filelist.shared;
         if shared.owner != owner {
             if let Some(p) = &shared.pending {
@@ -373,9 +382,11 @@ impl FlistWalkerApp {
             }
             shared.owner = owner.clone();
             shared.info = None;
-            shared.message.clear();
+            shared.message = pause
+                .map(|(_, message)| message.clone())
+                .unwrap_or_default();
             shared.last_input = Some(now);
-            shared.next = Some(now);
+            shared.next = pause.is_none().then_some(now);
             shared.observed = None;
         }
         let new_edit = observation != shared.observed;
@@ -395,7 +406,12 @@ impl FlistWalkerApp {
             }
             if new_edit && reply.as_ref().is_ok_and(|(out, _)| !out.refresh) {
                 shared.info = None;
-                shared.next = Some(now);
+                if let Some((_, message)) = pause {
+                    shared.message.clone_from(message);
+                    shared.next = None;
+                } else {
+                    shared.next = Some(now);
+                }
                 ctx.request_repaint();
                 return;
             }
@@ -407,14 +423,21 @@ impl FlistWalkerApp {
                     shared.message = format!(
                         "Automatic update paused — {error}. After fixing the problem, use Check FileList settings to resume."
                     );
+                    if let Some(tab) = self.shell.tabs.get_mut(active) {
+                        tab.filelist_pause = Some((p.owner.path, shared.message.clone()));
+                    }
                     shared.next = None;
                     return;
                 }
                 Ok((out, mut schedule)) => {
                     // Only unchanged scans write a check marker. Remember a
                     // successful replacement with its tab across reloads.
-                    let active = self.shell.tabs.active_tab_index();
+                    let resume = pause.is_some();
                     if let Some(tab) = self.shell.tabs.get_mut(active) {
+                        // While paused, only an explicit inspection can run.
+                        if resume {
+                            tab.filelist_pause = None;
+                        }
                         schedule.apply_scan(
                             &mut tab.last_filelist_scan,
                             &p.owner.path,
@@ -564,11 +587,13 @@ impl FlistWalkerApp {
                 let schedule = &state.schedule;
                 ui.label(format!(
                     "Last checked: {}",
-                    schedule.checked.as_deref().unwrap_or(if info.approved {
-                        "No record"
-                    } else {
-                        "Unavailable"
-                    })
+                    schedule.checked.as_deref().unwrap_or(
+                        if info.approved && info.check_error.is_none() {
+                            "No record"
+                        } else {
+                            "Unavailable"
+                        }
+                    )
                 ));
                 if let Some(saved) = &schedule.saved {
                     ui.label(format!("Last saved: {saved}"));
@@ -639,8 +664,12 @@ impl FlistWalkerApp {
                     action = Some(Action::Permit(approved));
                 }
                 if info.paused {
+                    if let Some(reason) = info.check_error {
+                        ui.label(reason);
+                    }
                     ui.label("Select the icon beside Source for details.");
                     if info.enabled
+                        && info.check_error.is_none()
                         && info.reviewed.is_some()
                         && ui.add(action_button("Accept edits and resume")).clicked()
                     {
@@ -692,7 +721,7 @@ impl FlistWalkerApp {
             if let Some(info) = state
                 .info
                 .as_ref()
-                .filter(|info| info.enabled && !info.paused)
+                .filter(|info| info.enabled && (!info.paused || info.check_error.is_some()))
             {
                 ui.label(info.permission_status())
                     .on_hover_text(LOCAL_PERMISSION);
@@ -731,6 +760,74 @@ mod tests {
     use super::*;
     use crate::app::tests::{test_root, test_settings_scope};
     use std::{fs, time::SystemTime};
+
+    #[test]
+    fn tc_238_bad_check_record_shows_pause_and_allows_local_revoke() {
+        use super::super::issues::tests::{click, text_rect};
+        let scope = test_settings_scope("bad-check-record");
+        let root = test_root("bad-check-record");
+        fs::create_dir_all(&root).unwrap();
+        let list = root.join("FileList.txt");
+        fs::write(&list, "file\n").unwrap();
+        let settings = scope.saved_roots_path();
+        let profile = settings.parent().unwrap();
+        let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
+        run(Action::Configure {
+            enable: true,
+            reviewed: run(Action::Review).reviewed,
+        });
+        run(Action::Permit(true));
+        let marker = root.join(".filelist-auto.checked");
+        fs::write(&marker, "bad").unwrap();
+        let before = fs::read(&list).unwrap();
+        let mut app = scope.app(root.clone(), 30, String::new());
+        app.filelist_auto_check_enabled = true;
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settle = |app: &mut FlistWalkerApp| loop {
+            assert!(Instant::now() < deadline);
+            app.poll_index_response();
+            app.poll_search_response();
+            app.tick_shared_filelist(&ctx);
+            let state = &app.shell.features.filelist.shared;
+            if state.owner.is_some() && state.pending.is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        };
+        settle(&mut app);
+        app.start_shared(Action::Inspect);
+        settle(&mut app);
+        let menu = |app: &mut FlistWalkerApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(action) = app.filelist_menu_contents(ui, true) {
+                        app.start_shared(action);
+                    }
+                },
+            )
+            .shapes
+        };
+        let paused = menu(&mut app, vec![]);
+        assert!(text_rect(&paused, "Next update: Paused").is_some());
+        assert!(text_rect(&paused, "Last checked: Unavailable").is_some());
+        assert!(text_rect(&paused, ".filelist-auto.checked").is_some());
+        let permission = text_rect(&paused, "Let this PC update the FileList").unwrap();
+        menu(&mut app, click(permission.center()));
+        settle(&mut app);
+        let off = menu(&mut app, vec![]);
+        assert!(text_rect(&off, "Updates from this PC are off").is_some());
+        assert!(!run(Action::Inspect).approved);
+        assert_eq!(fs::read(&list).unwrap(), before);
+        assert_eq!(fs::read(&marker).unwrap(), b"bad");
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn tc_238_failed_child_scan_pauses_until_explicit_check_then_resumes() {
@@ -785,10 +882,35 @@ mod tests {
         let original = app.shared_owner().unwrap();
         fs::remove_file(&obstacle).unwrap();
         fs::write(child.join("new"), []).unwrap();
+        app.create_new_tab();
+        tick(&mut app);
+        assert!(!app
+            .shell
+            .features
+            .filelist
+            .shared
+            .message
+            .contains("private/"));
+        app.switch_to_tab_index(0);
+        tick(&mut app);
+        assert_eq!(app.current_tab_id(), Some(original.tab));
         for _ in 0..4 {
             tick(&mut app);
             assert!(app.shell.features.filelist.shared.pending.is_none());
         }
+        // Refresh Index resumes a user stop but does not clear a scan failure.
+        app.stop_current_indexing();
+        tick(&mut app);
+        assert!(app.shared_owner().is_none());
+        app.restart_current_index();
+        while app.shared_owner().is_none() || app.shell.search.in_progress() {
+            tick(&mut app);
+        }
+        let reloaded = app.shared_owner().unwrap();
+        assert_ne!(reloaded.generation, original.generation);
+        tick(&mut app);
+        assert!(app.shell.features.filelist.shared.pending.is_none());
+        assert_eq!(fs::read(&list).unwrap(), before);
         let menu = |app: &mut FlistWalkerApp, events| {
             ctx.run_ui(
                 egui::RawInput {
@@ -819,7 +941,7 @@ mod tests {
         assert!(app.shell.features.filelist.shared.pending.is_some());
         while app
             .shared_owner()
-            .is_none_or(|o| o.generation == original.generation)
+            .is_none_or(|o| o.generation == reloaded.generation)
             || app.shell.search.in_progress()
         {
             tick(&mut app);
