@@ -729,6 +729,44 @@ fn tc_162_clipped_groups_keep_wide_distinguishing_characters() {
 }
 
 #[test]
+fn tc_162_clipped_groups_retain_three_separated_differences() {
+    let mut state = TuiState::new("'same");
+    state.preview_preferred = true;
+    let spacer = "z".repeat(90);
+    for (branches, between, ellipsis) in [
+        (["east", "west"], String::new(), ""),
+        (["支店東京", "支店大阪"], format!("{spacer}/"), "…"),
+    ] {
+        let mut rows = Vec::new();
+        let mut expected = Vec::new();
+
+        for branch in branches {
+            for stage in ["dev", "prod"] {
+                for color in ["red", "blue"] {
+                    rows.push((
+                        PathBuf::from(format!(
+                            "{spacer}/{branch}/{between}{stage}/{spacer}/{color}/{spacer}/same.txt"
+                        )),
+                        0.0,
+                    ));
+                    expected.push(format!("{branch}/{ellipsis}{stage}/…{color}"));
+                }
+            }
+        }
+        state.set_results(test_rows(rows), None);
+        for width in [40, 80, 120] {
+            let mut output = Vec::new();
+            render_at(&mut output, &mut state, true, width, 24).unwrap();
+            let frame = String::from_utf8(output).unwrap();
+            for part in &expected {
+                assert!(frame.contains(part), "missing {part} at {width}: {frame}");
+            }
+            assert_eq!(frame.matches("msame\x1b[").count(), 8);
+        }
+    }
+}
+
+#[test]
 fn tc_162_limit_shows_total_from_the_same_worker_response() {
     let mut state = TuiState::new("");
     state.index_truncated_limit = Some(9);

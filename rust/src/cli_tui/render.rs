@@ -782,7 +782,7 @@ struct ResultLabel {
     text: String,
     gap: Option<(usize, usize)>,
     skipped: usize,
-    inner_gap: Option<(usize, usize)>,
+    inner_gaps: Vec<(usize, usize)>,
 }
 
 // Compare only visible labels. When clipping hides the difference, start
@@ -804,72 +804,84 @@ fn visible_result_labels(
             text,
             gap,
             skipped: 0,
-            inner_gap: None,
+            inner_gaps: Vec::new(),
         });
     }
     if width < 5 {
         return labels;
     }
-    // Use one common prefix per group. A second pass keeps its first
-    // distinction if a further, distant difference was still clipped.
-    for _ in 0..2 {
-        clipped.sort_unstable_by(|(i, a), (j, b)| {
-            labels[*i].text.cmp(&labels[*j].text).then_with(|| a.cmp(b))
-        });
-        let mut remaining = clipped.as_slice();
-        let mut changed = false;
-        while let Some((i, first)) = remaining.first() {
-            let count = remaining
-                .iter()
-                .take_while(|(j, _)| labels[*j].text == labels[*i].text)
-                .count();
-            let group;
-            (group, remaining) = remaining.split_at(count);
-            let last = &group[count - 1].1;
-            if first == last {
-                continue;
-            }
-            let prefix: usize = first
-                .graphemes(true)
-                .zip(last.graphemes(true))
-                .take_while(|(a, b)| a == b)
-                .map(|(g, _)| g.len())
-                .sum();
-            if prefix == 0 {
-                continue;
-            }
-            changed = true;
-            for (index, display) in group {
-                labels[*index] = focus_difference(&labels[*index], display, prefix, width);
-            }
-        }
-        if !changed {
-            break;
+    clipped.sort_unstable_by(|(i, a), (j, b)| {
+        labels[*i].text.cmp(&labels[*j].text).then_with(|| a.cmp(b))
+    });
+    let mut remaining = clipped.as_slice();
+    while let Some((i, _)) = remaining.first() {
+        let count = remaining
+            .iter()
+            .take_while(|(j, _)| labels[*j].text == labels[*i].text)
+            .count();
+        let (group, rest) = remaining.split_at(count);
+        remaining = rest;
+        if count > 1 {
+            distinguish_group(group, &mut labels, width);
         }
     }
     labels
 }
 
-fn focus_difference(old: &ResultLabel, display: &str, prefix: usize, width: usize) -> ResultLabel {
-    let mut head = String::new();
-    let mut inner_gap = None;
-    if width >= 18 && old.skipped > 0 {
-        // Keep up to four context cells, two wide characters and a separator.
-        head = clip_to_width(&old.text, 9);
-        if let Some(separator) = head.find(['/', '\\']) {
-            head.truncate(separator + 1);
+// The shortest adjacent common prefix splits a sorted group into branches.
+// Find their offsets before losing earlier distinctions to clipping.
+fn distinguish_group(group: &[(usize, String)], labels: &mut [ResultLabel], width: usize) {
+    let prefixes: Vec<_> = group
+        .windows(2)
+        .map(|pair| {
+            let (a, b) = (&pair[0].1, &pair[1].1);
+            if a == b {
+                return usize::MAX;
+            }
+            a.graphemes(true)
+                .zip(b.graphemes(true))
+                .take_while(|(a, b)| a == b)
+                .map(|(g, _)| g.len())
+                .sum::<usize>()
+        })
+        .collect();
+    let mut offsets = vec![Vec::new(); group.len()];
+    let mut pending = Vec::with_capacity(group.len());
+    pending.push(0..group.len());
+    while let Some(range) = pending.pop() {
+        let splits = &prefixes[range.start..range.end - 1];
+        let first = *splits.iter().min().expect("two or more paths");
+        if first == usize::MAX || offsets[range.start].len() >= width {
+            continue;
         }
-        let resume = display[..prefix].chars().count();
-        if old.skipped + head.chars().count() < resume {
-            inner_gap = Some((head.len(), resume - old.skipped));
-            head.push('…');
-        } else {
-            head.clear();
+        for row in &mut offsets[range.clone()] {
+            row.push(first);
+        }
+        let mut start = range.start;
+        for (i, &shared) in splits.iter().enumerate() {
+            if shared == first {
+                let end = range.start + i + 1;
+                if end - start > 1 {
+                    pending.push(start..end);
+                }
+                start = end;
+            }
+        }
+        if range.end - start > 1 {
+            pending.push(start..range.end);
         }
     }
-    let available = width - 1 - cells(&head);
-    let mut budget = ((available - 1) / 3).saturating_sub(2).min(4);
-    let context = display[..prefix]
+    for ((index, path), diffs) in group.iter().zip(offsets) {
+        if let Some((&first, later)) = diffs.split_first() {
+            labels[*index] = focus_differences(path, first, later, width);
+        }
+    }
+}
+
+fn focus_differences(path: &str, first: usize, later: &[usize], width: usize) -> ResultLabel {
+    // Retain some context within the component and reserve a wide character.
+    let mut budget = ((width - 2) / 3).saturating_sub(2).min(4);
+    let start = path[..first]
         .grapheme_indices(true)
         .rev()
         .take_while(|(_, g)| !matches!(*g, "/" | "\\"))
@@ -878,22 +890,43 @@ fn focus_difference(old: &ResultLabel, display: &str, prefix: usize, width: usiz
             Some(byte)
         })
         .last()
-        .unwrap_or(prefix);
-    let start = if inner_gap.is_some() { prefix } else { context };
-    let skipped = if inner_gap.is_some() {
-        old.skipped
-    } else {
-        display[..start].chars().count()
-    };
-    let (tail, gap) = result_label(&display[start..], available);
-    let gap =
-        gap.map(|(byte, resume)| (head.len() + byte, resume + inner_gap.map_or(0, |(_, n)| n)));
-    head.push_str(&tail);
+        .unwrap_or(first);
+    let skipped = path[..start].chars().count();
+    let mut available = width - usize::from(skipped > 0);
+    let mut text = String::new();
+    let mut inner_gaps = Vec::new();
+    let mut offset = 0;
+    let mut cursor = start;
+    for &next in later {
+        let segment = &path[cursor..next];
+        let mut keep = clip_to_width(segment, 9);
+        if let Some(separator) = keep.find(['/', '\\']) {
+            keep.truncate(separator + 1);
+        }
+        let chars = segment.chars().count();
+        let omitted = keep.chars().count() < chars;
+        let used = cells(&keep) + usize::from(omitted);
+        // Leave room for the next distinction and the filename.
+        if used + 10 > available {
+            break;
+        }
+        text.push_str(&keep);
+        offset += chars;
+        if omitted {
+            inner_gaps.push((text.len(), offset));
+            text.push('…');
+        }
+        cursor = next;
+        available -= used;
+    }
+    let (tail, gap) = result_label(&path[cursor..], available);
+    let gap = gap.map(|(byte, resume)| (text.len() + byte, offset + resume));
+    text.push_str(&tail);
     ResultLabel {
-        text: head,
+        text,
         gap,
         skipped,
-        inner_gap,
+        inner_gaps,
     }
 }
 
@@ -916,7 +949,7 @@ pub(super) fn print_highlighted<W: Rows>(
             text,
             gap,
             skipped: 0,
-            inner_gap: None,
+            inner_gaps: Vec::new(),
         },
         positions,
         width,
@@ -938,7 +971,7 @@ fn print_result_label<W: Rows>(
         text,
         gap,
         skipped,
-        inner_gap,
+        inner_gaps,
     } = label;
     let terminal_output = terminal_output.at(
         0,
@@ -955,12 +988,10 @@ fn print_result_label<W: Rows>(
     }
     let mut highlighted = false;
     let mut offset = skipped;
+    let mut gaps = inner_gaps.into_iter().chain(gap).peekable();
     for (byte, cluster) in text.grapheme_indices(true) {
         let end = offset + cluster.chars().count();
-        let next = if let Some((_, resume)) = inner_gap
-            .filter(|(at, _)| *at == byte)
-            .or_else(|| gap.filter(|(at, _)| *at == byte))
-        {
+        let next = if let Some((_, resume)) = gaps.next_if(|(at, _)| *at == byte) {
             offset = skipped + resume;
             false
         } else {
