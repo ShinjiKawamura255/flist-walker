@@ -125,7 +125,13 @@ pub(super) fn render_check_failure(app: &mut FlistWalkerApp, ctx: &egui::Context
             ui.add_space(6.0);
             ui.separator();
             ui.label("Details");
-            ui.monospace(normalize_text_for_display(&failure.error));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(normalize_text_for_display(&failure.error)).monospace(),
+                )
+                .wrap()
+                .selectable(true),
+            );
             ui.add_space(6.0);
             ui.checkbox(
                 &mut suppress_future_errors,

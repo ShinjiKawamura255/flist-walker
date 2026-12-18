@@ -1674,7 +1674,7 @@ fn input_ownership_copy_uses_pins_and_row_at_shortcut() {
 #[test]
 fn input_ownership_update_details_copy_is_confined_to_the_modal() {
     use egui::{Event, Modifiers as M};
-    for previous in [false, true] {
+    for failure in ["install", "previous", "check"] {
         let scope = test_settings_scope("copy-update-detail");
         let root = test_root("copy-update-detail");
         let mut app = scope.app(root.clone(), 50, "private-query".into());
@@ -1682,7 +1682,13 @@ fn input_ownership_update_details_copy_is_confined_to_the_modal() {
         let mut gui = Gui::default();
         gui.idle(&mut app);
         let details = "fixture-12345-message";
-        if previous {
+        if failure == "check" {
+            app.shell.features.update.state.check_failure =
+                Some(crate::app::state::UpdateCheckFailureState {
+                    error: details.into(),
+                    suppress_future_errors: false,
+                });
+        } else if failure == "previous" {
             app.shell.features.update.state.previous_update_failure = Some(details.into());
         } else {
             app.shell.features.update.state.install_failure =
@@ -1747,4 +1753,301 @@ fn input_ownership_ambiguous_paste_cannot_target_old_row() {
         gui.frame(&mut app, vec![release_key(Key::V, M::NONE)], M::NONE);
         assert!(rx.try_recv().is_err());
     }
+}
+#[test]
+fn input_ownership_pointer_release_precedes_enter() {
+    use egui::{Event, Key, Modifiers as M};
+    for kind in [
+        "select",
+        "pin",
+        "clear",
+        "unpin",
+        "click-enter-first",
+        "clear-enter-first",
+    ] {
+        for split in [false, true] {
+            let scope = test_settings_scope("probe-one");
+            let root = test_root("probe-one");
+            let mut app = scope.app(root.clone(), 50, String::new());
+            let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+            prepare(&mut app, &paths);
+            if kind.starts_with("clear") || kind == "unpin" {
+                app.shell.runtime.pinned_paths.insert(paths[1].clone());
+            }
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            let output = gui.idle(&mut app);
+            let pos = if kind.starts_with("clear") {
+                text_rect(&output, |t| t == "Clear Selected")
+            } else {
+                text_rect(&output, |t| t.ends_with("beta.txt"))
+            }
+            .center();
+            let modifiers = if kind.ends_with("pin") {
+                M {
+                    command: true,
+                    ..gui_shortcut_modifiers(false)
+                }
+            } else {
+                M::NONE
+            };
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            gui.frame(
+                &mut app,
+                vec![Event::PointerMoved(pos), click(true)],
+                modifiers,
+            );
+            let mut events = vec![click(false), key_event(Key::Enter, M::NONE)];
+            if kind.ends_with("first") {
+                events.reverse();
+            }
+            if split {
+                gui.frame(&mut app, vec![events.remove(0)], M::NONE);
+            }
+            gui.frame(&mut app, events, M::NONE);
+            gui.idle(&mut app);
+            let expected = if kind.ends_with("first") {
+                Some(usize::from(kind.starts_with("clear")))
+            } else if !split {
+                None
+            } else {
+                match kind {
+                    "pin" => Some(1),
+                    "clear" => Some(0),
+                    _ => None,
+                }
+            };
+            assert_eq!(
+                rx.try_recv().ok().map(|a| a.paths),
+                expected.map(|i| vec![paths[i].clone()]),
+                "{kind} split={split}"
+            );
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn input_ownership_multiple_tab_switches() {
+    use egui::{Event, Key, Modifiers as M};
+    for buttons in ["TWT", "TTH", "XTYTZ", "XTYUZ", "TYTZ"] {
+        for split in [false, true] {
+            let scope = test_settings_scope("repeated-tab");
+            let root = test_root("repeated-tab");
+            let mut app = scope.app(root.clone(), 50, "aa".into());
+            let paths = [root.join("aaa.txt"), root.join("aab.txt")];
+            prepare(&mut app, &paths);
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            for c in ["bb", "cc"] {
+                app.create_new_tab();
+                app.shell.runtime.query_state.query = c.into();
+                prepare(&mut app, &paths);
+            }
+            app.switch_to_tab_index(0);
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            gui.ctx
+                .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            app.shell.runtime.ctrl_w_deletes_word_in_query = true;
+            let mut events = vec![];
+            for c in buttons.chars() {
+                let key = match c {
+                    'T' => Some((Key::Tab, M::CTRL)),
+                    'U' => Some((Key::Tab, M::CTRL | M::SHIFT)),
+                    'W' => Some((Key::W, M::CTRL)),
+                    'H' => Some((Key::Backspace, M::NONE)),
+                    _ => None,
+                };
+                if let Some((k, m)) = key {
+                    events.push(key_event(k, m));
+                    events.push(release_key(k, m));
+                } else {
+                    events.push(Event::Text(c.to_string()));
+                }
+                if split {
+                    gui.frame(&mut app, std::mem::take(&mut events), M::NONE);
+                }
+            }
+            gui.frame(&mut app, events, M::NONE);
+            gui.idle(&mut app);
+            gui.idle(&mut app);
+            let dest = app.shell.tabs.active_tab_index();
+            let q = (0..3)
+                .map(|i| {
+                    app.switch_to_tab_index(i);
+                    app.shell.runtime.query_state.query.clone()
+                })
+                .collect::<Vec<_>>();
+            let (tab, expected) = match buttons {
+                "TWT" => (2, ["aa", "", "cc"]),
+                "TTH" => (2, ["aa", "bb", "c"]),
+                "XTYTZ" => (2, ["aaX", "bbY", "ccZ"]),
+                "XTYUZ" => (0, ["aaXZ", "bbY", "cc"]),
+                _ => (2, ["aa", "bbY", "ccZ"]),
+            };
+            assert_eq!(dest, tab, "{buttons} split={split}");
+            assert_eq!(q, expected, "{buttons} split={split}");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+#[test]
+fn input_ownership_toolbar_checks_pinned_targets() {
+    use egui::{Event, Key, Modifiers as M};
+    for kind in [
+        "press-toggle",
+        "same",
+        "toggle",
+        "twotoggle",
+        "clear",
+        "move",
+        "togglemove",
+    ] {
+        let scope = test_settings_scope("toolbar-pin");
+        let root = test_root("toolbar-pin");
+        let mut app = scope.app(root.clone(), 50, String::new());
+        let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+        prepare(&mut app, &paths);
+        app.shell.runtime.pinned_paths.insert(paths[1].clone());
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        let output = gui.idle(&mut app);
+        let pos = text_rect(&output, |t| t == "Open selected (1)").center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        gui.frame(
+            &mut app,
+            if kind == "press-toggle" {
+                vec![
+                    Event::PointerMoved(pos),
+                    click(true),
+                    key_event(Key::Tab, M::NONE),
+                    release_key(Key::Tab, M::NONE),
+                ]
+            } else {
+                vec![Event::PointerMoved(pos), click(true)]
+            },
+            M::NONE,
+        );
+        let keys = match kind {
+            "press-toggle" | "same" => vec![],
+            "toggle" => vec![Key::Tab],
+            "twotoggle" => vec![Key::Tab, Key::ArrowDown, Key::Tab],
+            "clear" => vec![Key::Escape],
+            "move" => vec![Key::ArrowDown],
+            _ => vec![Key::Tab, Key::ArrowDown],
+        };
+        for key in keys {
+            gui.frame(
+                &mut app,
+                vec![key_event(key, M::NONE), release_key(key, M::NONE)],
+                M::NONE,
+            );
+        }
+        gui.idle(&mut app);
+        gui.frame(&mut app, vec![click(false)], M::NONE);
+        gui.idle(&mut app);
+        let expected = matches!(kind, "same" | "move").then(|| vec![paths[1].clone()]);
+        assert_eq!(rx.try_recv().ok().map(|x| x.paths), expected, "{kind}");
+    }
+}
+
+#[test]
+fn input_ownership_deferred_tab_cannot_retarget_open() {
+    use egui::{Event, Key, Modifiers as M};
+    for deferred in [true, false] {
+        let scope = test_settings_scope("deferred-open");
+        let root = test_root("deferred-open");
+        let mut app = scope.app(root.clone(), 50, String::new());
+        let paths = [root.join("alpha"), root.join("beta")];
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        for (i, path) in paths.iter().enumerate() {
+            if i > 0 {
+                app.create_new_tab();
+            }
+            prepare(&mut app, &paths);
+            app.shell.runtime.pinned_paths.clear();
+            app.shell.runtime.pinned_paths.insert(path.clone());
+        }
+        app.switch_to_tab_index(0);
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        let output = gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        let pos = text_rect(&output, |s| s == "Open selected (1)").center();
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        if !deferred {
+            gui.frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    click(true),
+                    key_event(Key::Tab, M::CTRL),
+                    release_key(Key::Tab, M::CTRL),
+                ],
+                M::NONE,
+            );
+            gui.frame(&mut app, vec![click(false)], M::NONE);
+        } else {
+            gui.frame(
+                &mut app,
+                vec![
+                    Event::Text("a".into()),
+                    key_event(Key::Tab, M::CTRL),
+                    release_key(Key::Tab, M::CTRL),
+                    Event::PointerMoved(pos),
+                    click(true),
+                    click(false),
+                ],
+                M::NONE,
+            );
+        }
+        gui.idle(&mut app);
+        assert_eq!(app.shell.tabs.active_tab_index(), 1);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn input_ownership_close_shortcut_is_not_lost_to_cycle() {
+    use egui::{Key, Modifiers as M};
+    let scope = test_settings_scope("close-cycle");
+    let root = test_root("close-cycle");
+    let mut app = scope.app(root, 50, String::new());
+    app.shell.runtime.ctrl_w_deletes_word_in_query = false;
+    app.create_new_tab();
+    assert_eq!(app.shell.tabs.len(), 2);
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    gui.frame(
+        &mut app,
+        vec![
+            key_event(Key::W, gui_shortcut_modifiers(false)),
+            key_event(Key::Tab, M::CTRL),
+        ],
+        M::NONE,
+    );
+    assert_eq!(app.shell.tabs.len(), 1);
 }

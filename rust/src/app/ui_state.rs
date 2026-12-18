@@ -19,6 +19,9 @@ pub(super) struct QueryPreedit {
 pub(super) struct RuntimeUiState {
     pub(super) search_assist: super::search_assist::SearchAssist,
     pub(super) selection_inspector: Option<super::selection_ux::SelectionInspector>,
+    // Invalidate held toolbar actions without copying every pinned path.
+    pub(super) pin_revision: u64,
+    pub(super) frame_pin_revision: u64,
     pub(super) painted_selection: Option<(u64, Option<std::path::PathBuf>)>,
     pub(super) painted_rows: Vec<PaintedResultRow>,
     pub(super) pending_tab_edits: Option<(u64, Vec<egui::Event>)>,
@@ -64,6 +67,8 @@ impl RuntimeUiState {
         Self {
             search_assist: Default::default(),
             selection_inspector: None,
+            pin_revision: 0,
+            frame_pin_revision: 0,
             painted_selection: None,
             painted_rows: Vec::new(),
             pending_tab_edits: None,

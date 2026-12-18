@@ -779,6 +779,7 @@ impl FlistWalkerApp {
             self.shell.ui.painted_selection = self.current_tab_id().map(|tab| (tab, None));
         }
         // Handle app shortcuts before widget rendering so Tab is not consumed by egui focus traversal.
+        self.shell.ui.frame_pin_revision = self.shell.ui.pin_revision;
         self.handle_shortcuts(&ctx);
         // Register the modal layer before background widgets so first-frame input cannot leak.
         let previous_update_failure_visible = self
@@ -788,6 +789,7 @@ impl FlistWalkerApp {
             .state
             .previous_update_failure
             .is_some();
+        let update_check_failure_visible = self.shell.features.update.state.check_failure.is_some();
         let update_install_failure_visible =
             self.shell.features.update.state.install_failure.is_some();
         render_dialogs::render_previous_update_failure_dialog(self, &ctx);
@@ -801,7 +803,10 @@ impl FlistWalkerApp {
         }
 
         // Let selectable failure details see Copy, but never the query behind the modal.
-        if previous_update_failure_visible || update_install_failure_visible {
+        if previous_update_failure_visible
+            || update_install_failure_visible
+            || update_check_failure_visible
+        {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy)));
         }
         render_panels::render_top_panel(self, ui);
@@ -845,6 +850,7 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn dispatch_render_commands(&mut self, ctx: &egui::Context) {
+        let source_tab = self.current_tab_id();
         let commands = std::mem::take(&mut self.shell.ui.pending_render_commands);
         for command in commands {
             match command {
@@ -923,6 +929,17 @@ impl FlistWalkerApp {
                 }
                 RenderCommand::TopAction(RenderTopActionCommand::CancelHistorySearch) => {
                     self.cancel_history_search();
+                }
+                // A deferred tab change can precede a toolbar command in this
+                // same queue. Revalidate again just before using the live row.
+                RenderCommand::TopAction(
+                    RenderTopActionCommand::ExecuteSelected
+                    | RenderTopActionCommand::CopySelectedPaths,
+                ) if source_tab != self.current_tab_id()
+                    || self.shell.ui.frame_pin_revision != self.shell.ui.pin_revision
+                    || !self.selection_matches_paint() =>
+                {
+                    continue
                 }
                 RenderCommand::TopAction(RenderTopActionCommand::ExecuteSelected) => {
                     self.execute_selected();

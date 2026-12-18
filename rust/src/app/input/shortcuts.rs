@@ -537,17 +537,30 @@ impl FlistWalkerApp {
         }
     }
 
-    pub(in crate::app) fn consume_tab_switch_shortcut(
-        ctx: &egui::Context,
-        key: egui::Key,
-        shift: bool,
-    ) -> bool {
-        let mods = egui::Modifiers {
-            ctrl: true,
-            shift,
-            ..Default::default()
+    fn tab_cycle(event: &egui::Event) -> Option<RenderTabBarCommand> {
+        let egui::Event::Key {
+            key: egui::Key::Tab,
+            modifiers,
+            pressed: true,
+            ..
+        } = event
+        else {
+            return None;
         };
-        ctx.input_mut(|i| i.consume_key(mods, key))
+        modifiers
+            .matches_logically(
+                egui::Modifiers::CTRL
+                    | if modifiers.shift {
+                        egui::Modifiers::SHIFT
+                    } else {
+                        egui::Modifiers::NONE
+                    },
+            )
+            .then_some(if modifiers.shift {
+                RenderTabBarCommand::PreviousTab
+            } else {
+                RenderTabBarCommand::NextTab
+            })
     }
 
     pub(in crate::app) fn consume_emacs_shortcut(
@@ -698,6 +711,14 @@ impl FlistWalkerApp {
                         editing = true;
                     }
                     return false;
+                }
+                // A release is applied by the widgets after shortcuts. Enter
+                // must not execute the selection painted before this click.
+                if matches!(event, Event::PointerButton {
+                    button: egui::PointerButton::Primary, pressed: false, ..
+                }) {
+                    editing = true;
+                    return true;
                 }
                 // TextEdit consumes these later. Keep them for the widget, but
                 // never accept the pre-edit row on a subsequent key in this pass.
@@ -874,6 +895,14 @@ impl FlistWalkerApp {
             });
         }
 
+        let has_cycle = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|event| Self::tab_cycle(event).is_some())
+        });
+        if has_cycle {
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         // The focused TextEdit must commit edits that precede a tab change.
         let split = if query_focused && !composing {
             ctx.input(|input| {
@@ -888,7 +917,7 @@ impl FlistWalkerApp {
                     } = event
                     {
                         let tab = match key {
-                            Key::Tab => modifiers.matches_logically(egui::Modifiers::CTRL),
+                            Key::Tab => Self::tab_cycle(event).is_some(),
                             Key::T
                             | Key::W
                             | Key::Num1
@@ -913,16 +942,16 @@ impl FlistWalkerApp {
         } else {
             None
         };
-        let tab_command = |app: &mut Self, command| {
+        let tab_command = |app: &mut Self, command, split: Option<usize>| {
             if composing {
                 app.queue_render_command(RenderCommand::TabBar(command));
             } else if let Some(split) = split {
-                // The switch key has been consumed. Only query edits cross the
+                // The switch key has been consumed. Only edits and further tab cycles cross the
                 // boundary, never a deferred activation or a clipboard command.
                 let mut edits = Vec::new();
                 ctx.input_mut(|input| {
                     for event in input.events.split_off(split.min(input.events.len())) {
-                        if app.query_edit_event(&event) {
+                        if app.query_edit_event(&event) || Self::tab_cycle(&event).is_some() {
                             edits.push(event);
                         } else {
                             input.events.push(event);
@@ -935,17 +964,17 @@ impl FlistWalkerApp {
             }
         };
         if Self::consume_gui_shortcut(ctx, egui::Key::T, true) {
-            tab_command(self, RenderTabBarCommand::RestoreClosedTab);
+            tab_command(self, RenderTabBarCommand::RestoreClosedTab, split);
             return;
         }
         if Self::consume_gui_shortcut(ctx, egui::Key::T, false) {
-            tab_command(self, RenderTabBarCommand::CreateNewTab);
+            tab_command(self, RenderTabBarCommand::CreateNewTab, split);
             return;
         }
         // Regression guard: focused query editing owns Ctrl+W before the global tab
         // shortcut. Do not reorder this below tab close or defer it to TextEdit, which
         // can consume the same event twice. Keep it paired with regression_ctrl_w_*.
-        if self.consume_ctrl_w_search_edit(ctx, query_focused) {
+        if !has_cycle && self.consume_ctrl_w_search_edit(ctx, query_focused) {
             return;
         }
         let ctrl_w_reserved_for_search_edit = query_focused
@@ -954,15 +983,35 @@ impl FlistWalkerApp {
             && !cfg!(target_os = "macos");
         if !ctrl_w_reserved_for_search_edit && Self::consume_gui_shortcut(ctx, egui::Key::W, false)
         {
-            tab_command(self, RenderTabBarCommand::CloseActiveTab);
+            tab_command(self, RenderTabBarCommand::CloseActiveTab, split);
             return;
         }
-        if Self::consume_tab_switch_shortcut(ctx, egui::Key::Tab, true) {
-            tab_command(self, RenderTabBarCommand::PreviousTab);
-            return;
+        // consume_key coalesces repeated presses. Stop at each edit boundary
+        // so the focused widget can commit its own segment before moving on.
+        let mut cycled = false;
+        while let Some((index, command, edited)) = ctx.input_mut(|input| {
+            let (index, command) = input
+                .events
+                .iter()
+                .enumerate()
+                .find_map(|(i, e)| Self::tab_cycle(e).map(|cmd| (i, cmd)))?;
+            let edited = query_focused
+                && !composing
+                && input.events[..index]
+                    .iter()
+                    .any(|e| self.query_edit_event(e));
+            input.events.remove(index);
+            Some((index, command, edited))
+        }) {
+            tab_command(self, command, edited.then_some(index));
+            if edited {
+                self.consume_ctrl_w_search_edit(ctx, query_focused);
+                return;
+            }
+            cycled = true;
         }
-        if Self::consume_tab_switch_shortcut(ctx, egui::Key::Tab, false) {
-            tab_command(self, RenderTabBarCommand::NextTab);
+        if cycled {
+            self.consume_ctrl_w_search_edit(ctx, query_focused);
             return;
         }
         for (shortcut_number, key) in [
@@ -977,7 +1026,11 @@ impl FlistWalkerApp {
             (9, egui::Key::Num9),
         ] {
             if Self::consume_gui_shortcut(ctx, key, false) {
-                tab_command(self, RenderTabBarCommand::NumberedTab(shortcut_number));
+                tab_command(
+                    self,
+                    RenderTabBarCommand::NumberedTab(shortcut_number),
+                    split,
+                );
                 return;
             }
         }

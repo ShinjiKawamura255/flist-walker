@@ -663,16 +663,26 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     response = response.on_hover_text(FlistWalkerApp::preset_top_action_tooltip());
                 }
                 let uses_selection = matches!(label, "Open / Execute" | "Copy Path(s)");
-                if uses_selection && count == 0 {
+                if uses_selection {
                     // Several repaints can occur between pressing and releasing the button.
                     let press = response.id.with("pressed-selection");
+                    let targets = |tab, revision| (
+                        tab,
+                        (count == 0).then(|| app.shell.ui.painted_selection.clone()),
+                        count,
+                        revision,
+                    );
                     if ui.input(|i| i.pointer.primary_pressed())
                         && (response.is_pointer_button_down_on() || response.clicked())
                     {
-                        ui.data_mut(|data| data.insert_temp(press, app.shell.ui.painted_selection.clone()));
+                        // The click belongs to the last painted tab, even if a
+                        // shortcut already switched tabs before this widget ran.
+                        let tab = app.shell.ui.painted_selection.as_ref().map(|(tab, _)| *tab);
+                        let pressed = targets(tab, app.shell.ui.frame_pin_revision);
+                        ui.data_mut(|data| data.insert_temp(press, pressed));
                     }
                     if response.clicked_by(egui::PointerButton::Primary)
-                        && ui.data(|data| data.get_temp(press)) != Some(app.shell.ui.painted_selection.clone())
+                        && ui.data_mut(|data| data.remove_temp(press)) != Some(targets(app.current_tab_id(), app.shell.ui.pin_revision))
                     {
                         continue;
                     }
