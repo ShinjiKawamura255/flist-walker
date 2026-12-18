@@ -468,7 +468,13 @@ impl RuntimeConfig {
             self.update_allow_same_version,
         );
         set_env_bool(UPDATE_ALLOW_DOWNGRADE_ENV, self.update_allow_downgrade);
-        set_env_bool(DISABLE_SELF_UPDATE_ENV, self.disable_self_update);
+        // A process-level opt-out must survive profile loading. Keep it out of
+        // the saved profile and the editable settings snapshot.
+        let (_, startup_opt_out) = env_bool_with_presence(DISABLE_SELF_UPDATE_ENV);
+        set_env_bool(
+            DISABLE_SELF_UPDATE_ENV,
+            startup_opt_out || self.disable_self_update,
+        );
         if self.force_update_check_failure.trim().is_empty() {
             env::remove_var(FORCE_UPDATE_CHECK_FAILURE_ENV);
         } else {
