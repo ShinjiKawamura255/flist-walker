@@ -166,6 +166,15 @@ pub(super) fn prepare_transaction_with_id_for_variant(
     let lock_path = install_dir.join(LOCK_FILE_NAME);
     reject_existing(&marker_path, "transaction marker")?;
     reject_existing(&lock_path, "transaction lock")?;
+    reject_existing(
+        &ack_path(&install_dir, transaction_id),
+        "helper acknowledgement",
+    )?;
+    #[cfg(any(windows, test))]
+    reject_existing(
+        &ack_temp_path(&install_dir, transaction_id),
+        "staged acknowledgement",
+    )?;
 
     let mut owned = OwnedPreparation::default();
     create_new_synced(
@@ -266,26 +275,44 @@ pub(super) fn acknowledge_registered_helper(
     start_token: &str,
     actual_helper_path: &Path,
 ) -> Result<PathBuf> {
-    let marker = read_marker(marker_path)?;
-    let install_dir = validated_marker_parent(marker_path, &marker)?;
+    let marker = registration_marker(marker_path)?;
+    let install_dir =
+        validated_marker_parent(marker_path, &marker).context(RegistrationFailure::Registration)?;
     if marker.phase != Phase::HelperRegistered
         || marker.helper_pid != Some(helper_pid)
         || marker.helper_start_token.as_deref() != Some(start_token)
     {
-        bail!("helper registration does not match durable marker");
+        bail!(RegistrationFailure::Registration);
     }
     let expected_helper = helper_path(&install_dir, &marker.transaction_id);
-    if actual_helper_path.canonicalize().ok() != expected_helper.canonicalize().ok()
-        || sha256_file(actual_helper_path)? != marker.helper_hash
+    let actual = actual_helper_path
+        .canonicalize()
+        .context(RegistrationFailure::Executable)?;
+    let expected = expected_helper
+        .canonicalize()
+        .context(RegistrationFailure::Executable)?;
+    if actual != expected
+        || sha256_file(&actual).context(RegistrationFailure::Executable)? != marker.helper_hash
     {
-        bail!("helper registration executable identity mismatch");
+        bail!(RegistrationFailure::Executable);
     }
     let path = ack_path(&install_dir, &marker.transaction_id);
+    #[cfg(windows)]
+    stage_windows_ack(
+        &install_dir,
+        &marker.transaction_id,
+        start_token,
+        create_new_synced,
+    )
+    .and_then(|temp| publish_windows_ack(&temp, &path))
+    .context(RegistrationFailure::Acknowledgement)?;
+    #[cfg(not(windows))]
     create_new_synced(
         &path,
         format!("{}\n{}\n", marker.transaction_id, start_token).as_bytes(),
-    )?;
-    sync_parent(&install_dir)?;
+    )
+    .context(RegistrationFailure::Acknowledgement)?;
+    sync_parent(&install_dir).context(RegistrationFailure::Acknowledgement)?;
     Ok(path)
 }
 
@@ -618,9 +645,83 @@ impl PreparedTransaction {
     }
 
     pub(super) fn acknowledgement_matches(&self, token: &str) -> bool {
-        fs::read_to_string(&self.ack_path)
-            .ok()
-            .is_some_and(|value| value == format!("{}\n{}\n", self.transaction_id, token))
+        validate_ack_file(&self.ack_path, &self.transaction_id, token).is_ok()
+    }
+}
+
+// Hidden Windows helpers have NUL stdio. Only fixed exit codes may cross this
+// boundary before we have a trusted directory for a diagnostic record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum RegistrationFailure {
+    Marker = 71,
+    Registration = 72,
+    Executable = 73,
+    Acknowledgement = 74,
+}
+
+impl std::fmt::Display for RegistrationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Marker => "registration marker unavailable",
+            Self::Registration => "helper registration invalid or expired",
+            Self::Executable => "helper executable identity check failed",
+            Self::Acknowledgement => "helper acknowledgement write failed",
+        })
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl RegistrationFailure {
+    pub(super) fn from_code(code: i32) -> Option<Self> {
+        [
+            Self::Marker,
+            Self::Registration,
+            Self::Executable,
+            Self::Acknowledgement,
+        ]
+        .into_iter()
+        .find(|stage| *stage as i32 == code)
+    }
+}
+
+fn registration_marker(path: &Path) -> Result<TransactionMarker> {
+    #[cfg(target_os = "windows")]
+    let result =
+        read_windows_registration_marker(path, || std::thread::sleep(RECOVERY_RETRY_INTERVAL));
+    #[cfg(not(target_os = "windows"))]
+    let result = read_marker(path);
+    result.map_err(|error| {
+        let stage = if error.is::<std::io::Error>() {
+            RegistrationFailure::Marker
+        } else {
+            RegistrationFailure::Registration
+        };
+        error.context(stage)
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn read_windows_registration_marker(
+    path: &Path,
+    mut pause: impl FnMut(),
+) -> Result<TransactionMarker> {
+    // The parent can still be replacing the prepared marker with the registered
+    // marker. Retry only ERROR_FILE_NOT_FOUND, SHARING_VIOLATION and LOCK_VIOLATION.
+    // Never retry a validation failure or a write, or reuse a partial read.
+    let mut retries = 2;
+    loop {
+        let result = read_marker(path);
+        let code = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .and_then(std::io::Error::raw_os_error);
+        if retries == 0 || !matches!(code, Some(2 | 32 | 33)) {
+            return result;
+        }
+        retries -= 1;
+        pause();
     }
 }
 
@@ -632,27 +733,27 @@ pub(super) fn run_internal_helper(
 ) -> Result<()> {
     validate_transaction_id(transaction_id)?;
     validate_start_token(start_token)?;
-    let actual_helper = std::env::current_exe().context("failed to resolve helper executable")?;
+    let actual_helper = std::env::current_exe().context(RegistrationFailure::Executable)?;
     let deadline = std::time::Instant::now()
         .checked_add(Duration::from_secs(10))
         .context("helper registration deadline overflow")?;
     let probe = RealProcessControl;
     loop {
-        let marker = read_marker(marker_path)?;
+        let marker = registration_marker(marker_path)?;
         if marker.transaction_id != transaction_id {
-            bail!("helper transaction ID does not match marker");
+            bail!(RegistrationFailure::Registration);
         }
         match marker.phase {
             Phase::PreparedParentOwned => {
                 if !probe.is_alive(marker.parent_pid) {
-                    bail!("parent exited before durable helper registration");
+                    bail!(RegistrationFailure::Registration);
                 }
             }
             Phase::HelperRegistered => {
                 if marker.helper_pid != Some(std::process::id())
                     || marker.helper_start_token.as_deref() != Some(start_token)
                 {
-                    bail!("durable helper registration identity mismatch");
+                    bail!(RegistrationFailure::Registration);
                 }
                 let acknowledgement = acknowledge_registered_helper(
                     marker_path,
@@ -679,10 +780,10 @@ pub(super) fn run_internal_helper(
                 }
                 return result;
             }
-            _ => bail!("helper observed an invalid pre-ack transaction phase"),
+            _ => bail!(RegistrationFailure::Registration),
         }
         if std::time::Instant::now() >= deadline {
-            bail!("timed out waiting for durable helper registration");
+            bail!(RegistrationFailure::Registration);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -1014,6 +1115,8 @@ fn recover_orphan_preparation(
         })
         .chain([
             ack_path(install_dir, &transaction_id),
+            #[cfg(any(windows, test))]
+            ack_temp_path(install_dir, &transaction_id),
             helper_path(install_dir, &transaction_id),
             marker_temp_path(install_dir, &transaction_id),
             marker_temp_path(install_dir, &transaction_id).with_extension("previous"),

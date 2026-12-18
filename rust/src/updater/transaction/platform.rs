@@ -136,6 +136,23 @@ pub(super) fn windows_file_replace(
 }
 
 #[cfg(target_os = "windows")]
+pub(super) fn publish_windows_ack(source: &Path, target: &Path) -> Result<()> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(source: *const u16, target: *const u16, flags: u32) -> i32;
+    }
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let source = windows_replace_wide_path(source)?;
+    let target = windows_replace_wide_path(target)?;
+    // Same directory. Never replace a racing destination or fall back to copying.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("failed to publish helper acknowledgement");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 pub(super) fn windows_replace_wide_path(path: &Path) -> Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
 

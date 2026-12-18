@@ -495,6 +495,200 @@ fn tc158_absent_target_promotion_never_overwrites_a_racing_destination() {
 }
 
 #[test]
+fn tc159_windows_ack_sync_failure_never_exposes_success_to_parent() {
+    let fixture = Fixture::new();
+    let mut prepared = prepare_transaction_with_id(
+        &fixture.current_exe(),
+        fixture.sources(),
+        "00112233445566778899aabbccddeeff",
+        42,
+    )
+    .unwrap();
+    let token = "matching-start-token";
+    prepared.register_helper(77, token).unwrap();
+    let path = prepared.ack_path().to_owned();
+    let result = stage_windows_ack(
+        &fixture.root,
+        &prepared.transaction_id,
+        token,
+        |target, data| {
+            fs::write(target, data)?;
+            bail!("injected sync failure")
+        },
+    );
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("injected sync failure"));
+    assert!(
+        !path.exists(),
+        "parent could already read the complete acknowledgement"
+    );
+    drop(prepared);
+    assert!(!path.with_extension("ack.tmp").exists());
+    assert_old_bundle(&fixture.root, &fixture.current_exe());
+}
+
+#[test]
+fn tc159_windows_ack_preserves_foreign_staging_and_transaction_evidence() {
+    let fixture = Fixture::new();
+    let id = "00112233445566778899aabbccddeeff";
+    let token = "matching-start-token";
+    let mut prepared =
+        prepare_transaction_with_id(&fixture.current_exe(), fixture.sources(), id, 42).unwrap();
+    prepared.register_helper(77, token).unwrap();
+    let temp = ack_temp_path(&fixture.root, id);
+    fs::write(&temp, b"foreign").unwrap();
+    assert!(stage_windows_ack(&fixture.root, id, token, create_new_synced).is_err());
+    assert!(!prepared.ack_path().exists());
+    drop(prepared);
+    assert_eq!(fs::read(temp).unwrap(), b"foreign");
+    assert!(fixture.root.join(MARKER_FILE_NAME).exists());
+    assert!(fixture.root.join(LOCK_FILE_NAME).exists());
+    assert_old_bundle(&fixture.root, &fixture.current_exe());
+}
+
+#[test]
+fn tc159_windows_registration_read_survives_a_marker_replacement_gap() {
+    let fixture = Fixture::new();
+    let mut prepared = prepare_transaction_with_id(
+        &fixture.current_exe(),
+        fixture.sources(),
+        "00112233445566778899aabbccddeeff",
+        42,
+    )
+    .unwrap();
+    prepared
+        .register_helper(77, "matching-start-token")
+        .unwrap();
+    let marker = prepared.marker_path();
+    let backup = fixture.root.join("marker-in-transit");
+    fs::rename(marker, &backup).unwrap();
+    let mut pauses = 0;
+    let recovered = read_windows_registration_marker(marker, || {
+        pauses += 1;
+        fs::rename(&backup, marker).unwrap();
+    })
+    .unwrap();
+    assert_eq!(pauses, 1);
+    assert_eq!(recovered.phase, Phase::HelperRegistered);
+    assert_eq!(recovered.helper_pid, Some(77));
+    assert!(!prepared.ack_path().exists());
+    assert_old_bundle(&fixture.root, &fixture.current_exe());
+}
+
+#[test]
+#[cfg(target_os = "windows")]
+fn tc159_windows_registration_read_recovers_after_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let fixture = Fixture::new();
+    let marker = fixture.root.join(MARKER_FILE_NAME);
+    fs::write(&marker, LEGACY_MARKER_V1_JSON).unwrap();
+    let mut exclusive = Some(
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&marker)
+            .unwrap(),
+    );
+    let recovered = read_windows_registration_marker(&marker, || {
+        drop(exclusive.take().expect("only one retry required"));
+    })
+    .unwrap();
+    assert!(exclusive.is_none());
+    assert_eq!(recovered.phase, Phase::PreparedParentOwned);
+}
+
+#[test]
+fn tc159_windows_registration_read_is_bounded_and_rejects_invalid_markers_immediately() {
+    let fixture = Fixture::new();
+    let marker = fixture.root.join(MARKER_FILE_NAME);
+    let mut pauses = 0;
+    assert!(read_windows_registration_marker(&marker, || pauses += 1).is_err());
+    assert_eq!(pauses, 2);
+    fs::write(&marker, b"{}").unwrap();
+    assert!(
+        read_windows_registration_marker(&marker, || panic!("invalid marker retried")).is_err()
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"{}");
+    let error = registration_marker(&marker).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<RegistrationFailure>(),
+        Some(&RegistrationFailure::Registration)
+    );
+    assert_old_bundle(&fixture.root, &fixture.current_exe());
+}
+
+#[test]
+fn tc159_pre_ack_missing_marker_reports_stage_without_persisting_diagnostics() {
+    let fixture = Fixture::new();
+    let error = run_internal_helper(
+        &fixture.root.join(MARKER_FILE_NAME),
+        "00112233445566778899aabbccddeeff",
+        "matching-start-token",
+        UpdateRestartMode::Headless,
+    )
+    .expect_err("missing marker cannot authorize an update");
+    assert_eq!(error.to_string(), "registration marker unavailable");
+    assert_eq!(
+        error.downcast_ref::<RegistrationFailure>(),
+        Some(&RegistrationFailure::Marker)
+    );
+    assert!(!fixture.root.join(FAILURE_RECORD_FILE_NAME).exists());
+    assert_old_bundle(&fixture.root, &fixture.current_exe());
+}
+
+#[test]
+fn tc159_pre_ack_exit_codes_identify_stage_without_authorizing_a_write() {
+    let fixture = Fixture::new();
+    let mut prepared = prepare_transaction_with_id(
+        &fixture.current_exe(),
+        fixture.sources(),
+        "00112233445566778899aabbccddeeff",
+        42,
+    )
+    .unwrap();
+    let token = "matching-start-token";
+    prepared.register_helper(77, token).unwrap();
+    for (pid, path, stage) in [
+        (
+            78,
+            prepared.helper_path(),
+            RegistrationFailure::Registration,
+        ),
+        (
+            77,
+            fixture.binary.as_path(),
+            RegistrationFailure::Executable,
+        ),
+    ] {
+        let error =
+            acknowledge_registered_helper(prepared.marker_path(), pid, token, path).unwrap_err();
+        assert_eq!(error.downcast_ref::<RegistrationFailure>(), Some(&stage));
+        assert!(!prepared.ack_path().exists());
+    }
+    fs::write(prepared.ack_path(), b"occupied").unwrap();
+    let error =
+        acknowledge_registered_helper(prepared.marker_path(), 77, token, prepared.helper_path())
+            .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<RegistrationFailure>(),
+        Some(&RegistrationFailure::Acknowledgement)
+    );
+    assert_eq!(fs::read(prepared.ack_path()).unwrap(), b"occupied");
+    assert_old_bundle(&fixture.root, &fixture.current_exe());
+    for stage in [
+        RegistrationFailure::Marker,
+        RegistrationFailure::Registration,
+        RegistrationFailure::Executable,
+        RegistrationFailure::Acknowledgement,
+    ] {
+        assert_eq!(RegistrationFailure::from_code(stage as i32), Some(stage));
+    }
+    assert_eq!(RegistrationFailure::from_code(1), None);
+}
+
+#[test]
 fn tc159_helper_cannot_ack_or_mutate_before_matching_registration() {
     let fixture = Fixture::new();
     let current_exe = fixture.current_exe();
