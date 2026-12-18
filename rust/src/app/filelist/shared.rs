@@ -21,8 +21,8 @@ use std::{
 };
 
 const UPDATE_SCOPE: &str = "Auto-update and its interval apply to all PCs using this FileList. Each PC needs separate permission to update it.";
-const LOCAL_PERMISSION: &str =
-    "Applies only to this PC and this folder. Required for scheduled updates and Update Now.";
+const LOCAL_PERMISSION: &str = "Applies only to this PC and this folder. Required for scheduled updates and Update Now.\n\n\
+    Updates scan the whole folder and replace the FileList. This PC must be able to read every entry.";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Owner {
@@ -446,36 +446,67 @@ impl FlistWalkerApp {
                         });
                     }
                 } else if !info.paused {
-                    ui.label(format!("Interval: {} h", info.hours)).on_hover_text(UPDATE_SCOPE);
+                    ui.label(format!("Interval: {} h", info.hours))
+                        .on_hover_text(UPDATE_SCOPE);
                 }
                 let mut enabled = info.enabled;
                 if !enabled && info.paused {
                     ui.label("Fix the FileList settings before enabling updates.");
                 } else if !enabled && info.reviewed.is_none() {
-                    if ui.add(action_button("Review FileList before enabling updates")).clicked() {
+                    if ui
+                        .add(action_button("Review FileList before enabling updates"))
+                        .clicked()
+                    {
                         action = Some(Action::Review);
                     }
                 } else if aligned_checkbox(ui, &mut enabled, "Enable auto-update")
                     .on_hover_text(UPDATE_SCOPE)
-                    .changed() {
-                    action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
+                    .changed()
+                {
+                    action = Some(Action::Configure {
+                        enable: enabled,
+                        reviewed: info.reviewed,
+                    });
                 }
                 let mut approved = info.approved;
-                if aligned_checkbox(ui, &mut approved, "Let this PC update the FileList")
-                    .on_hover_text(LOCAL_PERMISSION)
-                    .changed() {
+                let permission =
+                    aligned_checkbox(ui, &mut approved, "Let this PC update the FileList");
+                // Let pointer movement dismiss keyboard help without moving focus.
+                let keyboard_help = permission.enabled()
+                    && permission.has_focus()
+                    && (permission.gained_focus() || permission.is_tooltip_open())
+                    && !ui.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::PointerMoved(_)))
+                    });
+                let tooltip = if keyboard_help {
+                    egui::Tooltip::for_widget(&permission)
+                } else {
+                    egui::Tooltip::for_enabled(&permission)
+                };
+                tooltip.show(|ui| ui.label(LOCAL_PERMISSION));
+                if permission.changed() {
                     action = Some(Action::Permit(approved));
                 }
-                ui.label("When enabled, this PC scans the whole folder and replaces the FileList. It must be able to read every entry.");
                 if info.paused {
                     ui.label("Select the icon beside Source for details.");
-                    if info.enabled && info.reviewed.is_some() && ui.add(action_button("Accept edits and resume")).clicked() {
-                        action = Some(Action::Configure { enable: true, reviewed: info.reviewed });
+                    if info.enabled
+                        && info.reviewed.is_some()
+                        && ui.add(action_button("Accept edits and resume")).clicked()
+                    {
+                        action = Some(Action::Configure {
+                            enable: true,
+                            reviewed: info.reviewed,
+                        });
                     }
                 }
                 let ready = info.enabled && approved && !info.paused;
                 if ui.add_enabled(ready, action_button("Update Now")).clicked() {
-                    action = Some(Action::Update { now: true, expected: info.clone() });
+                    action = Some(Action::Update {
+                        now: true,
+                        expected: info.clone(),
+                    });
                 }
             });
         }
@@ -1121,21 +1152,25 @@ mod tests {
                 r#"For scheduled updates, enable "Check root FileList for changes" under Search in Settings."#,
             );
             assert!(clip.contains_rect(hint.visual_bounding_rect()));
-            let (warning, clip) = text(&output,"When enabled, this PC scans the whole folder and replaces the FileList. It must be able to read every entry.");
-            assert!(warning.galley.rows.len() > 1);
+            assert!(hint.galley.rows.len() > 1);
             assert!(
-                !warning.galley.job.justify,
+                !hint.galley.job.justify,
                 "wrapped menu text stretches between the edges"
             );
-            assert!(clip.contains_rect(warning.visual_bounding_rect()));
+            assert!(
+                !output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text().contains("whole folder")
+                )),
+                "the scan explanation belongs in the tooltip"
+            );
             for caption in ["Update Now", "Check FileList settings"] {
                 let (label, clip) = text(&output, caption);
                 assert!(
-                    (warning.pos.x - label.pos.x).abs() <= 5.0,
+                    (hint.pos.x - label.pos.x).abs() <= 5.0,
                     "{}: {:?} vs {:?}",
                     caption,
                     label.pos,
-                    warning.pos
+                    hint.pos
                 );
                 assert!(clip.contains_rect(label.visual_bounding_rect()));
             }
@@ -1186,9 +1221,28 @@ mod tests {
                     tooltip.shapes.iter().any(|s| matches!(&s.shape,
                         egui::Shape::Text(t) if t.galley.text().contains(expected)
                     )),
-                    "missing tooltip: {expected}"
+                    "missing tooltip: {expected} at {scale}x, offset={offset}"
                 );
             };
+            if enabled && scale == 1. && offset == 0. {
+                frame(vec![egui::Event::PointerGone]);
+                let saw_permission_help = (0..12).any(|_| {
+                    frame(vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]);
+                    let focused = frame(vec![]);
+                    focused.shapes.iter().any(|s| {
+                        matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.text().contains("read every entry")
+                        )
+                    })
+                });
+                assert!(saw_permission_help, "missing keyboard permission tooltip");
+            }
             let scope = "apply to all PCs using this FileList";
             if enabled {
                 hover(&mut frame, checkbox(&output, "Enable auto-update").0, scope);
@@ -1204,6 +1258,9 @@ mod tests {
             let permission = checkbox(&output, "Let this PC update the FileList").0;
             hover(&mut frame, permission, "only to this PC and this folder");
             hover(&mut frame, permission, "scheduled updates and Update Now");
+            hover(&mut frame, permission, "whole folder");
+            hover(&mut frame, permission, "replace the FileList");
+            hover(&mut frame, permission, "read every entry");
             creation.set(true);
             frame(vec![]);
             let creation_output = frame(vec![]);
