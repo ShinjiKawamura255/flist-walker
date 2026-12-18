@@ -290,6 +290,15 @@
   - 明示的なtest-only CPU/sleep/process-stop対照実験も元の100ms超過をFAILのまま保持する。
   - CPU時間が小さくてもwall超過を失敗とするguard testを持ち、再試行やCPU時間への置換で合格にしない。
 
+### 入力順と保存対象の境界
+
+- TC-010・018・200 — [GUI の画面試験](../../rust/src/app/tests/ux_contracts.rs) の `input_ownership_page_movement_precedes_activation_and_pin`、`input_ownership_edit_before_tab_switch_stays_in_source`、`input_ownership_copy_uses_pins_and_row_at_shortcut`、`input_ownership_update_details_copy_is_confined_to_the_modal` で実行要求、各タブの検索語、コピー出力を比較する。
+- TC-162 — [端末試験](../../rust/src/cli_tui/tests.rs) の `tc_162_no_row_space_blocks_selection_navigation_and_actions_until_redrawn` と `tc_162_no_space_` 系で全角名の3〜5列、4行と5行、F6 実行中の確定・取消とヘルプのページ移動を比較する。
+- TC-174・192 — [CLI](../../rust/tests/cli_contract.rs) の `tc_174_named_root_preserves_trailing_space_before_creation` と `tc_174_invalid_regex_does_not_replace_saved_preset`、[GUI の編集](../../rust/src/app/tests/preset_picker.rs)、[ルート一覧](../../rust/src/app/tests/root_list_manager.rs)、[保存処理](../../rust/src/search_catalog.rs) で末尾空白のあるルートとないルートの保存・再読込・書込先の違いと検証失敗時の旧設定を確認する。
+- TC-219 — [ページ読込](../../rust/src/ui_model/paged_preview.rs) の `tc_219_delimited_crlf_crosses_byte_boundary` と `tc_219_comment_end_crosses_byte_boundary` で 64 KiB 境界と前後1バイトを比較する。
+- TC-220 — [回収処理](../../rust/src/app/tab_resources.rs) の `tc_220_index_retirement_without_preview_does_not_contend_for_preview_bytes` でプレビューの容量管理中でも索引だけの回収を受け付けることを確認する。[プリセットの切替](../../rust/src/app/tests/preset_picker.rs) では途中の Walker 行と PIN が残らないことを確認する。
+- TC-238・241 — [管理一覧](../../rust/src/indexer/filelist_writer/auto/tests.rs) の `tc_238_case_alias_only_excludes_actual_root_management_files` と `tc_241_staged_management_case_alias_keeps_other_kind_rows` と `tc_238_management_identity_includes_hardlinks` で直下と配下、同一実体と別ファイルを区別し、圧縮経路でも行と種別の対応を確認する。
+
 ### Preview timezone coverage (TC-012B, TC-221 / SP-010, SP-025)
 
 - `rust/src/ui_model/preview.rs` の `preview_uses_local_timezone_in_isolated_processes` はプロセス単位のTZで、通常・段階的・directory・symlink Previewの日付境界、端数offset、夏時間gap/fold、過去の規則とraw時刻保持を確認する。親runnerとPCの設定は変更しない。
