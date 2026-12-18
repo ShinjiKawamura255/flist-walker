@@ -613,7 +613,21 @@ fn write_cli_paths(
             return Ok(());
         }
         let positions = color_query
-            .map(|query| match_positions_for_path_with_compiled(path, root, query, !absolute))
+            .map(|query| {
+                // Ranking always matches the relative display. Absolute output
+                // only adds a prefix and must not re-evaluate anchored patterns.
+                let positions = match_positions_for_path_with_compiled(path, root, query, true);
+                if !absolute || positions.is_empty() {
+                    return positions;
+                }
+                let relative = display_path_with_mode(path, root, true);
+                let full = display_path_with_mode(path, root, false);
+                let Some(prefix) = full.strip_suffix(&relative) else {
+                    return HashSet::new();
+                };
+                let offset = prefix.chars().count();
+                positions.into_iter().map(|i| i + offset).collect()
+            })
             .unwrap_or_default();
         write_cli_path_record(&mut output, path, root, absolute, print0, &positions)?;
     }
@@ -852,6 +866,11 @@ fn filelist_write_options(args: &Args) -> FileListWriteOptions {
 }
 
 fn write_cli_filelist_report(report: &FileListWriteReport) {
+    if report.status == crate::indexer::FileListWriteStatus::Completed {
+        if let Some(warning) = crate::indexer::hierarchy_name_warning(&report.root_target) {
+            eprintln!("warning: {warning}");
+        }
+    }
     for path in &report.committed {
         eprintln!("FileList committed: {}", path.display());
     }

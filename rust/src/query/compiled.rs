@@ -68,6 +68,7 @@ pub struct PreparedCandidate {
     extension: String,
     extension_visible: String,
     visible: String,
+    original_visible: Option<String>,
     filename: String,
     filename_start: usize,
     directory_visible: String,
@@ -130,25 +131,34 @@ impl PreparedCandidate {
         FULL_CANDIDATE_COUNT.get()
     }
 
-    fn from_path(path: &Path, scope: QueryScope<'_>, is_dir: Option<bool>) -> Self {
+    fn from_path(path: &Path, scope: QueryScope<'_>, is_dir: Option<bool>, fold: bool) -> Self {
         #[cfg(test)]
         FULL_CANDIDATE_COUNT.set(FULL_CANDIDATE_COUNT.get() + 1);
         let normalized_path = normalize_windows_path(path);
         let (filename, visible) = filename_and_visible(&normalized_path, scope);
+        let original_offset = scope
+            .root
+            .filter(|_| !scope.prefer_relative)
+            .map_or(0, |root| {
+                visible
+                    .len()
+                    .saturating_sub(display_path_with_mode(&normalized_path, root, true).len())
+            });
+        let original_visible = (fold && has_kana_mark(&visible)).then(|| visible.clone());
+        let visible = if original_visible.is_some() {
+            compose_kana(&visible)
+        } else {
+            visible
+        };
+        let filename = fold_kana(filename, fold);
         let filename_start = visible
             .chars()
             .count()
             .saturating_sub(filename.chars().count());
-        // Field matching is rooted independently of display mode; offsets alone depend
-        // on the visible representation. Keep `path` below for legacy ignore scope.
-        let field_path_byte_start =
-            scope
-                .root
-                .filter(|_| !scope.prefer_relative)
-                .map_or(0, |root| {
-                    let relative = display_path_with_mode(&normalized_path, root, true);
-                    visible.len().saturating_sub(relative.len())
-                });
+        // Field matching is rooted independently of display mode.
+        let field_path_byte_start = original_visible.as_ref().map_or(original_offset, |raw| {
+            fold_kana(&raw[..original_offset], true).len()
+        });
         let field_path_start = visible[..field_path_byte_start].chars().count();
         let field_path_visible = &visible[field_path_byte_start..];
         let directory_visible = field_path_visible
@@ -163,12 +173,13 @@ impl PreparedCandidate {
                 .unwrap_or_default()
                 .to_string()
         };
+        let extension = fold_kana(&extension, fold).into_owned();
         let extension_start = visible
             .chars()
             .count()
             .saturating_sub(extension.chars().count());
         Self {
-            name: normalize_text(filename, scope.ignore_case),
+            name: normalize_text(&filename, scope.ignore_case),
             full: normalize_text(&visible, scope.ignore_case),
             path: normalize_field_path(&visible, scope.ignore_case),
             field_path_byte_start,
@@ -177,7 +188,8 @@ impl PreparedCandidate {
             extension: normalize_text(&extension, scope.ignore_case),
             extension_visible: extension,
             visible,
-            filename: filename.to_owned(),
+            original_visible,
+            filename: filename.into_owned(),
             filename_start,
             directory_visible,
             extension_start,
@@ -185,7 +197,7 @@ impl PreparedCandidate {
     }
 
     pub fn visible_text(&self) -> &str {
-        &self.visible
+        self.original_visible.as_deref().unwrap_or(&self.visible)
     }
 }
 
@@ -246,6 +258,7 @@ pub struct CompiledQuery {
     ignore_case: bool,
     rank_projection: RankProjection,
     preserve_regex_case: bool,
+    fold_kana: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -279,7 +292,7 @@ impl CompiledIgnoreTerms {
     }
 
     pub fn matches_path(&self, path: &Path, scope: QueryScope<'_>) -> bool {
-        self.matches(&PreparedCandidate::from_path(path, scope, None))
+        self.matches(&PreparedCandidate::from_path(path, scope, None, false))
     }
 }
 
@@ -287,7 +300,10 @@ impl CompiledQuery {
     pub fn compile(query: &str, options: QueryOptions) -> Result<Self, String> {
         #[cfg(test)]
         QUERY_COMPILE_COUNT.set(QUERY_COMPILE_COUNT.get().saturating_add(1));
-        let spec = parse_query(query);
+        let fold_kana_enabled =
+            !options.use_regex && query.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'));
+        let query = fold_kana(query, fold_kana_enabled);
+        let spec = parse_query(&query);
         if !spec.invalid_terms.is_empty() {
             return Err(format!(
                 "field query requires a value: {}",
@@ -351,6 +367,7 @@ impl CompiledQuery {
         Ok(Self {
             exact_terms,
             exclude_terms,
+            fold_kana: fold_kana_enabled,
             preserve_regex_case: options.ignore_case
                 && include_terms
                     .iter()
@@ -406,6 +423,7 @@ impl CompiledQuery {
                 ignore_case: self.ignore_case,
             },
             None,
+            self.fold_kana,
         )
     }
 
@@ -424,6 +442,7 @@ impl CompiledQuery {
                 ignore_case: self.ignore_case,
             },
             is_dir,
+            self.fold_kana,
         )
     }
 
@@ -459,7 +478,11 @@ impl CompiledQuery {
             };
             let normalized_path = normalize_windows_path(path);
             let (filename, mut full) = filename_and_visible(&normalized_path, scope);
-            let name = normalize_text(filename, self.ignore_case);
+            let folded = fold_kana(filename, self.fold_kana);
+            let name = normalize_text(&folded, self.ignore_case);
+            if self.fold_kana && has_kana_mark(&full) {
+                full = compose_kana(&full);
+            }
             let original = self.preserve_regex_case.then(|| full.clone());
             if self.ignore_case {
                 full.make_ascii_lowercase();
@@ -495,6 +518,52 @@ impl CompiledQuery {
             score
         }
     }
+}
+
+// Only canonical kana voicing pairs. Keep regex, half-width forms, path
+// identity and every other code point untouched.
+fn has_kana_mark(text: &str) -> bool {
+    text.contains(['\u{3099}', '\u{309a}'])
+}
+fn fold_kana(text: &str, enabled: bool) -> std::borrow::Cow<'_, str> {
+    if enabled && has_kana_mark(text) {
+        compose_kana(text).into()
+    } else {
+        text.into()
+    }
+}
+const VOICED:&str="ゔがぎぐげござじずぜぞだぢづでどばびぶべぼゞヴガギグゲゴザジズゼゾダヂヅデドバビブベボヷヸヹヺヾ";
+const SEMI_VOICED: &str = "ぱぴぷぺぽパピプペポ";
+
+pub(crate) fn has_kana_decomposition(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}') && (VOICED.contains(c) || SEMI_VOICED.contains(c))
+}
+
+fn kana_pair(base: char, mark: char) -> Option<char> {
+    let (bases, voiced) = match mark {
+        '\u{3099}' => ("うかきくけこさしすせそたちつてとはひふへほゝウカキクケコサシスセソタチツテトハヒフヘホワヰヱヲヽ", VOICED),
+        '\u{309a}' => ("はひふへほハヒフヘホ", SEMI_VOICED),
+        _ => return None,
+    };
+    bases
+        .chars()
+        .zip(voiced.chars())
+        .find_map(|(b, v)| (base == b).then_some(v))
+}
+fn kana_units(text: &str) -> impl Iterator<Item = (char, usize)> + '_ {
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let base = chars.next()?;
+        if let Some(ch) = chars.peek().and_then(|mark| kana_pair(base, *mark)) {
+            chars.next();
+            Some((ch, 2))
+        } else {
+            Some((base, 1))
+        }
+    })
+}
+fn compose_kana(text: &str) -> String {
+    kana_units(text).map(|(c, _)| c).collect()
 }
 
 fn normalize_text(text: &str, ignore_case: bool) -> String {
@@ -1145,6 +1214,17 @@ fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec
                 }
             }
         }
+    }
+    if let Some(raw) = &candidate.original_visible {
+        let mut offset = 0;
+        let mut mapped = Vec::new();
+        for (i, (_, width)) in kana_units(raw).enumerate() {
+            if spans.contains(&i) {
+                mapped.extend(offset..offset + width);
+            }
+            offset += width;
+        }
+        return mapped;
     }
     spans.into_iter().collect()
 }

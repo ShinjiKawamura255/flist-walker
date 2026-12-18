@@ -18,6 +18,12 @@ fn block_bit(c: char) -> (usize, u8) {
     (hash as usize / 8, 1 << (hash % 8))
 }
 
+// Disk and live indexes contain raw scalars. A composed query character
+// may be stored as two scalars, so only require unambiguous characters.
+fn required(c: char) -> bool {
+    japanese(c) && !crate::query::has_kana_decomposition(c)
+}
+
 pub(crate) struct JapaneseQuery<'a> {
     text: &'a str,
     bits: u64,
@@ -31,7 +37,9 @@ impl<'a> JapaneseQuery<'a> {
         let mut bits = 0;
         for c in text.chars() {
             if japanese(c) {
-                bits |= row_bits(c);
+                if required(c) {
+                    bits |= row_bits(c);
+                }
             } else if !c.is_ascii_alphanumeric() {
                 return None;
             }
@@ -40,7 +48,7 @@ impl<'a> JapaneseQuery<'a> {
     }
 
     pub(crate) fn possible(&self, summary: &[u8; SUMMARY_BYTES]) -> bool {
-        self.text.chars().filter(|&c| japanese(c)).all(|c| {
+        self.text.chars().filter(|&c| required(c)).all(|c| {
             let (byte, bit) = block_bit(c);
             summary[byte] & bit != 0
         })
@@ -99,5 +107,16 @@ impl JapaneseBitmap {
             return Some(vec![0; self.width]);
         }
         query.masks(&self.planes, self.width)
+    }
+}
+
+#[test]
+fn tc_240_voiced_kana_cannot_exclude_decomposed_rows() {
+    let mut bitmap = JapaneseBitmap::new(1);
+    bitmap.add(0, "カ\u{3099}イト\u{3099}資料");
+    for q in ["ガイド", "ガイド資料", "カ\u{3099}イト\u{3099}"] {
+        if let Some(query) = JapaneseQuery::new(q) {
+            assert_ne!(bitmap.masks(&query).unwrap()[0] & 1, 0, "{q}");
+        }
     }
 }

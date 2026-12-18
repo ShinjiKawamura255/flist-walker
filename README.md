@@ -18,6 +18,7 @@ Language docs:
 
 - Multi-tab workspace
 - FileList priority loading from the repository root only: `FileList.txt` / `filelist.txt`
+- Literal and fuzzy searches match Japanese kana with either combined or separate voicing marks. Regex uses the original spelling.
 - Fast file and folder indexing plus search
 - FZF-compatible query operators: exact match (`'`), exclusion (`!`), prefix (`^`), suffix (`$`)
 - Highlighted matches, hide-non-matches mode, and pinned multi-selection
@@ -238,7 +239,7 @@ In CLI mode:
 - `--ignore-file PATH` replaces the executable-side ignore list; `--no-ignore` disables ignore filtering. These options conflict.
 - Presets cannot store a custom ignore file. Pass `--ignore-file` directly on each search. You cannot combine it with `--save-preset` or save from the TUI while custom exclusions are active.
 - Ignore files are UTF-8 and may start with a UTF-8 BOM or use CRLF. `/` and `\\` path separators are equivalent in ignore rules. A missing default sidecar means no rules; a present unreadable or invalid UTF-8 file is an explicit CLI/TUI error.
-- In batch mode, `--progress` writes indexing start, indexed candidate count/time, and match/return count/time only to stderr. When `--limit` truncates matches, this progress output explicitly warns with the returned and total counts; without `--progress`, batch output remains quiet. Batch-only `--fail-no-match` changes an empty result from exit 0 to exit 1; interactive mode rejects both options. Cancellation exits 130.
+- In batch mode, `--progress` writes indexing start, indexed candidate count/time, and match/return count/time only to stderr. When `--limit` truncates matches, this progress output explicitly warns with the returned and total counts; without `--progress`, batch output remains quiet. Batch-only `--fail-no-match` returns exit 1 for an empty result after limiting. With `--limit 0` this includes searches with matches. Use `--limit 1` to test for a match. Interactive mode rejects both options. Cancellation exits 130.
 - `--sort score|name-asc|name-desc|path-asc|path-desc|modified-desc|modified-asc|created-desc|created-asc|size-desc|size-asc` sorts before `--limit`. Name modes sort by the final filename; path modes sort by the complete normalized path. `--type` accepts `file|files|f` and `folder|folders|directory|directories|dir|d` in addition to `all`. `--use-default-root`, `--saved-root INDEX`, and `--list-saved-roots` provide explicit access to persisted roots; listing supports `--print0`.
 - Named roots and pure-search presets can be managed in CLI/TUI and from the GUI picker's contextual controls. See [Named Roots and Search Presets](#named-roots-and-search-presets) for the complete workflow.
 - Scope individual terms with `name:`, `path:`, `dir:`, or `ext:`. Existing unscoped terms still search the full visible path. Fields compose with `!`, `'`, `^`, `$`, token-local `|`, and regex mode; quote the complete QUERY even when it is a single token so shell parsing stays predictable. In interactive Bash/Zsh, wrap a query containing `!` in single quotes (for example, `fw '!.git'`) because history expansion happens before FlistWalker starts; Bash double quotes do not suppress it.
@@ -341,6 +342,7 @@ If no result row fits, enlarge the terminal to at least five columns and five li
 
 - If `FileList.txt` or `filelist.txt` exists at the repository root, it is loaded first.
 - Nested `FileList.txt` / `filelist.txt` entries under the root FileList are expanded as needed.
+- Use exactly `FileList.txt` or `filelist.txt` for a child list. Other capitalization can work at the root but prevents expansion from a parent list.
 - If no list exists, the app falls back to recursive walker-based scanning.
 - Selecting a file opens or executes it via the default app; selecting a folder opens it in the file manager.
 - In the GUI, `Create File List` reuses the tab’s last complete Walker scan of both files and folders at unlimited depth. Use `Refresh Index` first to include changes made since the scan. If the scan was cut short by the entry cap or you changed `Follow links`, the tab runs a new scan.

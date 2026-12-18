@@ -209,7 +209,7 @@ pub struct Args {
     #[arg(long, default_value_t = false, requires = "cli")]
     pub(super) print0: bool,
 
-    /// Exit with status 1 when no path matches (batch CLI only).
+    /// Exit 1 for an empty batch after limiting (including --limit 0).
     #[arg(
         long,
         default_value_t = false,
