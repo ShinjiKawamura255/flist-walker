@@ -1690,7 +1690,24 @@ fn tc_216_history_and_query_restore_are_independent_of_tab_snapshot() {
                 app.update_results();
                 commit_query_history_for_test(&mut app);
             }
+            // Reproduce a writer still in flight when both bounded shutdown waits expire.
+            let slow_write =
+                (!history && !restore).then(|| crate::persistence::WriteGate::new(path.clone()));
             app.persist_state_and_shutdown("tab-query-snapshot");
+            if let Some(gate) = slow_write {
+                gate.wait_entered();
+                assert_eq!(
+                    app.shell.ui.persistence.submission_error.as_deref(),
+                    Some("UI-state persistence flush timed out")
+                );
+                let status = crate::persistence::ui_state_persistence_status(&path);
+                assert!(status.accepted_generation > status.persisted_generation);
+                gate.release();
+            }
+            // Shutdown bounds UI latency. Only the test reader needs a fully
+            // stopped writer before inspecting the actual file and reopening.
+            crate::persistence::finish_ui_state_persistence_for_test(&path, Duration::from_secs(2))
+                .expect("tab snapshot writer must stop before reading the file");
             let saved: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["future"]["value"], 17);
@@ -1700,7 +1717,7 @@ fn tc_216_history_and_query_restore_are_independent_of_tab_snapshot() {
                 serde_json::json!(["keep"])
             };
             assert_eq!(saved["query_history"], expected_history);
-            assert_eq!(saved["tabs"].as_array().unwrap().len(), 2);
+            assert_eq!(saved["tabs"].as_array().map(Vec::len), Some(2));
             for (index, query) in queries.iter().enumerate() {
                 assert_eq!(saved["tabs"][index]["query"], *query);
             }
