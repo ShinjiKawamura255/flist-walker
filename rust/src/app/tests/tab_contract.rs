@@ -224,6 +224,8 @@ fn tab_state_contract_round_trip_pins_field_layout() {
         tab_accent: Some(TabAccentColor::Emerald),
         protected: false,
         use_filelist: false,
+        require_filelist: false,
+        preset_ignore: None,
         use_regex: true,
         ignore_case: true,
         include_files: false,

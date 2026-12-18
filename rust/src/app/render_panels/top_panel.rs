@@ -287,10 +287,15 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         });
 
         ui.horizontal_wrapped(|ui| {
+            let source_label = if app.requires_filelist() { "FileList required" } else { "Use FileList" };
             let use_filelist_changed =
-                centered_checkbox(ui, &mut app.shell.runtime.use_filelist, "Use FileList")
+                centered_checkbox(ui, &mut app.shell.runtime.use_filelist, source_label)
                     .changed();
             if use_filelist_changed {
+                let active = app.shell.tabs.active_tab_index();
+                if let Some(tab) = app.shell.tabs.get_mut(active) {
+                    tab.require_filelist = false;
+                }
                 app.invalidate_filter_undo();
             }
             if centered_checkbox(ui, &mut app.shell.runtime.use_regex, "Regex").changed() {
@@ -316,6 +321,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 ignore_list_changed
             };
             if ignore_list_changed {
+                app.commit_ignore_default();
                 app.manual_filter_changed(FilterValue::Ignore(false));
                 app.mark_ui_state_dirty();
                 app.persist_ui_state_now();

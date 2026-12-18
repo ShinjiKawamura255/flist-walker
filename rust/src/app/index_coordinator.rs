@@ -575,6 +575,14 @@ impl IndexCoordinator {
     }
 
     pub(super) fn allocate_request_id(&mut self, tab_id: Option<u64>) -> u64 {
+        self.allocate_index_request(tab_id, false)
+    }
+
+    pub(super) fn allocate_index_request(
+        &mut self,
+        tab_id: Option<u64>,
+        require_filelist: bool,
+    ) -> u64 {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         if let Some(tab_id) = tab_id {
@@ -588,7 +596,9 @@ impl IndexCoordinator {
             }
         }
         if let Ok(mut mailboxes) = self.response_mailboxes.lock() {
-            let mailbox = Arc::new(IndexResponseMailbox::new());
+            let mut mailbox = IndexResponseMailbox::new();
+            mailbox.require_filelist = require_filelist;
+            let mailbox = Arc::new(mailbox);
             #[cfg(test)]
             if self.perf_observe_requests {
                 mailbox.enable_perf_observation();

@@ -198,7 +198,18 @@ impl<'a> PipelineOwner<'a> {
                     result_reducer::apply_active_search_response(self.app, response);
                 }
                 SearchResponseRoute::Background(tab_id) => {
-                    self.app.apply_background_search_response(tab_id, response);
+                    // A refresh may install empty-query results without a
+                    // successor search to supersede the old worker route.
+                    let pending = self
+                        .app
+                        .shell
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == tab_id)
+                        .and_then(|tab| tab.pending_request_id);
+                    if pending == Some(response.request_id) {
+                        self.app.apply_background_search_response(tab_id, response);
+                    }
                 }
                 SearchResponseRoute::Stale => continue,
             }

@@ -87,6 +87,8 @@ impl fmt::Debug for IndexMailboxPublishError {
 }
 
 pub(super) struct IndexResponseMailbox {
+    // Frozen with the request identity, including while its tab is inactive.
+    pub(super) require_filelist: bool,
     data_capacity: usize,
     state: Mutex<MailboxState>,
     #[cfg(test)]
@@ -106,6 +108,7 @@ impl IndexResponseMailbox {
 
     pub(super) fn with_data_capacity(data_capacity: usize) -> Self {
         Self {
+            require_filelist: false,
             data_capacity: data_capacity.max(1),
             state: Mutex::new(MailboxState::default()),
             #[cfg(test)]

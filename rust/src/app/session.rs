@@ -443,7 +443,7 @@ impl FlistWalkerApp {
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string()),
             show_preview: Some(self.shell.ui.show_preview),
-            ignore_list_enabled: self.shell.ui.ignore_list_enabled,
+            ignore_list_enabled: self.shell.ui.ignore_default(),
             preview_panel_width: Some(self.shell.ui.preview_panel_width),
             query_history: if history_persist_disabled {
                 Vec::new()

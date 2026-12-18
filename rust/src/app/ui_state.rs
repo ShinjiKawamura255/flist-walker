@@ -23,6 +23,9 @@ pub(super) struct RuntimeUiState {
     pub(super) show_preview: bool,
     pub(super) help_open: bool,
     pub(super) ignore_list_enabled: bool,
+    // While a preset owns the visible checkbox, preserve the shared setting
+    // for new tabs, background work and the next session.
+    ignore_default_before_preset: Option<bool>,
     pub(super) preview_panel_width: f32,
     pub(super) window_geometry: Option<SavedWindowGeometry>,
     pub(super) pending_window_geometry: Option<SavedWindowGeometry>,
@@ -76,9 +79,21 @@ impl RuntimeUiState {
             tab_drag_state: None,
             pending_render_commands: Vec::new(),
             ignore_list_enabled,
+            ignore_default_before_preset: None,
             cjk_font_applied: false,
             max_depth_draft: 0,
         }
+    }
+
+    pub(super) fn ignore_default(&self) -> bool {
+        self.ignore_default_before_preset
+            .unwrap_or(self.ignore_list_enabled)
+    }
+
+    pub(super) fn activate_preset_ignore(&mut self, value: Option<bool>) {
+        let default = self.ignore_default();
+        self.ignore_default_before_preset = value.map(|_| default);
+        self.ignore_list_enabled = value.unwrap_or(default);
     }
 
     pub(super) fn show_preview(&self) -> bool {
@@ -137,5 +152,15 @@ impl RuntimeUiState {
 
     pub(super) fn unfocus_query_requested(&self) -> bool {
         self.unfocus_query_requested
+    }
+}
+
+impl super::FlistWalkerApp {
+    pub(super) fn commit_ignore_default(&mut self) {
+        self.shell.ui.ignore_default_before_preset = None;
+        let active = self.shell.tabs.active_tab_index();
+        if let Some(tab) = self.shell.tabs.get_mut(active) {
+            tab.preset_ignore = None;
+        }
     }
 }

@@ -117,6 +117,8 @@ pub(super) struct Request {
     request_id: u64,
     tab_id: u64,
     use_filelist: bool,
+    #[serde(default)]
+    pub(super) require_filelist: bool,
     include_files: bool,
     include_dirs: bool,
     max_depth: crate::indexer::MaxDepth,
@@ -125,11 +127,12 @@ pub(super) struct Request {
     pub(super) settings: Settings,
 }
 impl Request {
-    pub(super) fn capture(r: &IndexRequest) -> Self {
+    pub(super) fn capture(r: &IndexRequest, require_filelist: bool) -> Self {
         Self {
             request_id: r.request_id,
             tab_id: r.tab_id,
             use_filelist: r.use_filelist,
+            require_filelist,
             include_files: r.include_files,
             include_dirs: r.include_dirs,
             max_depth: r.max_depth,
@@ -342,6 +345,9 @@ impl Protocol {
             Event::Started { source } => {
                 if self.source.is_some() {
                     return Err("duplicate index IPC start".into());
+                }
+                if sink.mailbox.require_filelist && !matches!(source, Source::FileList(_)) {
+                    return Err("required FileList missing in index IPC".into());
                 }
                 let decoded = source.decode()?;
                 self.source = Some(source);

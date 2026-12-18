@@ -193,6 +193,9 @@
 - MUST: GUI の preset 適用は root/query/type/source/regex/case/ignore/sort/max-depth/follow-links を現在 tab へ反映し、root/source/type/max-depth/follow-links が変わる場合だけ既存 index refresh 経路を使う。適用自体は結果の open/execute/reveal や FileList mutation を開始してはならない。preset追加・編集・削除はcatalogだけを更新し、現在tabの検索状態または副作用actionを変更してはならない。削除失敗時は確認状態とerrorを保持する。
 - MUST: GUI の preset 適用は preset 所有stateを検索要求より先に一度だけ確定し、index refreshが不要な場合もentry filterを再構築して最新requestを一度だけ発行する。適用前requestのresponseはrequest identityで破棄し、presetが所有しないtabのsort scopeは維持する。
 - MUST: catalog management success は exit 0、lookup/storage failure は exit 1、argument contract failure は exit 2 とする。
+- MUST: GUI・CLI・TUI とも preset の `FileList` は root 直下のリストを必須とし、欠落時には Walker に切り替えず失敗を表示する。`Auto` はリスト優先、`Walker` はリストを使わない。GUI で必須指定を適用したタブから Add すると必須指定を引き継ぐ。FileList チェックを外すと Walker、再度オンにすると Auto になる。必須指定は復元用の保存形式に追加しない。[GUI 試験](../../rust/src/app/tests/preset_picker.rs) の `preset_filelist_requires_root_list_even_after_auto_used_walker`、[CLI・TUI 試験](../../rust/tests/cli_contract.rs) の `tc_174_required_source_preset_rejects_missing_list_before_search_or_terminal_setup`、[子プロセス試験](../../rust/tests/index_process.rs) の `required_filelist_worker_never_emits_walker_rows` で確認する。
+- MUST: GUI で `Auto` または `Walker` から `FileList` 必須へ切り替えるときは、同じ root でも検索結果と PIN をクリアしてからリストを読み直す。走査中や最終処理中に表示した Walker の候補は、リストの読込に失敗しても復元しない。タブ切り替え後も、再索引前の検索応答で新しい一覧の結果や選択を上書きしない。[GUI 試験](../../rust/src/app/tests/preset_picker.rs) の `preset_filelist_retires_live_walker_rows_after_a_committed_list` と `preset_filelist_rejects_late_` で始まる試験で確認する。
+- MUST: GUI の preset による Ignore List の上書きは適用したタブだけに有効で、他のタブ、新規タブ、保存する既定値を変えない。チェックを手動で切り替えるとそのタブの上書きを解除し、選んだ値を既定値にする。他のタブの上書きは保持する。[GUI 試験](../../rust/src/app/tests/preset_picker.rs) の `preset_ignore_is_tab_local_through_creation_and_session_save` で確認する。
 
 ### Regression Guard: atomic same-root preset application
 

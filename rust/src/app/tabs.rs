@@ -28,7 +28,6 @@ impl FlistWalkerApp {
         &mut self,
         request_id: u64,
     ) -> Option<bool> {
-        let ignore_list_enabled = self.shell.ui.ignore_list_enabled;
         let ignore_terms = Arc::clone(&self.shell.runtime.ignore_list_terms);
         let finalization = self
             .shell
@@ -36,25 +35,36 @@ impl FlistWalkerApp {
             .background_finalizations
             .get(&request_id)?;
         let finalization_tab_id = finalization.tab_id;
-        let previous_policy = (
-            finalization.include_files,
-            finalization.include_dirs,
-            finalization.ignore_case,
-        );
         let filter_policy = if self.current_tab_id() == Some(finalization_tab_id) {
             (
                 self.shell.runtime.include_files,
                 self.shell.runtime.include_dirs,
                 self.shell.runtime.ignore_case,
+                self.shell.ui.ignore_list_enabled,
             )
         } else {
-            self.shell
+            let tab = self
+                .shell
                 .tabs
                 .iter()
-                .find(|tab| tab.id == finalization_tab_id)
-                .map(|tab| (tab.include_files, tab.include_dirs, tab.ignore_case))
-                .unwrap_or(previous_policy)
+                .find(|tab| tab.id == finalization_tab_id);
+            let default = self.shell.ui.ignore_default();
+            tab.map(|tab| {
+                (
+                    tab.include_files,
+                    tab.include_dirs,
+                    tab.ignore_case,
+                    tab.preset_ignore.unwrap_or(default),
+                )
+            })
+            .unwrap_or((
+                finalization.include_files,
+                finalization.include_dirs,
+                finalization.ignore_case,
+                default,
+            ))
         };
+        let ignore_list_enabled = filter_policy.3;
         let policy_changed = !finalization.filter_policy_matches(
             filter_policy.0,
             filter_policy.1,
@@ -314,6 +324,9 @@ impl FlistWalkerApp {
         slot.result_state.clear_sort_request_state();
         slot.result_state.pinned_paths.clear();
         slot.result_state.evicted_selected_path = None;
+        // Retire the worker route only after the payload transfer succeeds.
+        // A later tab switch must not route old rows into the new snapshot.
+        self.shell.search.clear_for_tab(slot.id);
         slot.clear_search_request_state();
         slot.clear_preview_request_state();
         slot.clear_action_request_state();
@@ -380,6 +393,7 @@ impl FlistWalkerApp {
         tab.result_state.clear_sort_request_state();
         tab.result_state.pinned_paths.clear();
         tab.result_state.evicted_selected_path = None;
+        self.shell.search.clear_for_tab(tab.id);
         tab.clear_search_request_state();
         tab.clear_preview_request_state();
         tab.clear_action_request_state();
@@ -512,9 +526,11 @@ impl FlistWalkerApp {
                 })
                 .expect("validated tab");
             let ignore_terms_source = Arc::clone(&self.shell.runtime.ignore_list_terms);
-            let ignore_list_enabled =
-                self.shell.ui.ignore_list_enabled && !ignore_terms_source.is_empty();
             let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
+            let ignore_list_enabled = tab
+                .preset_ignore
+                .unwrap_or_else(|| self.shell.ui.ignore_default())
+                && !ignore_terms_source.is_empty();
             let source = state.source.take().unwrap_or(source);
             tab.index_state.build.index.source = source.clone();
             let existing_entries = std::mem::take(&mut tab.index_state.build.index.entries);
@@ -1467,6 +1483,8 @@ impl FlistWalkerApp {
                 return;
             }
         }
+        let default_ignore_changed =
+            self.shell.ui.ignore_default() != self.shell.ui.ignore_list_enabled;
         let requires_default_walk_reindex =
             !self.shell.runtime.max_depth.is_unlimited() || self.shell.runtime.follow_links;
         let id = self.shell.tabs.take_next_tab_id();
@@ -1501,6 +1519,9 @@ impl FlistWalkerApp {
             true,
             false,
         );
+        if default_ignore_changed {
+            self.apply_entry_filters(false);
+        }
         if requires_default_walk_reindex {
             self.request_index_refresh();
         }

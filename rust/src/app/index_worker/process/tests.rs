@@ -26,6 +26,31 @@ fn sink(req: &IndexRequest, shutdown: Arc<AtomicBool>) -> MailboxResponseSink {
     }
 }
 #[test]
+fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
+    let mut req = request(1);
+    req.use_filelist = true;
+    let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
+    Arc::get_mut(&mut sink.mailbox).unwrap().require_filelist = true;
+    let snapshot =
+        serde_json::to_string(&Request::capture(&req, sink.mailbox.require_filelist)).unwrap();
+    assert!(
+        serde_json::from_str::<Request>(&snapshot)
+            .unwrap()
+            .require_filelist
+    );
+    let start = Frame {
+        version: 1,
+        request_id: req.request_id,
+        tab_id: req.tab_id,
+        sequence: 0,
+        event: Event::Started {
+            source: Source::Walker,
+        },
+    };
+    assert!(Protocol::new().accept(start, &req, &sink).is_err());
+}
+
+#[test]
 fn tc_235_decoder_bounds_fragmentation_and_native_roundtrip() {
     let mut d = Decoder::default();
     d.push(&[0xff, 0xff, 0xff, 0x7f]).unwrap();

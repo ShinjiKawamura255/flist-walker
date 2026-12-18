@@ -298,6 +298,9 @@ pub(crate) struct AppTabState {
     pub(super) tab_accent: Option<TabAccentColor>,
     pub(super) protected: bool,
     pub(super) use_filelist: bool,
+    // Preset-only policy stays with this tab, outside the saved session schema.
+    pub(super) require_filelist: bool,
+    pub(super) preset_ignore: Option<bool>,
     pub(super) use_regex: bool,
     pub(super) ignore_case: bool,
     pub(super) include_files: bool,
@@ -636,6 +639,8 @@ impl AppTabState {
             query_state: TabQueryState::from_shell(shell),
             result_state: TabResultState::from_shell(shell),
             notice: shell.shell.runtime.notice.clone(),
+            require_filelist: false,
+            preset_ignore: None,
             filelist_notice_search_id: None,
             last_filelist_scan: None,
             protection_notice_owner: None,
@@ -696,6 +701,8 @@ impl AppTabState {
                 results_compacted: false,
             },
             notice: "Restored tab".to_string(),
+            require_filelist: false,
+            preset_ignore: None,
             filelist_notice_search_id: None,
             last_filelist_scan: None,
             protection_notice_owner: None,
@@ -793,6 +800,8 @@ impl AppTabState {
                 results_compacted: false,
             },
             notice: "Opened new tab".to_string(),
+            require_filelist: false,
+            preset_ignore: None,
             filelist_notice_search_id: None,
             last_filelist_scan: None,
             protection_notice_owner: None,
@@ -820,6 +829,7 @@ impl AppTabState {
     pub(super) fn apply_small_fields_to_shell(&self, shell: &mut FlistWalkerApp) {
         shell.shell.runtime.root.clone_from(&self.root);
         shell.shell.runtime.use_filelist = self.use_filelist;
+        shell.shell.ui.activate_preset_ignore(self.preset_ignore);
         shell.shell.runtime.use_regex = self.use_regex;
         shell.shell.runtime.ignore_case = self.ignore_case;
         shell.shell.runtime.include_files = self.include_files;
@@ -871,6 +881,7 @@ impl AppTabState {
     pub(super) fn apply_shell(&self, shell: &mut FlistWalkerApp) {
         shell.shell.runtime.root = self.root.clone();
         shell.shell.runtime.use_filelist = self.use_filelist;
+        shell.shell.ui.activate_preset_ignore(self.preset_ignore);
         shell.shell.runtime.use_regex = self.use_regex;
         shell.shell.runtime.ignore_case = self.ignore_case;
         shell.shell.runtime.include_files = self.include_files;

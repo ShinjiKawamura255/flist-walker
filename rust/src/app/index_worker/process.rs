@@ -180,7 +180,8 @@ impl ProcessPool {
         req: &IndexRequest,
         sink: &MailboxResponseSink,
     ) -> Result<ProcessOutcome, String> {
-        let snapshot = serde_json::to_string(&Request::capture(req)).map_err(|e| e.to_string())?;
+        let snapshot = serde_json::to_string(&Request::capture(req, sink.mailbox.require_filelist))
+            .map_err(|e| e.to_string())?;
         if snapshot.len() > 16_384 {
             return Err("index worker settings exceed argument limit".into());
         }
@@ -588,9 +589,9 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         args.next().is_none(),
         "unexpected private indexing argument"
     );
-    let req = serde_json::from_str::<Request>(raw)?
-        .into_request(root)
-        .map_err(anyhow::Error::msg)?;
+    let request = serde_json::from_str::<Request>(raw)?;
+    let require_filelist = request.require_filelist;
+    let req = request.into_request(root).map_err(anyhow::Error::msg)?;
     let sink = ChildSink {
         walked_root: OnceLock::new(),
         writer: Mutex::new(ChildWriter::new(
@@ -602,7 +603,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
     let shutdown = AtomicBool::new(false);
     let latest = Mutex::new(HashMap::from([(req.tab_id, req.request_id)]));
     let _ = sink.phase("Resolving root and detecting source");
-    match super::build_index_request(&sink, &req, &shutdown, &latest, &|root| {
+    match super::build_index_request(&sink, &req, require_filelist, &shutdown, &latest, &|root| {
         std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
     }) {
         Ok(source) => {

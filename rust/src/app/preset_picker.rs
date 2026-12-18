@@ -350,6 +350,13 @@ impl FlistWalkerApp {
         self.shell.features.presets.picker.confirm_delete = false;
     }
 
+    pub(super) fn requires_filelist(&self) -> bool {
+        self.shell
+            .tabs
+            .get(self.shell.tabs.active_tab_index())
+            .is_some_and(|tab| tab.require_filelist)
+    }
+
     pub(in crate::app) fn start_add_preset(&mut self) {
         self.cancel_root_browse();
         if self.shell.worker_bus.catalog.in_progress {
@@ -365,7 +372,9 @@ impl FlistWalkerApp {
             root_path: normalize_path_for_display(&runtime.root),
             query: runtime.query_state.query.clone(),
             entry_type: preset_entry_type(runtime.include_files, runtime.include_dirs),
-            source: if runtime.use_filelist {
+            source: if self.requires_filelist() {
+                PresetSource::Filelist
+            } else if runtime.use_filelist {
                 PresetSource::Auto
             } else {
                 PresetSource::Walker
@@ -766,6 +775,16 @@ impl FlistWalkerApp {
             .presets
             .catalog
             .resolve_preset_root(&preset);
+        // Freshness identifies the last committed snapshot, not the displayed
+        // rows or pins. Auto may already have published a partial Walker batch.
+        // Retire both on entry to the stricter policy, before it can fail.
+        if preset.source == PresetSource::Filelist
+            && !self.requires_filelist()
+            && !self.try_retire_active_root_resources(self.shell.runtime.root.clone())
+        {
+            self.set_notice("Waiting for resources. Apply the preset again.");
+            return;
+        }
         self.close_preset_picker();
         self.apply_preset_runtime_transition(&preset, new_root);
         self.finish_programmatic_query_replacement();
@@ -778,7 +797,9 @@ impl FlistWalkerApp {
         let (include_files, include_dirs) = preset.entry_type.include_flags();
         let use_filelist = !matches!(preset.source, PresetSource::Walker);
         let root_changed = path_key(&new_root) != path_key(&self.shell.runtime.root);
+        let required = preset.source == PresetSource::Filelist;
         let requires_reindex = root_changed
+            || required != self.requires_filelist()
             || self.shell.runtime.use_filelist != use_filelist
             || self.shell.runtime.include_files != include_files
             || self.shell.runtime.include_dirs != include_dirs
@@ -795,7 +816,14 @@ impl FlistWalkerApp {
         self.shell.runtime.include_dirs = include_dirs;
         self.shell.runtime.max_depth = preset.max_depth;
         self.shell.runtime.follow_links = preset.follow_links;
-        self.shell.ui.ignore_list_enabled = preset.ignore_enabled;
+        let active = self.shell.tabs.active_tab_index();
+        if let Some(tab) = self.shell.tabs.get_mut(active) {
+            tab.require_filelist = required;
+            tab.preset_ignore = Some(preset.ignore_enabled);
+        }
+        self.shell
+            .ui
+            .activate_preset_ignore(Some(preset.ignore_enabled));
 
         // Regression guard: preset-owned state must be committed before exactly one
         // reindex or filter/search transition. Do not dispatch search first or bypass

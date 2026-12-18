@@ -190,7 +190,10 @@ impl FlistWalkerApp {
         self.cancel_stale_pending_filelist_confirmations_for_active_root();
         self.cancel_stale_pending_after_index_for_active_root();
         let tab_id = self.current_tab_id();
-        let request_id = self.shell.indexing.allocate_request_id(tab_id);
+        let request_id = self
+            .shell
+            .indexing
+            .allocate_index_request(tab_id, self.requires_filelist());
         self.prepare_active_index_refresh_request(request_id, false);
         if !matches!(mode, super::PendingIndexRefreshMode::PreserveSort) {
             // Reset the old index epoch before reapplying retained results.
@@ -349,12 +352,14 @@ impl FlistWalkerApp {
         let shell = &mut self.shell;
         let (tabs, indexing) = (&mut shell.tabs, &mut shell.indexing);
         indexing.replace_warm_tab(Some(tab_id));
-        let request_id = indexing.allocate_request_id(Some(tab_id));
-
         let Some(tab) = tabs.get_mut(tab_index) else {
-            indexing.cleanup_request(request_id);
             return;
         };
+        let request_id = indexing.allocate_index_request(
+            Some(tab_id),
+            tab.require_filelist
+                && !matches!(mode, super::PendingIndexRefreshMode::CreateFileListWalker),
+        );
         if matches!(mode, super::PendingIndexRefreshMode::CreateFileListWalker) {
             if let Some(pending) = shell
                 .features
