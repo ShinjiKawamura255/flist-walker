@@ -158,7 +158,7 @@ Both `--check-update` and `--update` honor the saved CLI setting `disable_self_u
 - GUI settings use `.flistwalker_config.json`. CLI and TUI settings (`fw`, `flistwalker --cli`, and interactive mode) use `.flistwalker_cli_config.json` in the same directory. The GUI Settings dialog edits only the GUI file; edit the CLI file directly and restart the command to apply it.
 - When the CLI file is missing, the first CLI/TUI launch copies the existing GUI settings, including advanced and unknown keys, without changing the original. After that, each file is independent. A missing file with no settings to inherit is created from the current `FLISTWALKER_*` environment values.
 - First-run files include common user settings with defaults. Advanced options are written only when their environment variables are set; other options use built-in defaults.
-- Once the file exists, it becomes the source of truth for runtime settings and the matching environment variables are only an initial seed.
+- Once the file exists, its settings take precedence. A request to disable updates at launch still applies for that run and leaves the saved value unchanged.
 - The same Windows-vs-home placement also applies to UI state, saved roots, and window trace files. These files, query history, and the preset catalog remain shared; only runtime configuration is separated.
 - If you upgrade from an older build, the first launch will automatically move legacy executable-side or home-directory files into the new platform-specific location when the new files do not already exist.
 - Only the commonly useful toggles are documented here. Advanced keys are intentionally undocumented.
@@ -201,7 +201,7 @@ To enable session restore, set the runtime config value directly:
 
 - Runtime settings are now config-file driven through the platform-appropriate settings files.
 - On Windows, those settings files live under `%LocalAppData%\flistwalker\`; on Linux/macOS, they live under `~/.flistwalker/` and related files.
-- The matching `FLISTWALKER_*` variables are only used to seed the config file when it does not exist yet.
+- The matching `FLISTWALKER_*` variables seed new configuration files. An update opt-out at launch also applies to existing profiles.
 - Signing and release build variables are documented only in [docs/RELEASE.md](docs/RELEASE.md).
 
 ## Rust App

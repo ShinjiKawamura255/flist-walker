@@ -680,6 +680,54 @@ fn seeds_keep_explicit_default_env_values_in_generated_config() {
 }
 
 #[test]
+fn tc_169_startup_opt_out_survives_existing_profile_without_changing_saved_values() {
+    let _guard = locked_env();
+    let _restore = EnvRestore::capture(&[
+        SEARCH_PARALLEL_THRESHOLD_ENV,
+        SEARCH_THREADS_ENV,
+        WALKER_MAX_ENTRIES_ENV,
+        WINDOW_TRACE_ENV,
+        WINDOW_TRACE_VERBOSE_ENV,
+        WINDOW_TRACE_PATH_ENV,
+        HISTORY_PERSIST_ENV,
+        RESTORE_TABS_ENV,
+        FILELIST_AUTO_CHECK_ENABLED_ENV,
+        UPDATE_FEED_URL_ENV,
+        UPDATE_ALLOW_SAME_VERSION_ENV,
+        UPDATE_ALLOW_DOWNGRADE_ENV,
+        DISABLE_SELF_UPDATE_ENV,
+        FORCE_UPDATE_CHECK_FAILURE_ENV,
+    ]);
+    let home = test_home("update-opt-out");
+    fs::create_dir_all(&home).unwrap();
+    for name in [RUNTIME_CONFIG_FILE_NAME, CLI_RUNTIME_CONFIG_FILE_NAME] {
+        let path = home.join(name);
+        for (saved, flag, blocked) in [
+            (false, " YeS ", true),
+            (true, "0", true),
+            (false, "0", false),
+        ] {
+            let config = RuntimeConfig {
+                disable_self_update: saved,
+                ..Default::default()
+            };
+            config.save_to_path(&path).unwrap();
+            let original = fs::read(&path).unwrap();
+            env::set_var(DISABLE_SELF_UPDATE_ENV, flag);
+            let loaded = RuntimeConfig::load_or_seed_at(Some(path.clone()));
+            assert_eq!(loaded.disable_self_update, saved);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(
+                crate::updater::env_flag(DISABLE_SELF_UPDATE_ENV),
+                blocked,
+                "{name} {flag}"
+            );
+        }
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn existing_config_overrides_current_env_values() {
     let _guard = locked_env();
     let home = test_home("override");

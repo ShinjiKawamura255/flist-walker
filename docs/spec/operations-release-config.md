@@ -86,6 +86,7 @@
 - SHOULD: 上記の起動時更新確認失敗ダイアログは、「今後この種の起動時エラーを表示しない」として抑止でき、この設定は起動間で保持される。
 - MUST: `FLISTWALKER_DISABLE_SELF_UPDATE` が truthy な場合、または実行中バイナリと同一ディレクトリに `FLISTWALKER_DISABLE_SELF_UPDATE` というファイルが存在する場合、起動時の更新確認、更新ダイアログ表示、更新適用開始を行ってはならない。
 - MUST: `--check-update` と `--update` は、専用・統合版ともに CLI 設定と初回引継ぎ候補を SP-016 の順に参照し、`disable_self_update=true` でも照会前に停止する。明示更新だけでは設定の作成・移行・正規化を行わず、環境変数と無効化ファイルによる停止条件を維持する。[TC-169](../../rust/tests/cli_contract.rs) の `tc_169_saved_update_opt_out_is_read_only_for_both_entrypoints` で確認する。
+- GUI・TUI の通常起動時も起動元の更新停止指定を保持する。既存プロファイルが `disable_self_update=false` でも照会せず、プロファイルの値は書き換えない。保存値が true の場合も停止する。[TC-169](../../rust/src/runtime_config/tests/mod.rs) の `tc_169_startup_opt_out_survives_existing_profile_without_changing_saved_values` で確認する。
 - MUST: 手動試験用 override 環境変数（更新 feed URL 差し替え、同一 version 許可、downgrade 許可）は内部検証専用とし、README、release note、配布物、ユーザ向けヘルプへ露出してはならない。
 - SHOULD: 内部検証用に `FLISTWALKER_FORCE_UPDATE_CHECK_FAILURE` を受け付け、起動時更新確認を意図的に失敗させて失敗ダイアログを強制表示できる。
 - SHOULD: 更新チェック失敗やダウンロード失敗は通常の検索/操作を妨げない。
@@ -185,7 +186,7 @@
 - MUST: 選択された runtime config file と引継ぎ元が存在しない場合、ツールは有効な GUI、batch CLI、interactive CLI、`--list-saved-roots`、`--create-filelist` の dispatch 前に現在の `FLISTWALKER_*` 環境変数を seed にした runtime config file を自動生成しなければならない。内部 update helper と引数検証失敗は bootstrap 対象外とする。
 - MUST: 自動生成される runtime config file には、一般利用者が調整してよい `walker_max_entries`、`history_persist_disabled`、`restore_tabs_enabled`、`restore_queries_enabled`、`theme`、`emacs_keybindings_enabled`、`ctrl_w_deletes_word_in_query`、`tab_pin_moves_to_next_row`、`modifier_click_pins_enabled`、`filelist_auto_check_enabled` を既定値で含めなければならない。
 - SHOULD: 既存 runtime config file に上記の利用者向け項目が欠けている場合、読み込み時に現在の実効値で項目を補完して書き戻す。書き戻しは current path の sidecar lock を取得して最新 JSON を再読込した後に行い、並行して成功した設定保存を古い snapshot で上書きしてはならない。
-- MUST: runtime config file が存在する場合、ツールはその内容を runtime settings の source of truth として適用し、同名環境変数は seed としてのみ扱わなければならない。
+- MUST: runtime config file が存在する場合、ツールはその内容を runtime settings の source of truth として適用し、同名環境変数は seed としてのみ扱わなければならない。ただし SP-014 の起動元による更新停止指定は、設定適用後もそのプロセスで有効とする。
 - MUST: shared persistence は default/saved-root の read-only access と query-history mutation を分離する。`history_persist_disabled` が true のとき、history load/save と history diagnostic text は no-op とする。
 - MUST: history writer は full snapshot ではなく ordered、trimmed、nonempty delta を submit する。cross-process sidecar lock の下で latest JSON を reread し、各 delta を exact duplicate removal、most-recent append、front trim 100 entries の順で適用する。serialized writers が別 query を追加した場合は commit order で両方を保持する。
 - MUST: GUI/TUI frame code は `UiStatePatch + history_delta` を enqueue するだけとする。non-history leaf は last-write-wins、history delta は enqueue order で全て concat し、unknown top-level/nested JSON field は保持する。lock timeout/write failure は exact coalesced patch/delta を retry 用に保持し、successful commit はその generation だけ clear する。
@@ -204,7 +205,7 @@
 
 ### Edge / Error
 - runtime config file が破損していても、ツールは安全に default / current env へフォールバックできる。
-- seed-only 挙動のため、runtime config file が作成済みの場合は後から環境変数を変えても runtime settings は変化しない。
+- 初期設定後に環境変数を変更してもプロファイルの値は変化しない。起動元の更新停止指定は SP-014 に従い、プロセス単位で適用する。
 - sidecar lock は FlistWalker の協調 writer 間の優先順位を保証する。lock を使わない外部 writer が再確認と atomic replace の間に介入する TOCTOU は residual risk とする。
 - Windows の `%LocalAppData%\flistwalker\`、Linux/macOS の `~/.flistwalker/` にある UI state / saved roots / window trace の各ファイルは、同じ保存先ルールで扱う。
 

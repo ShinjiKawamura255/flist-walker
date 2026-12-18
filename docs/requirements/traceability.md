@@ -93,7 +93,7 @@ Keep existing relationships and extend this table for [critical contracts](../IN
 | FR-033, NFR-002, NFR-007, NFR-010 | SP-014 | DES-014 | TC-188, TC-189 |
 | FR-033, NFR-010 | SP-014 | DES-014 | TC-171, TC-179, TC-186, TC-187, TC-202 |
 | FR-034, NFR-001 | SP-001, SP-007 | DES-001, DES-006 | TC-161 |
-| FR-035 | SP-006, SP-014 | DES-005, DES-014 | TC-169 |
+| FR-026, FR-035 | SP-006, SP-014, SP-016 | DES-005, DES-014, DES-017 | TC-169 |
 | FR-036 | SP-010 | DES-009 | TC-173 |
 | FR-037 | SP-019 | DES-020 | TC-174 |
 | FR-038 | SP-020 | DES-021 | TC-175 |

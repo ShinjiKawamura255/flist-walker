@@ -198,7 +198,7 @@ CLI の `--check-update` と `--update` も保存済みの `disable_self_update=
 - GUI は `.flistwalker_config.json`、CLI/TUI（`fw`、`flistwalker --cli`、対話モード）は同じ保存先の `.flistwalker_cli_config.json` を使います。GUI の設定画面は GUI 側だけを編集します。CLI 側は JSON を直接編集し、次回コマンド起動から反映します。
 - CLI 側が未作成なら、初回 CLI/TUI 起動時に既存の GUI 設定を詳細項目・未知のキーも含めて複製し、元ファイルは変更しません。以後は独立した設定になります。引き継ぐ設定も無い場合は、現在の `FLISTWALKER_*` 環境変数を seed にして自動生成します。
 - 初回生成時は、一般利用者向けの既定項目を書き込み、詳細項目は実際に環境変数で設定されている値だけを書き込みます。
-- いったんファイルができたら、その内容が runtime settings の source of truth になり、同名 env は初期 seed としてのみ使われます。
+- 設定ファイルの作成後は保存値を優先します。ただし、起動元で更新を無効にした場合は、保存値を変更せずにその起動中の更新を停止します。
 - この Windows / home の保存先ルールは UI state、saved roots、window trace にも適用されます。これらのファイル、検索履歴、プリセットは引き続き共有し、runtime config だけを分離します。
 - 旧バージョンから更新した場合は、新しいファイルがまだ無いときに限って、実行ファイル横や home 直下の旧ファイルを新しい platform-specific 保存先へ自動移行します。
 - このファイルは JSON なので直接編集できます。
@@ -224,7 +224,7 @@ CLI の `--check-update` と `--update` も保存済みの `disable_self_update=
 
 ### 環境変数の公開区分
 
-- runtime settings は Windows では `%LocalAppData%\flistwalker\` の config file、Linux/macOS では `~/.flistwalker/` と関連する session file に集約され、同名 env は seed 用です。
+- runtime settings は Windows では `%LocalAppData%\flistwalker\` の config file、Linux/macOS では `~/.flistwalker/` と関連する session file に集約され、環境変数は初期設定に使います。起動元の更新停止指定は既存設定がある場合も有効です。
 - signing / release build 用の環境変数は `docs/RELEASE.md` の build/release 用セクションだけで扱います。
 
 ## Rust 実装
