@@ -60,7 +60,7 @@
 - DES-005 CLI Adapter
 - TUI は入力変更時に進行中の検索を無効化し、該当する要求の正常応答まで現在行に依存する操作を保留せず棄却する。F6 の存在確認・作成中は `route_key` で終了取消を記録し、確定とルート変更がこれを上書きしない。
 - TUI producerは公開前にretirement workerへArc guardを登録する。retirementは保持4件＋queue4件に制限し、満杯時はproducerだけがcancel-aware待機する。indexはrequest単位のbatch owner、search/catalogは共有snapshotを持ち、UIで最後のPathBuf配列ownerを解放しない。
-- TUI の検索 worker は上限適用前の一致数を返却行と同じ `SearchRows` に持たせる。表示時は画面内で省略されたパスだけを比較し、共通部分を飛ばした文字数を強調位置へ反映する。省略後も重なる行はさらにもう一度比較し、離れた2か所の違いを表示する。元の結果の順序・パス・件数は変更しない。
+- TUI の検索 worker は上限適用前の一致数を返却行と同じ `SearchRows` に持たせる。表示時は画面内で省略されたパスだけを比較し、共通部分を飛ばした文字数を強調位置へ反映する。表示が重なる行をパス順に並べ、隣接パスの共通部分から分岐位置を求める。末尾を残せる表示幅の範囲で、複数の分岐を元の順に表示する。元の結果の順序・パス・件数は変更しない。
 - TUI presetはF7 modalと容量1の専用catalog workerを持ち、request-owned search snapshotから保存する。表示のcloseとmutation settlementを分離し、pending中の出力はpath/root snapshot、取消は優先intentとして保持する。
 - 役割: `clap` 引数を typed CLI options へ変換し、GUI、batch CLI、interactive CLI を明示 dispatch する。Linux/macOS universal の legacy `--cli` と全 platform の `fw` 契約を維持し、CLI-only option の依存/競合と mode-specific initialization/exit status を所有する。
 - 役割補足: Windows は compile-time に GUI subsystem を指定する universal `FlistWalker.exe` と、console subsystem の `fw.exe` へ分離する。universal は console の attach/detach を行わず GUI と internal updater restart を所有し、`fw` が shell-synchronous な CLI/TUI/update/help/version と標準 handle を所有する。Windows universal の旧 CLI dispatch 実装は direct process caller 向け best-effort として残す。
