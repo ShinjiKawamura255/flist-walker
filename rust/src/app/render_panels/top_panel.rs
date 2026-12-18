@@ -150,6 +150,28 @@ pub(super) fn update_max_depth_draft_for_unlimited(draft: &mut usize, unlimited:
     *draft = if unlimited { 0 } else { (*draft).max(1) };
 }
 
+fn index_menu(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
+    let button = ui.add(action_button("Index..."));
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            for label in FlistWalkerApp::INDEX_ACTIONS {
+                let response = ui.add_enabled(app.top_action_enabled(label), action_button(label));
+                let response = match label {
+                    "Stop Indexing" => response
+                        .on_disabled_hover_text("No indexing is running or waiting in this tab."),
+                    "Stop All Indexing" => response
+                        .on_disabled_hover_text("No indexing is running or waiting in any tab."),
+                    _ => response,
+                };
+                if response.clicked() {
+                    app.queue_top_action(label);
+                    ui.close();
+                }
+            }
+        });
+}
+
 pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     egui::Panel::top("top").show(ui, |ui| {
@@ -596,13 +618,15 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 {
                     app.open_selection_inspector();
                 }
-                if label.starts_with("Create File List")
-                    || matches!(label, "Refresh Index" | "Presets...")
-                {
+                if matches!(label, "File List..." | "Presets...") {
                     ui.add_space(ui.spacing().item_spacing.x);
                 }
-                if label == "Auto-update…" {
+                if label == "File List..." {
                     app.shared_filelist_menu(ui);
+                    continue;
+                }
+                if label == "Index..." {
+                    index_menu(app, ui);
                     continue;
                 }
                 let caption = match (label, count) {
@@ -632,24 +656,13 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                         egui::StrokeKind::Inside,
                     );
                 }
-                response = match label {
-                    "Stop Indexing" => response.on_disabled_hover_text(
-                        "No indexing is running or waiting in this tab.",
-                    ),
-                    "Stop All Indexing" => response.on_disabled_hover_text(
-                        "No indexing is running or waiting in any tab.",
-                    ),
-                    _ => response,
-                };
                 if label == "Presets..." {
                     response = response.on_hover_text(FlistWalkerApp::preset_top_action_tooltip());
                 }
                 if !response.clicked() {
                     continue;
                 }
-                if let Some(command) = FlistWalkerApp::top_action_command(label) {
-                    app.queue_render_command(crate::app::render::RenderCommand::TopAction(command));
-                }
+                app.queue_top_action(label);
             }
         });
     });

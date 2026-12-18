@@ -241,14 +241,15 @@
 - 長い1行、UTF-16 surrogate、マルチバイト文字、改行直前のbyte上限でも次ページに正しく継続する。外部コマンド・構文検査・リモート資源取得は行わない。
 
 ## SP-026 Snapshotの取得情報とroot FileListの変更確認
-- 検索欄の下には選択操作、FileList 作成・自動更新、インデックス更新・停止、プリセット・ヘルプの順に並べる。PIN 一覧は選択解除の隣に置く。履歴検索では適用・取消・ヘルプだけを表示する。[描画試験](../../rust/src/app/tests/text_geometry.rs) の `top_toolbar_geometry_preserves_order_baselines_and_query_space` と `auto_update_shares_button_baseline_with_create_even_with_font_offset` で表示順と文字位置を確認する。
-- `Auto-update…` で一覧の自動更新設定とこの PC の更新許可を別々に変更する。ツールチップで、自動更新の有効・無効と更新間隔は同じ一覧を使う全 PC に適用され、更新許可はこの PC の対象フォルダーに限ることを示す。メニューの操作と説明文は左揃えにし、折り返した行も単語間を引き伸ばさない。チェックボックスの中心はラベル1行目の字形の中央に揃える。GUI の変更確認が有効で、前面タブのルート FileList 読込が成功し、入力・検索終了から 3 秒経過後に期限を確認する。変更検出時は管理対象の検証済み一覧だけを自動再読込する。更新には通知からの再読込と同じ状態保持を使う。`Update Now` も間隔以外の検査を行う。`Check FileList settings` はメニューを開いたまま設定を再確認する。確認・更新の進行状況やエラーは既存のステータスバーに表示し、検索欄の上に行を追加しない。タブ変更・停止・終了で取消を要求し、失効した応答を破棄する（TC-238）。
+- 検索欄の下には選択操作、`File List...`、`Index...`、`Presets...`、`Help`の順に並べる。PIN 一覧は選択解除の隣に置く。履歴検索では適用・取消・ヘルプだけを表示する。[描画試験](../../rust/src/app/tests/text_geometry.rs) の `top_toolbar_geometry_preserves_order_baselines_and_query_space` と `toolbar_menus_share_baseline_even_with_font_offset` で表示順と文字位置を確認する。
+- `File List...` に `Create File List` と自動更新の設定をまとめる。Walker では作成時の有効化を選べる。既存の一覧を読み込んだ場合は `Enable auto-update` で本文を再生成せず有効化する。確認が必要なら `Review FileList before enabling updates` で原文を検証し、同じメニューで有効化に進める。確認中も入力を受け付け、確認後に原文が変わった場合は書き込まない（TC-238）。
+- 一覧の自動更新設定とこの PC の更新許可を別々に変更する。ツールチップで、自動更新の有効・無効と更新間隔は同じ一覧を使う全 PC に適用され、更新許可はこの PC の対象フォルダーに限ることを示す。メニューの操作と説明文は左揃えにし、折り返した行も単語間を引き伸ばさない。チェックボックスの中心はラベル1行目の字形の中央に揃える。GUI の変更確認が有効で、前面タブのルート FileList 読込が成功し、入力・検索終了から 3 秒経過後に期限を確認する。変更検出時は管理対象の検証済み一覧だけを自動再読込する。更新には通知からの再読込と同じ状態保持を使う。`Update Now` も間隔以外の検査を行う。`Check FileList settings` はメニューを開いたまま設定を再確認する。確認・更新の進行状況やエラーは既存のステータスバーに表示し、検索欄の上に行を追加しない。タブ変更・停止・終了で取消を要求し、失効した応答を破棄する（TC-238）。
 - 変更通知を保持している間も次の保存を検出し、保存された共有設定をチェック状態と間隔に反映する。各 PC の許可は独立に保つ。自動更新が有効で本文検証済みなら `Interval (hours)` と `Apply` で共有の間隔を変更できる（TC-239）。
 - 更新間隔のラベル、数値、`Apply` の文字の基準線を揃える。`Let this PC update the FileList` の下に、全件走査で一覧を置き換えるため全項目を読める PC で有効にするよう説明する。ツールチップには、この許可が定期更新と `Update Now` の両方に必要なことを示す。[メニュー描画試験](../../rust/src/app/filelist/shared.rs) の `auto_update_menu_keeps_wrapped_text_and_actions_left_aligned` で確認する。
 - この PC の更新許可を変更したら、保存後に確認した許可状態をメニューの状態表示と同じ文言で示す（TC-238 [許可と解除の試験](../../rust/src/indexer/filelist_writer/auto/tests.rs)）。
 - 設定の問題は `Source` 横のアイコンで示す。未知キーは黄色い三角に !、記法エラーや本文の変更による停止は赤い丸に × とし、停止を優先する。ホバーで概要、クリックで正本パス、該当する行番号と原文、理由、修正方法を英語で示す。利用者のパス・原文はそのまま表示する。`Recheck` で再確認し、問題解消後はアイコンを消す。変更通知と停止が重なる場合は詳細内に `Refresh Index` を置く（TC-239）。
 ### Requirements
-- MUST: 成功したsnapshotがない初回index要求では、受付からsnapshot公開までSource欄に `Indexing…` を表示する。source確定前は `Detecting…`、workerのStarted応答後は選択されたFileList名またはWalkerを表示し、取得成功前のLoaded/Indexedや取得時刻は表示しない。未取得かつindex要求がない場合は `None · Not loaded` とする。
+- MUST: 成功したsnapshotがない初回index要求では、受付からsnapshot公開までSource欄に `Indexing...` を表示する。source確定前は `Detecting...`、workerのStarted応答後は選択されたFileList名またはWalkerを表示し、取得成功前のLoaded/Indexedや取得時刻は表示しない。未取得かつindex要求がない場合は `None · Not loaded` とする。
 - MUST: 成功して公開したindex snapshotにsource、root、request generation、取得時刻を保持する。FileListは Loaded、Walkerは Indexed と相対経過時間を表示し、tooltipでpathとUTC取得時刻を示す。取得情報は独立した幅制約付きrowへ配置し、長い更新・失敗表示も折り返して表示する。更新中・失敗時は直前の取得情報を維持し、起動間の永続化は行わない。
 - MUST: 読込に選ばれたroot直下のFileListについて、取得時のfile ID・size・mtimeをworkerで記録し、foregroundのactive tabで約5秒間隔に比較する。child FileList、未選択の新規FileList、tree内の増減は監視対象としない。最新性の保証とは表現しない。
 - MUST: 変更・置換・削除は変更通知を一度表示して保持する。確認失敗は確認不能と表示する。通知はmodalを開かず、手動管理ではRefresh Indexからだけ更新する。通知からの更新ではquery・filters・sortを保持し、同じpathが残る場合は選択を復元する。
@@ -263,7 +264,7 @@
 - MUST: GUI の read-only indexing は、root 解決、FileList 検出・読込、Walker、取得時点の FileList 情報確認を含め、停止・再生成できる独立実行単位へ隔離する。停止した要求の I/O 応答を正常タブの開始条件にしてはならない。
 - MUST: 明示的な `Refresh Index` は対象タブの旧要求を無効化して新世代を再試行する。旧世代の遅延 data/terminal は新世代の表示、snapshot 確定、後続処理を変更してはならない。FileList 変更通知からの更新は既存の sort/選択保持契約を維持する。
 - MUST: `Stop Indexing` は現在タブ、`Stop All Indexing` は全タブの要求と遅延更新を無効化する。停止対象は明示更新まで自動再開せず、全停止後に作成するタブも停止対象とする。明示更新はそのタブだけを再開する。通常 scheduler の自動 preempt 規則と、利用者の明示全停止を区別する。
-- MUST: 両停止ボタンは常時表示し、`Stop Indexing` は現在タブ、`Stop All Indexing` はいずれかのタブに停止可能な処理中・実行待ち・完了確定待ち・遅延更新がある場合だけ有効にする。完了済み・停止済み・失敗済みで停止対象がない場合はグレーアウトし、操作実行時にも同じ条件を再確認する。対象がなくなった操作は停止状態や通知を変更しない。停止後の物理終了・資源回収待ちだけでは有効にしない。
+- MUST: `Index...` メニューには `Refresh Index` と両停止項目を常に表示し、`Stop Indexing` は現在タブ、`Stop All Indexing` はいずれかのタブに停止可能な処理中・実行待ち・完了確定待ち・遅延更新がある場合だけ有効にする。完了済み・停止済み・失敗済みで停止対象がない場合はグレーアウトし、操作実行時にも同じ条件を再確認する。対象がなくなった操作は停止状態や通知を変更しない。停止後の物理終了・資源回収待ちだけでは有効にしない。
 - MUST: 停止・再試行時も直前の確定 snapshot を保持する。途中結果を完了済みへ昇格しない。停止は index 待ちの Create File List intent を取消すが、開始済み書込み transaction の cancel/rollback/settlement 契約を変更しない。
 - MUST: root が存在しない、directory でない、または Walker の root を開けない場合は空の成功 snapshot にせず失敗とする。FileList の読込失敗も失敗とし、配下の個別アクセス不能項目をスキップする従来契約は維持する。ファイルアクセス失敗後の自動再試行を抑止し、停止・失敗・実行待ちを区別して明示更新へ案内する。phase と経過時間を表示でき、出力が無いことだけを理由に遅い正常処理を強制終了してはならない。
 - MUST: 停止要求の反映と物理終了確認を分離し、親の UI と supervisor を blocking read/wait/join や親側の対象 filesystem probe で停止させない。回収未完了の子も物理資源上限へ算入する。OS が終了・起動を完了できない場合は無期限の更新中表示や無制限な再生成ではなく、理由付き失敗へ収束する。サーバ停止中の読取り成功や任意回数の OS 回収不能からの再試行成功は保証しない。

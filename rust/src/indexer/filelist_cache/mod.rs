@@ -27,10 +27,10 @@ const INLINE_INDEXED: &[u8; 8] = b"FWLIST06";
 const INLINE_CONTENT: &[u8; 8] = b"FWLIST07";
 
 // Bound each section before allocation, independently of compression ratio.
-// 128 MiB + at most 7 extra bytes per path, and 18 + 8 bitmap bytes
+// 256 MiB + at most 7 extra bytes per path, and 18 + 8 bitmap bytes
 // per row rounded to 64-row groups, plus block and checksum overhead.
 const MAX_DIRECTORY: usize = 1024 * 1024;
-const MAX_PATHS: usize = 160 * 1024 * 1024;
+const MAX_PATHS: usize = MAX + 32 * 1024 * 1024;
 const MAX_ASCII: usize = 64 * 1024 * 1024;
 const MAX_JAPANESE: usize = 32 * 1024 * 1024;
 const MAX_IMAGE: usize = MAX_DIRECTORY + MAX_PATHS + MAX_ASCII + MAX_JAPANESE;
@@ -47,7 +47,7 @@ enum Stamp {
 }
 
 const MIN: usize = 256 * 1024;
-pub(super) const MAX: usize = 128 * 1024 * 1024;
+pub(super) const MAX: usize = 256 * 1024 * 1024;
 pub(super) const MAX_ROWS: usize = 3_000_000;
 const CHUNK: usize = 64 * 1024;
 const BLOCK_BYTES: usize = 40 * 1024;
@@ -473,5 +473,5 @@ pub(in crate::indexer) mod server_probe;
 #[test]
 fn tc_241_cache_scale() {
     assert!(std::hint::black_box(MAX_ROWS) >= 3_000_000);
-    assert!(std::hint::black_box(MAX) >= 128 * 1024 * 1024);
+    assert!(std::hint::black_box(MAX) == 256 * 1024 * 1024);
 }

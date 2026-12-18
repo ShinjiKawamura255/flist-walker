@@ -354,10 +354,12 @@ pub(super) fn gui_surface_snapshot(app: &FlistWalkerApp) -> GuiSurfaceSnapshot {
             .into_iter()
             .map(str::to_string)
             .collect(),
-        disabled_top_actions: app
-            .top_action_labels()
+        disabled_top_actions: FlistWalkerApp::INDEX_ACTIONS
             .into_iter()
-            .filter(|label| !app.top_action_enabled(label))
+            .filter(|label| {
+                !app.shell.runtime.query_state.history_search_active
+                    && !app.top_action_enabled(label)
+            })
             .map(str::to_string)
             .collect(),
         status_line: app.shell.runtime.status_line.clone(),

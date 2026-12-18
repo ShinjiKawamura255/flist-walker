@@ -175,20 +175,55 @@ fn tc_236_stop_all_available_for_background_work_only() {
     }
 }
 
+fn index_button_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.galley.rect.translate(text.pos.to_vec2()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {label}"))
+}
+
+fn open_index_menu(
+    app: &mut FlistWalkerApp,
+    ctx: &egui::Context,
+    screen: egui::Rect,
+) -> egui::FullOutput {
+    let frame = |app: &mut FlistWalkerApp, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| app.run_ui_frame(ui),
+        )
+    };
+    let closed = frame(app, vec![]);
+    let pos = index_button_rect(&closed, "Index...").center();
+    assert!(!closed.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if FlistWalkerApp::INDEX_ACTIONS.contains(&t.galley.text()))));
+    let _ = frame(app, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let _ = frame(
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+    let _ = frame(app, vec![]);
+    frame(app, vec![])
+}
+
 #[test]
 fn tc_236_stop_buttons_render_and_pointer_follow_availability() {
-    fn button_rect(output: &egui::FullOutput, label: &str) -> egui::Rect {
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.galley.rect.translate(text.pos.to_vec2()))
-                }
-                _ => None,
-            })
-            .expect("stop button stays visible")
-    }
     for dark in [true, false] {
         for width in [560.0, 1000.0] {
             for label in ["Stop Indexing", "Stop All Indexing"] {
@@ -217,8 +252,8 @@ fn tc_236_stop_buttons_render_and_pointer_follow_availability() {
                 for _ in 0..3 {
                     let _ = frame(&mut app, vec![]);
                 }
-                let idle = frame(&mut app, vec![]);
-                let rect = button_rect(&idle, label);
+                let idle = open_index_menu(&mut app, &ctx, screen);
+                let rect = index_button_rect(&idle, label);
                 assert!(screen.contains_rect(rect));
                 let click = |app: &mut FlistWalkerApp,
                              frame: &mut dyn FnMut(
@@ -248,7 +283,7 @@ fn tc_236_stop_buttons_render_and_pointer_follow_availability() {
                 app.shell.indexing.in_progress = true;
                 let busy = frame(&mut app, vec![]);
                 assert_eq!(
-                    button_rect(&busy, label),
+                    index_button_rect(&busy, label),
                     rect,
                     "button position stays fixed"
                 );
@@ -257,8 +292,8 @@ fn tc_236_stop_buttons_render_and_pointer_follow_availability() {
                     !app.shell.indexing.index_admitted(tab),
                     "enabled click: {label}"
                 );
-                let stopped = frame(&mut app, vec![]);
-                assert_eq!(button_rect(&stopped, label), rect);
+                let stopped = open_index_menu(&mut app, &ctx, screen);
+                assert_eq!(index_button_rect(&stopped, label), rect);
                 assert_eq!(
                     app.gui_surface_snapshot().disabled_top_actions,
                     ["Stop Indexing", "Stop All Indexing"]
@@ -557,7 +592,7 @@ fn tc_236_gui_recovery_actions_visible_in_narrow_frame_and_dispatchable() {
     for _ in 0..3 {
         let _ = ctx.run_ui(input(), |ui| app.run_ui_frame(ui));
     }
-    let output = ctx.run_ui(input(), |ui| app.run_ui_frame(ui));
+    let output = open_index_menu(&mut app, &ctx, input().screen_rect.unwrap());
     let texts: Vec<_> = output
         .shapes
         .iter()

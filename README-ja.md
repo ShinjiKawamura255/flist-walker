@@ -23,23 +23,25 @@ GUIのResultsではCtrl＋クリック（macOSはCommand＋クリック）でTab
 - プレビュー（オンデマンドファイルは自動スキップ）。テキストは行番号付きで段階的に表示し、本文だけを選択・コピーできます。`Load more` で追加、`Reload preview` で先頭から再読込、`Color: on/off` で当該GUIセッションの色分けを切り替えます。Rust、Python、JavaScript、TypeScript、JSON、TOML、YAML、Markdown、shell、PowerShell、C、C++、HTMLに対応します。
 - Root の保存、既定 root 設定
 - 検索履歴（全タブ共通）
-- `Create File List` で現在Rootから `FileList.txt` を生成
+- `File List...` → `Create File List` で現在の Root から `FileList.txt` を生成
 - 実行ファイル横の `flistwalker.ignore.txt` による Ignore List
 - Windows では `%LocalAppData%\flistwalker\`、Linux/macOS では `~/.flistwalker/` による runtime config / session files
 
 GUIのSource表示には、FileListを読み込んだ時刻／Walkerで取得した時刻からの経過を表示します。ホバーで取得元path、UTC取得時刻、確認範囲を確認できます。`filelist_auto_check_enabled=true`（既定）では、アプリとタブがactiveの間、読み込んだroot直下のFileListだけを約5秒間隔で確認します。変更・確認不能の通知から `Refresh Index` を選ぶと、検索語・フィルター・並び順と、残存する選択pathを維持して更新します。子FileList、新規FileList、tree内の増減は確認対象外です。Settings → Searchで無効化でき、保存内容はすぐに反映します。
 
-GUIの `Refresh Index` は現在のタブを再試行します。応答待ちの探索を止めるには `Stop Indexing`、全タブを止めるには `Stop All Indexing` を使います。停止後も直前の確定結果は残り、明示的なRefreshで対象タブだけを再開できます。全停止後は新規タブも自動で探索を始めません。サーバ停止中は読み取りに失敗します。OSが子処理を終了できず資源上限に達した場合は、理由を表示して再試行を停止します。
+GUI の `Index...` メニューで、`Refresh Index` は現在のタブを再試行します。応答待ちの探索を止めるには `Stop Indexing`、全タブを止めるには `Stop All Indexing` を使います。停止後も直前の確定結果は残り、明示的なRefreshで対象タブだけを再開できます。全停止後は新規タブも自動で探索を始めません。サーバ停止中は読み取りに失敗します。OSが子処理を終了できず資源上限に達した場合は、理由を表示して再試行を停止します。
 
 ### FileList の自動更新
 
-既存の一覧は手動管理のままです。全件を公開できるフォルダーで、GUI の `Auto-update…` から `Enable auto-update` を有効にします。大きな一覧で `Review FileList before enabling updates` が表示されたら、先にそれを選んでからメニューを開き直します。次の `Create File List` で有効にするには、同じメニューの `Enable auto-update on creation` を選びます。自動更新の有効・無効と更新間隔は、同じ一覧を使うすべての PC に適用されます。
+`Use FileList` で既存の一覧を読み込み、`File List...` を開きます。設定が表示されない場合は `Check FileList settings` を選びます。`Review FileList before enabling updates` が表示されたら、選んで確認を待ちます。同じメニューで `Enable auto-update` をオンにすると、フォルダーを再走査せず、一覧の本文を保ったまま設定を保存します。自動更新の有効・無効と更新間隔は、同じ一覧を使うすべての PC に適用されます。
+
+新しく作成する場合は `File List...` → `Create File List` を選びます。作成時に有効にするには `Enable auto-update on creation` を選びます。すでに有効な一覧を再作成した場合は設定を引き継ぎます。
 
 定期更新と `Update Now` には、対象フォルダーごとに `Let this PC update the FileList` をオンにします。この許可は操作中の PC にだけ適用されます。更新時はフォルダー全体を走査して一覧を置き換えるため、全項目を読める PC でだけオンにしてください。GUI で対象タブを表示している間に更新の要否を確認します。すぐに走査するには `Update Now` を選びます。
 
-自動更新は毎回全フォルダーを並列で確認します。上限は 300 万件、FileList のサイズは 128 MiB です。上限を超えた場合や読み取れないフォルダーがある場合は、前回の一覧を保持します。走査中にファイルを確認済みの場所へ移動した場合は、移動が終わってから `Update Now` で再確認できます。
+自動更新は毎回全フォルダーを並列で確認します。上限は 300 万件、FileList のサイズは設定行を含めて 256 MiB です。上限を超えた場合や読み取れないフォルダーがある場合は、前回の一覧を保持します。走査中にファイルを確認済みの場所へ移動した場合は、移動が終わってから `Update Now` で再確認できます。
 
-自動更新付きで一覧を作成するときや自動更新を有効にするとき、未指定の `UpdateInterval` には **ローカルなら 1 時間、リモートまたは判定できない場所なら 24 時間**を記録します。既存の `24h` を含め、保存済みの値を全 PC で優先します。変更するには `Auto-update…` の `Interval` を編集して `Apply` を選ぶか、ファイルを直接編集します。
+自動更新付きで一覧を作成するときや自動更新を有効にするとき、未指定の `UpdateInterval` には **ローカルなら 1 時間、リモートまたは判定できない場所なら 24 時間**を記録します。既存の `24h` を含め、保存済みの値を全 PC で優先します。変更するには `File List...` の `Interval (hours)` を編集して `Apply` を選ぶか、ファイルを直接編集します。
 
 共有設定は `FileList.txt` 先頭のコメントです。間隔は 1〜8760 時間の整数で変更できます。本文の手編集後や設定行だけを手で追加したときは自動更新を一時停止します。内容を確認し、次回から全件走査で置き換えてよい場合だけ `Accept edits and resume` を選びます。選別したリストや階層リストには手動管理を使ってください。
 
@@ -244,7 +246,7 @@ CLI では:
 - `--action print|open|reveal` の既定は `print` です。open/reveal は診断だけを標準エラーへ出し、複数対象には `--action-all` が必要です。これらの action で `--absolute` と `--print0` は使えません。
 - `-x` / `--exec` は以後の引数を command template として受け取り、独立した `{}` 引数1個を post-limit の全結果へ展開します。各パスは正規化済み絶対パスの独立 argv とし、実行環境の command-line 上限まで貪欲にまとめて直列実行します。`--exec-max-args N` で1 batch のパス数をさらに制限でき、`--dry-run` は command を起動せず件数だけを表示します。結果0件では command を起動しません。shell は暗黙起動せず、FlistWalker 側の option はすべて `-x` より前に指定します。
 - child process は FlistWalker のユーザ権限、環境変数、標準 stream を継承します。Windows では暗黙の shell 起動を防ぐため `.bat` / `.cmd` の直接指定を拒否します。shell interpreter と batch script は独自の引数解釈を持つため、`sh -c`、`cmd.exe /C script.cmd`、PowerShell command string の指定はその解釈への明示的な opt-in です。
-- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。対象は 256 KiB～128 MiB、300 万行以内の一覧です。キャッシュが元の一覧より大きくても保存できます。
+- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。対象は 256 KiB～256 MiB、300 万行以内の一覧です。キャッシュが元の一覧より大きくても保存できます。
 - 作成・更新した一覧と同じフォルダーに、圧縮した相対パスを `FileList.cache`、検索用ヒートマップを `FileList.heatmap` として保存します。同じ共有フォルダーを使う別の PC でも利用できます。既存の一覧では `Create File List` で再作成すると生成されます。手作業で項目を選んだ一覧は再作成すると内容が置き換わるためご注意ください。
 - 初めて使う PC は原文と照合します。ファイルの変更を識別できる共有先なら、次回からは変更がない限り原文全体の読み込みを省きます。識別できない場合や破損時は原文を確認します。検索に必要なときだけヒートマップを読みます。
 - 端末側の保存先は Windows では `%LOCALAPPDATA%\flistwalker\filelist-cache`、macOS と Linux では `~/.flistwalker/filelist-cache` です。最大8枠のキャッシュと検証記録を再利用します。共有・端末のキャッシュは一覧を削除しても残ることがあり、相対パスを含むため共有範囲に注意してください。正本の `FileList.txt` を残せば、生成したキャッシュは削除できます。

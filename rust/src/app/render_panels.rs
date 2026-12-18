@@ -393,7 +393,7 @@ fn render_paged_preview(
                         .line(index)
                         .is_some_and(|line| preview_visible_prefix(line).1)
                     {
-                        ui.add(egui::Label::new("… [line truncated]").selectable(false));
+                        ui.add(egui::Label::new("... [line truncated]").selectable(false));
                     }
                 });
             }

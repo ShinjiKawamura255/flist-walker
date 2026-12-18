@@ -328,7 +328,7 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 .add_enabled_ui(!opening, |ui| {
                     ui.add_sized(
                         [row_height, row_height],
-                        ink_centered_button(egui::Button::new(if opening { "…" } else { "⚙" })),
+                        ink_centered_button(egui::Button::new(if opening { "..." } else { "⚙" })),
                     )
                 })
                 .inner

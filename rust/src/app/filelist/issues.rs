@@ -34,7 +34,7 @@ fn status(info: &Info) -> &'static str {
 fn explain(ui: &mut egui::Ui, problem: &Problem, brief: bool) {
     if let Some(n) = problem.line {
         let text = if brief && problem.text.chars().count() > 90 {
-            format!("{}…", problem.text.chars().take(90).collect::<String>())
+            format!("{}...", problem.text.chars().take(90).collect::<String>())
         } else {
             problem.text.clone()
         };

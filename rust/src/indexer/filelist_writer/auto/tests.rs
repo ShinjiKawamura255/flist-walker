@@ -896,8 +896,46 @@ fn tc_241_full_refresh_keeps_interleaved_order_and_detects_edits() -> Result<()>
 }
 
 #[test]
+#[ignore = "large FileList write and cache round trip"]
+fn tc_241_managed_creation_over_128_mib() -> Result<()> {
+    let tmp = TempDir::new("large-managed-list");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("share");
+    fs::create_dir(&root)?;
+    let prefix = format!("{}/", "a".repeat(170)).repeat(3);
+    let paths: Vec<_> = (0..262_144)
+        .map(|i| root.join(format!("{prefix}{i:06}.txt")))
+        .collect();
+    let plan = managed_plan(plan_filelist_write(&root, &paths, Default::default()).unwrap())?;
+    let list = root.join("FileList.txt");
+    filelist_cache::with_test_dir(&base.join("private"), || -> Result<()> {
+        let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+        assert_eq!(report.status, FileListWriteStatus::Completed);
+        assert!(skip.is_none(), "{skip:?}");
+        drop(plan);
+        assert!(list.metadata()?.len() > 128 * 1024 * 1024);
+        let info = run(&list, &base, Action::Inspect, &|| false)?.info;
+        assert!(info.enabled && !info.paused && !info.approved);
+        assert_eq!(filelist_cache::test_cached_paths(&list, &root), paths);
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_241_oversize_list_cannot_be_enabled() -> Result<()> {
+    let tmp = TempDir::new("oversize-list");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    let size = 256 * 1024 * 1024 + 1;
+    fs::File::create(&list)?.set_len(size)?;
+    assert!(run(&list, &root, Action::Review, &|| false).is_err());
+    assert_eq!(list.metadata()?.len(), size);
+    Ok(())
+}
+
+#[test]
 fn tc_241_large_refresh_limits() {
-    assert!(std::hint::black_box(LIMIT) >= 128 * 1024 * 1024);
+    assert!(std::hint::black_box(LIMIT) == 256 * 1024 * 1024);
 }
 
 #[test]

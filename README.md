@@ -24,23 +24,25 @@ Language docs:
 - Preview panel with on-demand file skipping, paged selectable text and line numbers, plus session-only syntax colors for Rust, Python, JavaScript, TypeScript, JSON, TOML, YAML, Markdown, shell, PowerShell, C, C++, and HTML. Use `Load more` to read another page, `Reload preview` to start over, and `Color: on/off` to change the display without changing copied text.
 - Saved roots and default root support
 - Shared search history across tabs
-- `Create File List` generation from the current root
+- `File List...` → `Create File List` to generate a list from the current root
 - Ignore list support via `flistwalker.ignore.txt` next to the executable
 - Runtime config and session file support under `%LocalAppData%\flistwalker\` on Windows, or under `~/.flistwalker/` on Linux/macOS
 
 The GUI source label shows when its index snapshot was loaded (FileList) or indexed (Walker). Hover it for the source path, UTC acquisition time, and scope. With `filelist_auto_check_enabled=true` (default), only the loaded root FileList is checked about every five seconds while the tab and app are active. Changes or an unavailable check show a notice; its `Refresh Index` preserves the query, filters, sort, and selected path when it still exists. Child FileLists, new FileLists, and filesystem tree changes are outside this check. Disable it in Settings → Search; saved settings apply immediately.
 
-Use `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexing, or `Stop All Indexing` to stop every tab. The last committed results remain available. An explicit refresh resumes only that tab; new tabs also stay paused after a global stop. An unavailable server can still fail to load. If the OS cannot terminate old work and the process budget is exhausted, the application reports the failure instead of spawning unlimited replacements.
+Open `Index...` and choose `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexing, or `Stop All Indexing` to stop every tab. The last committed results remain available. An explicit refresh resumes only that tab; new tabs also stay paused after a global stop. An unavailable server can still fail to load. If the OS cannot terminate old work and the process budget is exhausted, the application reports the failure instead of spawning unlimited replacements.
 
 ### Automatic FileList updates
 
-Existing lists stay manual. For a folder whose entire contents may be listed, select `Auto-update…` → `Enable auto-update` in the GUI. For large lists, select `Review FileList before enabling updates` if shown, then reopen the menu. Choose `Enable auto-update on creation` to enable it the next time you use `Create File List`. The auto-update setting and interval apply to all PCs using that FileList.
+Load the existing list with `Use FileList` and open `File List...`. Select `Check FileList settings` if needed. If you see `Review FileList before enabling updates`, select it and wait for the check to finish. Choose `Enable auto-update` in the same menu. This saves settings without rescanning the folder or replacing the listed paths. The setting and interval apply to all PCs using this list.
+
+To generate a new list, choose `File List...` → `Create File List`. You can select `Enable auto-update on creation` before creation. Rebuilding a managed list keeps auto-update enabled.
 
 For scheduled updates and `Update Now`, select `Let this PC update the FileList`. This permission applies only to this PC and this folder. Each update replaces the list with a full scan, so enable it only on PCs that can read every entry. Keep the GUI and tab active for scheduled updates. Use `Update Now` to scan sooner.
 
-Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList exceeds 128 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
+Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList including its settings exceeds 256 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
 
-When you create or enable a managed list, FlistWalker fills in a missing `UpdateInterval` with **1 hour on local storage** or **24 hours on remote or unidentified storage**. All PCs use the saved value, including an existing `24h`. To change it, edit `Interval` in `Auto-update…` and select `Apply`, or edit the file directly.
+When you create or enable a managed list, FlistWalker fills in a missing `UpdateInterval` with **1 hour on local storage** or **24 hours on remote or unidentified storage**. All PCs use the saved value, including an existing `24h`. To change it, edit `Interval (hours)` in `File List...` and select `Apply`, or edit the file directly.
 
 The settings are leading comments in `FileList.txt`. Set an integer interval of 1–8760 hours. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.
 
@@ -221,7 +223,7 @@ In CLI mode:
 - `--action print|open|reveal` defaults to `print`. Open/reveal write diagnostics only to stderr and require `--action-all` before targeting more than one result; they reject `--absolute` and `--print0`.
 - `-x` / `--exec` consumes the remaining command template and replaces exactly one standalone `{}` argument with every post-limit result as separate absolute argv values. Results are packed greedily up to the current platform command-line limit and run sequentially; `--exec-max-args N` adds a per-batch path cap and `--dry-run` reports counts without starting the command. Zero results start no command. Exec mode rejects output framing and built-in non-print action options and never invokes a shell implicitly; put all FlistWalker options before `-x`.
 - The child inherits FlistWalker's user privileges, environment, and standard streams. On Windows, direct `.bat` / `.cmd` programs are rejected to prevent an implicit shell launch. Shell interpreters and batch scripts have their own parsing rules; using `sh -c`, `cmd.exe /C script.cmd`, or PowerShell command strings explicitly opts into those rules.
-- The `Create File List` notice reports whether the cache was saved and why it was skipped. Lists from 256 KiB to 128 MiB with up to 3 million rows can be cached even when the cache is larger than the list.
+- The `Create File List` notice reports whether the cache was saved and why it was skipped. Lists from 256 KiB to 256 MiB with up to 3 million rows can be cached even when the cache is larger than the list.
 - Creation and updates save compressed relative paths in `FileList.cache` and search bitmaps in `FileList.heatmap` next to the list. Other computers can use these files on the share. To generate them for an existing list, use `Create File List` only if replacing its contents with a new scan is appropriate.
 - A new computer verifies the shared cache against the original text. On shares with a usable change indicator, subsequent searches skip reading the unchanged text. Otherwise the app checks the source contents. Search reads the bitmaps only when needed.
 - Each computer also keeps up to eight cache slots and verification records in `%LOCALAPPDATA%\flistwalker\filelist-cache` on Windows or `~/.flistwalker/filelist-cache` on macOS and Linux. Shared and private caches contain relative paths and can outlive the list. Review access to the folder when sharing. You can remove generated caches while keeping `FileList.txt`.

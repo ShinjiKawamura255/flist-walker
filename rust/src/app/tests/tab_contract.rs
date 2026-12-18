@@ -99,11 +99,8 @@ fn history_search_keeps_only_history_actions_and_help() {
             "Open / Execute",
             "Copy Path(s)",
             "Clear Selected",
-            "Create File List",
-            "Auto-update…",
-            "Refresh Index",
-            "Stop Indexing",
-            "Stop All Indexing",
+            "File List...",
+            "Index...",
             "Presets...",
             "Help",
         ]

@@ -62,7 +62,7 @@ fn freshness_initial_indexing_reports_pending_and_started_source_until_commit() 
         app.shell.indexing.tx = tx;
         app.request_index_refresh();
         let request = rx.try_recv().expect("initial request");
-        assert_eq!(app.source_text(), "Source: Detecting… · Indexing…");
+        assert_eq!(app.source_text(), "Source: Detecting... · Indexing...");
         assert!(app.shell.runtime.freshness.is_none());
 
         let mailbox = app
@@ -82,9 +82,9 @@ fn freshness_initial_indexing_reports_pending_and_started_source_until_commit() 
             .unwrap();
         app.poll_index_response();
         let expected = match &source {
-            IndexSource::Walker => "Source: Walker · Indexing…".to_string(),
+            IndexSource::Walker => "Source: Walker · Indexing...".to_string(),
             IndexSource::FileList(path) => format!(
-                "Source: FileList ({}) · Indexing…",
+                "Source: FileList ({}) · Indexing...",
                 path.file_name().unwrap().to_string_lossy()
             ),
             IndexSource::None => unreachable!(),
