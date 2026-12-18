@@ -154,6 +154,10 @@ pub(in crate::app) enum UpdateResponse {
         request_id: u64,
         candidate: Box<UpdateCandidate>,
     },
+    RecoveryRequired {
+        request_id: u64,
+        error: String,
+    },
     ApplyStarted {
         request_id: u64,
         target_version: String,

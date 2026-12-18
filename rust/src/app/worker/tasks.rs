@@ -1427,6 +1427,14 @@ pub(in crate::app) fn spawn_update_worker(
                     }
                 }
                 UpdateRequestKind::DownloadAndApply {
+                    ref current_exe, ..
+                } if crate::updater::check_install_idle(current_exe).is_err() => {
+                    UpdateResponse::RecoveryRequired {
+                        request_id: req.request_id,
+                        error: "Cannot verify that the installation is idle.".into(),
+                    }
+                }
+                UpdateRequestKind::DownloadAndApply {
                     candidate,
                     current_exe,
                 } => match crate::updater::prepare_and_start_update_with_control(
@@ -1442,6 +1450,15 @@ pub(in crate::app) fn spawn_update_worker(
                     Err(_) if req.control.cancel_requested() => UpdateResponse::Canceled {
                         request_id: req.request_id,
                     },
+                    Err(err)
+                        if err.is::<crate::updater::TransactionBlocked>()
+                            || crate::updater::check_install_idle(&current_exe).is_err() =>
+                    {
+                        UpdateResponse::RecoveryRequired {
+                            request_id: req.request_id,
+                            error: err.to_string(),
+                        }
+                    }
                     Err(err) => UpdateResponse::Failed {
                         request_id: req.request_id,
                         error: format!("Update failed: {err}"),
@@ -1491,7 +1508,8 @@ pub(in crate::app) fn spawn_update_worker(
                         "worker request failed"
                     );
                 }
-                UpdateResponse::Failed { request_id, error } => {
+                UpdateResponse::RecoveryRequired { request_id, error }
+                | UpdateResponse::Failed { request_id, error } => {
                     warn!(
                         flow = "update",
                         event = "install_failed",

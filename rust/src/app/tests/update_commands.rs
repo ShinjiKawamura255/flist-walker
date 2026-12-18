@@ -735,3 +735,57 @@ fn tc159_gui_update_prompt_explains_manual_relaunch() {
         egui::Shape::Text(text) if text.galley.text().contains("reopen FlistWalker"))));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn tc159_install_detects_a_peer_transaction_after_startup() {
+    let root = test_root("peer-update");
+    fs::create_dir_all(&root).unwrap();
+    let exe = root.join("inert");
+    fs::write(&exe, b"original").unwrap();
+    let (tx, rx, worker) =
+        crate::app::spawn_update_worker(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    for evidence in [
+        None,
+        Some(".flistwalker-update.lock"),
+        Some(".flistwalker-update.marker.json"),
+    ] {
+        let mut manager = UpdateManager::default();
+        let (check, _) = manager.begin_request();
+        let mut candidate = test_update_candidate("0.14.0");
+        // Stop before any network access even on the ordinary failure path.
+        candidate.auto_assets = None;
+        manager.handle_response_commands(UpdateResponse::Available {
+            request_id: check,
+            candidate: Box::new(candidate),
+        });
+        let path = evidence.map(|name| root.join(name));
+        if let Some(file) = &path {
+            fs::write(file, "peer").unwrap();
+        }
+        for cmd in manager.start_install_commands(exe.clone()).unwrap() {
+            if let UpdateCommand::Worker(UpdateWorkerCommand::Start(request)) = cmd {
+                tx.send(request).unwrap();
+            }
+        }
+        let response = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        manager.handle_response_commands(response);
+        assert!(!manager.state.in_progress);
+        assert_eq!(manager.state.recovery_required, path.is_some());
+        assert_eq!(manager.state.install_failure.is_none(), path.is_some());
+        if let Some(file) = path {
+            assert!(manager
+                .state
+                .previous_update_failure
+                .as_deref()
+                .unwrap()
+                .contains("Wait"));
+            assert!(manager.request_startup_check_commands(false).is_empty());
+            assert_eq!(fs::read(&file).unwrap(), b"peer");
+            fs::remove_file(file).unwrap();
+        }
+        assert_eq!(fs::read(&exe).unwrap(), b"original");
+    }
+    drop(tx);
+    worker.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+}
