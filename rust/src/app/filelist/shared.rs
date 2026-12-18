@@ -446,7 +446,22 @@ impl FlistWalkerApp {
                         );
                     }
                     let reload = out.refresh || (changed && out.info.enabled && !out.info.paused);
-                    shared.interval_draft = out.info.hours;
+                    // A lock conflict returns the saved settings without writing.
+                    // Keep an unsaved value only for this same, unchanged list.
+                    let retain_draft = !out.refresh
+                        && out.info.enabled
+                        && !out.info.paused
+                        && shared.info.as_ref().is_some_and(|previous| {
+                            previous.enabled
+                                && !previous.paused
+                                && previous.hours != shared.interval_draft
+                                && previous.hours == out.info.hours
+                                && previous.modified == out.info.modified
+                                && previous.digest == out.info.digest
+                        });
+                    if !retain_draft {
+                        shared.interval_draft = out.info.hours;
+                    }
                     shared.schedule = schedule;
                     let retry = p.updating && out.info.due();
                     shared.info = Some(out.info);
@@ -825,6 +840,63 @@ mod tests {
         assert!(!run(Action::Inspect).approved);
         assert_eq!(fs::read(&list).unwrap(), before);
         assert_eq!(fs::read(&marker).unwrap(), b"bad");
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tc_238_interval_draft_survives_lock_contention_until_retry() {
+        let scope = test_settings_scope("interval-retry");
+        let root = test_root("interval-retry");
+        fs::create_dir_all(&root).unwrap();
+        let list = root.join("FileList.txt");
+        fs::write(&list, "file\n").unwrap();
+        let settings = scope.saved_roots_path();
+        let profile = settings.parent().unwrap();
+        let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
+        run(Action::Configure {
+            enable: true,
+            reviewed: run(Action::Review).reviewed,
+        });
+        let before = fs::read(&list).unwrap();
+        let mut app = scope.app(root.clone(), 30, String::new());
+        app.filelist_auto_check_enabled = false;
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settle = |app: &mut FlistWalkerApp| loop {
+            assert!(Instant::now() < deadline);
+            app.poll_index_response();
+            app.poll_search_response();
+            app.tick_shared_filelist(&ctx);
+            let state = &app.shell.features.filelist.shared;
+            if state.owner.is_some() && state.pending.is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        };
+        settle(&mut app);
+        app.start_shared(Action::Inspect);
+        settle(&mut app);
+        let apply = |app: &mut FlistWalkerApp| {
+            let state = &app.shell.features.filelist.shared;
+            app.start_shared(Action::SetInterval {
+                hours: state.interval_draft,
+                expected: state.info.clone().unwrap(),
+            });
+            settle(app);
+        };
+        let lock = root.join(".filelist-auto.lock");
+        fs::write(&lock, b"held").unwrap();
+        app.shell.features.filelist.shared.interval_draft = 37;
+        apply(&mut app);
+        let state = &app.shell.features.filelist.shared;
+        assert!(state.message.contains("lock"), "{}", state.message);
+        assert_eq!(fs::read(&list).unwrap(), before);
+        assert_eq!(state.info.as_ref().unwrap().hours, 1);
+        assert_eq!(state.interval_draft, 37);
+        fs::remove_file(lock).unwrap();
+        apply(&mut app);
+        assert_eq!(run(Action::Inspect).hours, 37);
         drop(app);
         fs::remove_dir_all(root).unwrap();
     }

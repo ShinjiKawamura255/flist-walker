@@ -56,6 +56,8 @@ When you create or enable a managed list, FlistWalker fills in a missing `Update
 
 The settings are leading comments in `FileList.txt`. Set an integer interval of 1–8760 hours. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.
 
+If another update holds the lock, the interval you entered stays in the editor while the list is unchanged. Press `Apply` again when the other update finishes.
+
 ```text
 #@FlistWalker AutoUpdate=true
 #@FlistWalker UpdateInterval=24h
