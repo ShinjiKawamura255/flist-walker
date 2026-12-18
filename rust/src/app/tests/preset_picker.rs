@@ -2634,3 +2634,35 @@ fn preset_ignore_is_tab_local_through_creation_and_session_save() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn named_root_and_preset_editors_preserve_path_whitespace() {
+    use crate::app::worker::protocol::CatalogRequestKind;
+    let root = test_root("exact-catalog-path");
+    let path = root.join("資料　");
+    let mut app = FlistWalkerApp::new(root, 50, String::new());
+    let (tx, rx) = mpsc::channel();
+    app.shell.worker_bus.catalog.tx = tx;
+    app.shell.features.presets.picker.open = true;
+    app.open_named_root_manager();
+    app.start_add_named_root();
+    let editor = &mut app.shell.features.presets.picker.named_roots.editor;
+    editor.name = " work ".into();
+    editor.path = path.display().to_string();
+    app.request_save_named_root();
+    let CatalogRequestKind::AddNamedRoot { name, path: saved } = rx.try_recv().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(name, "work");
+    assert_eq!(saved, path);
+    app.shell.worker_bus.catalog.in_progress = false;
+    let editor = &mut app.shell.features.presets.picker.editor;
+    editor.open = true;
+    editor.name = "find".into();
+    editor.root_path = path.display().to_string();
+    app.request_save_preset_edit();
+    let CatalogRequestKind::AddPreset { preset } = rx.try_recv().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(preset.root_path, path);
+}

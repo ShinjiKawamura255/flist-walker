@@ -49,8 +49,7 @@ impl FlistWalkerApp {
             .root_browser
             .manage_list
             .input_path
-            .trim()
-            .to_string();
+            .clone();
         self.request_manage_root_validation(super::RootValidationIntent::Add, input);
     }
 
@@ -149,7 +148,7 @@ impl FlistWalkerApp {
             let Some(index) = manage.editing_index else {
                 return;
             };
-            (index, manage.edit_path.trim().to_string())
+            (index, manage.edit_path.clone())
         };
         self.request_manage_root_validation(super::RootValidationIntent::Edit { index }, input);
     }

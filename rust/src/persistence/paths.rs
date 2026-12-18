@@ -117,9 +117,8 @@ pub(crate) fn read_saved_roots_from_path(file: &Path) -> Vec<PathBuf> {
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
+    for line in text.lines() {
+        if line.trim().is_empty() {
             continue;
         }
         let path = normalize_windows_path_buf(PathBuf::from(line));

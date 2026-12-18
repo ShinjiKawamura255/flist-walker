@@ -816,3 +816,50 @@ fn manage_root_list_editing_default_root_follows_replacement_on_apply() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tc192_add_and_edit_preserve_trailing_path_space() {
+    let root = test_root("exact-root-manager");
+    for name in ["one", "one　", "two", "two　"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let settings = test_settings_scope("root-spaces-apply");
+    let mut app = settings.app(root.clone(), 50, String::new());
+    app.open_manage_root_list();
+    app.shell
+        .features
+        .root_browser
+        .manage_list
+        .draft_roots
+        .clear();
+    for (index, name) in ["one　", "two　"].iter().enumerate() {
+        let path = root.join(name);
+        if index == 0 {
+            app.shell.features.root_browser.manage_list.input_path = path.display().to_string();
+            app.add_manage_root_list_input();
+        } else {
+            let manage = &mut app.shell.features.root_browser.manage_list;
+            manage.editing_index = Some(0);
+            manage.edit_path = path.display().to_string();
+            app.save_manage_root_list_edit();
+        }
+        settle_root_validation(&mut app);
+        let manage = &app.shell.features.root_browser.manage_list;
+        assert_eq!(manage.draft_roots.len(), 1);
+        assert_eq!(
+            manage.draft_roots[0].canonicalize().unwrap(),
+            path.canonicalize().unwrap()
+        );
+    }
+    app.shell.features.root_browser.manage_list.input_path = root.join("two").display().to_string();
+    app.add_manage_root_list_input();
+    settle_root_validation(&mut app);
+    app.apply_manage_root_list_changes();
+    settle_settings_commit(&mut app);
+    let stored = crate::persistence::read_saved_roots_from_path(
+        &app.persistence_saved_roots_file_path().unwrap(),
+    );
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored, app.shell.features.root_browser.saved_roots);
+    let _ = fs::remove_dir_all(root);
+}

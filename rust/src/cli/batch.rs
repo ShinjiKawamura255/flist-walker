@@ -155,7 +155,7 @@ fn run_catalog_management_inner(args: &Args) -> Result<()> {
         let (name, raw_path) = spec
             .split_once('=')
             .ok_or_else(|| anyhow::anyhow!("--add-named-root requires NAME=PATH"))?;
-        let root = resolve_root(Path::new(raw_path.trim()))?;
+        let root = resolve_root(Path::new(raw_path))?;
         update_search_catalog(&path, |catalog| catalog.add_named_root(name, root))?;
         return Ok(());
     }

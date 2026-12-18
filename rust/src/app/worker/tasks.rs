@@ -63,8 +63,8 @@ fn resolve_named_root_path(root: &Path) -> anyhow::Result<PathBuf> {
 }
 
 fn validate_root_request(req: &RootValidationRequest) -> anyhow::Result<ValidatedRoot> {
-    let input = req.input.trim();
-    if input.is_empty() {
+    let input = &req.input;
+    if input.trim().is_empty() {
         anyhow::bail!("Enter a folder path.");
     }
     let path = normalize_windows_path_buf(PathBuf::from(input));

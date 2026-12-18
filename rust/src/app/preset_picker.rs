@@ -427,8 +427,8 @@ impl FlistWalkerApp {
                 return;
             }
         };
-        let root_path = editor.root_path.trim();
-        if root_path.is_empty() {
+        let root_path = &editor.root_path;
+        if root_path.trim().is_empty() {
             self.shell.features.presets.picker.editor.error =
                 "Preset root must not be empty".to_string();
             return;
@@ -654,7 +654,7 @@ impl FlistWalkerApp {
                 return;
             }
         };
-        let path = normalize_windows_path_buf(std::path::PathBuf::from(editor.path.trim()));
+        let path = normalize_windows_path_buf(std::path::PathBuf::from(&editor.path));
         if editor.path.trim().is_empty() {
             self.shell.features.presets.picker.named_roots.editor.error =
                 "Named root path must not be empty".to_string();
