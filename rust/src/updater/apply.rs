@@ -177,6 +177,13 @@ fn wait_for_acknowledgement(
             .try_wait()
             .context("failed to query updater helper status")?
         {
+            #[cfg(target_os = "windows")]
+            if let Some(stage) = status
+                .code()
+                .and_then(transaction::RegistrationFailure::from_code)
+            {
+                bail!("updater helper exited before acknowledgement: {stage} ({status})");
+            }
             bail!("updater helper exited before acknowledgement: {status}");
         }
         if Instant::now() >= deadline {

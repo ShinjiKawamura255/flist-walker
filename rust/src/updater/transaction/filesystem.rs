@@ -102,6 +102,8 @@ pub(super) fn cleanup_transaction_artifacts(
         remove_file_if_present(&failed_path(install_dir, transaction_id, role))?;
     }
     remove_file_if_present(&ack_path(install_dir, transaction_id))?;
+    #[cfg(any(windows, test))]
+    remove_file_if_present(&ack_temp_path(install_dir, transaction_id))?;
     remove_file_if_present(&helper_path(install_dir, transaction_id))?;
     remove_file_if_present(&marker_temp_path(install_dir, transaction_id))?;
     remove_file_if_present(
@@ -136,13 +138,21 @@ pub(super) fn validate_cleanup_artifacts(
             "failed replacement cleanup artifact",
         )?;
     }
-    let acknowledgement = ack_path(install_dir, &marker.transaction_id);
-    if acknowledgement.try_exists().unwrap_or(false) {
+    for acknowledgement in [
+        ack_path(install_dir, &marker.transaction_id),
+        #[cfg(any(windows, test))]
+        ack_temp_path(install_dir, &marker.transaction_id),
+    ] {
+        match fs::symlink_metadata(&acknowledgement) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
         let token = marker
             .helper_start_token
             .as_deref()
             .context("acknowledgement exists without a helper token")?;
-        validate_ack(install_dir, marker, token)?;
+        validate_ack_file(&acknowledgement, &marker.transaction_id, token)?;
     }
     validate_optional_hash(
         &helper_path(install_dir, &marker.transaction_id),
@@ -420,14 +430,21 @@ pub(super) fn validate_ack(
     marker: &TransactionMarker,
     token: &str,
 ) -> Result<()> {
-    validate_regular_file(
+    validate_ack_file(
         &ack_path(install_dir, &marker.transaction_id),
-        "helper acknowledgement",
-    )?;
-    let expected = format!("{}\n{}\n", marker.transaction_id, token);
-    let actual = fs::read_to_string(ack_path(install_dir, &marker.transaction_id))
-        .context("helper acknowledgement is missing")?;
-    if actual != expected {
+        &marker.transaction_id,
+        token,
+    )
+}
+pub(super) fn validate_ack_file(path: &Path, id: &str, token: &str) -> Result<()> {
+    validate_regular_file(path, "helper acknowledgement")?;
+    let expected = format!("{id}\n{token}\n");
+    let mut actual = Vec::new();
+    File::open(path)
+        .context("helper acknowledgement is missing")?
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    if actual != expected.as_bytes() {
         bail!("helper acknowledgement does not match transaction");
     }
     Ok(())
@@ -666,6 +683,19 @@ pub(super) fn is_reparse_point(_metadata: &fs::Metadata) -> bool {
     false
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn stage_windows_ack(
+    dir: &Path,
+    id: &str,
+    token: &str,
+    write_synced: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<PathBuf> {
+    let temp = ack_temp_path(dir, id);
+    write_synced(&temp, format!("{id}\n{token}\n").as_bytes())?;
+    validate_ack_file(&temp, id, token)?;
+    Ok(temp)
+}
+
 pub(super) fn create_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -784,6 +814,10 @@ pub(super) fn helper_path(dir: &Path, transaction_id: &str) -> PathBuf {
 }
 pub(super) fn ack_path(dir: &Path, transaction_id: &str) -> PathBuf {
     dir.join(format!(".flistwalker-update-{transaction_id}.ack"))
+}
+#[cfg(any(windows, test))]
+pub(super) fn ack_temp_path(dir: &Path, transaction_id: &str) -> PathBuf {
+    ack_path(dir, transaction_id).with_extension("ack.tmp")
 }
 pub(super) fn marker_temp_path(dir: &Path, transaction_id: &str) -> PathBuf {
     dir.join(format!(".flistwalker-update-{transaction_id}.marker.tmp"))

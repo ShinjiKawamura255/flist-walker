@@ -14,6 +14,10 @@ use flist_walker::updater::InternalUpdaterAction;
 
 fn main() -> Result<ExitCode> {
     let process_entry = initialize_process_entry()?;
+    #[cfg(target_os = "windows")]
+    if let InternalUpdaterAction::HelperFailed(code) = process_entry {
+        return Ok(ExitCode::from(code));
+    }
     if process_entry == InternalUpdaterAction::Exit {
         return Ok(ExitCode::SUCCESS);
     }

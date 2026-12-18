@@ -35,6 +35,29 @@ fn fw_bin_path() -> PathBuf {
     path
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn tc159_hidden_update_helpers_report_unavailable_marker_via_exit_code() {
+    let root = test_root("missing-registration");
+    fs::create_dir_all(&root).unwrap();
+    for binary in [bin_path(), fw_bin_path()] {
+        let output = Command::new(binary)
+            .arg("--flistwalker-internal-update-helper")
+            .arg(root.join(".flistwalker-update.marker.json"))
+            .args([
+                "00112233445566778899aabbccddeeff",
+                "matching-start-token",
+                "headless",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(71));
+        assert!(output.stderr.is_empty());
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+    }
+    fs::remove_dir(root).unwrap();
+}
+
 fn fw_command_with_settings(name: &str) -> Command {
     let settings_root = test_root(&format!("{name}-settings"));
     fs::create_dir_all(&settings_root).expect("create fw settings root");

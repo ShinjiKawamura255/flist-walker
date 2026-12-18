@@ -139,6 +139,8 @@ impl UpdateRestartMode {
 pub enum InternalUpdaterAction {
     Continue,
     Exit,
+    #[cfg(target_os = "windows")]
+    HelperFailed(u8),
     ContinueGuiAfterUpdate,
 }
 
@@ -516,12 +518,19 @@ pub fn run_internal_updater_command_if_requested() -> Result<InternalUpdaterActi
     if arguments.next().is_some() {
         bail!("internal updater helper received unexpected arguments");
     }
-    transaction::run_internal_helper(
+    let result = transaction::run_internal_helper(
         Path::new(&marker),
         &transaction_id,
         &start_token,
         restart_mode,
-    )?;
+    );
+    #[cfg(target_os = "windows")]
+    if let Err(error) = &result {
+        if let Some(stage) = error.downcast_ref::<transaction::RegistrationFailure>() {
+            return Ok(InternalUpdaterAction::HelperFailed(*stage as u8));
+        }
+    }
+    result?;
     Ok(InternalUpdaterAction::Exit)
 }
 
