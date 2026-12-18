@@ -379,15 +379,21 @@ impl TuiState {
         self.results = results;
         self.ensure_selection_visible();
         self.status = error.unwrap_or_else(|| {
-            let result_status = format!(
-                "{} result(s) | {}",
-                self.results.len(),
+            let shown = self.results.len();
+            let total = self.results.total_match_count;
+            let count = if total > shown {
+                format!("{shown} of {total}")
+            } else {
+                shown.to_string()
+            };
+            let warning = self
+                .index_truncated_limit
+                .map(|limit| format!("{} | ", walker_truncated_notice(limit)))
+                .unwrap_or_default();
+            format!(
+                "{count} result(s) | {warning}{}",
                 self.current_options_summary()
-            );
-            match self.index_truncated_limit {
-                Some(limit) => format!("{} | {result_status}", walker_truncated_notice(limit)),
-                None => result_status,
-            }
+            )
         });
         self.dirty = true;
     }
