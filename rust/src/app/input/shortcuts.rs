@@ -20,16 +20,18 @@ impl FlistWalkerApp {
         }
     }
 
-    // A press accepted by a popup or IME cannot turn into an action when
+    // A press accepted by a popup, history, or IME cannot turn into an action when
     // its owner disappears. Preserve event order for release + new press.
     fn suppress_held_accept_keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key};
-        let reserved = egui::Popup::is_any_open(ctx) || self.query_composing(ctx);
+        let emacs = self.shell.runtime.emacs_keybindings_enabled;
+        let mut reserved = egui::Popup::is_any_open(ctx)
+            || self.query_composing(ctx)
+            || self.shell.runtime.query_state.is_history_search_active();
         let held = &mut self.shell.ui.held_accept_keys;
-        if !reserved && held.is_empty() {
+        if !reserved && held.is_empty() && !(emacs && ctx.input(|i| i.key_pressed(Key::R))) {
             return;
         }
-        let emacs = self.shell.runtime.emacs_keybindings_enabled;
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 match event {
@@ -46,6 +48,12 @@ impl FlistWalkerApp {
                         pressed: true,
                         ..
                     } => {
+                        if emacs
+                            && *key == Key::R
+                            && modifiers.matches_logically(egui::Modifiers::CTRL)
+                        {
+                            reserved = true;
+                        }
                         if held.contains(key) {
                             return false;
                         }
@@ -617,13 +625,16 @@ impl FlistWalkerApp {
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     }
 
-    // Consume only the main list's movement and PIN events, in the order
-    // delivered. Grouping by key would apply Tab before a preceding Down.
-    fn handle_result_navigation(&mut self, ctx: &egui::Context, query_focused: bool) {
+    // Apply changes to the selection and activation in input order. Later
+    // Esc/Tab events must never retarget an earlier Enter in the same frame.
+    fn handle_result_commands(&mut self, ctx: &egui::Context, query_focused: bool) {
         use egui::{Event, Key, Modifiers};
         enum Command {
             Move(isize),
             Pin { tab: bool },
+            History,
+            Clear,
+            Activate { reveal: bool },
         }
         let mut commands = Vec::new();
         ctx.input_mut(|input| {
@@ -641,6 +652,13 @@ impl FlistWalkerApp {
                     && modifiers.matches_logically(Modifiers::CTRL);
                 let plain = modifiers.matches_logically(Modifiers::NONE);
                 commands.push(match key {
+                    Key::R if emacs => Command::History,
+                    Key::Escape if plain => Command::Clear,
+                    Key::G if emacs => Command::Clear,
+                    Key::Enter if plain => Command::Activate {
+                        reveal: modifiers.shift,
+                    },
+                    Key::J | Key::M if emacs => Command::Activate { reveal: false },
                     Key::N if emacs => Command::Move(1),
                     Key::P if emacs => Command::Move(-1),
                     Key::I if emacs => Command::Pin { tab: false },
@@ -658,9 +676,39 @@ impl FlistWalkerApp {
             .iter()
             .any(|cmd| matches!(cmd, Command::Pin { .. }))
             && self.current_row_matches_paint();
+        // Coalesce activation within a frame, including key repeats.
+        let mut activated = false;
         for command in commands {
+            if self.shell.runtime.query_state.is_history_search_active() {
+                match command {
+                    Command::Move(delta) => self.move_history_search_selection(delta),
+                    Command::Clear => {
+                        self.cancel_history_search();
+                        break;
+                    }
+                    Command::Activate { .. } => {
+                        self.accept_history_search();
+                        break;
+                    }
+                    Command::History | Command::Pin { .. } => {}
+                }
+                continue;
+            }
             match command {
+                Command::History => {
+                    self.start_history_search();
+                    if query_focused {
+                        ctx.memory_mut(|m| m.request_focus(self.shell.ui.query_input_id));
+                    }
+                }
                 Command::Move(delta) => self.move_row(delta),
+                Command::Clear => self.clear_query_and_selection(),
+                Command::Activate { reveal } => {
+                    if !activated && self.selection_matches_paint() {
+                        self.execute_selected_for_activation(reveal);
+                    }
+                    activated = true;
+                }
                 Command::Pin { tab } => {
                     if initial_selection_matches && self.row_destination_matches_paint() {
                         self.toggle_pin_current_from_tab();
@@ -786,8 +834,19 @@ impl FlistWalkerApp {
         if composing {
             return;
         }
+        // History takes ownership of this frame's auxiliary result shortcuts.
+        // The command stream below still orders Enter and PIN against Ctrl+R.
+        let opens_history = self.shell.runtime.emacs_keybindings_enabled
+            && ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(event, egui::Event::Key {
+                key: egui::Key::R, modifiers, pressed: true, ..
+            } if modifiers.matches_logically(egui::Modifiers::CTRL))
+                })
+            });
         if !self.shell.runtime.query_state.is_history_search_active()
             && Self::consume_path_copy_shortcut(ctx)
+            && !opens_history
         {
             self.shell.ui.pending_copy_shortcut = self.selection_matches_paint();
         }
@@ -835,25 +894,10 @@ impl FlistWalkerApp {
             return;
         }
 
-        self.handle_result_navigation(ctx, query_focused);
-        if self.consume_emacs_shortcut(ctx, egui::Key::R, false) {
-            self.start_history_search();
-            if query_focused {
-                ctx.memory_mut(|m| m.request_focus(self.shell.ui.query_input_id));
-            }
+        self.handle_result_commands(ctx, query_focused);
+        if opens_history {
+            return;
         }
-        if self.consume_gui_cancel(ctx) {
-            self.clear_query_and_selection();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter))
-            && self.selection_matches_paint()
-        {
-            self.execute_selected_open_folder();
-        }
-        if self.consume_gui_accept(ctx) && self.selection_matches_paint() {
-            self.execute_selected();
-        }
-
         // Regression guard: query focus must not disable row movement/pin toggle/execute shortcuts.
         if query_focused {
             return;
