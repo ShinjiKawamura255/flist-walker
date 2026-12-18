@@ -1064,3 +1064,181 @@ fn input_ownership_ime_tab_switch_keeps_text_on_the_source_tab() {
         assert_eq!(app.shell.runtime.query_state.query, expected);
     }
 }
+
+#[test]
+fn input_ownership_accept_uses_pins_at_the_time_of_the_key() {
+    use egui::{Key, Modifiers as M};
+    for (accept, modifiers, reveal) in [
+        (Key::Enter, M::NONE, false),
+        (Key::Enter, M::SHIFT, true),
+        (Key::J, M::CTRL, false),
+        (Key::M, M::CTRL, false),
+    ] {
+        for (after, mods) in [
+            (Key::Tab, M::NONE),
+            (Key::Escape, M::NONE),
+            (Key::I, M::CTRL),
+            (Key::G, M::CTRL),
+        ] {
+            for split in [true, false] {
+                let scope = test_settings_scope("ordered-confirm");
+                let root = test_root("ordered-confirm");
+                let mut app = scope.app(root.clone(), 50, String::new());
+                app.shell.runtime.emacs_keybindings_enabled = true;
+                let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+                prepare(&mut app, &paths);
+                let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+                app.shell.worker_bus.action.tx = tx;
+                let mut gui = Gui::default();
+                gui.idle(&mut app);
+                for key in [Key::ArrowDown, Key::Tab, Key::ArrowUp] {
+                    gui.frame(
+                        &mut app,
+                        vec![key_event(key, M::NONE), release_key(key, M::NONE)],
+                        M::NONE,
+                    );
+                }
+                assert_eq!(app.shell.runtime.current_row, Some(0));
+                assert!(app.shell.runtime.pinned_paths.contains(&paths[1]));
+                let mut events = vec![key_event(accept, modifiers)];
+                if split {
+                    gui.frame(&mut app, std::mem::take(&mut events), modifiers);
+                }
+                events.push(key_event(after, mods));
+                gui.frame(&mut app, events, mods);
+                let req = rx.try_recv().unwrap();
+                assert_eq!(
+                    req.paths,
+                    vec![paths[1].clone()],
+                    "{accept:?} then {after:?}, split={split}"
+                );
+                assert_eq!(req.open_parent_for_files, reveal);
+                assert!(rx.try_recv().is_err());
+                assert_eq!(
+                    app.shell.runtime.pinned_paths.len(),
+                    if matches!(after, Key::Tab | Key::I) {
+                        2
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn input_ownership_pending_batch_is_not_reported_as_launched() {
+    let scope = test_settings_scope("queued-selection");
+    let root = test_root("queued-selection");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+    prepare(&mut app, &paths);
+    app.shell.runtime.pinned_paths.extend(paths);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    for reveal in [false, true] {
+        app.execute_selected_for_activation(reveal);
+        assert!(app.shell.runtime.notice.contains("queued 2"));
+        assert_eq!(rx.try_recv().unwrap().paths.len(), 2);
+    }
+}
+
+#[test]
+fn input_ownership_history_open_blocks_later_result_commands() {
+    use egui::{Key, Modifiers as M};
+    for split in [false, true] {
+        for suffix in [
+            vec![Key::Enter],
+            vec![Key::Tab, Key::Enter],
+            vec![Key::Escape],
+            vec![],
+        ] {
+            let scope = test_settings_scope("history-open-order");
+            let root = test_root("history-open-order");
+            let mut app = scope.app(root.clone(), 50, "item".into());
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            let paths = [root.join("item-a.txt"), root.join("item-b.txt")];
+            prepare(&mut app, &paths);
+            app.mark_query_edited();
+            commit_query_history_for_test(&mut app);
+            app.shell.runtime.pinned_paths.insert(paths[1].clone());
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            let mut events = Vec::new();
+            if suffix.is_empty() {
+                events.push(key_event(Key::Enter, M::NONE));
+            }
+            events.push(key_event(Key::R, M::CTRL));
+            if split {
+                gui.frame(&mut app, std::mem::take(&mut events), M::CTRL);
+            }
+            events.extend(suffix.iter().map(|k| key_event(*k, M::NONE)));
+            gui.frame(&mut app, events, M::NONE);
+            if suffix.is_empty() {
+                assert_eq!(rx.try_recv().unwrap().paths, vec![paths[1].clone()]);
+            }
+            assert!(rx.try_recv().is_err(), "{suffix:?} split={split}");
+            assert_eq!(app.shell.runtime.pinned_paths.len(), 1);
+            assert!(app.shell.runtime.pinned_paths.contains(&paths[1]));
+            assert_eq!(app.shell.runtime.query_state.query, "item");
+            assert_eq!(
+                app.shell.runtime.query_state.is_history_search_active(),
+                suffix.is_empty()
+            );
+            if suffix.last() == Some(&Key::Enter) {
+                gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+                assert!(
+                    rx.try_recv().is_err(),
+                    "held history Enter should not activate a result"
+                );
+                gui.frame(
+                    &mut app,
+                    vec![
+                        release_key(Key::Enter, M::NONE),
+                        key_event(Key::Enter, M::NONE),
+                    ],
+                    M::NONE,
+                );
+                assert_eq!(rx.try_recv().unwrap().paths, vec![paths[1].clone()]);
+            }
+        }
+    }
+}
+
+#[test]
+fn input_ownership_history_open_confines_page_movement_and_copy() {
+    use egui::{Event, Key, Modifiers as M};
+    let copy = gui_shortcut_modifiers(true);
+    for split in [false, true] {
+        for (event, mods) in [
+            (key_event(Key::End, M::NONE), M::NONE),
+            (key_event(Key::PageDown, M::NONE), M::NONE),
+            (key_event(Key::C, copy), copy),
+            (Event::Copy, copy),
+        ] {
+            let scope = test_settings_scope("history-navigation");
+            let root = test_root("history-navigation");
+            let mut app = scope.app(root.clone(), 50, String::new());
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            let paths = [root.join("alpha"), root.join("beta")];
+            prepare(&mut app, &paths);
+            app.shell.runtime.pinned_paths.insert(paths[1].clone());
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            gui.ctx
+                .memory_mut(|m| m.surrender_focus(app.shell.ui.query_input_id));
+            let mut events = vec![key_event(Key::R, M::CTRL)];
+            if split {
+                gui.frame(&mut app, std::mem::take(&mut events), M::CTRL);
+            }
+            events.push(event);
+            let output = gui.frame(&mut app, events, mods);
+            assert!(app.shell.runtime.query_state.is_history_search_active());
+            assert!(copied(output).is_empty());
+            assert_eq!(app.shell.runtime.current_row, Some(0));
+        }
+    }
+}

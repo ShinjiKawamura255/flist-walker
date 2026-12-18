@@ -97,11 +97,6 @@ impl FlistWalkerApp {
         self.execute_selected_with_options(open_parent_for_files);
     }
 
-    /// 選択項目の格納フォルダを開く。
-    pub(in crate::app) fn execute_selected_open_folder(&mut self) {
-        self.execute_selected_for_activation(true);
-    }
-
     /// worker dispatch と root 外 path ガードを含めて action を起動する。
     pub(in crate::app) fn execute_selected_with_options(&mut self, open_parent_for_files: bool) {
         let paths = self.selected_paths();
@@ -169,11 +164,11 @@ impl FlistWalkerApp {
                     }
                 } else if open_parent_for_files {
                     self.set_notice(format!(
-                        "Action: launched {} containing folder items",
+                        "Action: queued {} containing folder items",
                         paths.len()
                     ));
                 } else {
-                    self.set_notice(format!("Action: launched {} items", paths.len()));
+                    self.set_notice(format!("Action: queued {} items", paths.len()));
                 }
             }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
