@@ -1,0 +1,67 @@
+{
+  "previous": "77c8682dd055cb8b433ed1ef50625d29bb7f0c80",
+  "source": "3ef28751b8f537d58fba790eb750a6a5fb154868",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/77c8682dd055cb8b433ed1ef50625d29bb7f0c80...3ef28751b8f537d58fba790eb750a6a5fb154868",
+  "commits": [
+    {
+      "sha": "bdfd2f0c1b0651891d5084f1867d9ad9a9896467",
+      "subject": "Record v0.35.0 publication, verified downloads and validation scope",
+      "classification": "previous release record"
+    },
+    {
+      "sha": "8fe0a98abee44bb24ae6f9b0944210c2a66fd5fa",
+      "subject": "Allow safe FileList creation through junctions, streamline Walker paths and protect tabs",
+      "classification": "junction support, Walker and tab protection"
+    },
+    {
+      "sha": "43a4e366125363a97066376f8dfaf2fe1476183e",
+      "subject": "Reuse complete Walker snapshots, improve FileList caching and align Auto-update controls",
+      "classification": "Walker snapshot reuse, cache and controls"
+    },
+    {
+      "sha": "eb73f9867580a134b58ae9bdf97269d91e0b5790",
+      "subject": "Cache larger FileLists, load search bitmaps on demand and clarify Auto-update settings",
+      "classification": "independent cache size, lazy maps, shared settings wording"
+    },
+    {
+      "sha": "12997c1626fbd6d77dbc8b3b4bb68f696655eadd",
+      "subject": "Fix FileList creation in Windows folders and keep Auto-update checks in place",
+      "classification": "Windows folder attributes, neutral lock names and update UI"
+    },
+    {
+      "sha": "ea92893a0af76d19cbe2a76d9eda0989ae038feb",
+      "subject": "Report the number of paths saved when overwriting a FileList",
+      "classification": "saved path count"
+    },
+    {
+      "sha": "acfce179d35c5bfce67f612967ec2d831fb1345e",
+      "subject": "Align the Auto-update interval controls and clarify per-PC FileList permission",
+      "classification": "interval alignment and local permission"
+    },
+    {
+      "sha": "0b5e16ea9d6d433ec11969d898ab020b5bf870dd",
+      "subject": "Share verified FileList caches across machines and fix path round trips, typed searches and status messages",
+      "classification": "portable verified cache, generated paths, typed CLI, feedback"
+    },
+    {
+      "sha": "ed18acf80e55699c45cdf532f1132a861baa1c2a",
+      "subject": "Test peer text fallback before requiring a stable copy generation",
+      "classification": "peer verification test for coarse clock tick"
+    },
+    {
+      "sha": "2cb11e41558626554324a3891d32494e13245aad",
+      "subject": "Observe successful history generations before timing flush replies on Windows",
+      "classification": "history test generation readiness"
+    },
+    {
+      "sha": "60e3ff5010dad890a0932ae52cdd51cebf728e27",
+      "subject": "Prepare FlistWalker v0.36.0 and verify updates from v0.35.0",
+      "classification": "version, release notes, cache guidance and updater compatibility"
+    },
+    {
+      "sha": "3ef28751b8f537d58fba790eb750a6a5fb154868",
+      "subject": "Preserve FileList feedback through refresh searches and retire protection hints on unlock",
+      "classification": "filtered save notice and per-tab protection guidance"
+    }
+  ]
+}
