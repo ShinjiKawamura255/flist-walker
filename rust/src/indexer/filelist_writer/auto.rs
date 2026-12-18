@@ -298,6 +298,7 @@ fn revoke_permission(path: &Path, remove: impl FnOnce(&Path) -> std::io::Result<
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn run(
     path: &Path,
     profile: &Path,
@@ -320,10 +321,33 @@ fn check_ancestors(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn run_with(
     path: &Path,
     profile: &Path,
     action: Action,
+    cancel: &impl Fn() -> bool,
+    walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool) -> Result<refresh::Changes>,
+) -> Result<Outcome> {
+    let root = path.parent().context("Missing root")?.canonicalize()?;
+    run_checked(path, profile, action, Some(&root), cancel, walker)
+}
+
+pub(crate) fn run_inspected(
+    path: &Path,
+    profile: &Path,
+    action: Action,
+    inspected: Option<&Path>,
+    cancel: &impl Fn() -> bool,
+) -> Result<Outcome> {
+    run_checked(path, profile, action, inspected, cancel, refresh::scan)
+}
+
+fn run_checked(
+    path: &Path,
+    profile: &Path,
+    action: Action,
+    inspected: Option<&Path>,
     cancel: &impl Fn() -> bool,
     walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool) -> Result<refresh::Changes>,
 ) -> Result<Outcome> {
@@ -332,6 +356,12 @@ fn run_with(
         "Unavailable local profile or canceled"
     );
     let root = path.parent().context("Missing root")?.canonicalize()?;
+    // The menu may have been open across a symlink retarget. Bind the
+    // operation to the same canonical root we will use for permission and I/O.
+    ensure!(
+        matches!(action, Action::Inspect | Action::Review) || inspected == Some(root.as_path()),
+        "FileList folder changed. Check the folder and its settings again"
+    );
     let list = root.join(path.file_name().context("Missing FileList name")?);
     ensure!(
         list.file_name()
@@ -477,6 +507,7 @@ fn run_with(
             Err(reason) => return finish(status()?, false, reason),
         };
         let current = Info {
+            resolved_root: root.clone(),
             enabled: p.enabled,
             approved: permitted(&permit)?,
             paused: p.invalid || !p.matches(original),

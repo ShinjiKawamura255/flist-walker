@@ -113,10 +113,12 @@ impl FlistWalkerApp {
             Some(Verification) => "Cache skipped: could not verify saved FileList",
             Some(Canceled) => "Cache creation canceled",
         };
+        let warning = crate::indexer::hierarchy_name_warning(&path)
+            .map_or_else(String::new, |s| format!(" · {s}"));
         match context.root_scope {
             FileListResponseScope::PreviousRoot => {
                 let completion_notice = format!(
-                    "Created {}: {} entries (previous root) · {cache}",
+                    "Created {}: {} entries (previous root){warning} · {cache}",
                     path.display(),
                     count
                 );
@@ -138,8 +140,11 @@ impl FlistWalkerApp {
                 }
             }
             FileListResponseScope::CurrentRoot => {
-                let completion_notice =
-                    format!("Created {}: {} entries · {cache}", path.display(), count);
+                let completion_notice = format!(
+                    "Created {}: {} entries{warning} · {cache}",
+                    path.display(),
+                    count
+                );
                 if let Some(tab_index) = target_tab_index {
                     self.set_filelist_completion_notice_for_tab(
                         tab_index,

@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Info {
+    pub resolved_root: PathBuf,
     pub enabled: bool,
     pub approved: bool,
     pub paused: bool,
@@ -191,6 +192,7 @@ pub(super) fn inspect(
         });
     }
     Ok(Info {
+        resolved_root: root.to_owned(),
         problems,
         enabled: p.enabled,
         approved,

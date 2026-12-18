@@ -890,6 +890,10 @@ impl FileListSelection {
 
     fn live_kind(&self, path: &Path) -> Option<bool> {
         let meta = path.metadata().ok()?;
+        self.selected_kind(path, &meta)
+    }
+
+    fn selected_kind(&self, path: &Path, meta: &std::fs::Metadata) -> Option<bool> {
         let file = self.kinds.0 || (self.folder_references.is_some() && Self::is_list(path));
         ((file && meta.is_file()) || (self.kinds.1 && meta.is_dir())).then(|| meta.is_dir())
     }
@@ -1039,14 +1043,18 @@ fn stream_text(
                 continue;
             }
         }
-        let candidates = candidates
-            .into_iter()
-            .filter(|path| max_depth.includes_path(root, path));
+        // Parent-relative compatibility fallback is for missing child entries.
+        // Rejecting a child by depth/kind must never select its parent's file.
+        let nested = filelist_base != root;
         if selection.kinds == (true, true) {
             // Keep FileList indexing on the current control fast path: choose the
             // platform-preferred lexical candidate and avoid per-line existence probes
             // in the initial stream.
-            if let Some(path) = candidates.into_iter().next() {
+            if let Some(path) = candidates
+                .into_iter()
+                .next()
+                .filter(|p| max_depth.includes_path(root, p))
+            {
                 if seen.insert(path.clone()) {
                     on_entry(FileListRow::Entry(path, None));
                 }
@@ -1055,7 +1063,25 @@ fn stream_text(
         }
 
         for candidate in candidates {
-            let Some(is_dir) = selection.live_kind(&candidate) else {
+            if !max_depth.includes_path(root, &candidate) {
+                if nested {
+                    break;
+                }
+                continue;
+            }
+            let kind = if nested {
+                match candidate.metadata() {
+                    Ok(meta) => selection.selected_kind(&candidate, &meta),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => break,
+                }
+            } else {
+                selection.live_kind(&candidate)
+            };
+            let Some(is_dir) = kind else {
+                if nested {
+                    break;
+                }
                 continue;
             };
             if seen.insert(candidate.clone()) {

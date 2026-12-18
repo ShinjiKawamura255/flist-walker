@@ -91,6 +91,7 @@ impl Schedule {
 
 type Reply = Result<(Outcome, Schedule), String>;
 struct Job {
+    inspected: Option<PathBuf>,
     #[cfg(test)]
     profile: Option<PathBuf>,
     owner: Owner,
@@ -188,7 +189,13 @@ fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
                     == job.owner.root.canonicalize()?,
                 "Not a root FileList"
             );
-            let out = auto::run(&job.owner.path, &profile, job.action, &stop)?;
+            let out = auto::run_inspected(
+                &job.owner.path,
+                &profile,
+                job.action,
+                job.inspected.as_deref(),
+                &stop,
+            )?;
             let schedule = Schedule::for_list(&out.info);
             Ok((out, schedule))
         })();
@@ -303,6 +310,7 @@ impl FlistWalkerApp {
         shared.next = None;
         shared.message.clear();
         let job = Job {
+            inspected: shared.info.as_ref().map(|i| i.resolved_root.clone()),
             #[cfg(test)]
             profile: self
                 .test_settings_paths
@@ -455,6 +463,7 @@ impl FlistWalkerApp {
                             previous.enabled
                                 && !previous.paused
                                 && previous.hours != shared.interval_draft
+                                && previous.resolved_root == out.info.resolved_root
                                 && previous.hours == out.info.hours
                                 && previous.modified == out.info.modified
                                 && previous.digest == out.info.digest
@@ -1850,5 +1859,98 @@ mod tests {
         }
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn tc_238_permission_must_stay_bound_to_inspected_root() {
+    use super::issues::tests::{click, text_rect};
+    use crate::app::tests::{test_root, test_settings_scope};
+    use std::{fs, os::unix::fs::symlink};
+    for (redirect, approved) in [(false, false), (false, true), (true, false), (true, true)] {
+        let scope = test_settings_scope("permission-root-binding");
+        let settings = scope.saved_roots_path();
+        let profile = settings.parent().unwrap();
+        let base = test_root("permission-root-binding");
+        let (a, b, link) = (base.join("a"), base.join("b"), base.join("link"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        symlink(&a, &link).unwrap();
+        let get = |r: &Path, action: Action| {
+            auto::run(&r.join("FileList.txt"), profile, action, &|| false)
+                .unwrap()
+                .info
+        };
+        for root in [&a, &b] {
+            fs::write(root.join("FileList.txt"), "one\n").unwrap();
+            get(
+                root,
+                Action::Configure {
+                    enable: true,
+                    reviewed: get(root, Action::Review).reviewed,
+                },
+            );
+            if approved {
+                get(root, Action::Permit(true));
+            }
+        }
+        let mut app = scope.app(link.clone(), 30, String::new());
+        app.filelist_auto_check_enabled = false;
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let settle = |app: &mut FlistWalkerApp| loop {
+            assert!(Instant::now() < deadline);
+            app.poll_index_response();
+            app.poll_search_response();
+            app.tick_shared_filelist(&ctx);
+            let state = &app.shell.features.filelist.shared;
+            if state.owner.is_some() && state.pending.is_none() {
+                break;
+            }
+            std::thread::yield_now();
+        };
+        let menu = |app: &mut FlistWalkerApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(action) = app.filelist_menu_contents(ui, true) {
+                        app.start_shared(action)
+                    }
+                },
+            )
+            .shapes
+        };
+        settle(&mut app);
+        app.start_shared(Action::Inspect);
+        settle(&mut app);
+        let checkbox =
+            text_rect(&menu(&mut app, vec![]), "Let this PC update the FileList").unwrap();
+        if redirect {
+            fs::remove_file(&link).unwrap();
+            symlink(&b, &link).unwrap();
+        }
+        menu(&mut app, click(checkbox.center()));
+        settle(&mut app);
+        assert_eq!(
+            get(&a, Action::Inspect).approved,
+            if redirect { approved } else { !approved }
+        );
+        assert_eq!(get(&b, Action::Inspect).approved, approved);
+        if redirect {
+            assert!(app
+                .shell
+                .features
+                .filelist
+                .shared
+                .message
+                .contains("changed"));
+        }
+        drop(app);
+        fs::remove_dir_all(base).unwrap();
     }
 }
