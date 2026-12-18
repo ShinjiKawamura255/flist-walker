@@ -1784,6 +1784,7 @@ fn tc_162_help_overlay_matches_emacs_runtime_config() {
         &mut enabled_output,
         HelpContext::Normal,
         true,
+        true,
         100,
         10,
         &mut 0,
@@ -1799,6 +1800,7 @@ fn tc_162_help_overlay_matches_emacs_runtime_config() {
         &mut disabled_output,
         HelpContext::Normal,
         false,
+        true,
         100,
         10,
         &mut 0,
@@ -4166,4 +4168,17 @@ fn tc_166_discovery_cancel_reports_worker_failure() {
         ),
         Some(TuiExit::Failed(error)) if error == "worker disconnected"
     ));
+}
+
+#[test]
+fn tc_162_help_only_advertises_available_history() {
+    let mut state = TuiState::new("");
+    state.emacs_keybindings_enabled = true;
+    state.open_help();
+    for enabled in [false, true] {
+        state.history_enabled = enabled;
+        let mut bytes = Vec::new();
+        render_at(&mut bytes, &mut state, false, 100, 24).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes).contains("Ctrl+R"), enabled);
+    }
 }
