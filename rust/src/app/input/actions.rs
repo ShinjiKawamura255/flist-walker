@@ -245,6 +245,7 @@ impl FlistWalkerApp {
         if !self.shell.runtime.pinned_paths.is_empty() {
             self.shell.tabs.mark_active_tab_meaningfully_engaged();
         }
+        self.shell.ui.pin_revision = self.shell.ui.pin_revision.wrapping_add(1);
         self.shell.runtime.pinned_paths.clear();
         self.set_notice("Cleared pinned selections");
     }

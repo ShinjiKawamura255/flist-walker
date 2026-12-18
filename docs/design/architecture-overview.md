@@ -74,6 +74,7 @@
 
 - DES-009 GUI Adapter (egui/eframe)
 - プリセット切替などで索引とタブの資源を続けて回収するとき、プレビュー本文を含まない資源は本文のメモリー使用量を管理するロックを取得しない。回収キューの上限は共通とする。[TC-220](../../rust/src/app/tab_resources.rs)
+- 同一フレーム内の連続したタブ切替は、検索欄への編集ごとに分けて移動先のタブ ID とともに引き継ぐ。ツールバーは押下時のタブ、PIN の更新番号と件数、未固定なら表示中の選択を解放時に照合する。
 - [ショートカット処理](../../rust/src/app/input/shortcuts.rs) は移動・PIN・実行・パスコピーを入力順に処理する。コピー対象はその場で確定し、検索欄の描画後に出力する。タブ変更の前に検索欄への入力があるときは、編集を反映した後にタブのコマンドを実行する。
 - Resultsの修飾クリックは描画したpath/tabを押下時に記録し、解放時の同一性を確認して既存`toggle_pin_current`へ渡す。押下はそのpointer eventの修飾値、切替/activationは解放eventの修飾値を使用し、後続のModifiersChangedで更新されるframe snapshotに依存しない。primary修飾のdouble clickは2回目を無視し、Shift/Alt付きを除外する。カーソルはクリック行に留める。
 - 単一行の Root／タブ／共通選択行の表示は `render::single_line_display_text` で改行をエスケープし、元の path／catalog 値と分離する。共通選択行は有効なフォントの行高と余白で高さを決め、可視性判定後だけ galley を生成する。実際の字形範囲を中央に置き、行矩形と親 viewport の交差で clip するため、不可視ラベルの layout cache 生成とスクロールによる行高変動を避ける。

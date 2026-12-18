@@ -27,6 +27,7 @@ impl FlistWalkerApp {
     pub(in crate::app) fn toggle_pin_current(&mut self) {
         if let Some(row) = self.shell.runtime.current_row {
             if let Some((path, _)) = self.shell.runtime.results.get(row) {
+                self.shell.ui.pin_revision = self.shell.ui.pin_revision.wrapping_add(1);
                 let path = path.clone();
                 if self.shell.runtime.pinned_paths.contains(&path) {
                     self.shell.runtime.pinned_paths.remove(&path);
@@ -91,6 +92,7 @@ impl FlistWalkerApp {
         self.reset_query_history_navigation();
         self.reset_history_search_state();
         self.set_query_history_dirty_since(None);
+        self.shell.ui.pin_revision = self.shell.ui.pin_revision.wrapping_add(1);
         self.shell.runtime.pinned_paths.clear();
         // Keep the list visible after Esc/Ctrl+G by restoring the default row selection.
         self.set_current_row(Some(0));

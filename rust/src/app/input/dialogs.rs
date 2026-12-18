@@ -124,10 +124,12 @@ impl FlistWalkerApp {
         let close = self.consume_gui_accept(ctx) || self.consume_gui_cancel(ctx);
         ctx.input_mut(|input| {
             input.events.retain(|event| {
+                if matches!(event, egui::Event::Copy) {
+                    return !close;
+                }
                 !matches!(
                     event,
-                    egui::Event::Copy
-                        | egui::Event::Cut
+                    egui::Event::Cut
                         | egui::Event::Paste(_)
                         | egui::Event::Text(_)
                         | egui::Event::Key { .. }
@@ -135,7 +137,6 @@ impl FlistWalkerApp {
                 )
             });
         });
-
         if let Some(command) = crate::app::render_dialogs::update::check_failure_command(
             close,
             failure.suppress_future_errors,

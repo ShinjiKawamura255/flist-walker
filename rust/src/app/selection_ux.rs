@@ -92,6 +92,7 @@ impl FlistWalkerApp {
 
     pub(super) fn remove_inspected_pin(&mut self, path: &PathBuf) {
         if self.shell.runtime.pinned_paths.remove(path) {
+            self.shell.ui.pin_revision = self.shell.ui.pin_revision.wrapping_add(1);
             self.shell.tabs.mark_active_tab_meaningfully_engaged();
             self.set_notice(format!(
                 "Removed selection: {}",
