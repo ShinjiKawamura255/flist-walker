@@ -381,7 +381,9 @@ fn execute_registered_transaction_with_restart_mode(
     })();
     if let Err(err) = apply_result {
         rollback_transaction(&install_dir, marker_path, &mut marker)?;
-        return Err(err).context("update activation failed and was rolled back");
+        return Err(err).context(
+            "Update activation failed. The previous version was restored and verified. You can resume work and retry the update later.",
+        );
     }
     let binary = target_path(&install_dir, &marker, TargetRole::Binary);
     if let Err(err) = process.restart(&binary, restart_mode) {
@@ -921,12 +923,14 @@ fn recover_current_installation_with_wait(
         .context("current executable has no parent")?;
     let marker_path = install_dir.join(MARKER_FILE_NAME);
     let probe = RealProcessControl;
-    if !marker_path.try_exists().unwrap_or(false) {
-        if install_dir
-            .join(LOCK_FILE_NAME)
-            .try_exists()
-            .unwrap_or(false)
-        {
+    // try_exists follows dangling links and can obscure evidence we need to preserve.
+    let evidence_present = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("failed to inspect {}", path.display())),
+    };
+    if !evidence_present(&marker_path)? {
+        if evidence_present(&install_dir.join(LOCK_FILE_NAME))? {
             return recover_orphan_preparation(install_dir, &probe).map(Some);
         }
         return Ok(None);

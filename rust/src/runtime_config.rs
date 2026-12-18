@@ -13,6 +13,7 @@ use std::time::Duration;
 use tracing::warn;
 
 mod profiles;
+pub(crate) use profiles::cli_update_opt_out;
 pub use profiles::{
     cli_runtime_config_file_path, initialize_cli_runtime_config, CLI_RUNTIME_CONFIG_FILE_NAME,
 };

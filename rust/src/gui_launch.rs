@@ -93,7 +93,12 @@ fn merge_update_diagnostic(target: &mut Option<String>, message: String) {
     }
 }
 
-pub(crate) fn initialize() -> Result<Option<String>> {
+pub(crate) enum StartupUpdate {
+    Ready(Option<String>),
+    RecoveryRequired(String),
+}
+
+fn startup_update() -> StartupUpdate {
     let mut previous_update_failure = None;
     match recover_interrupted_update_on_startup() {
         Ok(Some(outcome)) => {
@@ -102,10 +107,10 @@ pub(crate) fn initialize() -> Result<Option<String>> {
         Ok(None) => {}
         Err(err) => {
             warn!("startup updater recovery requires operator attention: {err}");
-            merge_update_diagnostic(
-                &mut previous_update_failure,
-                format!("Startup recovery requires attention: {err}"),
-            );
+            // Leave the one-shot diagnostic with the rest of the evidence.
+            return StartupUpdate::RecoveryRequired(format!(
+                "Startup recovery requires attention: {err}"
+            ));
         }
     }
     match take_previous_update_failure_on_startup() {
@@ -121,11 +126,16 @@ pub(crate) fn initialize() -> Result<Option<String>> {
             });
         }
     }
+    StartupUpdate::Ready(previous_update_failure)
+}
+
+pub(crate) fn initialize() -> Result<StartupUpdate> {
+    let startup = startup_update();
     ctrlc::set_handler(|| {
         request_process_shutdown();
     })
     .context("failed to install signal handler")?;
-    Ok(previous_update_failure)
+    Ok(startup)
 }
 
 pub(crate) fn run(
@@ -134,7 +144,7 @@ pub(crate) fn run(
     limit: usize,
     max_depth: flist_walker::indexer::MaxDepth,
     follow_links: bool,
-    previous_update_failure: Option<String>,
+    startup: StartupUpdate,
 ) -> Result<()> {
     let startup_start = Instant::now();
     trace_startup_phase(startup_start, "run_gui_enter");
@@ -234,8 +244,10 @@ pub(crate) fn run(
                 max_depth,
                 follow_links,
             );
-            if let Some(message) = previous_update_failure {
-                app.set_previous_update_failure(message);
+            match startup {
+                StartupUpdate::RecoveryRequired(message) => app.block_updates_for_recovery(message),
+                StartupUpdate::Ready(Some(message)) => app.set_previous_update_failure(message),
+                StartupUpdate::Ready(None) => {}
             }
             trace_startup_phase(startup_start, "app_created");
             Ok(Box::new(app))

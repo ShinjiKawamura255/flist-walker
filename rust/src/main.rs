@@ -41,17 +41,19 @@ fn main() -> Result<ExitCode> {
     }
 
     let _runtime_config = initialize_runtime_config();
-    if let Err(err) = ensure_ignore_list_sample() {
-        warn!("failed to materialize ignore list sample: {}", err);
+    let startup = gui_launch::initialize()?;
+    if matches!(startup, gui_launch::StartupUpdate::Ready(_)) {
+        if let Err(err) = ensure_ignore_list_sample() {
+            warn!("failed to materialize ignore list sample: {}", err);
+        }
     }
-    let previous_update_failure = gui_launch::initialize()?;
     gui_launch::run(
         args.root(),
         args.query(),
         args.limit(),
         args.max_depth(),
         args.follow_links(),
-        previous_update_failure,
+        startup,
     )?;
     Ok(ExitCode::SUCCESS)
 }

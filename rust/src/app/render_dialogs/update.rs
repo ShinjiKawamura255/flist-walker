@@ -51,6 +51,9 @@ pub(super) fn render_prompt(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                         ui.label(
                             "Download the new release, replace the current binary, and restart?",
                         );
+                        ui.label(
+                            "If no window returns after the updater finishes, reopen FlistWalker once and check for recovery warnings.",
+                        );
                         if prompt.install_started {
                             ui.label("Downloading update... please wait.");
                         }
@@ -213,10 +216,13 @@ pub(super) fn render_previous_failure(app: &mut FlistWalkerApp, ctx: &egui::Cont
     let mut close = false;
     egui::Modal::new(egui::Id::new("previous-update-failure-modal")).show(ctx, |ui| {
         ui.heading("Previous Update Failed");
-        ui.label("A previous update needs attention.");
-        ui.label(
-            "Update evidence was preserved when recovery could not be verified; see details below.",
-        );
+        if app.shell.features.update.state.recovery_required {
+            ui.label("Recovery could not be verified. Updates are blocked for this session.");
+            ui.label("Leave this installation and its update files unchanged. To resume work, verify a fresh release in a separate directory.");
+            ui.label("See docs/UPDATER_RECOVERY.md in the FlistWalker repository.");
+        } else {
+            ui.label("A previous update needs attention.");
+        }
         ui.add_space(6.0);
         ui.separator();
         ui.label("Details");
