@@ -732,6 +732,46 @@ fn tc_216_gui_history_checkbox_inverts_persist_disabled() {
 }
 
 #[test]
+fn tc_238_hidden_window_applies_saved_check_setting_in_both_directions() {
+    if isolated_settings_process(
+        "tc_238_hidden_window_applies_saved_check_setting_in_both_directions",
+    ) {
+        return;
+    }
+    let _guard = crate::runtime_config::runtime_config_test_guard();
+    let scope = test_settings_scope("hidden-filelist-settings");
+    fs::write(
+        scope.runtime_config_path(),
+        r#"{"filelist_auto_check_enabled":true}"#,
+    )
+    .unwrap();
+    let mut app = scope.app(test_root("hidden-filelist-settings"), 30, String::new());
+    app.filelist_auto_check_enabled = true;
+    let ctx = egui::Context::default();
+    for enabled in [false, true] {
+        app.open_settings_dialog();
+        settle_settings_dialog(&mut app);
+        let SettingsView::Editing { draft, .. } = &mut app.settings_dialog.view else {
+            panic!("missing settings draft")
+        };
+        draft.filelist_auto_check_enabled = enabled;
+        app.request_settings_save();
+        let deadline = Instant::now() + settings_watchdog(&app);
+        while app.shell.worker_bus.config_settings.in_progress() {
+            let _ = ctx.run_ui(Default::default(), |_| app.poll_hidden_filelist(&ctx));
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                settings_wait_diagnostics(&app, deadline)
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.filelist_auto_check_enabled, enabled);
+        assert!(matches!(app.settings_dialog.view, SettingsView::Closed));
+    }
+}
+
+#[test]
 fn gui_filelist_auto_check_checkbox_persists_opt_out_for_next_launch() {
     if isolated_settings_process(
         "gui_filelist_auto_check_checkbox_persists_opt_out_for_next_launch",

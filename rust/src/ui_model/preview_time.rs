@@ -1,4 +1,4 @@
-//! Preview display conversion. Call on the preview worker: OS timezone lookup
+//! Display conversion. Call on a worker: OS timezone lookup
 //! may read timezone data. Stored timestamps and UTC comparisons stay unchanged.
 use std::time::{Duration, SystemTime};
 
@@ -6,6 +6,13 @@ use super::preview::{format_system_time, unix_seconds};
 
 pub(super) fn format_local_system_time(time: SystemTime) -> Option<String> {
     format_with_offset(time, local_offset_seconds)
+}
+
+pub(crate) fn format_local_timestamp(time: SystemTime) -> Option<String> {
+    let local = format_local_system_time(time)?;
+    let (minutes, zone) = local.rsplit_once(' ')?;
+    let seconds = unix_seconds(time)?.rem_euclid(60);
+    Some(format!("{minutes}:{seconds:02} {zone}"))
 }
 
 fn format_with_offset(

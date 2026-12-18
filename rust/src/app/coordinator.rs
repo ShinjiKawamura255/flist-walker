@@ -353,6 +353,13 @@ impl FlistWalkerApp {
 }
 
 impl eframe::App for FlistWalkerApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe skips ui() for minimized and occluded windows.
+        if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            self.poll_hidden_filelist(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.run_update_cycle(ui);
     }

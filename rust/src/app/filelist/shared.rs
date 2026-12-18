@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const FILELIST_BUSY: &str = "Wait for the current FileList operation to finish.";
@@ -32,18 +32,76 @@ struct Owner {
     root: PathBuf,
     path: PathBuf,
 }
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct ScanStamp {
+    path: PathBuf,
+    modified: SystemTime,
+    digest: String,
+}
+
+#[derive(Default)]
+struct Schedule {
+    checked: Option<String>,
+    saved: Option<String>,
+    next: Option<String>,
+}
+
+impl Schedule {
+    // Local time conversion can read timezone files. Prepare labels on the worker.
+    fn for_list(info: &Info) -> Self {
+        use crate::ui_model::format_local_timestamp;
+        let checked = info.checked;
+        Self {
+            checked: checked.and_then(format_local_timestamp),
+            saved: info
+                .modified
+                .filter(|t| Some(*t) > checked)
+                .and_then(format_local_timestamp),
+            next: info.next_update_at().and_then(format_local_timestamp),
+        }
+    }
+
+    fn apply_scan(
+        &mut self,
+        receipt: &mut Option<ScanStamp>,
+        path: &Path,
+        info: &Info,
+        wrote: bool,
+    ) {
+        let (Some(modified), Some(digest)) = (info.modified, &info.digest) else {
+            return;
+        };
+        if wrote {
+            *receipt = Some(ScanStamp {
+                path: path.to_owned(),
+                modified,
+                digest: digest.clone(),
+            });
+        }
+        if self.saved.is_some()
+            && receipt
+                .as_ref()
+                .is_some_and(|s| s.path == path && s.modified == modified && s.digest == *digest)
+        {
+            self.checked = self.saved.take();
+        }
+    }
+}
+
+type Reply = Result<(Outcome, Schedule), String>;
 struct Job {
     #[cfg(test)]
     profile: Option<PathBuf>,
     owner: Owner,
     action: Action,
     cancel: Arc<AtomicBool>,
-    reply: mpsc::SyncSender<Result<Outcome, String>>,
+    reply: mpsc::SyncSender<Reply>,
 }
 struct Pending {
     owner: Owner,
     cancel: Arc<AtomicBool>,
-    reply: mpsc::Receiver<Result<Outcome, String>>,
+    reply: mpsc::Receiver<Reply>,
     updating: bool,
 }
 #[derive(Default)]
@@ -52,6 +110,7 @@ pub(in crate::app) struct Maintenance {
     pending: Option<Pending>,
     owner: Option<Owner>,
     info: Option<Info>,
+    schedule: Schedule,
     last_input: Option<Instant>,
     next: Option<Instant>,
     observed: Option<FileObservation>,
@@ -129,7 +188,9 @@ fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
                     == job.owner.root.canonicalize()?,
                 "Not a root FileList"
             );
-            auto::run(&job.owner.path, &profile, job.action, &stop)
+            let out = auto::run(&job.owner.path, &profile, job.action, &stop)?;
+            let schedule = Schedule::for_list(&out.info);
+            Ok((out, schedule))
         })();
         let _ = job.reply.try_send(result.map_err(|e| e.to_string()));
     }
@@ -267,12 +328,43 @@ impl FlistWalkerApp {
         });
     }
 
+    pub(in crate::app) fn poll_hidden_filelist(&mut self, ctx: &egui::Context) {
+        // A save can finish just after minimization, including when checks
+        // were previously disabled. Settle it before deciding whether to run.
+        self.poll_config_settings_response();
+        if self.shell.worker_bus.config_settings.in_progress() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        if !self.filelist_auto_check_enabled || !self.shell.runtime.use_filelist {
+            return;
+        }
+        // Let an in-flight load or automatic reload settle without painting
+        // widgets or dispatching unrelated dialogs in a hidden window.
+        self.poll_index_response();
+        self.poll_search_response();
+        self.poll_sort_response();
+        self.poll_kind_response();
+        self.poll_active_entry_filter();
+        self.pump_kind_resolution_requests();
+        self.poll_filelist_response();
+        self.tick_shared_filelist(ctx);
+        if self.shell.indexing.in_progress
+            || self.shell.indexing.pending_finish.is_some()
+            || self.shell.search.in_progress()
+            || self.active_entry_filter_pending()
+            || self.shell.features.filelist.workflow.in_progress
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
     pub(in crate::app) fn tick_shared_filelist(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         let owner = self.shared_owner();
         let observation = self.shared_observation();
         let changed = observation.is_some();
-        let active = ctx.input(|i| i.focused && !i.viewport().close_requested());
+        let closing = ctx.input(|i| i.viewport().close_requested());
         let busy = self.shell.search.in_progress();
         let shared = &mut self.shell.features.filelist.shared;
         if shared.owner != owner {
@@ -298,10 +390,10 @@ impl FlistWalkerApp {
                 Err(_) => Err("FileList worker disconnected".into()),
             };
             let p = shared.pending.take().unwrap();
-            if Some(p.owner) != owner || p.cancel.load(Ordering::Acquire) {
+            if Some(&p.owner) != owner.as_ref() || p.cancel.load(Ordering::Acquire) {
                 return;
             }
-            if new_edit && !reply.as_ref().is_ok_and(|out| out.refresh) {
+            if new_edit && !reply.as_ref().is_ok_and(|(out, _)| out.refresh) {
                 shared.info = None;
                 shared.next = Some(now);
                 ctx.request_repaint();
@@ -312,12 +404,25 @@ impl FlistWalkerApp {
                     shared.message = format!("Automatic update paused — {error}");
                     shared.next = None;
                 }
-                Ok(out) => {
+                Ok((out, mut schedule)) => {
+                    // Only unchanged scans write a check marker. Remember a
+                    // successful replacement with its tab across reloads.
+                    let active = self.shell.tabs.active_tab_index();
+                    if let Some(tab) = self.shell.tabs.get_mut(active) {
+                        schedule.apply_scan(
+                            &mut tab.last_filelist_scan,
+                            &p.owner.path,
+                            &out.info,
+                            p.updating && out.refresh,
+                        );
+                    }
                     let reload = out.refresh || (changed && out.info.enabled && !out.info.paused);
                     shared.interval_draft = out.info.hours;
+                    shared.schedule = schedule;
+                    let retry = p.updating && out.info.due();
                     shared.info = Some(out.info);
                     shared.message = out.message;
-                    shared.next = Some(if p.updating {
+                    shared.next = Some(if retry {
                         now + Duration::from_secs(60)
                     } else {
                         now
@@ -334,7 +439,7 @@ impl FlistWalkerApp {
                 }
             }
         }
-        if owner.is_none() || !active || busy || !self.filelist_auto_check_enabled {
+        if owner.is_none() || closing || busy || !self.filelist_auto_check_enabled {
             return;
         }
         if new_edit {
@@ -359,7 +464,11 @@ impl FlistWalkerApp {
                 expected: info.clone(),
             },
             Some(info) if info.approved && info.enabled && !info.paused => {
-                ctx.request_repaint_after(Duration::from_secs(60));
+                let delay = info
+                    .next_update_at()
+                    .and_then(|t| t.duration_since(SystemTime::now()).ok())
+                    .unwrap_or(Duration::from_secs(60));
+                ctx.request_repaint_after(delay.min(Duration::from_secs(60)));
                 return;
             }
             _ => return,
@@ -442,6 +551,32 @@ impl FlistWalkerApp {
             .on_hover_text(UPDATE_SCOPE);
         let pending = state.pending.is_some();
         if let Some(info) = &state.info {
+            if info.enabled {
+                let schedule = &state.schedule;
+                ui.label(format!(
+                    "Last checked: {}",
+                    schedule.checked.as_deref().unwrap_or(if info.approved {
+                        "No record"
+                    } else {
+                        "Unavailable"
+                    })
+                ));
+                if let Some(saved) = &schedule.saved {
+                    ui.label(format!("Last saved: {saved}"));
+                }
+                let next = if !self.filelist_auto_check_enabled || !info.approved {
+                    "Off"
+                } else if info.paused || (!pending && state.next.is_none()) {
+                    "Paused"
+                } else if state.pending.as_ref().is_some_and(|p| p.updating) {
+                    "Updating..."
+                } else if info.due() {
+                    "Due"
+                } else {
+                    schedule.next.as_deref().unwrap_or("Unavailable")
+                };
+                ui.label(format!("Next update: {next}"));
+            }
             ui.add_enabled_ui(!pending, |ui| {
                 if info.enabled && !info.paused {
                     if interval_editor(ui, &mut state.interval_draft, info.hours) {
@@ -617,7 +752,7 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - Duration::from_secs(90000))
             .unwrap();
-        let mut app = scope.app(root.clone(), 50, String::new());
+        let mut app = scope.app(root.clone(), 50, "two".into());
         app.filelist_auto_check_enabled = true;
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -647,20 +782,77 @@ mod tests {
         assert!(app.shell.features.filelist.shared.pending.is_none());
         app.shell.features.filelist.shared.last_input =
             Some(Instant::now() - Duration::from_secs(5));
+        app.filelist_auto_check_enabled = false;
         frame(&mut app, false);
         assert!(app.shell.features.filelist.shared.pending.is_none());
+        app.filelist_auto_check_enabled = true;
+        frame(&mut app, false);
+        assert!(app.shell.features.filelist.shared.pending.is_some());
+        let hidden = |app: &mut FlistWalkerApp| {
+            app.shell.features.filelist.shared.last_input =
+                Some(Instant::now() - Duration::from_secs(5));
+            let mut input = egui::RawInput {
+                focused: false,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .minimized = Some(true);
+            let _ = ctx.run_ui(input, |_| {
+                eframe::App::logic(app, &ctx, &mut eframe::Frame::_new_kittest());
+            });
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
         while app
             .shared_owner()
             .is_none_or(|o| o.generation == before.generation)
+            || app.shell.features.filelist.shared.info.is_none()
+            || app.shell.search.in_progress()
         {
-            app.shell.features.filelist.shared.last_input =
-                Some(Instant::now() - Duration::from_secs(5));
-            frame(&mut app, true);
+            hidden(&mut app);
         }
+        assert_eq!(app.shell.runtime.query_state.query, "two");
+        assert_eq!(app.shell.runtime.results.len(), 1);
+        assert_eq!(app.shell.runtime.results[0].0, root.join("two"));
         assert!(fs::read_to_string(&list)
             .unwrap()
             .lines()
             .any(|s| s == "two"));
+        let state = &app.shell.features.filelist.shared;
+        let info = state.info.as_ref().unwrap();
+        assert!(info.checked.is_none());
+        assert_eq!(
+            state.schedule.checked,
+            info.modified
+                .and_then(crate::ui_model::format_local_timestamp)
+        );
+        assert!(state.schedule.saved.is_none());
+        assert!(state.schedule.next.is_some());
+        let stamp = info.modified.unwrap();
+        app.start_shared(Action::Update {
+            now: true,
+            expected: info.clone(),
+        });
+        while app.shell.features.filelist.shared.pending.is_some() {
+            hidden(&mut app);
+        }
+        let state = &app.shell.features.filelist.shared;
+        let info = state.info.as_ref().unwrap();
+        assert_eq!(info.modified, Some(stamp));
+        assert!(info.checked.is_some());
+        assert_eq!(
+            state.schedule.checked,
+            info.checked
+                .and_then(crate::ui_model::format_local_timestamp)
+        );
+        assert_eq!(
+            state.schedule.next,
+            info.next_update_at()
+                .and_then(crate::ui_model::format_local_timestamp)
+        );
         app.start_shared(Action::Inspect);
         let cancel = app
             .shell
@@ -1024,9 +1216,34 @@ mod tests {
         assert!(text_rect(&after, "Enable auto-update").is_some());
         assert!(text_rect(&after, "Let this PC update the FileList").is_some());
         assert!(text_rect(&after, "Check FileList settings").is_some());
+        let state = &mut app.shell.features.filelist.shared;
+        let info = state.info.as_mut().unwrap();
+        info.enabled = true;
+        info.approved = true;
+        let disabled = frame(&mut app, vec![]);
+        assert!(text_rect(&disabled, "Next update: Off").is_some());
+        assert!(text_rect(&disabled, "Last checked: No record").is_some());
+        assert!(text_rect(&disabled, "Last saved: ").is_some());
+        app.filelist_auto_check_enabled = true;
+        let state = &mut app.shell.features.filelist.shared;
+        let info = state.info.as_mut().unwrap();
+        info.checked = Some(SystemTime::now());
+        state.schedule = Schedule::for_list(info);
+        let checked = state.schedule.checked.clone().unwrap();
+        let next = state.schedule.next.clone().unwrap();
+        let scheduled = frame(&mut app, vec![]);
+        assert!(text_rect(&scheduled, &format!("Last checked: {checked}")).is_some());
+        assert!(text_rect(&scheduled, &format!("Next update: {next}")).is_some());
+        let state = &mut app.shell.features.filelist.shared;
+        let info = state.info.as_mut().unwrap();
+        info.approved = false;
+        info.checked = None;
+        state.schedule = Schedule::for_list(info);
+        let unapproved = frame(&mut app, vec![]);
+        assert!(text_rect(&unapproved, "Next update: Off").is_some());
+        assert!(text_rect(&unapproved, "Last checked: Unavailable").is_some());
         frame(&mut app, click(button));
         let state = &mut app.shell.features.filelist.shared;
-        state.info.as_mut().unwrap().enabled = true;
         let (tx, rx) = mpsc::sync_channel(1);
         state.pending = Some(Pending {
             owner: state.owner.clone().unwrap(),
