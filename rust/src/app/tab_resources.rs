@@ -145,7 +145,7 @@ struct RetiredRoutingPayload {
     background_filter_scratch: Vec<BackgroundIndexFilterScratch>,
     mailboxes: Vec<(u64, Arc<super::index_mailbox::IndexResponseMailbox>)>,
     stale_index_entries: Vec<IndexEntry>,
-    filelist_snapshots: Vec<Vec<PathBuf>>,
+    filelist_snapshots: Vec<super::FileListInput>,
 }
 
 impl RetiredIndexBuildResources {
@@ -257,7 +257,7 @@ impl RetiredIndexBuildResources {
         self.routing.stale_index_entries = entries;
     }
 
-    pub(super) fn push_filelist_snapshot(&mut self, paths: Vec<PathBuf>) {
+    pub(super) fn push_filelist_snapshot(&mut self, paths: super::FileListInput) {
         self.routing.filelist_snapshots.push(paths);
     }
 }
@@ -339,10 +339,6 @@ impl RetiredRoutingPayload {
                 .all(|(_, mailbox)| !mailbox.has_payload())
             && self.stale_index_entries.capacity() == 0
             && self.filelist_snapshots.capacity() == 0
-            && self
-                .filelist_snapshots
-                .iter()
-                .all(|paths| paths.capacity() == 0)
     }
 }
 

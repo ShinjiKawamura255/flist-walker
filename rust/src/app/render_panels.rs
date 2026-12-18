@@ -1165,7 +1165,18 @@ fn render_result_row(
     text_center: f32,
 ) {
     let is_pinned = app.shell.runtime.pinned_paths.contains(path);
-    let kind = app.find_entry_kind(path);
+    let kind = app.find_entry_kind(path).or_else(|| {
+        let indexing = &app.shell.indexing;
+        let build = &indexing.build;
+        let entries = if indexing.in_progress {
+            build.index.entries.as_slice()
+        } else {
+            app.shell.runtime.all_entries.as_slice()
+        };
+        let hint = build.entry_kind_cache.hints.get(path, entries)?;
+        app.queue_kind_resolution(path.to_owned());
+        Some(hint)
+    });
     let display = super::display_path_with_mode(path, &app.shell.runtime.root, prefer_relative);
     let positions = app.highlight_positions_for_path_cached(path, prefer_relative);
     let job = build_result_row_job(
@@ -1276,6 +1287,68 @@ mod preview_render_tests {
     use crate::app::tests::text_contrast;
     use crate::runtime_config::ThemeMode;
     use std::fs;
+
+    #[test]
+    fn tc_237_filelist_hints_paint_before_visible_rows_are_checked() {
+        use crate::app::IndexEntry;
+        let root = std::path::PathBuf::from("example");
+        let mut app = FlistWalkerApp::new(root.clone(), 30, String::new());
+        app.shell.indexing.build.index.source =
+            crate::indexer::IndexSource::FileList(root.join("FileList.txt"));
+        app.shell.indexing.in_progress = true;
+        let paths = ["one", "two", "three", "hidden"].map(|name| root.join(name));
+        let rows = paths
+            .iter()
+            .zip([
+                EntryDisplayKind::File,
+                EntryDisplayKind::Dir,
+                EntryDisplayKind::Link,
+                EntryDisplayKind::File,
+            ])
+            .map(|(path, display)| IndexEntry {
+                path: path.clone(),
+                kind: EntryKind {
+                    display,
+                    is_dir: None,
+                },
+                kind_known: false,
+            })
+            .collect();
+        app.queue_index_batch(19, rows);
+        app.drain_queued_index_entries(19, 4);
+        assert_eq!(app.shell.indexing.build.entry_kind_cache.hints.len(), 4);
+        assert!(app.shell.indexing.build.pending_kind_paths.is_empty());
+        let draw = |app: &mut FlistWalkerApp| {
+            let ctx = egui::Context::default();
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (i, path) in paths[..3].iter().enumerate() {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(0., 20. + i as f32 * 28.),
+                        egui::vec2(280., 26.),
+                    );
+                    render_result_row(app, ui, rect, path, false, true, rect.center().y);
+                }
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|s| {
+                    if let egui::Shape::Text(t) = s.shape {
+                        Some(t.galley.text().to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let labels = draw(&mut app);
+        for label in ["FILE one", "DIR  two", "LINK three"] {
+            assert!(labels.contains(label), "{labels}");
+        }
+        assert_eq!(app.shell.indexing.build.pending_kind_paths.len(), 3);
+        app.set_entry_kind(&paths[0], EntryKind::dir());
+        assert!(draw(&mut app).contains("DIR  one"));
+    }
 
     #[test]
     fn result_path_and_markers_fit_the_highlighted_row_across_font_offsets() {

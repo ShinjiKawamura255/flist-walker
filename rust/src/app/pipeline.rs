@@ -1019,10 +1019,7 @@ impl FlistWalkerApp {
         }
     }
 
-    pub(super) fn stage_filelist_snapshot_reclaim(&mut self, paths: Vec<PathBuf>) -> bool {
-        if paths.capacity() == 0 {
-            return true;
-        }
+    pub(super) fn stage_filelist_snapshot_reclaim(&mut self, paths: super::FileListInput) -> bool {
         if let Some((_, resources)) = self.shell.indexing.pending_stale_build_reclaim.as_mut() {
             resources.push_filelist_snapshot(paths);
             return false;
@@ -1355,11 +1352,15 @@ impl FlistWalkerApp {
 
     fn ingest_ordered_index_entry(&mut self, entry: Entry) {
         if let Some(kind) = entry.kind {
-            self.shell
-                .indexing
-                .build
-                .entry_kind_cache
-                .set(entry.path.clone(), kind);
+            let build = &mut self.shell.indexing.build;
+            if kind.needs_resolution() && matches!(build.index.source, IndexSource::FileList(_)) {
+                build
+                    .entry_kind_cache
+                    .hints
+                    .insert(entry.path(), build.index.entries.len());
+            } else {
+                build.entry_kind_cache.set(entry.path.clone(), kind);
+            }
         }
         if entry.kind.is_none_or(|kind| kind.needs_resolution())
             && self.kind_resolution_needed_for_filters()
@@ -1639,7 +1640,7 @@ impl FlistWalkerApp {
                 continuation_entries,
                 discarded_entries,
                 discarded_pending_entries,
-                capture_filelist_paths,
+                capture_filelist_paths: capture_filelist_paths && !self.collecting_filelist_only(),
             },
         );
         self.shell
@@ -1727,11 +1728,25 @@ impl FlistWalkerApp {
                 .background_finalizations
                 .get_mut(&id)
                 .filter(|_| owns_intent)
-                .and_then(|state| state.filelist_paths.take());
+                .map(|state| {
+                    // The dedicated scan never becomes a search snapshot. Hand its
+                    // selected vector to the writer without cloning the paths.
+                    std::mem::take(
+                        state
+                            .filtered_entries
+                            .as_mut()
+                            .unwrap_or(&mut state.completed_entries),
+                    )
+                });
             if !self.try_retire_active_index_build_resources() {
                 // Backpressure must keep the snapshot with its original request.
                 if let Some(state) = self.shell.indexing.background_finalizations.get_mut(&id) {
-                    state.filelist_paths = paths;
+                    if let Some(entries) = paths {
+                        *state
+                            .filtered_entries
+                            .as_mut()
+                            .unwrap_or(&mut state.completed_entries) = entries;
+                    }
                 }
                 return false;
             }
@@ -1742,7 +1757,7 @@ impl FlistWalkerApp {
                 self.request_walked_filelist_creation(
                     self.current_tab_id().expect("owned creation request"),
                     root,
-                    entries,
+                    super::FileListInput::Dedicated(entries),
                     snapshot.walked_root,
                 );
             } else if owns_intent {
@@ -1891,7 +1906,7 @@ impl FlistWalkerApp {
                 continuation_entries: Default::default(),
                 discarded_entries: Default::default(),
                 discarded_pending_entries: Default::default(),
-                capture_filelist_paths: true,
+                capture_filelist_paths: !self.collecting_filelist_only(),
             },
         );
         self.shell
@@ -1918,6 +1933,10 @@ impl FlistWalkerApp {
         if let Some(finalization) = finalization.as_mut() {
             debug_assert_eq!(finalization.request_id, request_id);
             debug_assert_eq!(Some(finalization.tab_id), self.current_tab_id());
+            std::mem::swap(
+                &mut self.shell.indexing.build.entry_kind_cache.hints,
+                &mut finalization.hints,
+            );
             self.shell.indexing.build.index.entries =
                 std::mem::take(&mut finalization.completed_entries);
             self.shell.indexing.build.incremental_filtered_entries =

@@ -197,6 +197,24 @@ impl Policy {
         original: &[u8],
         body: &[u8],
     ) -> Result<Vec<u8>> {
+        let mut data = self.header(
+            root,
+            enabled,
+            original,
+            body.len(),
+            enabled.then(|| hash(body)),
+        )?;
+        data.extend(body);
+        Ok(data)
+    }
+    pub(super) fn header(
+        &self,
+        root: &Path,
+        enabled: bool,
+        original: &[u8],
+        len: usize,
+        digest: Option<String>,
+    ) -> Result<Vec<u8>> {
         let mut data = if original.starts_with(BOM) {
             BOM.to_vec()
         } else {
@@ -209,8 +227,8 @@ impl Policy {
             )
             .bytes(),
         );
-        if enabled {
-            data.extend(format!("{PREFIX}BodySHA256={}\n", hash(body)).bytes());
+        if let Some(digest) = digest {
+            data.extend(format!("{PREFIX}BodySHA256={digest}\n").bytes());
         }
         data.extend(self.extra.as_bytes());
         ensure!(
@@ -218,10 +236,9 @@ impl Policy {
             "Generated FileList header exceeds 4096 bytes"
         );
         ensure!(
-            data.len() + body.len() <= LIMIT,
+            data.len() + len <= LIMIT,
             "Managed FileList exceeds 256 MiB"
         );
-        data.extend(body);
         Ok(data)
     }
 }

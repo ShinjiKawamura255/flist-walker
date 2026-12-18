@@ -19,7 +19,7 @@ use crate::actions::{
 use crate::app::SortMetadata;
 use crate::entry::EntryKind;
 use crate::indexer::{
-    execute_filelist_write_plan_with_cache, plan_walked_filelist, FileListWriteOptions,
+    execute_filelist_write_plan_with_cache, plan_walked_rows, FileListWriteOptions,
     FileListWritePlan, FileListWriteStatus, FileListWriteTargetKind,
 };
 use crate::path_utils::{normalize_windows_path_buf, path_key};
@@ -671,15 +671,21 @@ impl FileListInput {
         &'a self,
         root: &'a Path,
         canceled: &'a impl Fn() -> bool,
-    ) -> Box<dyn Iterator<Item = &'a PathBuf> + 'a> {
+    ) -> Box<dyn Iterator<Item = (&'a PathBuf, u8)> + 'a> {
         match self {
-            Self::Paths(paths) => Box::new(paths.iter()),
+            Self::Paths(paths) => Box::new(paths.rows()),
+            Self::Dedicated(rows) => Box::new(
+                rows.iter()
+                    .map(|e| (&e.path, crate::indexer::kind_code(e.kind))),
+            ),
             Self::Walker {
                 entries,
                 ignore_terms,
                 ignore_case,
             } => {
-                let paths = entries.iter().map(|entry| &entry.path);
+                let paths = entries
+                    .iter()
+                    .map(|entry| (&entry.path, crate::indexer::kind_code(entry.kind)));
                 let Some(terms) = ignore_terms.as_ref().filter(|t| !t.is_empty()) else {
                     return Box::new(paths);
                 };
@@ -691,7 +697,9 @@ impl FileListInput {
                 };
                 // Return control to the cancellable serializer even if all
                 // remaining rows match the ignore list.
-                Box::new(paths.filter(move |path| canceled() || !matcher.matches_path(path, scope)))
+                Box::new(
+                    paths.filter(move |(path, _)| canceled() || !matcher.matches_path(path, scope)),
+                )
             }
         }
     }
@@ -781,7 +789,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                         continue;
                     };
                     let paths = entries.paths(&req.root, &cancellation_requested);
-                    match plan_walked_filelist(
+                    match plan_walked_rows(
                         &req.root,
                         paths,
                         FileListWriteOptions {
@@ -846,8 +854,17 @@ pub(in crate::app) fn spawn_filelist_worker(
                         prepared.plan.into_root_only()
                     };
                     let plan = if req.managed {
-                        match crate::indexer::auto::managed_plan(plan) {
+                        match crate::indexer::auto::managed_plan_cancellable(
+                            plan,
+                            &cancellation_requested,
+                        ) {
                             Ok(plan) => plan,
+                            Err(_) if cancellation_requested() => {
+                                if tx_res.send(canceled_response()).is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
                             Err(error) => {
                                 if tx_res
                                     .send(FileListResponse::Failed {
@@ -1571,7 +1588,7 @@ mod filelist_worker_tests {
             request_id,
             tab_id,
             root,
-            entries: entries.map(FileListInput::Paths),
+            entries: entries.map(|paths| FileListInput::Paths(paths.into())),
             prepared_request_id,
             phase,
             managed: false,
@@ -1847,6 +1864,24 @@ mod filelist_worker_tests {
             });
             assert_eq!(paths.len(), 10001);
             assert_eq!(paths[10000], root.join("#notes"));
+            crate::indexer::with_test_filelist_cache(&store, || {
+                let mut hints = Vec::new();
+                crate::indexer::FileListSelection::stream_hierarchy_level(
+                    &list,
+                    &root,
+                    (true, true),
+                    crate::indexer::MaxDepth::unlimited(),
+                    || false,
+                    |row| {
+                        if let crate::indexer::FileListRow::Entry(_, kind) = row {
+                            hints.push(kind);
+                        }
+                    },
+                )
+                .unwrap();
+                assert_eq!(hints.len(), paths.len());
+                assert!(hints.iter().all(Option::is_some), "Walker kinds were lost");
+            });
             assert_eq!(
                 paths[0],
                 root.join("files")

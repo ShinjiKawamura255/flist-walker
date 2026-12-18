@@ -51,6 +51,7 @@ pub(super) struct PendingBackgroundIndexFinalize {
     pub(super) continuation_entries: VecDeque<Entry>,
     pub(super) discarded_entries: VecDeque<Entry>,
     pub(super) discarded_pending_entries: VecDeque<IndexEntry>,
+    pub(super) hints: super::cache::KindHints,
     pub(super) completed_entries: Vec<Entry>,
     pub(super) filtered_entries: Option<Vec<Entry>>,
     pub(super) filter_cursor: usize,
@@ -58,7 +59,7 @@ pub(super) struct PendingBackgroundIndexFinalize {
     pub(super) unresolved_kind_paths_set: HashSet<PathBuf>,
     pub(super) kind_cursor: usize,
     pub(super) capture_filelist_paths: bool,
-    pub(super) filelist_paths: Option<Vec<PathBuf>>,
+    pub(super) filelist_paths: Option<crate::indexer::WalkSnapshot>,
     pub(super) scratch_reclaimed: bool,
 }
 
@@ -78,7 +79,7 @@ pub(super) struct BackgroundIndexFilterScratch {
     unresolved_kind_paths: VecDeque<PathBuf>,
     unresolved_kind_paths_set: HashSet<PathBuf>,
     kind_cursor: usize,
-    filelist_paths: Option<Vec<PathBuf>>,
+    filelist_paths: Option<crate::indexer::WalkSnapshot>,
 }
 
 impl BackgroundIndexFinalizeScratch {
@@ -99,7 +100,7 @@ impl BackgroundIndexFilterScratch {
             .map_or(0, Vec::capacity)
             .saturating_add(self.unresolved_kind_paths.capacity())
             .saturating_add(self.unresolved_kind_paths_set.capacity())
-            .saturating_add(self.filelist_paths.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.filelist_paths.as_ref().map_or(0, |p| p.capacity()))
     }
 }
 
@@ -162,6 +163,7 @@ impl PendingBackgroundIndexFinalize {
             continuation_entries,
             discarded_entries,
             discarded_pending_entries,
+            hints: Default::default(),
             completed_entries: Vec::with_capacity(selected_len),
             filtered_entries: needs_filter.then(|| Vec::with_capacity(selected_len)),
             filter_cursor: 0,
@@ -177,7 +179,8 @@ impl PendingBackgroundIndexFinalize {
             },
             kind_cursor: 0,
             capture_filelist_paths,
-            filelist_paths: capture_filelist_paths.then(|| Vec::with_capacity(selected_len)),
+            filelist_paths: capture_filelist_paths
+                .then(|| crate::indexer::WalkSnapshot::with_capacity(selected_len)),
             scratch_reclaimed: false,
         }
     }
@@ -190,10 +193,11 @@ impl PendingBackgroundIndexFinalize {
             .saturating_add(self.discarded_entries.capacity())
             .saturating_add(self.discarded_pending_entries.capacity())
             .saturating_add(self.completed_entries.capacity())
+            .saturating_add(self.hints.len())
             .saturating_add(self.filtered_entries.as_ref().map_or(0, Vec::capacity))
             .saturating_add(self.unresolved_kind_paths.capacity())
             .saturating_add(self.unresolved_kind_paths_set.capacity())
-            .saturating_add(self.filelist_paths.as_ref().map_or(0, Vec::capacity))
+            .saturating_add(self.filelist_paths.as_ref().map_or(0, |p| p.capacity()))
     }
 
     pub(super) fn is_complete(&self) -> bool {
@@ -287,7 +291,9 @@ impl PendingBackgroundIndexFinalize {
         };
         self.kind_cursor = 0;
         if self.capture_filelist_paths {
-            self.filelist_paths = Some(Vec::with_capacity(self.completed_entries.capacity()));
+            self.filelist_paths = Some(crate::indexer::WalkSnapshot::with_capacity(
+                self.completed_entries.capacity(),
+            ));
         }
     }
 
@@ -320,7 +326,8 @@ impl PendingBackgroundIndexFinalize {
                     if processed >= max_entries || started.elapsed() >= frame_budget {
                         return;
                     }
-                    paths.push(self.completed_entries[paths.len()].path.clone());
+                    let entry = &self.completed_entries[paths.len()];
+                    paths.push(entry.path.clone(), entry.kind);
                     processed += 1;
                 }
             }
@@ -334,8 +341,14 @@ impl PendingBackgroundIndexFinalize {
             if let Some(entry) = next {
                 if self.filtered_entries.is_none() {
                     if let Some(paths) = self.filelist_paths.as_mut() {
-                        paths.push(entry.path.clone());
+                        paths.push(entry.path.clone(), entry.kind);
                     }
+                }
+                if matches!(self.source, IndexSource::FileList(_))
+                    && entry.kind.is_some_and(|k| k.needs_resolution())
+                {
+                    self.hints
+                        .insert(entry.path(), self.completed_entries.len());
                 }
                 self.completed_entries.push(entry);
             } else {
@@ -381,7 +394,7 @@ impl PendingBackgroundIndexFinalize {
             });
             if !ignored && entry.is_visible_for_flags(self.include_files, self.include_dirs) {
                 if let Some(paths) = self.filelist_paths.as_mut() {
-                    paths.push(entry.path.clone());
+                    paths.push(entry.path.clone(), entry.kind);
                 }
                 if let Some(filtered_entries) = self.filtered_entries.as_mut() {
                     filtered_entries.push(entry.clone());
@@ -473,7 +486,7 @@ mod tests {
                 names.map(|name| root.join(name)).to_vec()
             };
             assert_eq!(
-                finalizer.filelist_paths,
+                finalizer.filelist_paths.map(|rows| rows.paths),
                 Some(expected),
                 "before={before} after={after}"
             );

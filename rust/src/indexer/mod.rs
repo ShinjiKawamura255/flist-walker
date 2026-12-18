@@ -4,7 +4,7 @@ pub(crate) use filelist_cache::{
     test_cached_paths, with_test_dir as with_test_filelist_cache, worker_test_cache,
 };
 pub(crate) use filelist_writer::{
-    auto, execute_filelist_write_plan_with_cache, plan_walked_filelist, FileSystemObjectIdentity,
+    auto, execute_filelist_write_plan_with_cache, plan_walked_rows, FileSystemObjectIdentity,
     WalkedRoot,
 };
 mod depth;
@@ -13,7 +13,79 @@ mod filelist_hierarchy;
 mod filelist_reader;
 mod filelist_writer;
 mod walker;
+pub(crate) use filelist_writer::plan_snapshot;
 pub(crate) use walker::complete_filelist_walk;
+
+use crate::entry::{EntryDisplayKind, EntryKind};
+
+// Walker order is also the tie-break order in the persisted list.
+#[derive(Default, Debug)]
+pub(crate) struct WalkSnapshot {
+    pub(crate) paths: Vec<PathBuf>,
+    kinds: Vec<u8>,
+}
+impl WalkSnapshot {
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        Self {
+            paths: Vec::with_capacity(n),
+            kinds: Vec::with_capacity(n),
+        }
+    }
+    pub(crate) fn push(&mut self, path: PathBuf, kind: Option<EntryKind>) {
+        self.paths.push(path);
+        self.kinds.push(kind_code(kind));
+    }
+    pub(crate) fn retain(&mut self, keep: impl Fn(&Path) -> bool) {
+        let mut i = 0;
+        let mut j = 0;
+        self.paths.retain(|path| {
+            let retain = keep(path);
+            if retain {
+                self.kinds[j] = self.kinds[i];
+                j += 1;
+            }
+            i += 1;
+            retain
+        });
+        self.kinds.truncate(j);
+    }
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&PathBuf, u8)> {
+        self.paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p, self.kinds.get(i).copied().unwrap_or_default()))
+    }
+}
+impl std::ops::Deref for WalkSnapshot {
+    type Target = Vec<PathBuf>;
+    fn deref(&self) -> &Self::Target {
+        &self.paths
+    }
+}
+#[cfg(test)]
+impl From<Vec<PathBuf>> for WalkSnapshot {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            kinds: Vec::new(),
+        }
+    }
+}
+#[cfg(test)]
+impl PartialEq<Vec<PathBuf>> for WalkSnapshot {
+    fn eq(&self, paths: &Vec<PathBuf>) -> bool {
+        self.paths == *paths
+    }
+}
+
+pub(crate) fn kind_code(kind: Option<EntryKind>) -> u8 {
+    match kind.map(|k| k.display) {
+        Some(EntryDisplayKind::File) => 1,
+        Some(EntryDisplayKind::Dir) => 2,
+        Some(EntryDisplayKind::Link) => 3,
+        _ => 0,
+    }
+}
 
 use crate::entry::Entry;
 use anyhow::Result;
@@ -34,15 +106,17 @@ pub use filelist_reader::{
     parse_filelist, parse_filelist_stream, parse_filelist_stream_with_max_depth,
     parse_filelist_with_max_depth, FileListDiscoveryCanceled,
 };
-pub(crate) use filelist_reader::{FileListRow, FileListSelection};
-#[cfg(test)]
-pub(crate) use filelist_writer::plan_filelist_write_cancellable_with_ancestor_boundary;
+pub(crate) use filelist_reader::{FileListRow, FileListSelection, HierarchyEntry};
 pub use filelist_writer::{
     ancestor_filelist_propagation_needed, build_filelist_text, build_filelist_text_cancellable,
     execute_filelist_write_plan, has_ancestor_filelists, plan_filelist_write,
     plan_filelist_write_cancellable, write_filelist, write_filelist_cancellable,
     FileListWriteFailure, FileListWriteOptions, FileListWritePlan, FileListWriteReport,
     FileListWriteStatus, FileListWriteTarget, FileListWriteTargetKind,
+};
+#[cfg(test)]
+pub(crate) use filelist_writer::{
+    plan_filelist_write_cancellable_with_ancestor_boundary, plan_walked_filelist,
 };
 pub use walker::{
     walk_dirs, walk_entries, walk_entries_cancellable, walk_entries_cancellable_with_max_depth,

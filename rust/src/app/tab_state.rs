@@ -164,6 +164,7 @@ impl TabBuildPayload {
             && self.resolved_kind_updates.capacity() == 0
             && self.incremental_filtered_entries.capacity() == 0
             && self.entry_kind_cache.entries.capacity() == 0
+            && self.entry_kind_cache.hints.len() == 0
     }
 
     pub(super) fn heavy_resource_weight(&self) -> usize {
@@ -182,6 +183,7 @@ impl TabBuildPayload {
             .saturating_add(self.resolved_kind_updates.capacity())
             .saturating_add(self.incremental_filtered_entries.capacity())
             .saturating_add(self.entry_kind_cache.entries.capacity())
+            .saturating_add(self.entry_kind_cache.hints.len())
     }
 }
 

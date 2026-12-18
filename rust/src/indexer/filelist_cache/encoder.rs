@@ -1,9 +1,9 @@
-//! Build FWLIST08/09 in memory. No filesystem access or publication here.
+//! Assemble independent compressed sections before binding the source version.
 //! The caller supplies the verified source version before finalizing the image.
 use super::{
     block_limit, checksum,
     codec::{pack, put},
-    paths, shared, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CHUNK, CONTENT, INDEXED, LOGICAL_ROWS,
+    paths, shared, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CONTENT, INDEXED, KINDS, LOGICAL_ROWS,
     MAX_ASCII, MAX_DIRECTORY, MAX_JAPANESE, MAX_PATHS, MAX_ROWS, NESTED, SECTION_HEADER,
 };
 #[cfg(test)]
@@ -15,12 +15,16 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(super) struct Image {
+use super::spool::Spool;
+use std::io::{self, Write};
+
+#[derive(Debug, Default)]
+pub(in crate::indexer) struct Image {
     bytes: Vec<u8>,
-    frames: Vec<u8>,
+    pub(super) frames: Spool,
     stamp: usize,
-    ascii: Vec<u8>,
-    japanese: Vec<u8>,
+    pub(super) ascii: Spool,
+    pub(super) japanese: Spool,
 }
 
 // Use the same logical rows as stream_text, then admit only paths that
@@ -45,12 +49,24 @@ fn manual_entry(raw: &str, number: usize) -> Result<Option<&str>, CacheSkip> {
     Ok(Some(path))
 }
 
+#[cfg(test)]
 pub(super) fn build(
     list: &Path,
     key: [u8; 32],
     text: &[u8],
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
+) -> Result<Image, CacheSkip> {
+    build_with_kinds(list, key, text, cancel, reuse, &[])
+}
+
+pub(super) fn build_with_kinds(
+    list: &Path,
+    key: [u8; 32],
+    text: &[u8],
+    cancel: &impl Fn() -> bool,
+    reuse: Option<Reuse>,
+    kinds: &[u8],
 ) -> Result<Image, CacheSkip> {
     use CacheSkip::{CacheLimit, UnsupportedRows};
     #[cfg(test)]
@@ -63,13 +79,13 @@ pub(super) fn build(
     // hashed path frames in FileList order. No absolute seek offsets on disk.
     let mut bytes = INDEXED.to_vec();
     put(&mut bytes, 0);
-    let mut frames = Vec::new();
+    let mut frames = Spool::default();
     put(&mut bytes, text.len());
     bytes.extend(key);
     let stamp = bytes.len();
     bytes.extend([0; 32 + SECTION_HEADER]);
-    let mut ascii = Vec::new();
-    let mut jp = Vec::new();
+    let mut ascii = Spool::default();
+    let mut jp = Spool::default();
     // A completed full enumeration has already checked uniqueness per directory.
     // Manual creation and peer imports still validate all rows.
     let mut seen = reuse.is_none().then(|| {
@@ -98,7 +114,7 @@ pub(super) fn build(
         if remaining == 0 {
             // Repeated tiny edits can fragment blocks. Compact via a full build.
             return if seen.is_none() {
-                build(list, key, text, cancel, None)
+                build_with_kinds(list, key, text, cancel, None, kinds)
             } else {
                 Err(UnsupportedRows)
             };
@@ -114,10 +130,33 @@ pub(super) fn build(
             if span.start != pos {
                 return Err(UnsupportedRows);
             }
-            bytes.extend_from_slice(&reuse.index[span.index]);
-            frames.extend_from_slice(&reuse.data[span.packed]);
-            ascii.extend_from_slice(&reuse.ascii[span.ascii]);
-            jp.extend_from_slice(&reuse.japanese[span.japanese]);
+            // Reuse compressed paths even when a same-name entry changed kind.
+            // Rebind the small hint suffix and its checksum to the new row order.
+            let mut packed = &reuse.data[span.packed];
+            if span.has_kinds {
+                packed = packed
+                    .get(
+                        ..packed
+                            .len()
+                            .checked_sub(span.count.div_ceil(4))
+                            .ok_or(UnsupportedRows)?,
+                    )
+                    .ok_or(UnsupportedRows)?;
+            }
+            let mut frame = packed.to_vec();
+            let hints = kinds.get(count..count + span.count).unwrap_or_default();
+            pack_kinds(&mut frame, hints);
+            let start = bytes.len();
+            bytes.extend_from_slice(&reuse.index[span.index][..17]);
+            bytes[start + 8] = (bytes[start + 8] & 1) | (u8::from(!hints.is_empty()) << 1);
+            put(&mut bytes, frame.len());
+            bytes.extend(Sha256::digest(&frame));
+            frames.append(&frame).map_err(|_| CacheSkip::Storage)?;
+            ascii
+                .append(&reuse.ascii[span.ascii])
+                .map_err(|_| CacheSkip::Storage)?;
+            jp.append(&reuse.japanese[span.japanese])
+                .map_err(|_| CacheSkip::Storage)?;
             count += span.count;
             if count > MAX_ROWS {
                 return Err(CacheSkip::TooManyRows);
@@ -187,24 +226,29 @@ pub(super) fn build(
         if rows.is_empty() {
             continue;
         }
-        put(&mut bytes, rows.len());
-        put(&mut bytes, len);
-        let (front, packed) = paths::encode(&rows);
-        bytes.push(front.into());
-        let (map, japanese) = heatmaps(&rows);
-        put(&mut bytes, map.len());
-        ascii.extend(map);
-        put(&mut bytes, japanese.len());
-        jp.extend(japanese);
-        put(&mut bytes, packed.len());
-        bytes.extend(Sha256::digest(&packed));
-        frames.extend(packed);
+        let hints = kinds.get(count - rows.len()..count).unwrap_or_default();
+        encode_block(
+            &mut bytes,
+            &mut frames,
+            &mut ascii,
+            &mut jp,
+            &rows,
+            len,
+            hints,
+        )?;
     }
     if omitted != 0 {
         // Keep the original stamp and source length. Only the decoded path
         // frames are shorter. The directory checksum covers this trailer.
         bytes[flags] |= LOGICAL_ROWS;
         put(&mut bytes, omitted);
+    }
+    if !kinds.is_empty() {
+        if kinds.len() != count {
+            return Err(UnsupportedRows);
+        }
+        bytes[flags] |= KINDS;
+        bytes.extend(checksum(kinds, cancel).ok_or(CacheSkip::Canceled)?);
     }
     if bytes.len() + 32 > MAX_DIRECTORY
         || frames.len() > MAX_PATHS
@@ -222,45 +266,79 @@ pub(super) fn build(
     })
 }
 
+fn encode_block(
+    bytes: &mut Vec<u8>,
+    frames: &mut Spool,
+    ascii: &mut Spool,
+    jp: &mut Spool,
+    rows: &[&str],
+    len: usize,
+    hints: &[u8],
+) -> Result<(), CacheSkip> {
+    put(bytes, rows.len());
+    put(bytes, len);
+    let (front, mut packed) = paths::encode(rows);
+    bytes.push(u8::from(front) | (u8::from(!hints.is_empty()) << 1));
+    pack_kinds(&mut packed, hints);
+    let (map, japanese) = heatmaps(rows);
+    put(bytes, map.len());
+    put(bytes, japanese.len());
+    put(bytes, packed.len());
+    bytes.extend(Sha256::digest(&packed));
+    ascii
+        .append(&map)
+        .and_then(|_| jp.append(&japanese))
+        .and_then(|_| frames.append(&packed))
+        .map_err(|_| CacheSkip::Storage)
+}
+
 impl Image {
-    pub(super) fn finish(self, source: Stamp, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
-        let Image {
-            mut bytes,
-            frames,
-            stamp,
-            ascii,
-            japanese,
-        } = self;
+    pub(super) fn header(
+        &self,
+        key: [u8; 32],
+        source: Stamp,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Vec<u8>> {
+        let mut bytes = self.bytes.clone();
+        let stamp = self.stamp;
         let (magic, version) = match source {
             Stamp::Generation(value) => (INDEXED, value),
             Stamp::Content(value) => (CONTENT, value),
         };
         bytes[..8].copy_from_slice(magic);
+        bytes[16..48].copy_from_slice(&key);
         bytes[stamp..stamp + 32].copy_from_slice(&version);
-        // Cover the section lengths and hashes with the directory checksum.
-        // The path frames still carry per-block hashes for sparse reads.
         let mut sections = Vec::with_capacity(SECTION_HEADER);
-        put(&mut sections, frames.len());
-        for map in [&ascii, &japanese] {
+        put(&mut sections, self.frames.len());
+        for map in [&self.ascii, &self.japanese] {
             put(&mut sections, map.len());
-            sections.extend(checksum(map, cancel)?);
+            sections.extend(map.digest());
         }
         bytes[stamp + 32..stamp + 32 + SECTION_HEADER].copy_from_slice(&sections);
         let index_len = u32::try_from(bytes.len()).ok()?;
         bytes[8..12].copy_from_slice(&index_len.to_le_bytes());
         bytes.extend(checksum(&bytes, cancel)?);
-        bytes.reserve_exact(frames.len() + ascii.len() + japanese.len());
-        for chunk in frames
-            .chunks(CHUNK)
-            .chain(ascii.chunks(CHUNK))
-            .chain(japanese.chunks(CHUNK))
-        {
-            if cancel() {
-                return None;
-            }
-            bytes.extend_from_slice(chunk);
-        }
         Some(bytes)
+    }
+
+    pub(super) fn write(
+        &self,
+        out: &mut dyn Write,
+        header: &[u8],
+        cancel: &impl Fn() -> bool,
+    ) -> io::Result<()> {
+        out.write_all(header)?;
+        self.frames.copy(out, cancel)?;
+        self.ascii.copy(out, cancel)?;
+        self.japanese.copy(out, cancel)
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish(self, source: Stamp, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
+        let header = self.header(self.bytes[16..48].try_into().ok()?, source, cancel)?;
+        let mut out = Vec::new();
+        self.write(&mut out, &header, cancel).ok()?;
+        Some(out)
     }
 }
 
@@ -282,3 +360,15 @@ pub(super) fn heatmaps(rows: &[&str]) -> (Vec<u8>, Vec<u8>) {
     }
     (pack(&bits.encode()), jp)
 }
+
+// The frame checksum covers both the path stream and its row-aligned hints.
+pub(super) fn pack_kinds(dst: &mut Vec<u8>, kinds: &[u8]) {
+    dst.extend(kinds.chunks(4).map(|row| {
+        row.iter()
+            .enumerate()
+            .fold(0, |bits, (i, &k)| bits | (k << (2 * i)))
+    }));
+}
+
+mod generated;
+pub(in crate::indexer) use generated::{Generated, Generator};

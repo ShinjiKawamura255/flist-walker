@@ -40,6 +40,7 @@ pub(super) struct SortMetadataCacheState {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct EntryKindCacheState {
+    pub(super) hints: KindHints,
     pub(super) entries: HashMap<PathBuf, EntryKind>,
 }
 
@@ -248,9 +249,38 @@ impl SortMetadataCacheState {
     }
 }
 
+// Index into the owned snapshot instead of cloning every FileList path.
+// Check the original path after lookup so a collision can only omit a hint.
+#[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct KindHints {
+    rows: HashMap<u64, u32>,
+    hash: std::hash::RandomState,
+}
+impl KindHints {
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+    pub(super) fn insert(&mut self, path: &Path, row: usize) {
+        use std::hash::BuildHasher;
+        if let Ok(i) = u32::try_from(row) {
+            self.rows.insert(self.hash.hash_one(path), i);
+        }
+    }
+    pub(super) fn get(&self, path: &Path, entries: &[crate::entry::Entry]) -> Option<EntryKind> {
+        use std::hash::BuildHasher;
+        let i = *self.rows.get(&self.hash.hash_one(path))?;
+        let entry = entries.get(i as usize)?;
+        (entry.path() == path)
+            .then_some(entry.kind)
+            .flatten()
+            .filter(|k| k.needs_resolution())
+    }
+}
 impl EntryKindCacheState {
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
+        self.hints = KindHints::default();
         self.entries.clear();
     }
 

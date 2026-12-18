@@ -18,7 +18,7 @@ const PROTECTED_CLOSE: &str =
 pub(super) struct BackgroundIndexResponseEffect {
     pub(super) trigger_search: bool,
     pub(super) cleanup_request_id: Option<u64>,
-    pub(super) deferred_filelist: Option<(u64, PathBuf, Vec<PathBuf>)>,
+    pub(super) deferred_filelist: Option<(u64, PathBuf, crate::indexer::WalkSnapshot)>,
     pub(super) follow_up: Option<super::PendingIndexRefreshMode>,
     pub(super) reclaim_build_request_id: Option<u64>,
 }
@@ -801,6 +801,10 @@ impl FlistWalkerApp {
         debug_assert_eq!(finalization.tab_id, tab.id);
         tab.index_state.build.index.source = pending_finish.source;
         tab.result_state.committed.freshness = Some(snapshot);
+        std::mem::swap(
+            &mut tab.index_state.build.entry_kind_cache.hints,
+            &mut finalization.hints,
+        );
         tab.result_state.committed.all_entries =
             Arc::new(std::mem::take(&mut finalization.completed_entries));
         tab.index_state

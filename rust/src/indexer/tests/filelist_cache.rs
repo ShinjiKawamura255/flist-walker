@@ -1017,3 +1017,125 @@ fn tc_237_shared_pair_rejects_mismatched_frames_and_links() {
         }
     });
 }
+
+#[test]
+fn tc_237_staged_kinds_keep_first_occurrence_and_projected_row_alignment() {
+    use crate::entry::EntryKind;
+    let tmp = TempDir::new("packed-hints");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut snapshot = WalkSnapshot::default();
+    let kinds = [
+        EntryKind::file(),
+        EntryKind::dir(),
+        EntryKind::link_unknown(),
+    ];
+    for i in 0..14000 {
+        let path = root.join(format!(
+            "#{}_file_name_{i:06}.data",
+            if i % 337 == 0 { "probe" } else { "plain" }
+        ));
+        snapshot.push(path.clone(), Some(kinds[i % 3]));
+        if i % 337 == 0 {
+            snapshot.push(path, Some(kinds[(i + 1) % 3]));
+        }
+    }
+    let plan = plan_snapshot(&root, &snapshot, Default::default(), &|| false).unwrap();
+    assert_eq!(plan.created_entries, 14000);
+    assert!(!list.exists());
+    cache::with_test_dir(&root.join("private"), || {
+        cache::BUILDS.set(0);
+        let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+        assert_eq!(report.status, FileListWriteStatus::Completed);
+        assert_eq!(skip, None);
+        assert_eq!(
+            cache::BUILDS.get(),
+            0,
+            "publication must not re-encode staged blocks"
+        );
+    });
+    for client in ["private", "peer"] {
+        cache::with_test_dir(&root.join(client), || {
+            for query in [None, Some("probe")] {
+                let hit = cache::load(&list, &root, query, &|| false)
+                    .unwrap()
+                    .unwrap();
+                let mut n = 0;
+                for (path, hint) in hit.rows(&root) {
+                    let name = path.file_stem().unwrap().to_str().unwrap();
+                    let index = name.rsplit('_').next().unwrap().parse::<usize>().unwrap();
+                    let hint = hint.unwrap();
+                    assert_eq!(hint.display, kinds[index % 3].display);
+                    assert_eq!(hint.is_dir, None);
+                    assert!(hint.needs_resolution());
+                    if name.contains("probe") {
+                        n += 1;
+                    }
+                }
+                assert_eq!(n, 42);
+            }
+        });
+    }
+}
+
+#[test]
+fn tc165_staged_overwrite_cancel_and_sync_failure_restore_large_original() {
+    let temp = TempDir::new("spilled-rollback");
+    let root = temp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let prior = b"old-row.txt\n".repeat(100000);
+    fs::write(&list, &prior).unwrap();
+    let rows = (0..18000)
+        .map(|i| root.join(format!("new_entry_{i:06}_long.txt")))
+        .collect::<Vec<_>>();
+    let plan = plan_filelist_write(
+        &root,
+        &rows,
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    let count = AtomicUsize::new(0);
+    let canceled =
+        execute_filelist_write_plan(&plan, &|| count.fetch_add(1, Ordering::Relaxed) >= 5);
+    assert_eq!(canceled.status, FileListWriteStatus::Canceled);
+    assert_eq!(fs::read(&list).unwrap(), prior);
+    let report =
+        execute_filelist_write_plan_with(&plan, &|| false, &mut |target, bytes, phase, fp| {
+            if matches!(phase, FileListReplacementPhase::Commit) {
+                write_filelist_target_with_sync_for_test(target, bytes, phase, fp, |_| {
+                    Err(std::io::Error::other("injected sync failure"))
+                })
+            } else {
+                write_filelist_target_atomically(target, bytes, phase, fp)
+            }
+        });
+    assert_eq!(report.status, FileListWriteStatus::Failed);
+    assert_eq!(report.rolled_back.as_slice(), std::slice::from_ref(&list));
+    assert_eq!(fs::read(&list).unwrap(), prior);
+    assert!(!root.join("FileList.cache").exists());
+}
+
+#[test]
+fn tc165_cancel_during_large_backup_preserves_original() {
+    let temp = TempDir::new("cancel-backup");
+    let root = temp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let prior = b"old-row.txt\n".repeat(100000);
+    fs::write(&list, &prior).unwrap();
+    let calls = AtomicUsize::new(0);
+    let result = plan_filelist_write_cancellable(
+        &root,
+        &[root.join("new.txt")],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+        &|| calls.fetch_add(1, Ordering::Relaxed) >= 8,
+    );
+    let report = result.expect_err("canceled during backup");
+    assert_eq!(report.exit_code(), 130);
+    assert_eq!(fs::read(list).unwrap(), prior);
+}

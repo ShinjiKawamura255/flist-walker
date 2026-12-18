@@ -41,8 +41,11 @@ impl FlistWalkerApp {
                     let discard_only = matches!(req.phase, FileListRequestPhase::Discard);
                     if let Err(error) = self.shell.worker_bus.filelist.tx.send(req) {
                         // A reused snapshot is still held by the active tab.
-                        if let Some(FileListInput::Paths(entries)) = error.0.entries {
-                            self.stage_filelist_snapshot_reclaim(entries);
+                        if let Some(
+                            input @ (FileListInput::Paths(_) | FileListInput::Dedicated(_)),
+                        ) = error.0.entries
+                        {
+                            self.stage_filelist_snapshot_reclaim(input);
                         }
                         if discard_only {
                             continue;
