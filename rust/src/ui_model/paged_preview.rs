@@ -308,12 +308,17 @@ impl PagedTextPreview {
             && sample_boundary < sample_cap
         {
             // ASCII is shared by UTF-8 and the legacy codecs. A bounded probe may
-            // identify Japanese text on the next page without accepting late NULs
-            // or treating an isolated invalid byte as Windows-1252.
-            if let Ok((candidate @ (PreviewEncoding::ShiftJis | PreviewEncoding::EucJp), _)) =
-                detect_encoding(&sample_window, &mut lookahead)
-            {
-                encoding = candidate;
+            // identify text on the next page without accepting late NULs or
+            // treating an isolated invalid byte as Windows-1252.
+            if let Ok((candidate, _)) = detect_encoding(&sample_window, &mut lookahead) {
+                if matches!(
+                    candidate,
+                    PreviewEncoding::ShiftJis | PreviewEncoding::EucJp
+                ) || (candidate == PreviewEncoding::Windows1252
+                    && starts_with_latin_word(&sample_window[sample_boundary..]))
+                {
+                    encoding = candidate;
+                }
             }
         }
         file.seek(SeekFrom::Start(bom_len as u64))
@@ -724,6 +729,20 @@ fn classify_io_error(error: std::io::Error) -> PreviewPageError {
         std::io::ErrorKind::PermissionDenied => PreviewPageError::PermissionDenied,
         _ => PreviewPageError::ReadFailed,
     }
+}
+
+// ASCII gives no indication of the encoding. Only accept a late Latin
+// letter next to an ASCII letter when it is the first non-ASCII byte and
+// breaks UTF-8 itself. A valid UTF-8 word followed by damage is not evidence.
+fn starts_with_latin_word(sample: &[u8]) -> bool {
+    let Err(error) = std::str::from_utf8(sample) else {
+        return false;
+    };
+    let i = error.valid_up_to();
+    sample[..i].is_ascii()
+        && matches!(sample[i], 0xc0..=0xd6 | 0xd8..=0xf6 | 0xf8..=0xff)
+        && (sample[..i].last().is_some_and(u8::is_ascii_alphabetic)
+            || sample.get(i + 1).is_some_and(u8::is_ascii_alphabetic))
 }
 
 fn detect_encoding(
@@ -1273,6 +1292,42 @@ mod tests {
             assert_eq!(tui.encoding(), expected_encoding);
             fs::remove_file(path).expect("cleanup fixture");
         }
+    }
+
+    #[test]
+    fn windows_1252_after_ascii_page_uses_bounded_sample() {
+        for lines in [100, 500] {
+            let prefix = "ascii\n".repeat(lines);
+            let path = fixture(
+                "latin-next-page",
+                &[prefix.as_bytes(), b"caf\xe9\n"].concat(),
+            );
+            let first = PagedTextPreview::initial(&path, &|| false).unwrap();
+            assert_eq!(first.line_count(), 100);
+            let more = first.read_more(&path, &|| false).unwrap();
+            assert_eq!(more.body(), format!("{prefix}café\n"));
+            assert_eq!(first.encoding(), PreviewEncoding::Windows1252);
+            assert_eq!(more.encoding(), first.encoding());
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn valid_utf8_word_does_not_authorize_late_invalid_bytes() {
+        let input = [
+            "ascii\n".repeat(100).as_bytes(),
+            "café\n".as_bytes(),
+            b"\xff\n",
+        ]
+        .concat();
+        let path = fixture("late-mixed", &input);
+        let first = PagedTextPreview::initial(&path, &|| false).unwrap();
+        assert_eq!(first.encoding(), PreviewEncoding::Utf8);
+        assert!(matches!(
+            first.read_more(&path, &|| false),
+            Err(PreviewPageError::DecodeFailed)
+        ));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
