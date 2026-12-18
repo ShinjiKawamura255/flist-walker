@@ -21,10 +21,9 @@ use crate::ignore_list::{
     load_ignore_terms_from_path_result,
 };
 use crate::indexer::{
-    build_from_discovery, build_index_with_metadata_cancellable_and_options,
-    execute_filelist_write_plan, find_filelist_in_first_level_cancellable,
-    is_index_build_cancelled, plan_filelist_write_cancellable, FileListWriteOptions,
-    FileListWriteReport,
+    build_from_discovery, complete_filelist_walk, execute_filelist_write_plan,
+    find_filelist_in_first_level_cancellable, is_index_build_cancelled,
+    plan_filelist_write_cancellable, FileListWriteOptions, FileListWriteReport,
 };
 use crate::path_utils::{normalize_path_for_display, output_path_bytes};
 use crate::persistence::load_persisted_roots_and_history;
@@ -823,22 +822,10 @@ fn run_cli_filelist(root: &Path, args: &Args, cancelled: &AtomicBool) -> CliFile
     if args.progress {
         eprintln!("Indexing {} for FileList creation...", root.display());
     }
-    let entries = match build_index_with_metadata_cancellable_and_options(
-        root,
-        false,
-        true,
-        true,
-        crate::indexer::WalkOptions {
-            max_depth: crate::indexer::MaxDepth::unlimited(),
-            follow_links: args.follow_links,
-        },
-        || cancelled.load(Ordering::Relaxed),
-    ) {
-        Ok(index) => index
-            .entries
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect::<Vec<_>>(),
+    let entries = match complete_filelist_walk(root, args.follow_links, || {
+        cancelled.load(Ordering::Relaxed)
+    }) {
+        Ok(entries) => entries,
         Err(error) if is_index_build_cancelled(&error) => {
             return CliFileListOutcome::CanceledBeforePlan
         }

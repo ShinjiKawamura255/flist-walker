@@ -6,9 +6,9 @@ use super::protocol::{
 };
 use super::state::{ActiveFileListWorker, PendingFileListIntent, TuiState};
 use crate::indexer::{
-    build_index_with_metadata_cancellable_and_options, execute_filelist_write_plan,
-    is_index_build_cancelled, plan_filelist_write_cancellable, FileListWriteOptions,
-    FileListWriteReport, FileListWriteStatus,
+    complete_filelist_walk, execute_filelist_write_plan, is_index_build_cancelled,
+    plan_filelist_write_cancellable, FileListWriteOptions, FileListWriteReport,
+    FileListWriteStatus,
 };
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -134,22 +134,8 @@ pub(super) fn build_filelist_snapshot<C>(
 where
     C: Fn() -> bool,
 {
-    let entries = match build_index_with_metadata_cancellable_and_options(
-        root,
-        false,
-        true,
-        true,
-        crate::indexer::WalkOptions {
-            max_depth: crate::indexer::MaxDepth::unlimited(),
-            follow_links,
-        },
-        should_cancel,
-    ) {
-        Ok(index) => index
-            .entries
-            .into_iter()
-            .map(|entry| entry.path)
-            .collect::<Vec<_>>(),
+    let entries = match complete_filelist_walk(root, follow_links, should_cancel) {
+        Ok(entries) => entries,
         Err(error) if is_index_build_cancelled(&error) => {
             return Err(Box::new(canceled_filelist_report(root)));
         }
@@ -167,9 +153,10 @@ where
             }));
         }
     };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
     Ok(entries
         .into_iter()
-        .filter(|entry| !is_root_filelist_entry(root, entry))
+        .filter(|entry| !is_root_filelist_entry(&root, entry))
         .collect())
 }
 
@@ -185,7 +172,6 @@ pub(super) fn canceled_filelist_report(root: &Path) -> FileListWriteReport {
 }
 
 pub(super) fn is_root_filelist_entry(root: &Path, entry: &Path) -> bool {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let Ok(relative) = entry.strip_prefix(root) else {
         return false;
     };
@@ -248,7 +234,12 @@ pub(super) fn settle_filelist_discovery(
             }
             return None;
         }
-        Some(PendingFileListIntent::CancelExit) => return Some(TuiExit::Cancelled),
+        Some(PendingFileListIntent::CancelExit) => {
+            return Some(match settlement {
+                FileListDiscoverySettlement::Failed(error) => TuiExit::Failed(error),
+                _ => TuiExit::Cancelled,
+            });
+        }
         None => {}
     }
     match settlement {

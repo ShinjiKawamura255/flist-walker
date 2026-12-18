@@ -82,9 +82,43 @@ pub fn walk_entries_cancellable_with_options<C>(
 where
     C: Fn() -> bool,
 {
+    collect_entries(root, include_files, include_dirs, options, should_cancel)
+        .map(|(paths, _)| paths)
+}
+
+pub(crate) fn complete_filelist_walk(
+    root: &Path,
+    follow_links: bool,
+    should_cancel: impl Fn() -> bool,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if should_cancel() {
+        return Err(super::IndexBuildCancelled.into());
+    }
+    let (paths, errors) = collect_entries(
+        &root.canonicalize()?,
+        true,
+        true,
+        WalkOptions {
+            max_depth: MaxDepth::unlimited(),
+            follow_links,
+        },
+        should_cancel,
+    )
+    .map_err(|_| super::IndexBuildCancelled)?;
+    anyhow::ensure!(errors == 0, "Walker scan incomplete ({errors} enumeration errors). No FileList was changed. Check access and retry.");
+    Ok(paths)
+}
+
+fn collect_entries(
+    root: &Path,
+    include_files: bool,
+    include_dirs: bool,
+    options: WalkOptions,
+    should_cancel: impl Fn() -> bool,
+) -> Result<(Vec<PathBuf>, usize), WalkCancelled> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
-    visit(
+    let errors = visit(
         root,
         options,
         include_files,
@@ -99,7 +133,7 @@ where
         },
     )?;
     files.extend(dirs);
-    Ok(files)
+    Ok((files, errors))
 }
 
 // Use the adaptive serial fast path for complete batch traversal. It shares
@@ -112,7 +146,7 @@ fn visit<F, C>(
     include_dirs: bool,
     should_cancel: &C,
     on_entry: &mut F,
-) -> Result<(), WalkCancelled>
+) -> Result<usize, WalkCancelled>
 where
     F: FnMut(PathBuf, bool),
     C: Fn() -> bool,
@@ -126,7 +160,7 @@ where
             false
         }
     };
-    crate::walker_runtime::walk_adaptive_with_options(
+    let metrics = crate::walker_runtime::walk_adaptive_with_options(
         root,
         1,
         1,
@@ -155,7 +189,7 @@ where
     if stop() {
         Err(WalkCancelled)
     } else {
-        Ok(())
+        Ok(metrics.read_dir_errors)
     }
 }
 
@@ -229,6 +263,7 @@ where
         &should_cancel,
         &mut |path, _| on_entry(path),
     )
+    .map(|_| ())
 }
 
 pub fn walk_entries_with_options(

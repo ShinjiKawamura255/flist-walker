@@ -3805,3 +3805,166 @@ fn follow_links_tui_search_and_fresh_filelist_keep_link_options() {
         .iter()
         .any(|path| path.ends_with("linked.txt")));
 }
+
+#[test]
+fn tc_166_discovery_cancel_supersedes_selection_until_settlement() {
+    for select_first in [true, false] {
+        let mut state = TuiState::new("");
+        state.results = test_rows(vec![(PathBuf::from("selected/a.txt"), 1.0)]);
+        let discovery = state.open_filelist_if_ready().unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        if select_first {
+            assert!(matches!(handle_key(&mut state, enter), KeyAction::Select));
+            state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+        }
+        let cancel = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(route_key(&mut state, cancel), KeyAction::Continue));
+        assert_eq!(
+            state.pending_filelist_intent,
+            Some(PendingFileListIntent::CancelExit)
+        );
+        assert!(discovery.cancel.load(Ordering::Acquire));
+        if matches!(handle_key(&mut state, enter), KeyAction::Select) {
+            state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+        }
+        assert!(matches!(
+            settle_filelist_discovery_for_test(
+                &mut state,
+                discovery.request_id,
+                &discovery.root,
+                FileListDiscoverySettlement::Completed(None)
+            ),
+            Some(TuiExit::Cancelled)
+        ));
+        assert!(state.pending_filelist_intent.is_none());
+    }
+}
+
+#[test]
+fn tc_162_paste_requires_matching_results_before_row_actions() {
+    let mut state = TuiState::new("");
+    state.root = PathBuf::from("root");
+    let a = state.root.join("alpha/a.txt");
+    let b = state.root.join("beta/b.txt");
+    state.set_results(test_rows(vec![(a.clone(), 1.0)]), None);
+    let old = state.next_search_request(state.root.clone(), 1);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let open = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let reveal = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+    let check = |state: &mut TuiState| {
+        for key in [
+            enter,
+            open,
+            reveal,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        ] {
+            assert!(matches!(route_key(state, key), KeyAction::Continue));
+        }
+        assert!(state.pinned.is_empty());
+        state.pinned.push(a.clone());
+        assert!(matches!(route_key(state, enter), KeyAction::Select));
+        assert_eq!(selected_paths(state), vec![a.clone()]);
+        assert!(matches!(route_key(state, open), KeyAction::Continue));
+        state.pinned.clear();
+    };
+    insert_paste(&mut state, "beta");
+    check(&mut state);
+    state.last_query_change = None;
+    let new = state.next_search_request(state.root.clone(), 1);
+    check(&mut state);
+    apply_search_response(
+        &mut state,
+        old.request_id,
+        &old.root,
+        &old.query,
+        old.options,
+        test_rows(vec![(a.clone(), 1.0)]),
+        None,
+    );
+    check(&mut state);
+    apply_search_response(
+        &mut state,
+        new.request_id,
+        &new.root,
+        &new.query,
+        new.options,
+        test_rows(vec![(b.clone(), 1.0)]),
+        None,
+    );
+    assert!(matches!(route_key(&mut state, enter), KeyAction::Select));
+    assert_eq!(selected_paths(&state), vec![b]);
+    for key in [open, reveal] {
+        assert!(matches!(
+            route_key(&mut state, key),
+            KeyAction::DispatchAction(_)
+        ));
+    }
+    for error in [None, Some("invalid query".to_string())] {
+        insert_paste(&mut state, "!");
+        let req = state.next_search_request(state.root.clone(), 1);
+        apply_search_response(
+            &mut state,
+            req.request_id,
+            &req.root,
+            &req.query,
+            req.options,
+            test_rows(vec![]),
+            error,
+        );
+        assert!(matches!(route_key(&mut state, enter), KeyAction::Continue));
+        assert!(selected_paths(&state).is_empty());
+    }
+}
+
+#[test]
+fn tc_166_missing_walk_root_cannot_produce_empty_filelist() {
+    let temp = TestTempDir::new("missing-walk");
+    let root = temp.path.join("gone");
+    let error = build_filelist_snapshot(&root, false, &|| false).unwrap_err();
+    assert_eq!(error.status, FileListWriteStatus::Failed);
+    assert!(error.committed.is_empty());
+    assert!(!root.exists());
+}
+
+#[test]
+fn tc_162_enter_hint_counts_filtered_pins_not_scrolled_rows() {
+    let mut state = TuiState::new("");
+    state.preview_preferred = false;
+    let a = PathBuf::from("a/path.txt");
+    let b = PathBuf::from("b/path.txt");
+    let draw = |state: &mut TuiState, width| {
+        let mut output = Vec::new();
+        DisplayCache::default()
+            .draw_at(&mut output, state, false, width, 5)
+            .unwrap();
+        String::from_utf8(output).unwrap()
+    };
+    state.set_results(test_rows(vec![(a.clone(), 1.0), (b.clone(), 0.5)]), None);
+    assert!(draw(&mut state, 48).contains("FlistWalker CLI"));
+    let pin = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    handle_key(&mut state, pin);
+    state.move_selection(1);
+    handle_key(&mut state, pin);
+    assert!(draw(&mut state, 48).contains("Enter: 2 pins (0 hidden)"));
+    state.set_results(test_rows(vec![(b.clone(), 1.0)]), None);
+    assert!(draw(&mut state, 24).contains("Enter: 2 pins (1 hidden)"));
+    assert_eq!(selected_paths(&state), vec![a.clone(), b.clone()]);
+    handle_key(&mut state, pin);
+    assert!(draw(&mut state, 18).contains("Enter 1 / 1 hidden"));
+    assert_eq!(selected_paths(&state), vec![a]);
+    assert_eq!(state.current_path(), Some(&b));
+}
+
+#[test]
+fn tc_166_discovery_cancel_reports_worker_failure() {
+    let mut state = TuiState::new("");
+    let request = state.open_filelist_if_ready().unwrap();
+    state.record_filelist_intent(PendingFileListIntent::CancelExit);
+    assert!(matches!(
+        settle_filelist_discovery_for_test(
+            &mut state, request.request_id, &request.root,
+            FileListDiscoverySettlement::Failed("worker disconnected".into()),
+        ),
+        Some(TuiExit::Failed(error)) if error == "worker disconnected"
+    ));
+}

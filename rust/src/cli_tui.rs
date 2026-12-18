@@ -407,7 +407,7 @@ fn run_event_loop<W: Write>(
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let preview_path_before = state.current_path().cloned();
                     let preview_preferred_before = state.preview_preferred;
-                    match handle_key(&mut state, key) {
+                    match route_key(&mut state, key) {
                         KeyAction::OpenPresets => {
                             if state.pending_preset.is_none() {
                                 state.open_presets();
@@ -427,14 +427,6 @@ fn run_event_loop<W: Write>(
                                 state.preset_exit_pending = Some(TuiExit::Cancelled);
                                 state.status = "Waiting for preset operation to settle...".into();
                                 state.dirty = true;
-                                continue;
-                            }
-                            if state.active_filelist.is_some() {
-                                if state.active_filelist_is_discovery() {
-                                    state.cancel_active_filelist();
-                                    continue;
-                                }
-                                state.record_filelist_intent(PendingFileListIntent::CancelExit);
                                 continue;
                             }
                             cancellation.store(true, Ordering::Release);
@@ -602,7 +594,7 @@ fn prepare_source_transition(
     action_freshness: &TuiActionFreshness,
     root: &Path,
 ) {
-    state.pinned.clear();
+    state.clear_pins();
     state.clear_preview();
     state.active_action_request = None;
     action_freshness.activate(0, root);
@@ -740,6 +732,27 @@ fn apply_action_response(
     state.active_action_request = None;
     state.status = tui_action_status(report);
     state.dirty = true;
+}
+
+// Both discovery and creation own deferred exits until the worker has settled.
+fn route_key(state: &mut TuiState, key: crossterm::event::KeyEvent) -> KeyAction {
+    match handle_key(state, key) {
+        KeyAction::Cancel if state.active_filelist.is_some() => {
+            state.record_filelist_intent(PendingFileListIntent::CancelExit);
+            KeyAction::Continue
+        }
+        action @ (KeyAction::Select | KeyAction::DispatchAction(_))
+            if state.awaiting_input_results
+                && (state.pinned.is_empty() || !matches!(action, KeyAction::Select)) =>
+        {
+            if state.last_query_change.is_some() || state.active_search_request_id.is_some() {
+                state.status = "Waiting for current results. Confirm again when ready.".into();
+            }
+            state.dirty = true;
+            KeyAction::Continue
+        }
+        action => action,
+    }
 }
 
 fn tui_action_status(report: &AuthorizedActionReport) -> String {
