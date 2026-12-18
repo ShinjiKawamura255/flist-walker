@@ -12,7 +12,19 @@ const RENEW: Duration = Duration::from_secs(60);
 
 // Never unlink this file: simultaneous clients must lock the same object.
 // A non-cooperating filesystem is not a reason to bypass the lock.
-fn lock_guard(path: &Path, create: bool) -> Result<Option<File>> {
+struct GuardLock(File);
+
+impl Drop for GuardLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive even
+        // after close. End ownership at the transaction boundary explicitly.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "Could not unlock FileList guard");
+        }
+    }
+}
+
+fn lock_guard(path: &Path, create: bool) -> Result<Option<GuardLock>> {
     if create {
         if let Some(m) = regular(path)? {
             ensure!(m.len() == 0, "Unexpected FileList guard");
@@ -28,7 +40,7 @@ fn lock_guard(path: &Path, create: bool) -> Result<Option<File>> {
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
     let file = options.open(path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(GuardLock(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -37,8 +49,8 @@ fn lock_guard(path: &Path, create: bool) -> Result<Option<File>> {
 // Acquire guards in one order. Never create or remove legacy files. If an
 // older installation has used this folder, fence its commits as well.
 struct Gate {
-    _primary: File,
-    legacy: Option<File>,
+    _primary: GuardLock,
+    legacy: Option<GuardLock>,
 }
 
 fn gate(root: &Path) -> Result<Option<Gate>> {
@@ -205,6 +217,30 @@ mod tests {
     use super::super::tests::age_lease;
     use super::*;
     use crate::indexer::tests::TempDir;
+
+    // A fork can retain the open file description until the child execs.
+    #[cfg(unix)]
+    #[test]
+    fn tc_238_completed_transaction_releases_guard_despite_inherited_descriptor() {
+        let tmp = TempDir::new("guard-inherited");
+        let root = tmp.path();
+        let mut owner = Claim::take(root).unwrap().unwrap();
+        owner.seal().unwrap();
+        let inherited = owner
+            .sealed
+            .as_ref()
+            .unwrap()
+            ._primary
+            .0
+            .try_clone()
+            .unwrap();
+        assert!(gate(root).unwrap().is_none());
+        drop(owner);
+        assert!(!root.join(LOCK).exists());
+        let next = Claim::take(root).unwrap().expect("subsequent manual write");
+        drop(inherited);
+        assert!(next.current());
+    }
 
     #[test]
     fn tc_238_progress_renews_but_expired_leases_cannot_revive() {
