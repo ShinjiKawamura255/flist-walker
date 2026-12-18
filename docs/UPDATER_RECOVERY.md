@@ -2,9 +2,15 @@
 
 This runbook covers one local FlistWalker installation that reports an ambiguous or recovery-required update state. It preserves evidence and restores service without guessing which updater artifact is authoritative. If a released asset, signature, checksum, update feed, or multiple installations may be affected, use [RELEASE_INCIDENT_RUNBOOK.md](RELEASE_INCIDENT_RUNBOOK.md) instead.
 
+## If the App Does Not Reopen
+
+Once the updater has finished, reopen FlistWalker once to check the result. If **Previous Update Failed** confirms that the previous version was restored and verified, you can resume work and retry the update later. A missing message alone does not establish which version is installed. Check the running version before retrying.
+
 ## When To Use This Runbook
 
 Use it when startup or update refuses a new update because transaction evidence is incomplete, inconsistent, or still present. Typical evidence includes updater marker, lock, acknowledgement, helper, new, backup, failed, or temporary files in the installation directory.
+
+When **Previous Update Failed** says recovery could not be verified, closing the warning leaves updates blocked for that session. Do not use `fw --update` to bypass the warning. The diagnostic record remains in place while recovery is pending. If an updater is still running, let it finish before assessing the installation.
 
 ## Stop And Preserve
 

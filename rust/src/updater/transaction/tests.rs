@@ -751,6 +751,20 @@ fn tc159_precommit_failure_rolls_back_applied_sidecars() {
         Phase::RolledBack
     );
     assert_eq!(process.restart_calls(), 0);
+    let marker = read_marker(prepared.marker_path()).unwrap();
+    verify_bundle_hashes(&fixture.root, &marker, false).unwrap();
+    write_failure_record(&fixture.root, &marker.transaction_id, &result.unwrap_err()).unwrap();
+    assert_eq!(
+        recover_transaction(prepared.marker_path(), &TestProcessProbe::none_alive()).unwrap(),
+        RecoveryOutcome::RolledBack
+    );
+    let notice = take_failure_record(&current_exe).unwrap().unwrap();
+    assert!(
+        notice.contains("previous version was restored and verified"),
+        "{notice}"
+    );
+    assert!(notice.contains("resume work"));
+    assert!(take_failure_record(&current_exe).unwrap().is_none());
 }
 
 #[test]
@@ -1838,4 +1852,16 @@ fn regression_manual_self_update_process_environment_contract() {
         helper.find("$psi.EnvironmentVariables.Remove('FLISTWALKER_UPDATE_SIGNING_KEY_HEX')")
             < helper.find("[System.Diagnostics.Process]::Start($psi)")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn tc159_dangling_recovery_evidence_cannot_be_treated_as_absent() {
+    for name in [MARKER_FILE_NAME, LOCK_FILE_NAME] {
+        let fixture = Fixture::new();
+        let evidence = fixture.root.join(name);
+        std::os::unix::fs::symlink("missing", &evidence).unwrap();
+        assert!(recover_current_installation(&fixture.current_exe()).is_err());
+        assert_eq!(fs::read_link(evidence).unwrap(), Path::new("missing"));
+    }
 }

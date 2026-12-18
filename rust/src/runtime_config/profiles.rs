@@ -42,12 +42,27 @@ fn inherit_gui_config_locked(path: &Path) -> Result<Option<RuntimeConfig>> {
     // also serializes copying against GUI migration out of an older location.
     let _gui_lock = acquire_sidecar_lock(&gui_path, Duration::from_secs(5))
         .context("failed to lock GUI config while copying CLI settings")?;
-    let mut sources = vec![gui_path.clone()];
-    sources.extend(legacy_runtime_config_file_paths(&gui_path));
-    copy_first_config_locked(path, &sources)
+    copy_first_config_locked(path, &gui_sources(gui_path))
 }
 
-fn copy_first_config_locked(path: &Path, sources: &[PathBuf]) -> Result<Option<RuntimeConfig>> {
+fn gui_sources(gui_path: PathBuf) -> Vec<PathBuf> {
+    let mut sources = vec![gui_path.clone()];
+    sources.extend(legacy_runtime_config_file_paths(&gui_path));
+    sources
+}
+
+// Update-only invocations do not initialize settings or apply developer
+// overrides. Consult the same source the CLI would load, without writing it.
+pub(crate) fn cli_update_opt_out() -> bool {
+    let Some(base) = settings_base_dir() else {
+        return false;
+    };
+    let mut paths = vec![base.join(CLI_RUNTIME_CONFIG_FILE_NAME)];
+    paths.extend(gui_sources(runtime_config_file_path_in(&base)));
+    matches!(first_config(&paths), Ok(Some((_, config))) if config.disable_self_update)
+}
+
+fn first_config(sources: &[PathBuf]) -> Result<Option<(String, RuntimeConfig)>> {
     for source in sources {
         let text = match fs::read_to_string(source) {
             Ok(text) => text,
@@ -58,13 +73,19 @@ fn copy_first_config_locked(path: &Path, sources: &[PathBuf]) -> Result<Option<R
         };
         let config: RuntimeConfig = serde_json::from_str(&text)
             .with_context(|| format!("invalid runtime config at {}", source.display()))?;
-        // Copy raw JSON, not RuntimeConfig: unknown keys and developer settings
-        // must survive. Never rename, normalize, or write back to the source.
-        write_text_atomic(path, &text).context("failed to copy GUI settings to CLI config")?;
-        normalize_runtime_config_file_locked(path, &text, &config);
-        return Ok(Some(config));
+        return Ok(Some((text, config)));
     }
     Ok(None)
+}
+
+fn copy_first_config_locked(path: &Path, sources: &[PathBuf]) -> Result<Option<RuntimeConfig>> {
+    let Some((text, config)) = first_config(sources)? else {
+        return Ok(None);
+    };
+    // Copy raw JSON so unknown keys and developer settings survive.
+    write_text_atomic(path, &text).context("failed to copy GUI settings to CLI config")?;
+    normalize_runtime_config_file_locked(path, &text, &config);
+    Ok(Some(config))
 }
 
 #[cfg(test)]

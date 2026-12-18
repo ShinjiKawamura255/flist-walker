@@ -536,8 +536,14 @@ pub fn run_internal_updater_command_if_requested() -> Result<InternalUpdaterActi
 
 pub fn recover_interrupted_update_on_startup() -> Result<Option<String>> {
     let current_exe = std::env::current_exe().context("failed to resolve current executable")?;
-    transaction::recover_current_installation(&current_exe)
-        .map(|outcome| outcome.map(|value| format!("{value:?}")))
+    let outcome = transaction::recover_current_installation(&current_exe)?;
+    if matches!(
+        outcome,
+        Some(transaction::RecoveryOutcome::Deferred | transaction::RecoveryOutcome::Ambiguous)
+    ) {
+        bail!("Updater transaction still pending. Leave the installation unchanged and see docs/UPDATER_RECOVERY.md.");
+    }
+    Ok(outcome.map(|value| format!("{value:?}")))
 }
 
 fn recover_interrupted_update_after_internal_restart(

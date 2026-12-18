@@ -22,7 +22,7 @@ fn update_available_message(candidate: &UpdateCandidate) -> String {
 }
 
 pub fn run_update_command(install: bool) -> Result<ExitCode> {
-    if self_update_disabled() {
+    if self_update_disabled() || crate::runtime_config::cli_update_opt_out() {
         if install {
             eprintln!("Automatic updates are disabled.");
             return Ok(ExitCode::from(1));

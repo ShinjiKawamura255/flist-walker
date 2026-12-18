@@ -2417,3 +2417,57 @@ fn tc_237_cli_created_filelist_cache_matches_text_across_processes() {
     assert_eq!(run(&home, &args).stdout, b"xyz-new.txt\n");
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn tc_169_saved_update_opt_out_is_read_only_for_both_entrypoints() {
+    for binary in [bin_path(), fw_bin_path()] {
+        let root = test_root("saved-update-opt-out");
+        let dir = root.join(if cfg!(windows) {
+            "flistwalker"
+        } else {
+            ".flistwalker"
+        });
+        fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join(".flistwalker_cli_config.json");
+        let gui = dir.join(".flistwalker_config.json");
+        let disabled = r#"{"disable_self_update":true,"unknown":"keep"}"#;
+        let run = |flag: &str| {
+            Command::new(&binary)
+                .arg(flag)
+                .env("HOME", &root)
+                .env("USERPROFILE", &root)
+                .env("LOCALAPPDATA", &root)
+                .env("APPDATA", &root)
+                .env_remove("RUST_LOG")
+                .env_remove("FLISTWALKER_DISABLE_SELF_UPDATE")
+                .env("FLISTWALKER_FORCE_UPDATE_CHECK_FAILURE", "injected-check")
+                .output()
+                .unwrap()
+        };
+        fs::write(&cli, disabled).unwrap();
+        let check = run("--check-update");
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&check.stdout).trim(),
+            "Update checks are disabled."
+        );
+        assert!(check.stderr.is_empty());
+        let install = run("--update");
+        assert_eq!(install.status.code(), Some(1));
+        assert!(install.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&install.stderr).trim(),
+            "Automatic updates are disabled."
+        );
+        assert_eq!(fs::read_to_string(&cli).unwrap(), disabled);
+        assert!(!gui.exists());
+        fs::rename(&cli, &gui).unwrap();
+        assert!(run("--check-update").status.success());
+        assert!(!cli.exists());
+        assert_eq!(fs::read_to_string(&gui).unwrap(), disabled);
+        fs::write(&cli, r#"{"disable_self_update":false}"#).unwrap();
+        let enabled = run("--check-update");
+        assert!(String::from_utf8_lossy(&enabled.stderr).contains("injected-check"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

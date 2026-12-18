@@ -237,6 +237,10 @@ fn update_check_failure_opens_failure_dialog() {
 
 #[test]
 fn suppressed_update_check_failure_does_not_open_dialog() {
+    // The forced-failure test temporarily sets a process-wide suppression override.
+    let _env_lock = crate::env_var_test_lock()
+        .lock()
+        .expect("env var test lock");
     let root = test_root("suppressed-update-check-failure-dialog");
     fs::create_dir_all(&root).expect("create dir");
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
@@ -657,4 +661,77 @@ fn dismissing_update_install_failure_removes_manual_recovery_state() {
     manager.dismiss_install_failure();
 
     assert!(manager.state.install_failure.is_none());
+}
+
+#[test]
+fn tc159_unverified_recovery_blocks_update_after_warning_is_dismissed() {
+    let root = test_root("unverified-recovery");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let (request_id, _control) = app.shell.features.update.begin_request();
+    app.block_updates_for_recovery("Startup recovery requires attention: bad marker".into());
+    let ctx = egui::Context::default();
+    let mut draw = || {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::app::render_dialogs::render_previous_update_failure_dialog(&mut app, ui.ctx());
+        })
+    };
+    let _ = draw();
+    let output = draw();
+    let labels = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(labels.contains("separate directory"), "{labels}");
+    assert!(labels.contains("UPDATER_RECOVERY.md"));
+    assert!(!labels.contains("replace the executable"));
+    app.dismiss_previous_update_failure();
+    let manager = &mut app.shell.features.update;
+    manager.handle_response_commands(UpdateResponse::Available {
+        request_id,
+        candidate: Box::new(test_update_candidate("0.14.0")),
+    });
+    assert!(manager.state.prompt.is_none());
+    assert!(!manager.state.in_progress);
+    assert!(manager.request_startup_check_commands(false).is_empty());
+    manager.state.prompt = Some(crate::app::state::UpdatePromptState {
+        candidate: test_update_candidate("0.14.0"),
+        install_started: false,
+        skip_until_next_version: false,
+    });
+    assert!(manager
+        .start_install_commands(root.join("dummy"))
+        .unwrap()
+        .is_empty());
+    assert!(manager.state.install_failure.is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tc159_gui_update_prompt_explains_manual_relaunch() {
+    let root = test_root("restart-guidance");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let manager = &mut app.shell.features.update;
+    let (request_id, _) = manager.begin_request();
+    manager.handle_response_commands(UpdateResponse::Available {
+        request_id,
+        candidate: Box::new(test_update_candidate("0.14.0")),
+    });
+    let ctx = egui::Context::default();
+    let mut draw = || {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::app::render_dialogs::render_update_dialog(&mut app, ui.ctx());
+        })
+    };
+    let _ = draw();
+    let output = draw();
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(text) if text.galley.text().contains("reopen FlistWalker"))));
+    let _ = fs::remove_dir_all(root);
 }

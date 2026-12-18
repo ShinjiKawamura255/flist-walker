@@ -43,7 +43,7 @@ impl UpdateManager {
     }
 
     pub(super) fn request_startup_check_commands(&mut self, disabled: bool) -> Vec<UpdateCommand> {
-        if disabled {
+        if disabled || self.state.recovery_required {
             self.clear_for_disabled_update();
             return Vec::new();
         }
@@ -68,7 +68,7 @@ impl UpdateManager {
         let Some(prompt) = self.state.prompt.as_ref() else {
             return Ok(Vec::new());
         };
-        if prompt.install_started {
+        if self.state.recovery_required || prompt.install_started {
             return Ok(Vec::new());
         }
         let candidate = prompt.candidate.clone();
@@ -364,6 +364,21 @@ impl UpdateManager {
 }
 
 impl FlistWalkerApp {
+    /// Keep the installation quarantined even after the warning is dismissed.
+    pub fn block_updates_for_recovery(&mut self, message: String) {
+        let manager = &mut self.shell.features.update;
+        manager.state.recovery_required = true;
+        // from_launch may have queued a read-only update check. Its reply must
+        // never offer or authorize a new installation during this session.
+        if let Some(control) = &manager.state.active_control {
+            let _ = control.request_cancel();
+        }
+        manager.clear_request();
+        manager.state.prompt = None;
+        manager.state.install_failure = None;
+        self.set_previous_update_failure(message);
+    }
+
     pub fn set_previous_update_failure(&mut self, message: String) {
         self.shell.features.update.state.previous_update_failure =
             Some(normalize_text_for_display(&message));

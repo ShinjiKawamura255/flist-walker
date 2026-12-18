@@ -66,22 +66,25 @@
 - MUST: helper は acknowledgement 後に旧 process の終了を最大 30 秒待ち、timeout を binary commit 前失敗として扱わなければならない。
 - MUST: sidecar を先に適用し、binary 置換を唯一の commit point として最後に行わなければならない。Windows の既存 target は同一 volume の native `ReplaceFileW(target, new, backup, 0, null, null)` を updater process 内で使い、Linux の既存 target は create-new backup の同期後に同一 directory rename を使い、不在 target は同一 directory の no-overwrite hard-link promotion と source unlink を使わなければならない。
 - MUST: binary commit 前の失敗と新 process の生成失敗では、元から存在した target を検証済み backup から復元し、元から無かった target を削除して旧 bundle の hash を確認しなければならない。
+- MUST: GUI の承認画面では、更新処理が終了しても画面が戻らない場合に一度手動で起動し、復旧警告を確認するよう案内する。適用中の失敗で旧版のハッシュ検証まで完了した場合に限り、その旨と再開方法を既存の診断記録に含める。記録がなければ復元成功とは案内しない。[TC-159 の適用途中失敗](../../rust/src/updater/transaction/tests.rs) の `tc159_precommit_failure_rolls_back_applied_sidecars` と [承認画面](../../rust/src/app/tests/update_commands.rs) の `tc159_gui_update_prompt_explains_manual_relaunch` で確認する。
 - MUST: Windows の更新後 process 起動は最大3ラウンド、ラウンド間100msの bounded retry とし、canonical target が verbatim drive/UNC形式なら各ラウンドで同一 path の非verbatim表現も試さなければならない。GUI restart は生成後500ms以内に終了した process を起動失敗として扱い、新版起動失敗時は旧 bundle へ rollback して同じ起動契約で旧GUIを再起動しなければならない。新版と旧版の起動が両方失敗した場合は、両方の診断を失わず helper failure として終了しなければならない。
 - MUST: 起動時 recovery は marker phase と旧新 hash から precommit rollback、完全な committed bundle、rolled-back bundle のいずれかへ収束させなければならない。live 登録 helper が存在する transaction と同時に回復してはならず、欠落 backup、hash 不一致、不正 state 遷移、path/type 変化は ambiguous として証跡を保持し、新しい update を開始してはならない。ambiguous state の利用者向け案内は [UPDATER_RECOVERY.md](../UPDATER_RECOVERY.md) へ誘導し、未検証 artifact の削除、改名、上書きを自動または一般手順として勧めてはならない。
 - MUST: 通常のGUI/CLI起動時recoveryは最大5秒で`Deferred`を返して起動を長時間ブロックしてはならず、live helperのexecutable identityを確認できない場合は`Ambiguous`として証跡を保持しなければならない。一方、helperが起動する更新後processはrestart mode別の内部flagでcleanup handoff ownerであることを識別し、validated terminal markerのhelper PIDだけを対象にartifact無変更で最大30秒のbounded exit waitを行い、live中の一時的なidentity照会失敗でhandoffを中断してはならない。helper終了後はmarker identity/phaseを再検証し、通常のhash/classification recoveryでcommitted/rolled-back transactionをterminal cleanupへ収束させなければならない。GUI modeは回復完了後に内部flagを公開CLI引数へ渡さず通常GUIを続行し、Headless modeは回復後に終了する。30秒後も`Deferred`なら正常終了として扱ってはならない。この契約はUniversalと`fw`で共通とする。
 - MUST: hidden helper の transaction/restart failure は、marker、transaction ID、helper PID/token/path/hash を検証済みの transaction context からだけ固定 basename の versioned diagnostic record として最大 16 KiB で永続化してよい。control character を sanitize し、利用者向け文字列の共有表示境界で文中の全 `\\?\` / `\\?\UNC\` prefix を除去し、create-new temporary file と atomic no-overwrite promotion を使い、symlink/reparse/wrong type を拒否し、診断記録失敗で rollback または元 error を置き換えてはならない。rollback 後に旧 binary を再起動する場合は、その process が起動診断を読むより前に record を publish しなければならない。信頼済み install directory を確定する前の failure は永続化対象外とする。
-- MUST: 起動時は diagnostic record を bounded read して一度だけ消費し、通常の抑止可能な update-check failure と分離した `Previous Update Failed` modal へ表示しなければならない。
+- MUST: 復旧が未確定または保留の間は診断記録を消費せず、GUI は警告を閉じてもそのセッションで更新の提示・適用を禁止する。遅れて届く照会結果も破棄し、元のフォルダーを保全して別のフォルダーで再開する方法を示す。CLI の `--update` も停止する。[TC-159 の復旧後操作](../../rust/src/app/tests/update_commands.rs) の `tc159_unverified_recovery_blocks_update_after_warning_is_dismissed` と [復旧証跡の検査](../../rust/src/updater/transaction/tests.rs) で確認する。
+- MUST: 復旧状態が確定した起動時は diagnostic record を bounded read して一度だけ消費し、通常の抑止可能な update-check failure と分離した `Previous Update Failed` modal へ表示しなければならない。
 - MUST: 検証では Windows/Linux の同一 filesystem 上にある inert dummy file だけを使い、実行中 FlistWalker binary の置換または外部 application の起動を行ってはならない。
 - SHOULD: 署名公開鍵が埋め込まれていない開発用ビルドでは、自動更新を manual-only として扱える。
 - MUST: macOS では新しい release を検知しても自動置換を試みず、手動更新が必要であることを通知する。
 - MUST: 更新ダイアログは、現在提示中の target version を「次のバージョンが出るまで表示しない」として抑止できなければならず、この抑止状態は起動間で保持されなければならない。
 - MUST: 抑止済み target version 以下の更新候補は次回起動以降も再表示してはならず、より新しい version を検知した場合のみ再び更新ダイアログを表示しなければならない。
 - MUST: 起動時の更新確認が失敗した場合、失敗理由を利用者へ確認できる軽量ダイアログを表示しなければならない。ただし通常の検索/操作は継続可能でなければならない。
-- MUST: 更新候補の承認後に staging、manifest、signature、checksum、network、または activation が失敗した場合、提示中の `Update Available` を閉じ、現在の installation が変更されていないこと、失敗詳細、候補 release URL、および可能な場合は同一 variant の binary と checksum manifest を使う手動復旧手順を専用ダイアログへ表示しなければならない。同じ失敗後に `Update Available` だけを再表示してはならない。
+- MUST: 更新候補の承認後に staging、manifest、signature、checksum、network、または activation が失敗し、復旧待ちの状態でない場合、提示中の `Update Available` を閉じ、現在の installation が変更されていないこと、失敗詳細、候補 release URL、および可能な場合は同一 variant の binary と checksum manifest を使う手動復旧手順を専用ダイアログへ表示しなければならない。同じ失敗後に `Update Available` だけを再表示してはならない。
 - MUST: update worker 応答は request_id で相関し、stale 応答が新しい prompt / failure / install_started 状態を上書きしてはならない。
 - MUST: update check / install が失敗、抑止、または supersede された場合、pending / in_progress 状態は解放され、通常操作を継続できなければならない。
 - SHOULD: 上記の起動時更新確認失敗ダイアログは、「今後この種の起動時エラーを表示しない」として抑止でき、この設定は起動間で保持される。
 - MUST: `FLISTWALKER_DISABLE_SELF_UPDATE` が truthy な場合、または実行中バイナリと同一ディレクトリに `FLISTWALKER_DISABLE_SELF_UPDATE` というファイルが存在する場合、起動時の更新確認、更新ダイアログ表示、更新適用開始を行ってはならない。
+- MUST: `--check-update` と `--update` は、専用・統合版ともに CLI 設定と初回引継ぎ候補を SP-016 の順に参照し、`disable_self_update=true` でも照会前に停止する。明示更新だけでは設定の作成・移行・正規化を行わず、環境変数と無効化ファイルによる停止条件を維持する。[TC-169](../../rust/tests/cli_contract.rs) の `tc_169_saved_update_opt_out_is_read_only_for_both_entrypoints` で確認する。
 - MUST: 手動試験用 override 環境変数（更新 feed URL 差し替え、同一 version 許可、downgrade 許可）は内部検証専用とし、README、release note、配布物、ユーザ向けヘルプへ露出してはならない。
 - SHOULD: 内部検証用に `FLISTWALKER_FORCE_UPDATE_CHECK_FAILURE` を受け付け、起動時更新確認を意図的に失敗させて失敗ダイアログを強制表示できる。
 - SHOULD: 更新チェック失敗やダウンロード失敗は通常の検索/操作を妨げない。
