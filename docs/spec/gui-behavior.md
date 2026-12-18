@@ -236,6 +236,8 @@
 - SHOULD: non-required scheduled profile は大きな seed/event budget と一時 root 上の実 worker soak を実行し、ログを artifact として保持する。
 
 ## SP-025 段階的テキストプレビューと色分け
+
+- 追加読込の境界で CRLF やコメント終端が分かれても、次の行の列番号とコメント終了後の色を連続読込と一致させる。[TC-219](../../rust/src/ui_model/paged_preview.rs)
 ### Requirements
 - MUST: GUIのファイル情報は初回本文成否と独立し、binary・empty・本文権限エラー・削除・リンク切れでも取得可能な `Size:` / `Created:` / `Updated:` と本文の理由を表示する。取得不能は `<unavailable>` とし、作成日時へ ctime を代用しない。リンクには既存の `Target ` 接頭辞と `Target:` を維持する。日時は SP-010 のシステムタイムゾーン表示を共用する。初回失敗にも明示Reloadを提供し、情報を再取得する。同じタブ・パスの初回失敗表示を自動で再確認する間は、[Reload を同じ位置に表示したまま無効にする](../../rust/src/app/tests/paged_preview.rs)（`initial_error_reload_stays_visible_but_disabled_during_same_path_refresh`）。メタデータだけを既存preview workerで取得し、本文と同じrequest/tab/path identityで反映する。情報表示のためにon-demand本文を開かず、UI I/O・再帰サイズ計算・独立cacheを追加しない。
 - MUST: GUI のファイルプレビューは最初に100論理行または64 KiBの先着上限まで読み、利用者が `Load more` を選ぶたびに最大500追加行または256 KiBを読み込む。累計は5,000行または1 MiBの先着上限とし、終端と上限を区別する。全体行数の事前走査は行わない。
