@@ -1164,6 +1164,55 @@ fn tc_241_order_and_failure_across_concurrent_directories() -> Result<()> {
 }
 
 #[test]
+fn tc_241_first_scan_failure_survives_earlier_sibling_cancellation() -> Result<()> {
+    let tmp = TempDir::new("first-scan-failure");
+    let (file, pc) = fixture(&tmp);
+    let original = fs::read(&file)?;
+    let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    let result = run_with(
+        &file,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+        |_, body, cancel| {
+            refresh::enumerate(body, cancel, |dir, budget| {
+                let mut rows = refresh::Listing::default();
+                match dir {
+                    "" => {
+                        rows.push(dir, "a", true, budget)?;
+                        rows.push(dir, "b", true, budget)?;
+                    }
+                    "a/" => {
+                        // Force the first slot to observe the second slot's failure.
+                        let until = std::time::Instant::now() + Duration::from_secs(3);
+                        while !budget.is_stopped() {
+                            ensure!(
+                                std::time::Instant::now() < until,
+                                "b/ did not stop the scan"
+                            );
+                            std::thread::yield_now();
+                        }
+                        rows.push(dir, "next", false, budget)?;
+                    }
+                    "b/" => bail!("Could not scan b/: permission denied"),
+                    _ => unreachable!(),
+                }
+                Ok(rows)
+            })
+        },
+    );
+    let error = result.err().context("Partial update accepted")?;
+    assert_eq!(error.to_string(), "Could not scan b/: permission denied");
+    assert_eq!(fs::read(&file)?, original);
+    assert!(!file.parent().unwrap().join(CHECK).exists());
+    assert!(!file.parent().unwrap().join(LOCK).exists());
+    Ok(())
+}
+
+#[test]
 fn tc_241_refresh_cancellation_and_legacy_separators() -> Result<()> {
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let result = refresh::enumerate(
