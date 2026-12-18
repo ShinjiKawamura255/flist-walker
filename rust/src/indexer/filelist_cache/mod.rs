@@ -5,12 +5,17 @@ mod encoder;
 mod paths;
 mod reader;
 mod shared;
+mod spool;
+pub(super) use encoder::{Generated, Generator};
+pub(super) use spool::Spool;
 mod version;
 use super::filelist_writer::FileSystemObjectIdentity;
 pub(super) use shared::{artifact_name, generated};
 
 use crate::path_bitmap::BLOCK;
-use encoder::{build, Image};
+#[cfg(test)]
+use encoder::build;
+use encoder::Image;
 pub(super) use paths::safe_relative;
 use sha2::{Digest, Sha256};
 use std::{
@@ -55,6 +60,7 @@ const BLOCK_BYTES: usize = 40 * 1024;
 // Directory flags. Older readers reject unknown values and parse the original.
 const NESTED: u8 = 1;
 const LOGICAL_ROWS: u8 = 2;
+const KINDS: u8 = 4;
 
 #[cfg(test)]
 thread_local! {
@@ -172,6 +178,7 @@ fn block_limit(body_len: usize) -> usize {
 }
 
 struct Span {
+    has_kinds: bool,
     start: usize,
     len: usize,
     count: usize,
@@ -190,6 +197,39 @@ pub(super) struct Reuse {
     spans: std::collections::VecDeque<Span>,
 }
 
+pub(super) fn current_kinds(
+    list: &Path,
+    text: &[u8],
+    kinds: &[u8],
+    cancel: &impl Fn() -> bool,
+) -> bool {
+    if kinds.is_empty() || !(MIN..=MAX).contains(&text.len()) {
+        return true;
+    }
+    let Some(hash) = checksum(kinds, cancel) else {
+        return false;
+    };
+    let Some(source) = checksum(text, cancel) else {
+        return false;
+    };
+    let current = |cache: reader::Cache| {
+        cache.kind_digest() == Some(hash.as_slice())
+            && cache.matches_source(list, text.len(), source)
+    };
+    reader::Cache::portable(list, text.len(), cancel).is_some_and(current)
+        && (slot(list).is_none()
+            || reader::Cache::read_index(list, text.len(), cancel).is_some_and(current))
+}
+
+// Header edits keep the same body and order. Reuse only hints from a fully
+// validated read of the old list. The transaction revalidates it before commit.
+pub(super) fn preserved_kinds(list: &Path, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
+    let Lookup::Cached(hit) = lookup(list, list.parent()?, None, cancel).ok()?? else {
+        return None;
+    };
+    hit.kinds.iter().any(|&code| code != 0).then_some(hit.kinds)
+}
+
 pub(super) fn prepare_reuse(
     list: &Path,
     original: &[u8],
@@ -199,6 +239,7 @@ pub(super) fn prepare_reuse(
     reader::Cache::read_index(list, original.len(), cancel)?.reuse(list, original, changes, cancel)
 }
 
+#[cfg(test)]
 fn seal(list: &Path, text: &[u8], image: Image, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
     // Hashing the planned bytes alone would risk binding stale content to
     // a newer file if an editor saved between the root commit and publish.
@@ -282,9 +323,10 @@ pub(super) fn publish_detailed(
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
 ) -> Result<(), CacheSkip> {
-    publish_inner(list, text, cancel, reuse, None)
+    publish_inner(list, text, cancel, reuse, None, &[])
 }
 
+#[cfg(test)]
 pub(super) fn publish_created(
     list: &Path,
     parent: &FileSystemObjectIdentity,
@@ -292,16 +334,17 @@ pub(super) fn publish_created(
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
 ) -> Result<(), CacheSkip> {
-    publish_inner(list, text, cancel, reuse, Some(parent))
+    publish_inner(list, text, cancel, reuse, Some(parent), &[])
 }
 
 // Read-only inspection may populate a private cache, never the shared folder.
-fn publish_inner(
+pub(super) fn publish_inner(
     list: &Path,
     text: &[u8],
     cancel: &impl Fn() -> bool,
     reuse: Option<Reuse>,
     parent: Option<&FileSystemObjectIdentity>,
+    kinds: &[u8],
 ) -> Result<(), CacheSkip> {
     use CacheSkip::*;
     if text.len() < MIN {
@@ -325,18 +368,108 @@ fn publish_inner(
     if local.is_none() && parent.is_none() {
         return Err(Storage);
     }
+    let image = encoder::build_with_kinds(list, [0; 32], text, cancel, reuse, kinds)?;
+    let digest = checksum(text, cancel).ok_or(Canceled)?;
+    publish_image(
+        list,
+        parent,
+        before,
+        local,
+        &image,
+        text.len(),
+        digest,
+        cancel,
+    )
+}
+
+type Slot = (PathBuf, [u8; 32]);
+
+impl Generated {
+    pub(super) fn publish(
+        &self,
+        list: &Path,
+        parent: &FileSystemObjectIdentity,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<(), CacheSkip> {
+        #[cfg(target_os = "linux")]
+        version::wait_after_replace(list, cancel);
+        let (_, before) = version::open(list, self.size).ok_or(CacheSkip::SourceUnavailable)?;
+        let local = slot(list).filter(|(path, _)| prepare_store(path).is_some());
+        publish_image(
+            list,
+            Some(parent),
+            before,
+            local,
+            &self.image,
+            self.size,
+            self.digest,
+            cancel,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_image(
+    list: &Path,
+    parent: Option<&FileSystemObjectIdentity>,
+    before: version::Observation,
+    local: Option<Slot>,
+    image: &Image,
+    size: usize,
+    digest: [u8; 32],
+    cancel: &impl Fn() -> bool,
+) -> Result<(), CacheSkip> {
+    use CacheSkip::*;
+    // Bind the staged frames to the committed file, never just to the planned digest.
+    let (mut file, now) = version::open(list, size).ok_or(SourceUnavailable)?;
+    let mut hash = Sha256::new();
+    if now != before
+        || scan(&mut file, size, cancel, |part| {
+            hash.update(part);
+            Some(())
+        })
+        .is_none()
+        || <[u8; 32]>::from(hash.finalize()) != digest
+        || version::open(list, size).is_none_or(|(_, v)| v != before)
+    {
+        return Err(if cancel() { Canceled } else { Verification });
+    }
+    let stamp = match before {
+        version::Observation::Generation(value) => Stamp::Generation(value),
+        version::Observation::Identity(_) => Stamp::Content(digest),
+    };
     let key = local.as_ref().map_or([0; 32], |(_, key)| *key);
-    let image = build(list, key, text, cancel, reuse)?;
-    let mut bytes = seal(list, text, image, cancel).ok_or_else(|| {
-        if cancel() {
-            Canceled
-        } else {
-            Verification
+    let mut header = image.header(key, stamp, cancel).ok_or(Canceled)?;
+    let saved = local.and_then(|(path, _)| {
+        if !private(path.parent()?) || cancel() {
+            return None;
         }
-    })?;
-    let saved = local.and_then(|(path, _)| store_image(&path, &bytes, cancel));
+        crate::fs_atomic::write_stream_atomic(
+            &path,
+            |out| image.write(out, &header, cancel),
+            Default::default(),
+            |_| {
+                if cancel() {
+                    Err(std::io::Error::other("Canceled"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .ok()
+    });
     if let Some(parent) = parent {
-        shared::save(list, parent, before, text, &mut bytes, cancel).ok_or_else(|| {
+        shared::save(
+            list,
+            parent,
+            before,
+            size,
+            digest,
+            image,
+            &mut header,
+            cancel,
+        )
+        .ok_or_else(|| {
             if cancel() {
                 Canceled
             } else if saved.is_some() {
@@ -370,11 +503,30 @@ fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<
 // every entry while streaming to the GUI. Ranges are checked UTF-8 lines.
 pub(super) struct Hit {
     portable: bool,
+    kinds: Vec<u8>,
     text: String,
     ranges: Vec<std::ops::Range<u32>>,
     pub(super) projected_total: Option<usize>,
 }
 impl Hit {
+    pub(super) fn rows<'a>(
+        &'a self,
+        root: &'a Path,
+    ) -> impl Iterator<Item = (PathBuf, Option<crate::entry::EntryKind>)> + 'a {
+        use crate::entry::{EntryDisplayKind, EntryKind};
+        self.paths(root).zip(self.kinds.iter().map(|code| {
+            let display = match code {
+                1 => EntryDisplayKind::File,
+                2 => EntryDisplayKind::Dir,
+                3 => EntryDisplayKind::Link,
+                _ => return None,
+            };
+            Some(EntryKind {
+                display,
+                is_dir: None,
+            })
+        }))
+    }
     pub(super) fn paths<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
         self.ranges.iter().map(move |r| {
             let relative = &self.text[r.start as usize..r.end as usize];
@@ -427,10 +579,16 @@ pub(super) fn lookup(
         }
         let local = reader::Cache::read_index(list, size, cancel);
         if let Some(cache) = local {
-            // A legacy content-only slot must not force a full read when a
-            // newer portable index can use this client's change indicator.
-            if cache.needs_digest() && version::observe(list, size).is_some() {
-                if let Some(shared) = reader::Cache::portable(list, size, cancel) {
+            // A peer can update kinds without replacing FileList.txt. Prefer
+            // verified shared hints if the local slot is older or path-only.
+            // A legacy digest-only slot may also use the peer generation proof.
+            if let Some(shared) =
+                reader::Cache::portable_unless_same(list, size, cache.kind_digest(), cancel)
+            {
+                if (shared.kind_digest().is_some()
+                    || cache.needs_digest() && cache.kind_digest().is_none())
+                    && version::observe(list, size).is_some()
+                {
                     return shared.lookup_shared(list, size, q, cancel);
                 }
             }

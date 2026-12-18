@@ -11,8 +11,7 @@ pub enum EntryDisplayKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryKind {
     pub display: EntryDisplayKind,
-    /// Target directory state. `None` is used only for a link whose target
-    /// has not been resolved yet, or for an entry that is not file-like.
+    /// None for a display-only FileList hint, unresolved link, or non-file target.
     pub is_dir: Option<bool>,
 }
 
@@ -53,7 +52,7 @@ impl EntryKind {
     }
 
     pub const fn needs_resolution(self) -> bool {
-        matches!(self.display, EntryDisplayKind::Link) && self.is_dir.is_none()
+        !matches!(self.display, EntryDisplayKind::Other) && self.is_dir.is_none()
     }
 
     pub const fn is_link(self) -> bool {
@@ -61,6 +60,9 @@ impl EntryKind {
     }
 
     pub const fn is_visible_for_flags(self, include_files: bool, include_dirs: bool) -> bool {
+        if self.needs_resolution() {
+            return include_files && include_dirs;
+        }
         match self.display {
             EntryDisplayKind::File => include_files,
             EntryDisplayKind::Dir => include_dirs,

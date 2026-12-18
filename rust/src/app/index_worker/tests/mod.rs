@@ -2711,3 +2711,74 @@ fn tc_165_creation_rejects_unreadable_subtree_but_search_continues() {
     assert_eq!(scan(true), (Ok(IndexSource::Walker), true));
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn tc_237_nested_cache_hints_survive_replacement() {
+    use crate::indexer::{
+        execute_filelist_write_plan_with_cache, plan_snapshot, with_test_filelist_cache,
+        WalkSnapshot,
+    };
+    let tmp = test_root("nested-hints");
+    std::fs::create_dir_all(tmp.join("child")).unwrap();
+    let root = tmp.canonicalize().unwrap();
+    let child = root.join("child");
+    with_test_filelist_cache(&root.join("private"), || {
+        for dir in [&root, &child] {
+            let mut entries = WalkSnapshot::default();
+            if dir == &root {
+                entries.push(child.join("FileList.txt"), Some(EntryKind::file()));
+            }
+            for n in 0..11000 {
+                entries.push(
+                    dir.join(format!("report_{n:06}_test_document.txt")),
+                    Some(EntryKind::dir()),
+                );
+            }
+            let plan = plan_snapshot(dir, &entries, Default::default(), &|| false).unwrap();
+            assert_eq!(
+                execute_filelist_write_plan_with_cache(&plan, &|| false).1,
+                None
+            );
+        }
+        let (tx, rx) = mpsc::channel();
+        let req = IndexRequest {
+            request_id: 1,
+            tab_id: 1,
+            root: root.clone(),
+            use_filelist: true,
+            include_files: true,
+            include_dirs: true,
+            max_depth: crate::indexer::MaxDepth::unlimited(),
+            follow_links: false,
+            complete_walker_snapshot: false,
+        };
+        stream_filelist_index(
+            &tx,
+            &req,
+            &root,
+            root.join("FileList.txt"),
+            &AtomicBool::new(false),
+            &Mutex::new(HashMap::from([(1, 1)])),
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        for response in rx.try_iter() {
+            match response {
+                IndexResponse::ReplaceAll { entries, .. } => rows = entries,
+                IndexResponse::Batch { entries, .. } => rows.extend(entries),
+                _ => {}
+            }
+        }
+        assert_eq!(rows.len(), 22000);
+        for dir in [&root, &child] {
+            let row = rows
+                .iter()
+                .find(|row| row.path.parent() == Some(dir))
+                .unwrap();
+            assert_eq!(row.kind.display, EntryKind::dir().display);
+            assert!(!row.kind_known);
+            assert!(row.kind.needs_resolution());
+        }
+    });
+    std::fs::remove_dir_all(tmp).unwrap();
+}

@@ -180,6 +180,8 @@ fn observe_entry_serialization<S: serde::Serializer>(
 impl Entry {
     pub(super) fn encode(e: IndexEntry) -> Result<Self, String> {
         let kind = match e.kind.display {
+            EntryDisplayKind::File if e.kind.is_dir.is_none() => 6,
+            EntryDisplayKind::Dir if e.kind.is_dir.is_none() => 7,
             EntryDisplayKind::File => 0,
             EntryDisplayKind::Dir => 1,
             EntryDisplayKind::Link => match e.kind.is_dir {
@@ -203,6 +205,14 @@ impl Entry {
             3 => crate::entry::EntryKind::link(true),
             4 => crate::entry::EntryKind::link_unknown(),
             5 => crate::entry::EntryKind::other(),
+            6 | 7 if !self.kind_known => crate::entry::EntryKind {
+                display: if self.kind == 6 {
+                    EntryDisplayKind::File
+                } else {
+                    EntryDisplayKind::Dir
+                },
+                is_dir: None,
+            },
             _ => return Err("invalid index IPC entry kind".into()),
         };
         Ok(IndexEntry {

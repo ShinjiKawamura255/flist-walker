@@ -22,8 +22,8 @@ use crate::ignore_list::{
 };
 use crate::indexer::{
     build_from_discovery, complete_filelist_walk, execute_filelist_write_plan,
-    find_filelist_in_first_level_cancellable, is_index_build_cancelled,
-    plan_filelist_write_cancellable, FileListWriteOptions, FileListWriteReport,
+    find_filelist_in_first_level_cancellable, is_index_build_cancelled, plan_snapshot,
+    FileListWriteOptions, FileListWriteReport,
 };
 use crate::path_utils::{normalize_path_for_display, output_path_bytes};
 use crate::persistence::load_persisted_roots_and_history;
@@ -836,12 +836,7 @@ fn run_cli_filelist(root: &Path, args: &Args, cancelled: &AtomicBool) -> CliFile
         }
     };
     let should_cancel = || cancelled.load(Ordering::Relaxed);
-    let report = match plan_filelist_write_cancellable(
-        root,
-        &entries,
-        filelist_write_options(args),
-        &should_cancel,
-    ) {
+    let report = match plan_snapshot(root, &entries, filelist_write_options(args), &should_cancel) {
         Ok(plan) => execute_filelist_write_plan(&plan, &should_cancel),
         Err(report) => *report,
     };

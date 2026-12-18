@@ -708,7 +708,7 @@ where
         should_cancel,
         |row| {
             if let FileListRow::Entry(path, kind) = row {
-                on_entry(path, kind);
+                on_entry(path, kind.and_then(|k| k.is_dir));
             }
         },
     )
@@ -737,8 +737,23 @@ fn required_subsequence(query: &str) -> Option<String> {
         .max_by_key(String::len)
 }
 
+// Keep the path and any display hint together through subtree replacement.
+// Path-only callers still store a plain PathBuf.
+pub(crate) trait HierarchyEntry {
+    fn path(&self) -> &Path;
+    fn from_filelist(path: PathBuf, kind: Option<crate::entry::EntryKind>) -> Self;
+}
+impl HierarchyEntry for PathBuf {
+    fn path(&self) -> &Path {
+        self
+    }
+    fn from_filelist(path: PathBuf, _: Option<crate::entry::EntryKind>) -> Self {
+        path
+    }
+}
+
 pub(crate) enum FileListRow {
-    Entry(PathBuf, Option<bool>),
+    Entry(PathBuf, Option<crate::entry::EntryKind>),
     // Notify streaming consumers as soon as a hidden child list is found
     // so they can retain the current batch for the eventual replacement.
     NestedReference,
@@ -749,7 +764,7 @@ impl FileListRow {
         match self {
             Self::NestedReference => true,
             Self::Entry(path, kind) => {
-                *kind != Some(true)
+                kind.and_then(|k| k.is_dir) != Some(true)
                     && path != filelist
                     && path.parent() != Some(root)
                     && path.starts_with(root)
@@ -758,9 +773,9 @@ impl FileListRow {
         }
     }
 
-    pub(super) fn collect_into(self, entries: &mut Vec<PathBuf>) {
-        if let Self::Entry(path, _) = self {
-            entries.push(path);
+    pub(super) fn collect_into<T: HierarchyEntry>(self, entries: &mut Vec<T>) {
+        if let Self::Entry(path, kind) = self {
+            entries.push(T::from_filelist(path, kind));
         }
     }
 }
@@ -793,11 +808,11 @@ impl FileListSelection {
         Ok(selection)
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply<T: HierarchyEntry>(
         &self,
         filelist_path: &Path,
         root: &Path,
-        entries: &mut Vec<PathBuf>,
+        entries: &mut Vec<T>,
         max_depth: MaxDepth,
         should_cancel: impl Fn() -> bool,
     ) -> Result<bool> {
@@ -829,8 +844,20 @@ impl FileListSelection {
         }
     }
 
-    pub(super) fn discovery_paths<'a>(&'a self, entries: &'a [PathBuf]) -> &'a [PathBuf] {
-        self.folder_references.as_deref().unwrap_or(entries)
+    pub(super) fn discovery_paths<'a, T: HierarchyEntry>(
+        &'a self,
+        entries: &'a [T],
+    ) -> impl Iterator<Item = &'a Path> {
+        let entries = if self.folder_references.is_some() {
+            &[]
+        } else {
+            entries
+        };
+        self.folder_references
+            .iter()
+            .flatten()
+            .map(PathBuf::as_path)
+            .chain(entries.iter().map(T::path))
     }
 
     fn is_list(path: &Path) -> bool {
@@ -883,7 +910,14 @@ impl FileListSelection {
                 return;
             }
         }
-        on_entry(FileListRow::Entry(path, Some(is_dir)));
+        on_entry(FileListRow::Entry(
+            path,
+            Some(if is_dir {
+                crate::entry::EntryKind::dir()
+            } else {
+                crate::entry::EntryKind::file()
+            }),
+        ));
     }
 }
 
@@ -909,14 +943,15 @@ fn read_stream(
         } else {
             selection.required.as_deref()
         };
-        match lookup(filelist_path, root, projection, &should_cancel)? {
+        let base = filelist_path.parent().unwrap_or(root);
+        match lookup(filelist_path, base, projection, &should_cancel)? {
             Some(Lookup::Cached(hit)) => {
-                for path in hit.paths(root) {
+                for (path, hint) in hit.rows(base) {
                     if should_cancel() {
                         anyhow::bail!("superseded");
                     }
                     if both {
-                        on_entry(FileListRow::Entry(path, None));
+                        on_entry(FileListRow::Entry(path, hint));
                     } else if selection.possible(&path, root) {
                         if let Some(is_dir) = selection.live_kind(&path) {
                             selection.emit_typed(path, is_dir, root, &mut on_entry);

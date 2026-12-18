@@ -5,7 +5,8 @@ use super::worker::channel::{
 use super::worker::protocol::{IndexEntry, IndexRequest, IndexResponse};
 use crate::entry::EntryKind;
 use crate::indexer::{
-    find_filelist_in_first_level_cancellable, FileListRow, FileListSelection, IndexSource, MaxDepth,
+    find_filelist_in_first_level_cancellable, FileListRow, FileListSelection, HierarchyEntry,
+    IndexSource, MaxDepth,
 };
 use crate::runtime_config::current_runtime_config;
 use crate::walker_runtime::{
@@ -476,13 +477,26 @@ fn index_source_kind(source: &IndexSource) -> &'static str {
     }
 }
 
+impl HierarchyEntry for IndexEntry {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    fn from_filelist(path: PathBuf, kind: Option<EntryKind>) -> Self {
+        Self {
+            path,
+            kind: kind.unwrap_or_else(EntryKind::file),
+            kind_known: kind.is_some_and(|k| k.is_dir.is_some()),
+        }
+    }
+}
+
 fn collect_filelist_entries_with_cancel(
     filelist: &Path,
     root: &Path,
     kinds: (bool, bool),
     max_depth: MaxDepth,
     should_cancel: impl Fn() -> bool,
-) -> Result<(Vec<PathBuf>, FileListSelection), String> {
+) -> Result<(Vec<IndexEntry>, FileListSelection), String> {
     let mut entries = Vec::new();
     let selection = FileListSelection::stream_hierarchy_level(
         filelist,
@@ -491,8 +505,8 @@ fn collect_filelist_entries_with_cancel(
         max_depth,
         should_cancel,
         |row| {
-            if let FileListRow::Entry(path, _) = row {
-                entries.push(path);
+            if let FileListRow::Entry(path, kind) = row {
+                entries.push(IndexEntry::from_filelist(path, kind));
             }
         },
     )
@@ -537,7 +551,7 @@ fn stream_filelist_index(
     }
 
     let mut buffer: Vec<IndexEntry> = Vec::new();
-    let mut streamed_entries_for_nested: Option<Vec<PathBuf>> = None;
+    let mut streamed_entries_for_nested: Option<Vec<IndexEntry>> = None;
     let mut can_reuse_streamed_entries_for_nested = true;
     let mut last_flush = Instant::now();
     let mut stream_err: Option<String> = None;
@@ -564,27 +578,17 @@ fn stream_filelist_index(
             if !has_nested_filelist_candidate && row.is_nested_candidate(&filelist, root) {
                 has_nested_filelist_candidate = true;
                 if can_reuse_streamed_entries_for_nested {
-                    streamed_entries_for_nested =
-                        Some(buffer.iter().map(|entry| entry.path.clone()).collect());
+                    streamed_entries_for_nested = Some(buffer.clone());
                 }
             }
-            let FileListRow::Entry(path, is_dir) = row else {
+            let FileListRow::Entry(path, kind) = row else {
                 return;
             };
+            let entry = IndexEntry::from_filelist(path, kind);
             if let Some(entries) = streamed_entries_for_nested.as_mut() {
-                entries.push(path.clone());
+                entries.push(entry.clone());
             }
-            buffer.push(IndexEntry {
-                path,
-                kind: is_dir.map_or_else(EntryKind::file, |is_dir| {
-                    if is_dir {
-                        EntryKind::dir()
-                    } else {
-                        EntryKind::file()
-                    }
-                }),
-                kind_known: is_dir.is_some(),
-            });
+            buffer.push(entry);
             if buffer.len() >= FILELIST_BATCH_SIZE
                 || last_flush.elapsed() >= INDEX_BATCH_FLUSH_INTERVAL
             {
@@ -633,18 +637,7 @@ fn stream_filelist_index(
         .map_err(|err| err.to_string())?;
 
     if replaced {
-        // Typed FileList reads already checked every retained path, including
-        // child rows. Only the both-kinds fast path leaves the kind unknown.
-        let kind = if req.include_files {
-            EntryKind::file()
-        } else {
-            EntryKind::dir()
-        };
-        let mut entries = final_entries.into_iter().map(|path| IndexEntry {
-            path,
-            kind,
-            kind_known: req.include_files != req.include_dirs,
-        });
+        let mut entries = final_entries.into_iter();
         let first_batch = entries
             .by_ref()
             .take(FILELIST_BATCH_SIZE)

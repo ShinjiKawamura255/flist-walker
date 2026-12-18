@@ -19,6 +19,7 @@ pub(in crate::indexer) struct Changes {
     pub(in crate::indexer) body: String,
     pub(in crate::indexer) removed: Vec<Range<usize>>,
     pub(in crate::indexer) added: usize,
+    pub(in crate::indexer) kinds: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ impl Budget {
 #[derive(Default)]
 pub(in crate::indexer) struct Listing {
     names: String,
+    kinds: Vec<u8>,
     children: Vec<String>,
 }
 
@@ -68,6 +70,7 @@ impl Listing {
         // Only the management row is excluded. A lookalike directory
         // still owns ordinary children (and possibly a nested FileList).
         if !exclude {
+            self.kinds.push(if descend { 2 } else { 1 });
             self.names.push_str(name);
             self.names.push('\n');
         }
@@ -110,10 +113,13 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
         {
             continue;
         }
-        if name.eq_ignore_ascii_case("FileList.txt")
-            || classify_walker_entry(Path::new(name), ty, true, true).is_some()
-        {
+        let kind = classify_walker_entry(Path::new(name), ty, true, true);
+        if name.eq_ignore_ascii_case("FileList.txt") || kind.is_some() {
+            let index = out.kinds.len();
             out.push(dir, name, descend, budget)?;
+            if let Some(code) = out.kinds.get_mut(index) {
+                *code = crate::indexer::kind_code(kind.map(|(k, _)| k));
+            }
         }
     }
     Ok(out)
@@ -123,14 +129,14 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
 // of owned paths. Each old row can occur anywhere, including appended tails.
 struct Merge<'a> {
     text: &'a str,
-    folders: HashMap<&'a str, Vec<Range<u32>>>,
+    folders: HashMap<&'a str, Vec<(Range<u32>, u32)>>,
     previous: usize,
     changes: Changes,
 }
 
 impl<'a> Merge<'a> {
     fn new(text: &'a str, stop: &dyn Fn() -> bool) -> Result<Self> {
-        let mut folders: HashMap<&str, Vec<Range<u32>>> = HashMap::new();
+        let mut folders: HashMap<&str, Vec<(Range<u32>, u32)>> = HashMap::new();
         let mut previous = 0;
         let mut offset = 0;
         for row in text.split_inclusive('\n') {
@@ -154,13 +160,16 @@ impl<'a> Merge<'a> {
             folders
                 .entry(prefix)
                 .or_default()
-                .push(start as u32..offset as u32);
+                .push((start as u32..offset as u32, (previous - 1) as u32));
         }
         Ok(Self {
             text,
             folders,
             previous,
-            changes: Changes::default(),
+            changes: Changes {
+                kinds: vec![0; previous],
+                ..Default::default()
+            },
         })
     }
 
@@ -176,22 +185,30 @@ impl<'a> Merge<'a> {
         Ok(())
     }
 
-    fn accept(&mut self, dir: &str, names: &str, stop: &dyn Fn() -> bool) -> Result<()> {
-        let mut current = HashSet::new();
+    fn accept(
+        &mut self,
+        dir: &str,
+        names: &str,
+        kinds: &[u8],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let mut current = HashMap::new();
         for (i, name) in names.lines().enumerate() {
             if i % 1024 == 0 {
                 ensure!(!stop(), "Canceled");
             }
-            ensure!(current.insert(name), "Ambiguous paths");
+            ensure!(current.insert(name, kinds[i]).is_none(), "Ambiguous paths");
         }
         if let Some(rows) = self.folders.remove(dir) {
-            for (i, row) in rows.into_iter().enumerate() {
+            for (i, (row, index)) in rows.into_iter().enumerate() {
                 if i % 1024 == 0 {
                     ensure!(!stop(), "Canceled");
                 }
                 let raw = &self.text[row.start as usize..row.end as usize];
                 let name = &strip_wrapping_quotes(raw.trim())[dir.len()..];
-                if !current.remove(name) {
+                if let Some(code) = current.remove(name) {
+                    self.changes.kinds[index as usize] = code;
+                } else {
                     self.remove(row)?;
                 }
             }
@@ -202,7 +219,8 @@ impl<'a> Merge<'a> {
                 if i % 1024 == 0 {
                     ensure!(!stop(), "Canceled");
                 }
-                if current.contains(name) {
+                if current.contains_key(name) {
+                    self.changes.kinds.push(kinds[i]);
                     append_path(&mut self.changes.body, dir, name);
                     self.changes.body.push('\n');
                 }
@@ -213,11 +231,13 @@ impl<'a> Merge<'a> {
 
     fn finish(mut self, original: &str, stop: &dyn Fn() -> bool) -> Result<Changes> {
         for rows in std::mem::take(&mut self.folders).into_values() {
-            for row in rows {
+            for (row, _) in rows {
                 self.remove(row)?;
             }
         }
         let changes = &mut self.changes;
+        // Surviving rows stay in original order. Newly discovered rows follow.
+        changes.kinds.retain(|k| *k != 0);
         if changes.removed.is_empty() && changes.added == 0 {
             return Ok(self.changes);
         }
@@ -343,7 +363,7 @@ pub(in crate::indexer) fn enumerate(
         for (dir, slot) in dirs.iter().zip(slots) {
             let listing = slot.context("Missing directory listing")?;
             ensure!(!stop(), "Canceled");
-            merge.accept(dir, &listing.names, stop)?;
+            merge.accept(dir, &listing.names, &listing.kinds, stop)?;
             queue.extend(listing.children);
         }
     }

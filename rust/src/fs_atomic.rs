@@ -116,21 +116,6 @@ where
 }
 
 #[cfg(test)]
-pub(crate) fn write_bytes_atomic_observed_with_sync_for_test<B, S>(
-    path: &Path,
-    bytes: &[u8],
-    metadata: AtomicWriteMetadata,
-    before_replace: B,
-    sync_directory: S,
-) -> std::io::Result<()>
-where
-    B: FnMut(&Path) -> std::io::Result<()>,
-    S: FnMut(&Path) -> std::io::Result<()>,
-{
-    write_bytes_atomic_inner(path, bytes, metadata, before_replace, sync_directory)
-}
-
-#[cfg(test)]
 pub(crate) fn write_bytes_atomic_with_sync_for_test<S>(
     path: &Path,
     bytes: &[u8],
@@ -148,9 +133,38 @@ where
     )
 }
 
+pub(crate) fn write_stream_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+    metadata: AtomicWriteMetadata,
+    before_replace: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write_stream_atomic_inner(path, write, metadata, before_replace, sync_directory)
+}
+
 fn write_bytes_atomic_inner<B, S>(
     path: &Path,
     bytes: &[u8],
+    metadata: AtomicWriteMetadata,
+    before_replace: B,
+    sync_directory: S,
+) -> std::io::Result<()>
+where
+    B: FnMut(&Path) -> std::io::Result<()>,
+    S: FnMut(&Path) -> std::io::Result<()>,
+{
+    write_stream_atomic_inner(
+        path,
+        |file| file.write_all(bytes),
+        metadata,
+        before_replace,
+        sync_directory,
+    )
+}
+
+pub(crate) fn write_stream_atomic_inner<B, S>(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
     metadata: AtomicWriteMetadata,
     mut before_replace: B,
     mut sync_directory: S,
@@ -173,7 +187,7 @@ where
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         }
         let mut file = options.open(&tmp)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         if let Some(permissions) = metadata.permissions {
             file.set_permissions(permissions)?;
         }

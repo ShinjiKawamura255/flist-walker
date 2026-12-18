@@ -6,9 +6,8 @@ use super::protocol::{
 };
 use super::state::{ActiveFileListWorker, PendingFileListIntent, TuiState};
 use crate::indexer::{
-    complete_filelist_walk, execute_filelist_write_plan, is_index_build_cancelled,
-    plan_filelist_write_cancellable, FileListWriteOptions, FileListWriteReport,
-    FileListWriteStatus,
+    complete_filelist_walk, execute_filelist_write_plan, is_index_build_cancelled, plan_snapshot,
+    FileListWriteOptions, FileListWriteReport, FileListWriteStatus,
 };
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -88,7 +87,7 @@ pub(super) fn spawn_filelist_worker(request: TuiFileListRequest) -> Result<Activ
                         };
                     }
                 };
-                let report = match plan_filelist_write_cancellable(
+                let report = match plan_snapshot(
                     &request.root,
                     &entries,
                     FileListWriteOptions {
@@ -130,7 +129,7 @@ pub(super) fn build_filelist_snapshot<C>(
     root: &Path,
     follow_links: bool,
     should_cancel: &C,
-) -> std::result::Result<Vec<PathBuf>, Box<FileListWriteReport>>
+) -> std::result::Result<crate::indexer::WalkSnapshot, Box<FileListWriteReport>>
 where
     C: Fn() -> bool,
 {
@@ -154,10 +153,9 @@ where
         }
     };
     let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-    Ok(entries
-        .into_iter()
-        .filter(|entry| !is_root_filelist_entry(&root, entry))
-        .collect())
+    let mut entries = entries;
+    entries.retain(|entry| !is_root_filelist_entry(&root, entry));
+    Ok(entries)
 }
 
 pub(super) fn canceled_filelist_report(root: &Path) -> FileListWriteReport {

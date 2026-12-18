@@ -90,22 +90,34 @@ pub(crate) fn complete_filelist_walk(
     root: &Path,
     follow_links: bool,
     should_cancel: impl Fn() -> bool,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<super::WalkSnapshot> {
     if should_cancel() {
         return Err(super::IndexBuildCancelled.into());
     }
-    let (paths, errors) = collect_entries(
+    let mut paths = super::WalkSnapshot::default();
+    let mut dirs = Vec::new();
+    let errors = visit(
         &root.canonicalize()?,
-        true,
-        true,
         WalkOptions {
             max_depth: MaxDepth::unlimited(),
             follow_links,
         },
-        should_cancel,
+        true,
+        true,
+        &should_cancel,
+        &mut |path, kind| {
+            if kind.is_dir == Some(true) {
+                dirs.push(path)
+            } else {
+                paths.push(path, Some(kind))
+            }
+        },
     )
     .map_err(|_| super::IndexBuildCancelled)?;
     anyhow::ensure!(errors == 0, "Walker scan incomplete ({errors} enumeration errors). No FileList was changed. Check access and retry.");
+    for dir in dirs {
+        paths.push(dir, Some(crate::entry::EntryKind::dir()));
+    }
     Ok(paths)
 }
 
@@ -125,7 +137,7 @@ fn collect_entries(
         include_dirs,
         &should_cancel,
         &mut |path, is_dir| {
-            if is_dir {
+            if is_dir.is_dir == Some(true) {
                 dirs.push(path);
             } else {
                 files.push(path);
@@ -148,7 +160,7 @@ fn visit<F, C>(
     on_entry: &mut F,
 ) -> Result<usize, WalkCancelled>
 where
-    F: FnMut(PathBuf, bool),
+    F: FnMut(PathBuf, crate::entry::EntryKind),
     C: Fn() -> bool,
 {
     let canceled = std::cell::Cell::new(false);
@@ -180,7 +192,7 @@ where
                 if stop() {
                     return false;
                 }
-                on_entry(entry.path, kind.is_dir == Some(true));
+                on_entry(entry.path, kind);
             }
             true
         },

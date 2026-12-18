@@ -1,4 +1,4 @@
-use super::filelist_reader::FileListSelection;
+use super::filelist_reader::{FileListSelection, HierarchyEntry};
 use super::filelist_writer::filelist_modified_time;
 use super::MaxDepth;
 use anyhow::Result;
@@ -15,15 +15,15 @@ thread_local! {
     static REPLACEMENT_MUTATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-struct OrderedPathIndex {
+struct OrderedPathIndex<T> {
     by_components: BTreeMap<Vec<OsString>, u64>,
-    by_order: BTreeMap<u64, PathBuf>,
+    by_order: BTreeMap<u64, T>,
     next_order: u64,
 }
 
-impl OrderedPathIndex {
+impl<T: HierarchyEntry> OrderedPathIndex<T> {
     #[cfg(test)]
-    fn from_entries(entries: Vec<PathBuf>) -> Self {
+    fn from_entries(entries: Vec<T>) -> Self {
         match Self::from_entries_cancellable(entries, &|| false) {
             Ok(index) => index,
             Err(_) => unreachable!("non-cancellable index build"),
@@ -31,9 +31,9 @@ impl OrderedPathIndex {
     }
 
     fn from_entries_cancellable<C>(
-        entries: Vec<PathBuf>,
+        entries: Vec<T>,
         should_cancel: &C,
-    ) -> std::result::Result<Self, Vec<PathBuf>>
+    ) -> std::result::Result<Self, Vec<T>>
     where
         C: Fn() -> bool,
     {
@@ -66,8 +66,8 @@ impl OrderedPathIndex {
             .collect()
     }
 
-    fn insert(&mut self, path: PathBuf) -> bool {
-        let key = Self::components(&path);
+    fn insert(&mut self, path: T) -> bool {
+        let key = Self::components(path.path());
         if self.by_components.contains_key(&key) {
             return false;
         }
@@ -81,7 +81,7 @@ impl OrderedPathIndex {
     fn replace_subtree<C>(
         &mut self,
         subtree_root: &Path,
-        replacements: Vec<PathBuf>,
+        replacements: Vec<T>,
         should_cancel: &C,
     ) -> Result<bool>
     where
@@ -120,7 +120,7 @@ impl OrderedPathIndex {
             if should_cancel() {
                 anyhow::bail!("superseded");
             }
-            let key = Self::components(&replacement);
+            let key = Self::components(replacement.path());
             let exists_outside_subtree =
                 self.by_components.contains_key(&key) && !removed_keys.contains(&key);
             if !exists_outside_subtree && staged_keys.insert(key.clone()) {
@@ -168,7 +168,7 @@ impl OrderedPathIndex {
 
     fn restore_replacement(
         &mut self,
-        deleted: Vec<(Vec<OsString>, u64, PathBuf)>,
+        deleted: Vec<(Vec<OsString>, u64, T)>,
         inserted: Vec<(Vec<OsString>, u64)>,
         original_next_order: u64,
     ) {
@@ -183,16 +183,16 @@ impl OrderedPathIndex {
         self.next_order = original_next_order;
     }
 
-    fn into_entries(self) -> Vec<PathBuf> {
+    fn into_entries(self) -> Vec<T> {
         self.by_order.into_values().collect()
     }
 }
 
-pub(super) fn apply_nested_filelist_overrides<C>(
+pub(super) fn apply_nested_filelist_overrides<C, T: HierarchyEntry>(
     root_filelist: &Path,
     root: &Path,
     root_modified: Option<SystemTime>,
-    entries: &mut Vec<PathBuf>,
+    entries: &mut Vec<T>,
     selection: &FileListSelection,
     max_depth: MaxDepth,
     should_cancel: &C,
@@ -285,8 +285,8 @@ where
     Ok(changed)
 }
 
-fn enqueue_nested_filelists_from_entries(
-    entries: &[PathBuf],
+fn enqueue_nested_filelists_from_entries<'a>(
+    entries: impl IntoIterator<Item = &'a Path>,
     referring_filelist: &Path,
     root: &Path,
     discovered: &mut HashSet<PathBuf>,
@@ -313,9 +313,9 @@ fn enqueue_nested_filelists_from_entries(
         if !path.is_file() {
             continue;
         }
-        if discovered.insert(path.clone()) {
+        if discovered.insert(path.to_owned()) {
             let depth = path_depth_from_root(path, root).unwrap_or(usize::MAX);
-            pending.push((Reverse(depth), *pending_seq, path.clone()));
+            pending.push((Reverse(depth), *pending_seq, path.to_owned()));
             *pending_seq = pending_seq.saturating_add(1);
         }
     }
@@ -608,7 +608,7 @@ fn tc_161_nested_list_cannot_delegate_to_a_sibling_spelling() {
     std::fs::write(&alias, "B.txt\n").unwrap();
     let mut pending = std::collections::BinaryHeap::new();
     enqueue_nested_filelists_from_entries(
-        &[alias],
+        [alias.as_path()],
         &sub.join("FileList.txt"),
         root,
         &mut HashSet::new(),

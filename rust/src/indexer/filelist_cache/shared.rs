@@ -1,7 +1,7 @@
 //! Portable FWPAIR01 directory and path frames, with the two optional
 //! heatmap sections in FWMAPS01. Only a committed writer publishes these.
 use super::*;
-use crate::fs_atomic::{write_bytes_atomic_with_metadata_observed, AtomicWriteMetadata};
+use crate::fs_atomic::{write_stream_atomic, AtomicWriteMetadata};
 use crate::indexer::filelist_writer::{
     file_metadata_fingerprint, filelist_directory_identity, inspect_filelist_target,
     FileMetadataFingerprint,
@@ -40,6 +40,10 @@ fn regular(path: &Path) -> Option<fs::File> {
 }
 
 pub(super) fn open(path: &Path, magic: &[u8; 8]) -> Option<fs::File> {
+    open_with_header(path, magic).map(|(file, _)| file)
+}
+
+fn open_with_header(path: &Path, magic: &[u8; 8]) -> Option<(fs::File, usize)> {
     let mut file = regular(path)?;
     let mut buf = [0; 8];
     file.read_exact(&mut buf).ok()?;
@@ -51,7 +55,7 @@ pub(super) fn open(path: &Path, magic: &[u8; 8]) -> Option<fs::File> {
         let mut size = [0; 4];
         file.read_exact(&mut size).ok()?;
         let payload = u32::from_le_bytes(size) as usize;
-        (payload <= MAX_ASCII + MAX_JAPANESE && payload as u64 + 12 == len).then_some(file)
+        (payload <= MAX_ASCII + MAX_JAPANESE && payload as u64 + 12 == len).then_some((file, 12))
     } else {
         // A matching name or a text file starting with the magic is not enough.
         let mut start = [0; 76];
@@ -61,8 +65,25 @@ pub(super) fn open(path: &Path, magic: &[u8; 8]) -> Option<fs::File> {
         ((8 + 4 + 4 + 64 + SECTION_HEADER + 5 + 32..=MAX_DIRECTORY).contains(&header)
             && frames <= MAX_PATHS
             && (header + frames) as u64 == len)
-            .then_some(file)
+            .then_some((file, header))
     }
+}
+
+// A matching trailer only lets us keep the local reader. Never accept a
+// shared frame or a hint until the normal peer verification has succeeded.
+pub(super) fn open_paths(list: &Path, local_digest: Option<&[u8]>) -> Option<fs::File> {
+    use std::io::{Seek, SeekFrom};
+    let (mut file, header) = open_with_header(&list.with_file_name(CACHE), PATHS)?;
+    if let Some(local) = local_digest {
+        let mut digest = [0; 32];
+        file.seek(SeekFrom::Start((header - 64) as u64)).ok()?;
+        file.read_exact(&mut digest).ok()?;
+        if digest == local {
+            return None;
+        }
+    }
+    file.rewind().ok()?;
+    Some(file)
 }
 
 pub(in crate::indexer) fn generated(path: &Path) -> bool {
@@ -93,11 +114,14 @@ pub(super) fn key(list: &Path) -> Option<[u8; 32]> {
     Some(Sha256::digest(list.file_name()?.as_encoded_bytes()).into())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn save(
     list: &Path,
     parent: &FileSystemObjectIdentity,
     before: version::Observation,
-    text: &[u8],
+    size: usize,
+    digest: [u8; 32],
+    image: &Image,
     bytes: &mut [u8],
     cancel: &impl Fn() -> bool,
 ) -> Option<()> {
@@ -105,7 +129,7 @@ pub(super) fn save(
     let current = || {
         !cancel()
             && filelist_directory_identity(root).as_ref().ok() == Some(parent)
-            && version::open(list, text.len()).is_some_and(|(_, now)| now == before)
+            && version::open(list, size).is_some_and(|(_, now)| now == before)
     };
     if !current() {
         return None;
@@ -114,47 +138,56 @@ pub(super) fn save(
     let maps = root.join(HEATMAP);
     let prev_cache = existing(&cache, PATHS)?;
     let prev_maps = existing(&maps, MAPS)?;
-    let put =
-        |path: &Path, magic: &[u8; 8], previous: Option<FileMetadataFingerprint>, data: &[u8]| {
-            if !current() {
-                return None;
-            }
-            write_bytes_atomic_with_metadata_observed(
-                path,
-                data,
-                AtomicWriteMetadata {
-                    permissions: Some(list.metadata().ok()?.permissions()),
-                    ..Default::default()
-                },
-                |_| {
-                    if current() && existing(path, magic) == Some(previous.clone()) {
-                        Ok(())
-                    } else {
-                        Err(std::io::Error::other(
-                            "FileList or cache destination changed",
-                        ))
-                    }
-                },
-            )
-            .ok()
-        };
-    // Reuse the sealed image in place after private publication. The last
-    // twelve frame bytes are borrowed temporarily to prefix the map file.
-    let field = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-    let head = field(8);
-    let cut = head + 32 + field(80);
+    let put = |path: &Path,
+               magic: &[u8; 8],
+               previous: Option<FileMetadataFingerprint>,
+               data: &[u8],
+               parts: &[&spool::Spool]| {
+        if !current() {
+            return None;
+        }
+        write_stream_atomic(
+            path,
+            |file| {
+                use std::io::Write;
+                file.write_all(data)?;
+                for part in parts {
+                    part.copy(file, cancel)?;
+                }
+                Ok(())
+            },
+            AtomicWriteMetadata {
+                permissions: Some(list.metadata().ok()?.permissions()),
+                ..Default::default()
+            },
+            |_| {
+                if current() && existing(path, magic) == Some(previous.clone()) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(
+                        "FileList or cache destination changed",
+                    ))
+                }
+            },
+        )
+        .ok()
+    };
+    let head = bytes.len() - 32;
     bytes[..8].copy_from_slice(PATHS);
     bytes[16..48].copy_from_slice(&key(list)?);
-    bytes[48..80].copy_from_slice(&checksum(text, cancel)?);
+    bytes[48..80].copy_from_slice(&digest);
     let tag = checksum(&bytes[..head], cancel)?;
-    bytes[head..head + 32].copy_from_slice(&tag);
-    let last: [u8; 12] = bytes[cut - 12..cut].try_into().ok()?;
-    let map_len = (bytes.len() - cut) as u32;
-    bytes[cut - 12..cut - 4].copy_from_slice(MAPS);
-    bytes[cut - 4..cut].copy_from_slice(&map_len.to_le_bytes());
-    put(&maps, MAPS, prev_maps, &bytes[cut - 12..])?;
-    bytes[cut - 12..cut].copy_from_slice(&last);
-    put(&cache, PATHS, prev_cache, &bytes[..cut])
+    bytes[head..].copy_from_slice(&tag);
+    let mut header = MAPS.to_vec();
+    codec::put(&mut header, image.ascii.len() + image.japanese.len());
+    put(
+        &maps,
+        MAPS,
+        prev_maps,
+        &header,
+        &[&image.ascii, &image.japanese],
+    )?;
+    put(&cache, PATHS, prev_cache, bytes, &[&image.frames])
 }
 
 // A peer has a different path, device ID and possibly a different change

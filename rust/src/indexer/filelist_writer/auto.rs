@@ -46,14 +46,21 @@ pub(in crate::indexer) fn cache_prefix(bytes: &[u8]) -> Option<usize> {
     (!p.invalid && (!p.enabled || p.matches(bytes))).then_some(p.offset)
 }
 
-pub(crate) fn managed_plan(mut plan: FileListWritePlan) -> Result<FileListWritePlan> {
+#[cfg(test)]
+pub(crate) fn managed_plan(plan: FileListWritePlan) -> Result<FileListWritePlan> {
+    managed_plan_cancellable(plan, &|| false)
+}
+pub(crate) fn managed_plan_cancellable(
+    mut plan: FileListWritePlan,
+    cancel: &impl Fn() -> bool,
+) -> Result<FileListWritePlan> {
     ensure!(
         plan.targets.len() == 1,
         "Automatic updates cannot propagate to ancestors"
     );
     let target = &mut plan.targets[0];
     if !Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled {
-        plan.created_entries = enable_target(target)?;
+        plan.created_entries = enable_target(target, cancel)?;
     }
     Ok(plan)
 }
@@ -61,9 +68,10 @@ pub(crate) fn managed_plan(mut plan: FileListWritePlan) -> Result<FileListWriteP
 pub(super) fn preserve_policy(
     target: &mut FileListWriteTarget,
     entry_count: usize,
+    cancel: &impl Fn() -> bool,
 ) -> Result<usize> {
     if Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled {
-        return enable_target(target);
+        return enable_target(target, cancel);
     }
     Ok(entry_count)
 }
@@ -94,17 +102,50 @@ fn management_entry(name: &str) -> bool {
         && fields.next().is_none()
 }
 
-fn enable_target(target: &mut FileListWriteTarget) -> Result<usize> {
+pub(in crate::indexer) fn excluded(line: &str) -> bool {
+    line.eq_ignore_ascii_case("filelist.txt") || management_entry(line)
+}
+
+fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -> Result<usize> {
+    if target.generated.as_ref().is_some_and(|g| g.needs_filter) {
+        let old = target.generated.take().unwrap();
+        let mut text = String::new();
+        target.generated = old
+            .filter_managed(&target.path, &mut target.kinds, &mut text, cancel)?
+            .map(std::sync::Arc::new);
+        target.content = text.into_bytes();
+    }
     let prior = target.prior.bytes.as_deref().unwrap_or_default();
     let policy = Policy::parse(prior);
     ensure!(
         !policy.invalid,
         "Fix malformed FileList directives before enabling updates"
     );
+    if let Some(mut generated) = target.generated.take() {
+        if let Some(g) = std::sync::Arc::get_mut(&mut generated) {
+            let digest = g
+                .digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let header = policy.header(
+                target.path.parent().context("Missing root")?,
+                true,
+                prior,
+                g.size,
+                Some(digest),
+            )?;
+            g.prepend(&header, cancel)?;
+            target.content = header;
+            target.generated = Some(generated);
+            return Ok(target.kinds.len());
+        }
+        generated.write_text(&mut target.content, || Ok(()))?;
+    }
     let mut body = Vec::with_capacity(target.content.len());
     let mut entry_count = 0;
-    for line in std::str::from_utf8(&target.content)?.lines() {
-        if line.eq_ignore_ascii_case("filelist.txt") || management_entry(line) {
+    for (i, line) in std::str::from_utf8(&target.content)?.lines().enumerate() {
+        if excluded(line) {
             continue;
         }
         ensure!(
@@ -113,8 +154,12 @@ fn enable_target(target: &mut FileListWriteTarget) -> Result<usize> {
         );
         body.extend_from_slice(line.as_bytes());
         body.push(b'\n');
+        if i < target.kinds.len() {
+            target.kinds[entry_count] = target.kinds[i];
+        }
         entry_count += 1;
     }
+    target.kinds.truncate(entry_count);
     target.content = policy.render(
         target.path.parent().context("Missing FileList root")?,
         true,
@@ -452,6 +497,18 @@ fn run_with(
                 checked: last_check(&root, &digest).map_err(anyhow::Error::msg)?,
                 ..current
             };
+            drop(claim);
+            if !cancel() && !filelist_cache::current_kinds(&list, original, &changes.kinds, cancel)
+            {
+                let _ = filelist_cache::publish_inner(
+                    &list,
+                    original,
+                    cancel,
+                    None,
+                    Some(&target.parent_identity),
+                    &changes.kinds,
+                );
+            }
             return finish(info, false, "Checked — no changes");
         }
         target.content = p.render(&root, true, original, changes.body.as_bytes())?;
@@ -462,7 +519,12 @@ fn run_with(
             })
             .unwrap_or_default(),
         );
+        target.kinds = changes.kinds;
         message = format!("FileList updated (+{added}, −{removed})");
+    }
+    if scan_check.is_none() {
+        target.kinds = filelist_cache::preserved_kinds(&list, cancel).unwrap_or_default();
+        ensure!(!cancel(), "Canceled");
     }
     let plan = FileListWritePlan {
         root: root.clone(),
@@ -510,12 +572,13 @@ fn run_with(
     // Publication is best effort, after the transaction and outside the lease.
     if !cancel() {
         let target = &plan.targets[0];
-        let _ = filelist_cache::publish_created(
+        let _ = filelist_cache::publish_inner(
             &list,
-            &target.parent_identity,
             &target.content,
             cancel,
             reuse,
+            Some(&target.parent_identity),
+            &target.kinds,
         );
     }
     drop(plan);

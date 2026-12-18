@@ -1795,3 +1795,199 @@ fn tc_238_update_now_reports_peer_check_without_scanning_then_retries_once() -> 
     assert_eq!(scans.get(), 1);
     Ok(())
 }
+
+#[test]
+fn tc_241_same_paths_refresh_display_kinds_without_rewriting_list() -> Result<()> {
+    let tmp = TempDir::new("refresh-kinds");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("share");
+    fs::create_dir(&root)?;
+    let list = root.join("FileList.txt");
+    let pc = base.join("pc");
+    let body = (0..12000)
+        .map(|i| format!("document_{i:06}_example.txt\n"))
+        .collect::<String>();
+    let text = Policy::default().render(&root, true, b"", body.as_bytes())?;
+    fs::write(&list, &text)?;
+    let fingerprint = file_metadata_fingerprint(&list, &list.metadata()?)?;
+    filelist_cache::with_test_dir(&base.join("cache"), || -> Result<()> {
+        run(&list, &pc, Action::Permit(true), &|| false)?;
+        for directory in [false, true] {
+            let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+            run_with(
+                &list,
+                &pc,
+                Action::Update {
+                    now: true,
+                    expected,
+                },
+                &|| false,
+                |_, old, stop| {
+                    refresh::enumerate(old, stop, |dir, budget| {
+                        let mut listing = refresh::Listing::default();
+                        if dir.is_empty() {
+                            for (i, name) in body
+                                .lines()
+                                .enumerate()
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                            {
+                                listing.push(dir, name, directory && i == 1, budget)?;
+                            }
+                        }
+                        Ok(listing)
+                    })
+                },
+            )?;
+            assert_eq!(
+                file_metadata_fingerprint(&list, &list.metadata()?)?,
+                fingerprint
+            );
+            let hit = filelist_cache::load(&list, &root, None, &|| false)?.unwrap();
+            let hint = hit.rows(&root).nth(1).unwrap().1.unwrap();
+            assert_eq!(
+                hint.display,
+                if directory {
+                    crate::entry::EntryDisplayKind::Dir
+                } else {
+                    crate::entry::EntryDisplayKind::File
+                }
+            );
+            assert_eq!(hint.is_dir, None);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_241_preserve_cache_hints_across_settings_and_peer_inspection() -> Result<()> {
+    let tmp = TempDir::new("settings-hints");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("share");
+    fs::create_dir(&root)?;
+    let pc = base.join("pc");
+    let list = root.join("FileList.txt");
+    let body = (0..12000)
+        .map(|i| format!("document_{i:06}_example.txt\n"))
+        .collect::<String>();
+    let text = Policy::default().render(&root, true, b"", body.as_bytes())?;
+    fs::write(&list, &text)?;
+    let parent = filelist_directory_identity(&root)?;
+    let seed = |code| {
+        filelist_cache::publish_inner(
+            &list,
+            &text,
+            &|| false,
+            None,
+            Some(&parent),
+            &vec![code; 12000],
+        )
+        .unwrap()
+    };
+    let check = || {
+        let hit = filelist_cache::load(&list, &root, None, &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(hit.rows(&root).all(
+            |(_, k)| k.is_some_and(|kind| kind.display == crate::entry::EntryDisplayKind::Dir)
+        ));
+    };
+    let primary = base.join("primary");
+    let peer = base.join("peer");
+    filelist_cache::with_test_dir(&primary, || seed(2));
+    filelist_cache::with_test_dir(&peer, || -> Result<()> {
+        run(&list, &pc, Action::Inspect, &|| false)?;
+        check();
+        seed(1);
+        Ok(())
+    })?;
+    filelist_cache::with_test_dir(&primary, || seed(2));
+    filelist_cache::with_test_dir(&peer, || {
+        check();
+        assert!(!filelist_cache::current_kinds(
+            &list,
+            &text,
+            &vec![2; 12000],
+            &|| false
+        ));
+    });
+    filelist_cache::with_test_dir(&peer, || -> Result<()> {
+        let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+        run(
+            &list,
+            &pc,
+            Action::SetInterval {
+                hours: 48,
+                expected,
+            },
+            &|| false,
+        )?;
+        check();
+        Ok(())
+    })?;
+    filelist_cache::with_test_dir(&base.join("reader"), check);
+    filelist_cache::with_test_dir(&peer, || -> Result<()> {
+        run(
+            &list,
+            &pc,
+            Action::Configure {
+                enable: false,
+                reviewed: None,
+            },
+            &|| false,
+        )?;
+        check();
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_241_staged_managed_overwrite_filters_and_cancels_before_commit() -> Result<()> {
+    use crate::entry::EntryKind;
+    let tmp = TempDir::new("managed-overwrite");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    let prior = Policy::default().render(&root, true, b"", b"prior.txt\n")?;
+    fs::write(&list, &prior)?;
+    let mut entries = crate::indexer::WalkSnapshot::default();
+    entries.push(list.clone(), Some(EntryKind::file()));
+    entries.push(root.join(GUARD), Some(EntryKind::file()));
+    for n in 0..14000 {
+        entries.push(
+            root.join(format!("folder_name_{n:06}_example")),
+            Some(EntryKind::dir()),
+        );
+    }
+    let options = FileListWriteOptions {
+        allow_root_overwrite: true,
+        propagate_to_ancestors: false,
+    };
+    let calls = std::cell::Cell::new(0usize);
+    let plan = plan_snapshot(&root, &entries, options, &|| {
+        calls.set(calls.get() + 1);
+        false
+    })
+    .unwrap();
+    assert_eq!(plan.created_entries, 14000);
+    // Repeat through the last cancellable block of the managed header pass.
+    let remaining = std::cell::Cell::new(calls.get());
+    let report = plan_snapshot(&root, &entries, options, &|| {
+        remaining.set(remaining.get().saturating_sub(1));
+        remaining.get() == 0
+    })
+    .expect_err("cancel managed replay");
+    assert_eq!(report.exit_code(), 130);
+    assert_eq!(fs::read(&list)?, prior);
+    filelist_cache::with_test_dir(&root.join("private"), || -> Result<()> {
+        let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+        assert_eq!(report.status, FileListWriteStatus::Completed);
+        assert_eq!(skip, None);
+        let hit = filelist_cache::load(&list, &root, None, &|| false)?.unwrap();
+        assert!(hit.paths(&root).eq(entries.paths[2..].iter().cloned()));
+        assert!(hit
+            .rows(&root)
+            .all(|(_, kind)| kind.is_some_and(|k| k.display == EntryKind::dir().display)));
+        Ok(())
+    })
+}

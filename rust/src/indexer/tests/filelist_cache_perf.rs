@@ -156,3 +156,35 @@ fn perf_filelist_cache_load_100k() {
         }
     }
 }
+
+#[test]
+#[ignore = "release RSS measurement, one process per fixture size"]
+fn perf_filelist_creation_peak() {
+    let n = std::env::var("FLIST_BENCH_ROWS")
+        .unwrap_or_else(|_| "100000".into())
+        .parse::<usize>()
+        .unwrap();
+    let tmp = TempDir::new("create-peak");
+    let root = tmp.path().canonicalize().unwrap();
+    let entries: Vec<_> = (0..n)
+        .map(|i| {
+            root.join(format!(
+                "projects/sample_{:05}/src/module_{i:08}_example.rs",
+                i / 100
+            ))
+        })
+        .collect();
+    cache::with_test_dir(&root.join("private"), || {
+        let started = Instant::now();
+        let plan = plan_filelist_write(&root, &entries, FileListWriteOptions::default()).unwrap();
+        let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+        assert_eq!(report.status, FileListWriteStatus::Completed);
+        assert_eq!(skip, None);
+        eprintln!(
+            "creation rows={n} elapsed={:?} bytes={}",
+            started.elapsed(),
+            fs::metadata(root.join("FileList.txt")).unwrap().len()
+        );
+        assert_eq!(plan.created_entries, n);
+    });
+}

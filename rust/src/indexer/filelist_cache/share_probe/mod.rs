@@ -332,7 +332,7 @@ fn select_from_text(
         let input = body.get(frame.raw_start..frame.raw_start + frame.block.len)?;
         let mut rows = input.strip_suffix(b"\n")?.split(|&b| b == b'\n');
         for i in 0..frame.block.count {
-            frame.block.select(&mut hit, i, rows.next()?)?;
+            frame.block.select(&mut hit, i, rows.next()?, 0)?;
         }
         if rows.next().is_some() {
             return None;

@@ -87,7 +87,9 @@ fn deferred_filelist_starts_after_index_finished() {
         });
     assert_eq!(req.tab_id, tab_id);
     assert_eq!(req.root, root);
-    assert!(matches!(req.entries, Some(FileListInput::Paths(paths)) if paths == vec![path]));
+    assert!(
+        matches!(req.entries, Some(FileListInput::Dedicated(rows)) if rows == vec![crate::entry::Entry::file(path)])
+    );
     assert_eq!(req.phase, FileListRequestPhase::Preflight);
     assert!(app
         .shell

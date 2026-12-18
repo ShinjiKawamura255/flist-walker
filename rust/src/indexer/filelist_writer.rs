@@ -12,6 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
+use super::filelist_cache::{Generated, Generator};
 use super::filelist_reader::{
     compare_filelist_path_precedence, filelist_candidate, looks_like_windows_absolute_path,
     read_filelist_snapshot, strip_wrapping_quotes,
@@ -124,6 +125,9 @@ impl FileListWriteReport {
 
 #[derive(Debug, Clone)]
 struct PriorFileState {
+    // Large manual overwrites need only the policy prefix in memory.
+    // The full prior stream remains available for comparison and rollback.
+    backup: Option<std::sync::Arc<super::filelist_cache::Spool>>,
     bytes: Option<Vec<u8>>,
     fingerprint: Option<FileMetadataFingerprint>,
     permissions: Option<fs::Permissions>,
@@ -160,6 +164,8 @@ pub struct FileListWriteTarget {
     pub path: PathBuf,
     pub kind: FileListWriteTargetKind,
     content: Vec<u8>,
+    kinds: Vec<u8>,
+    generated: Option<std::sync::Arc<Generated>>,
     prior: PriorFileState,
     parent_identity: FileSystemObjectIdentity,
     requested_root: Option<PathBuf>,
@@ -220,10 +226,16 @@ impl FileListWritePlan {
 pub fn build_filelist_text(entries: &[PathBuf], root: &Path) -> String {
     // Keep the infallible lexical API usable with arbitrary paths. All disk
     // writes and the fallible builder check representability before publishing.
-    serialize_filelist(entries.iter(), root, &|| false, |text, line, _| {
-        append_path(text, "", line);
-        Ok(())
-    })
+    serialize_filelist(
+        entries.iter().map(|p| (p, 0)),
+        root,
+        None,
+        &|| false,
+        |text, line, _| {
+            append_path(text, "", line);
+            Ok(())
+        },
+    )
     .expect("infallible lexical formatting")
     .0
 }
@@ -236,16 +248,23 @@ pub fn build_filelist_text_cancellable<C>(
 where
     C: Fn() -> bool,
 {
-    serialize_filelist(entries.iter(), root, should_cancel, append_checked_line)
-        .map(|(text, _)| text)
+    serialize_filelist(
+        entries.iter().map(|p| (p, 0)),
+        root,
+        None,
+        should_cancel,
+        append_checked_line,
+    )
+    .map(|(text, _, _)| text)
 }
 
 fn serialize_filelist<'a>(
-    entries: impl Iterator<Item = &'a PathBuf>,
+    entries: impl Iterator<Item = (&'a PathBuf, u8)>,
     root: &Path,
+    stage: Option<&Path>,
     should_cancel: &impl Fn() -> bool,
     append: impl Fn(&mut String, &str, &Path) -> Result<()>,
-) -> Result<(String, usize)> {
+) -> Result<(String, Vec<u8>, Option<Generated>)> {
     let root_canonical = root.canonicalize().ok();
     let prefix = root.to_str().filter(|_| root.is_absolute()).map(|s| {
         let mut prefix = s.to_owned();
@@ -260,8 +279,16 @@ fn serialize_filelist<'a>(
         .unwrap_or(0)
         .min(super::FILELIST_RESERVE_ROWS);
     let mut seen = HashSet::with_capacity(capacity);
-    let mut text = String::with_capacity(capacity * super::FILELIST_ESTIMATED_ROW_BYTES);
-    for entry in entries {
+    let mut owned = HashSet::<String>::new();
+    let mut generator = Generator::default();
+    let reserve = capacity * super::FILELIST_ESTIMATED_ROW_BYTES;
+    let mut text = String::with_capacity(if stage.is_some() {
+        reserve.min(256 * 1024)
+    } else {
+        reserve
+    });
+    let mut kinds = Vec::with_capacity(capacity);
+    for (entry, kind) in entries {
         if should_cancel() {
             anyhow::bail!("filelist creation canceled");
         }
@@ -291,11 +318,24 @@ fn serialize_filelist<'a>(
         let start = text.len();
         append(&mut text, &line, entry)?;
         text.push('\n');
-        if !seen.insert(line) {
+        let unique = match line {
+            Cow::Borrowed(s) => (owned.is_empty() || !owned.contains(s)) && seen.insert(s),
+            Cow::Owned(s) => !seen.contains(s.as_str()) && owned.insert(s),
+        };
+        if !unique {
             text.truncate(start);
+        } else {
+            kinds.push(kind);
+            if let Some(list) = stage {
+                generator.flush(list, &mut text, &kinds, false, should_cancel)?;
+            }
         }
     }
-    Ok((text, seen.len()))
+    if let Some(list) = stage {
+        generator.flush(list, &mut text, &kinds, true, should_cancel)?;
+    }
+    let generated = generator.finish(&kinds);
+    Ok((text, kinds, generated))
 }
 
 // The reader trims and skips comments before removing one pair of quotes.
@@ -709,12 +749,43 @@ pub fn plan_filelist_write_cancellable<C>(
 where
     C: Fn() -> bool,
 {
-    plan_filelist_write_cancellable_inner(root, entries, options, None, None, should_cancel)
+    plan_filelist_write_cancellable_inner(
+        root,
+        entries.iter().map(|p| (p, 0)),
+        options,
+        None,
+        None,
+        should_cancel,
+    )
 }
 
+pub(crate) fn plan_snapshot(
+    root: &Path,
+    entries: &super::WalkSnapshot,
+    options: FileListWriteOptions,
+    should_cancel: &impl Fn() -> bool,
+) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
+    plan_filelist_write_cancellable_inner(root, entries.rows(), options, None, None, should_cancel)
+}
+#[cfg(test)]
 pub(crate) fn plan_walked_filelist<'a>(
     root: &Path,
     entries: impl IntoIterator<Item = &'a PathBuf>,
+    options: FileListWriteOptions,
+    walked: Option<&WalkedRoot>,
+    should_cancel: &impl Fn() -> bool,
+) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
+    plan_walked_rows(
+        root,
+        entries.into_iter().map(|p| (p, 0)),
+        options,
+        walked,
+        should_cancel,
+    )
+}
+pub(crate) fn plan_walked_rows<'a>(
+    root: &Path,
+    entries: impl IntoIterator<Item = (&'a PathBuf, u8)>,
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
     should_cancel: &impl Fn() -> bool,
@@ -742,7 +813,7 @@ where
 {
     plan_filelist_write_cancellable_inner(
         root,
-        entries,
+        entries.iter().map(|p| (p, 0)),
         options,
         None,
         Some(exclusive_ancestor_boundary),
@@ -752,7 +823,7 @@ where
 
 fn plan_filelist_write_cancellable_inner<'a, C>(
     root: &Path,
-    entries: impl IntoIterator<Item = &'a PathBuf>,
+    entries: impl IntoIterator<Item = (&'a PathBuf, u8)>,
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
     exclusive_ancestor_boundary: Option<&Path>,
@@ -805,15 +876,7 @@ where
         return Err(missing_consent());
     }
 
-    let (root_text, entry_count) = serialize_filelist(
-        entries
-            .into_iter()
-            .filter(|entry| !super::filelist_cache::generated(entry)),
-        root,
-        should_cancel,
-        append_checked_line,
-    )
-    .map_err(|error| {
+    let planning_error = |error: anyhow::Error| {
         if should_cancel() {
             Box::new(FileListWriteReport::canceled(root_target.clone()))
         } else {
@@ -823,7 +886,17 @@ where
                 error,
             ))
         }
-    })?;
+    };
+    let (root_text, kinds, generated) = serialize_filelist(
+        entries
+            .into_iter()
+            .filter(|(entry, _)| !super::filelist_cache::generated(entry)),
+        root,
+        Some(&root_target),
+        should_cancel,
+        append_checked_line,
+    )
+    .map_err(planning_error)?;
     let mut root_write_target = prepare_filelist_target(
         root_target.clone(),
         FileListWriteTargetKind::Root,
@@ -831,13 +904,7 @@ where
         None,
         should_cancel,
     )
-    .map_err(|error| {
-        Box::new(FileListWriteReport::preflight_failed(
-            root_target.clone(),
-            root_target.clone(),
-            error,
-        ))
-    })?;
+    .map_err(planning_error)?;
     if let Some(walked) = walked {
         if walked.identity != root_write_target.parent_identity {
             return Err(preflight_error(anyhow::anyhow!(
@@ -890,14 +957,11 @@ where
             ancestor = discovery.next_ancestor(directory);
         }
     }
-    let created_entries =
-        auto::preserve_policy(&mut root_write_target, entry_count).map_err(|error| {
-            Box::new(FileListWriteReport::preflight_failed(
-                root_target.clone(),
-                root_target.clone(),
-                error,
-            ))
-        })?;
+    let entry_count = kinds.len();
+    root_write_target.kinds = kinds;
+    root_write_target.generated = generated.map(std::sync::Arc::new);
+    let created_entries = auto::preserve_policy(&mut root_write_target, entry_count, should_cancel)
+        .map_err(planning_error)?;
     targets.push(root_write_target);
 
     Ok(FileListWritePlan {
@@ -935,13 +999,18 @@ pub(crate) fn execute_filelist_write_plan_with_cache(
             .iter()
             .find(|t| t.kind == FileListWriteTargetKind::Root)
         {
-            cache_skip = super::filelist_cache::publish_created(
-                &target.path,
-                &target.parent_identity,
-                &target.content,
-                should_cancel,
-                None,
-            )
+            cache_skip = if let Some(generated) = &target.generated {
+                generated.publish(&target.path, &target.parent_identity, should_cancel)
+            } else {
+                super::filelist_cache::publish_inner(
+                    &target.path,
+                    &target.content,
+                    should_cancel,
+                    None,
+                    Some(&target.parent_identity),
+                    &target.kinds,
+                )
+            }
             .err();
         }
     }
@@ -1109,9 +1178,9 @@ fn write_filelist_target_checked(
     fingerprint: &mut Option<FileMetadataFingerprint>,
     check_commit: impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    write_bytes_atomic_with_metadata_observed(
+    crate::fs_atomic::write_stream_atomic(
         &target.path,
-        bytes,
+        |file| write_content(target, bytes, phase, file, &check_commit),
         filelist_write_metadata(target, phase),
         |tmp| {
             capture_prepared_filelist_target(target, tmp, phase, fingerprint)?;
@@ -1121,6 +1190,24 @@ fn write_filelist_target_checked(
             Ok(())
         },
     )
+}
+
+fn write_content(
+    target: &FileListWriteTarget,
+    bytes: &[u8],
+    phase: FileListReplacementPhase,
+    file: &mut fs::File,
+    check_commit: &impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if matches!(phase, FileListReplacementPhase::Commit) {
+        if let Some(generated) = &target.generated {
+            return generated.write_text(file, check_commit);
+        }
+    } else if let Some(backup) = &target.prior.backup {
+        return backup.copy(file, &|| false);
+    }
+    file.write_all(bytes)
 }
 
 fn filelist_write_metadata(
@@ -1151,7 +1238,7 @@ fn capture_prepared_filelist_target(
         }
         FileListReplacementPhase::Rollback => {
             // The restore must still be replacing the exact object we committed.
-            revalidate_filelist_state(target, Some(&target.content), fingerprint.as_ref())?;
+            revalidate_filelist_state(target, true, fingerprint.as_ref())?;
         }
     }
     let parent = target
@@ -1185,9 +1272,9 @@ pub(super) fn write_filelist_target_with_sync_for_test<S>(
 where
     S: FnMut(&Path) -> std::io::Result<()>,
 {
-    crate::fs_atomic::write_bytes_atomic_observed_with_sync_for_test(
+    crate::fs_atomic::write_stream_atomic_inner(
         &target.path,
-        bytes,
+        |file| write_content(target, bytes, phase, file, &|| Ok(())),
         filelist_write_metadata(target, phase),
         |tmp| capture_prepared_filelist_target(target, tmp, phase, fingerprint),
         sync,
@@ -1469,16 +1556,12 @@ fn validate_requested_root(target: &FileListWriteTarget) -> std::io::Result<()> 
 
 fn revalidate_filelist_target(target: &FileListWriteTarget) -> std::io::Result<()> {
     validate_requested_root(target)?;
-    revalidate_filelist_state(
-        target,
-        target.prior.bytes.as_deref(),
-        target.prior.fingerprint.as_ref(),
-    )
+    revalidate_filelist_state(target, false, target.prior.fingerprint.as_ref())
 }
 
 fn revalidate_filelist_state(
     target: &FileListWriteTarget,
-    expected_bytes: Option<&[u8]>,
+    committed: bool,
     expected_fingerprint: Option<&FileMetadataFingerprint>,
 ) -> std::io::Result<()> {
     let changed = || {
@@ -1495,6 +1578,11 @@ fn revalidate_filelist_state(
     }
     let metadata_before = inspect_filelist_target(&target.path)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let expected_bytes = if committed {
+        Some(target.content.as_slice())
+    } else {
+        target.prior.bytes.as_deref()
+    };
     match (expected_bytes, expected_fingerprint, metadata_before) {
         (None, None, None) => {
             let parent_after = filelist_directory_identity(parent)
@@ -1516,7 +1604,14 @@ fn revalidate_filelist_state(
             {
                 return Err(changed());
             }
-            if !matches_filelist_bytes(&mut fs::File::open(&target.path)?, expected_bytes)? {
+            let matches = if let Some(generated) = target.generated.as_ref().filter(|_| committed) {
+                generated.matches(&target.path)?
+            } else if let Some(backup) = target.prior.backup.as_ref().filter(|_| !committed) {
+                backup.matches(&target.path)?
+            } else {
+                matches_filelist_bytes(&mut fs::File::open(&target.path)?, expected_bytes)?
+            };
+            if !matches {
                 return Err(changed());
             }
             let metadata_after = inspect_filelist_target(&target.path)
@@ -1572,8 +1667,25 @@ fn prepare_filelist_target(
                 "Oversized FileList"
             );
             let mut source = fs::File::open(&path)?.take(len.saturating_add(1));
+            let mut backup = None;
             let bytes = if kind == FileListWriteTargetKind::Ancestor {
                 read_filelist_snapshot(&path, source, should_cancel)?.into_bytes()
+            } else if max_prior_bytes.is_none() && len > 1024 * 1024 {
+                let mut saved = super::filelist_cache::Spool::default();
+                let mut prefix = Vec::new();
+                let mut buf = [0; 64 * 1024];
+                loop {
+                    anyhow::ensure!(!should_cancel(), "filelist creation canceled");
+                    let n = source.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let part = &buf[..n];
+                    saved.append(part)?;
+                    prefix.extend_from_slice(&part[..n.min(4104 - prefix.len())]);
+                }
+                backup = Some(std::sync::Arc::new(saved));
+                prefix
             } else {
                 let mut bytes = Vec::new();
                 source.read_to_end(&mut bytes).with_context(|| {
@@ -1582,7 +1694,7 @@ fn prepare_filelist_target(
                 bytes
             };
             anyhow::ensure!(
-                bytes.len() as u64 == len,
+                backup.as_ref().map_or(bytes.len(), |s| s.len()) as u64 == len,
                 "FileList length changed while planning: {}",
                 path.display()
             );
@@ -1595,6 +1707,7 @@ fn prepare_filelist_target(
                 anyhow::bail!("FileList target changed while planning: {}", path.display());
             }
             PriorFileState {
+                backup,
                 bytes: Some(bytes),
                 fingerprint: Some(fingerprint),
                 permissions: Some(metadata_before.permissions()),
@@ -1609,6 +1722,7 @@ fn prepare_filelist_target(
                 anyhow::bail!("FileList target changed while planning: {}", path.display());
             }
             PriorFileState {
+                backup: None,
                 bytes: None,
                 fingerprint: None,
                 permissions: None,
@@ -1621,6 +1735,8 @@ fn prepare_filelist_target(
         path,
         kind,
         content,
+        kinds: Vec::new(),
+        generated: None,
         prior,
         parent_identity,
         requested_root: None,
@@ -1646,9 +1762,7 @@ fn rollback_committed_targets<W>(
         let result = fingerprint
             .as_ref()
             .ok_or_else(|| std::io::Error::other("FileList committed object identity unavailable"))
-            .and_then(|fingerprint| {
-                revalidate_filelist_state(target, Some(&target.content), Some(fingerprint))
-            })
+            .and_then(|fingerprint| revalidate_filelist_state(target, true, Some(fingerprint)))
             .and_then(|_| match &target.prior.bytes {
                 Some(bytes) => replace_filelist_target(
                     replace,
@@ -1739,7 +1853,7 @@ where
     }
     let plan = plan_filelist_write_cancellable_inner(
         root,
-        entries,
+        entries.iter().map(|p| (p, 0)),
         FileListWriteOptions {
             // The legacy GUI reaches this adapter only after its overwrite
             // confirmation. New CLI/TUI callers use the public option model.

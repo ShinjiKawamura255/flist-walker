@@ -65,8 +65,16 @@ impl Cache {
     }
 
     pub(super) fn portable(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
-        let mut file = shared::open(&list.with_file_name(shared::CACHE), shared::PATHS)?;
-        file.rewind().ok()?;
+        Self::portable_unless_same(list, size, None, cancel)
+    }
+
+    pub(super) fn portable_unless_same(
+        list: &Path,
+        size: usize,
+        local_digest: Option<&[u8]>,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Self> {
+        let file = shared::open_paths(list, local_digest)?;
         Self::read_directory(
             file,
             shared::key(list)?,
@@ -173,6 +181,20 @@ impl Cache {
         }
     }
 
+    pub(super) fn kind_digest(&self) -> Option<&[u8]> {
+        let end = self.bytes.len().checked_sub(32)?;
+        (self.sections.is_some() && self.bytes[self.prefix.end] & KINDS != 0)
+            .then(|| self.bytes.get(end.checked_sub(32)?..end))
+            .flatten()
+    }
+
+    pub(super) fn matches_source(&self, list: &Path, size: usize, digest: [u8; 32]) -> bool {
+        match self.stamp {
+            Stamp::Generation(expected) => version::observe(list, size) == Some(expected),
+            Stamp::Content(expected) => expected == digest,
+        }
+    }
+
     pub(super) fn needs_digest(&self) -> bool {
         matches!(self.stamp, Stamp::Content(_))
     }
@@ -239,8 +261,12 @@ impl Cache {
         let size = size - self.prefix.len();
         let mut src = &self.bytes[self.prefix.end..self.bytes.len() - 32];
         let flags = take(&mut src, 1)?[0];
-        if flags & !(NESTED | LOGICAL_ROWS) != 0 {
+        if flags & !(NESTED | LOGICAL_ROWS | KINDS) != 0 {
             return None;
+        }
+        if flags & KINDS != 0 {
+            self.sections.as_ref()?;
+            src = src.get(..src.len().checked_sub(32)?)?;
         }
         let omitted = if flags & LOGICAL_ROWS != 0 {
             if self.payload.is_none() || (!self.prefix.is_empty() && self.sections.is_none()) {
@@ -288,6 +314,7 @@ impl Cache {
                 || (!self.prefix.is_empty() && self.sections.is_some()),
             text: String::with_capacity(if projected { 0 } else { decoded_size }),
             ranges: Vec::new(),
+            kinds: Vec::new(),
             projected_total: None,
         };
         let mut blocks = Vec::new();
@@ -310,11 +337,11 @@ impl Cache {
             }
             rows += count;
             raw += len;
-            let front = match take(&mut src, 1)? {
-                [0] => false,
-                [1] => true,
-                _ => return None,
-            };
+            let mode = take(&mut src, 1)?[0];
+            if mode > 3 || (mode >= 2) != (flags & KINDS != 0) {
+                return None;
+            }
+            let front = mode & 1 != 0;
             let (ascii_range, japanese_range, masks) = if let Some(sections) = &self.sections {
                 let a = sections.ascii.block(&mut a_offset, number(&mut src)?)?;
                 let j = sections.japanese.block(&mut j_offset, number(&mut src)?)?;
@@ -341,11 +368,14 @@ impl Cache {
                 count,
                 len,
                 front,
+                has_kinds: mode & 2 != 0,
                 masks,
             };
             if let Some(payload) = self.payload {
                 let packed = number(&mut src)?;
-                if !(12..=CHUNK + 12).contains(&packed) || offset + packed > payload {
+                if !(12..=CHUNK + 12 + BLOCK.div_ceil(4)).contains(&packed)
+                    || offset + packed > payload
+                {
                     return None;
                 }
                 let digest = take(&mut src, 32)?;
@@ -362,7 +392,7 @@ impl Cache {
                 }
                 offset += packed;
             } else if needed {
-                block.append(&mut hit, &unpack(&mut src)?)?;
+                block.append(&mut hit, &unpack(&mut src)?, &[])?;
             } else {
                 codec::skip(&mut src)?;
             }
@@ -400,7 +430,7 @@ impl Cache {
         let sections = self.sections.as_ref()?;
         if self.prefix.is_empty()
             || self.bytes[self.prefix.clone()] != *original.get(..self.prefix.len())?
-            || self.bytes[self.prefix.end] != 0
+            || self.bytes[self.prefix.end] & !KINDS != 0
         {
             return None;
         }
@@ -434,6 +464,7 @@ impl Cache {
             {
                 spans.push_back(Span {
                     start,
+                    has_kinds: frame.block.has_kinds,
                     len: frame.block.len,
                     count: frame.block.count,
                     ascii: frame.ascii_range,
@@ -498,24 +529,30 @@ struct Block {
     count: usize,
     len: usize,
     front: bool,
+    has_kinds: bool,
     // No filter on a full load, including a skipped or unavailable map.
     masks: Vec<u64>,
 }
 
 impl Block {
-    fn append(&self, hit: &mut Hit, raw: &[u8]) -> Option<()> {
+    fn append(&self, hit: &mut Hit, raw: &[u8], kinds: &[u8]) -> Option<()> {
         let mut len = 0;
         paths::decode(raw, self.count, self.front, |i, path| {
             len += path.len() + 1;
             if len > self.len {
                 return None;
             }
-            self.select(hit, i, path)
+            self.select(
+                hit,
+                i,
+                path,
+                kinds.get(i / 4).map_or(0, |b| (b >> (2 * (i % 4))) & 3),
+            )
         })?;
         (len == self.len).then_some(())
     }
 
-    fn select(&self, hit: &mut Hit, i: usize, path: &[u8]) -> Option<()> {
+    fn select(&self, hit: &mut Hit, i: usize, path: &[u8], kind: u8) -> Option<()> {
         if self.masks.is_empty() || self.masks[i / 64] & (1 << (i % 64)) != 0 {
             let path = std::str::from_utf8(path).ok()?;
             if !paths::relative(path, hit.portable) {
@@ -523,6 +560,7 @@ impl Block {
             }
             let begin = hit.text.len();
             hit.text.push_str(path);
+            hit.kinds.push(kind);
             hit.ranges.push(begin as u32..hit.text.len() as u32);
         }
         Some(())
@@ -577,10 +615,16 @@ fn read_frames(
                 return None;
             }
             let raw = unpack(&mut data)?;
-            if !data.is_empty() {
+            if data.len()
+                != if frame.block.has_kinds {
+                    frame.block.count.div_ceil(4)
+                } else {
+                    0
+                }
+            {
                 return None;
             }
-            frame.block.append(hit, &raw)?;
+            frame.block.append(hit, &raw, data)?;
         }
         frames = &frames[count..];
         pos = end;
@@ -606,16 +650,18 @@ mod tests {
                 portable: true,
                 text: String::new(),
                 ranges: Vec::new(),
+                kinds: Vec::new(),
                 projected_total: None,
             };
             let (front, packed) = paths::encode(&[path]);
             let block = Block {
                 count: 1,
+                has_kinds: false,
                 front,
                 len: path.len() + 1,
                 masks: Vec::new(),
             };
-            let result = block.append(&mut hit, &unpack(&mut packed.as_slice()).unwrap());
+            let result = block.append(&mut hit, &unpack(&mut packed.as_slice()).unwrap(), &[]);
             if path.contains("..") {
                 assert!(result.is_none() && hit.ranges.is_empty());
             } else {

@@ -40,7 +40,7 @@ pub(in crate::app) struct IndexEntry {
 
 impl From<IndexEntry> for Entry {
     fn from(value: IndexEntry) -> Self {
-        let kind = if value.kind_known || value.kind.is_link() {
+        let kind = if value.kind_known || value.kind.is_link() || value.kind.needs_resolution() {
             Some(value.kind)
         } else {
             None
@@ -197,7 +197,8 @@ pub(in crate::app) struct KindResolveResponse {
 }
 
 pub(in crate::app) enum FileListInput {
-    Paths(Vec<PathBuf>),
+    Paths(crate::indexer::WalkSnapshot),
+    Dedicated(Vec<Entry>),
     Walker {
         entries: Arc<Vec<Entry>>,
         ignore_terms: Option<Arc<Vec<String>>>,
