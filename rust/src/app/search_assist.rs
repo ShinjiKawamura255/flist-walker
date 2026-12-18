@@ -309,6 +309,7 @@ impl FlistWalkerApp {
             }
             FilterValue::Ignore(enabled) => {
                 self.shell.ui.ignore_list_enabled = enabled;
+                self.commit_ignore_default();
                 self.mark_ui_state_dirty();
                 self.persist_ui_state_now();
                 self.maybe_reindex_from_filter_toggles(false, false, false, true);

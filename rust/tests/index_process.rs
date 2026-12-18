@@ -185,3 +185,23 @@ fn ordinary_walker_only_offers_complete_untruncated_results_for_reuse() {
     assert!(!reusable(limited));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn required_filelist_worker_never_emits_walker_rows() {
+    let root = fixture("strict");
+    std::fs::write(root.join("prototype"), []).unwrap();
+    let mut req = request(50);
+    req["use_filelist"] = true.into();
+    req["require_filelist"] = true.into();
+    let frames = run(&root, req.clone());
+    assert_eq!(frames.last().unwrap()["event"]["type"], "failed");
+    assert!(!frames.iter().any(|f| f["event"]["type"] == "started"));
+    std::fs::write(root.join("FileList.txt"), "official\n").unwrap();
+    let frames = run(&root, req);
+    assert_eq!(frames.last().unwrap()["event"]["type"], "finished");
+    assert_eq!(
+        frames.last().unwrap()["event"]["source"]["type"],
+        "file_list"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

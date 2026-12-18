@@ -2145,3 +2145,366 @@ fn follow_links_preset_is_tab_local_and_new_tab_reindexes_defaults() {
     assert!(!request.follow_links);
     let _ = fs::remove_dir_all(root);
 }
+
+fn settle_preset(app: &mut FlistWalkerApp) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.shell.indexing.in_progress
+        || app.shell.indexing.pending_finish.is_some()
+        || app.shell.search.in_progress()
+    {
+        app.poll_index_response();
+        app.poll_search_response();
+        app.try_finish_active_index_after_pending_drain();
+        assert!(Instant::now() < until, "{}", app.shell.runtime.notice);
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn preset_filelist_requires_root_list_even_after_auto_used_walker() {
+    let scope = test_settings_scope("preset-required");
+    let root = test_root("preset-required");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("prototype"), []).unwrap();
+    let mut app = scope.app(root.clone(), 50, String::new());
+    settle_preset(&mut app);
+    assert_eq!(app.shell.runtime.results[0].0, root.join("prototype"));
+    let mut selected = preset("Required", &root, "");
+    selected.source = PresetSource::Filelist;
+    selected.entry_type = PresetEntryType::All;
+    app.shell
+        .features
+        .presets
+        .catalog
+        .save_preset(selected)
+        .unwrap();
+    app.refresh_preset_picker_matches();
+    app.apply_selected_preset();
+    settle_preset(&mut app);
+    assert!(
+        app.shell.runtime.notice.contains("FileList was required"),
+        "{}",
+        app.shell.runtime.notice
+    );
+    assert!(app.shell.runtime.results.is_empty());
+    let list = root.join("FileList.txt");
+    fs::write(&list, "official\n").unwrap();
+    fs::write(root.join("official"), []).unwrap();
+    app.restart_current_index();
+    settle_preset(&mut app);
+    assert_eq!(app.shell.runtime.results.len(), 1);
+    assert_eq!(app.shell.runtime.results[0].0, root.join("official"));
+    app.create_new_tab();
+    app.switch_to_tab_index(0);
+    app.start_add_preset();
+    assert_eq!(
+        app.shell.features.presets.picker.editor.source,
+        PresetSource::Filelist
+    );
+    fs::remove_file(list).unwrap();
+    app.restart_current_index();
+    settle_preset(&mut app);
+    assert!(app.shell.runtime.notice.contains("FileList was required"));
+    assert!(!app
+        .shell
+        .runtime
+        .results
+        .iter()
+        .any(|r| r.0 == root.join("prototype")));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preset_filelist_retires_live_walker_rows_after_a_committed_list() {
+    for finishing in [false, true] {
+        let scope = test_settings_scope("preset-required-live");
+        let root = test_root("preset-required-live");
+        fs::create_dir_all(&root).unwrap();
+        let list = root.join("FileList.txt");
+        let candidate = root.join("prototype");
+        fs::write(&candidate, []).unwrap();
+        fs::write(root.join("official"), []).unwrap();
+        fs::write(&list, "official\n").unwrap();
+        let mut app = scope.app(root.clone(), 50, String::new());
+        settle_preset(&mut app);
+        assert_eq!(app.shell.runtime.results[0].0, root.join("official"));
+        fs::remove_file(&list).unwrap();
+
+        // Hold Auto between its first published batch and commit.
+        let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+        let real_worker = std::mem::replace(&mut app.shell.indexing.tx, tx);
+        app.request_index_refresh();
+        let request_id = rx.try_recv().unwrap().request_id;
+        app.shell.indexing.tx = real_worker;
+        let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&request_id].clone();
+        mailbox
+            .try_publish(IndexResponse::Started {
+                request_id,
+                source: IndexSource::Walker,
+            })
+            .unwrap();
+        mailbox
+            .try_publish(IndexResponse::Batch {
+                request_id,
+                entries: vec![IndexEntry {
+                    path: candidate.clone(),
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                }],
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.shell.runtime.results.first().map(|row| &row.0) != Some(&candidate) {
+            app.poll_index_response();
+            assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+            thread::yield_now();
+        }
+        assert_eq!(
+            app.shell.runtime.freshness.as_ref().unwrap().source,
+            IndexSource::FileList(list)
+        );
+        app.shell.runtime.pinned_paths.insert(candidate);
+        if finishing {
+            app.shell.indexing.in_progress = false;
+            app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+                request_id,
+                source: IndexSource::Walker,
+            });
+        }
+        let mut selected = preset("Required", &root, "");
+        selected.source = PresetSource::Filelist;
+        selected.entry_type = PresetEntryType::All;
+        app.shell
+            .features
+            .presets
+            .catalog
+            .save_preset(selected)
+            .unwrap();
+        app.refresh_preset_picker_matches();
+        app.apply_selected_preset();
+        assert!(app.requires_filelist());
+        assert!(app.shell.runtime.results.is_empty());
+        assert!(app.shell.runtime.base_results.is_empty());
+        assert!(app.shell.runtime.current_row.is_none());
+        assert!(app.shell.runtime.pinned_paths.is_empty());
+        settle_preset(&mut app);
+        assert!(app.shell.runtime.notice.contains("FileList was required"));
+        assert!(app.shell.runtime.results.is_empty());
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn preset_filelist_rejects_late_walker_search_after_background_commit() {
+    check_late_preset_search(false, false);
+}
+
+#[test]
+fn preset_filelist_rejects_late_same_root_search_after_background_reindex() {
+    check_late_preset_search(true, false);
+}
+
+#[test]
+fn preset_filelist_rejects_late_other_root_search_after_background_commit() {
+    check_late_preset_search(true, true);
+}
+
+fn check_late_preset_search(already_required: bool, change_root: bool) {
+    let scope = test_settings_scope("preset-required-delayed");
+    let root = test_root("preset-required-delayed");
+    fs::create_dir_all(&root).unwrap();
+    let stale = root.join("prototype");
+    fs::write(&stale, []).unwrap();
+    if already_required {
+        fs::write(root.join("FileList.txt"), "prototype\n").unwrap();
+    }
+    let mut app = scope.app(root.clone(), 50, String::new());
+    settle_preset(&mut app);
+    let apply = |app: &mut FlistWalkerApp, target: &Path, entry_type| {
+        let mut selected = preset("Required", target, "");
+        selected.source = PresetSource::Filelist;
+        selected.entry_type = entry_type;
+        app.shell
+            .features
+            .presets
+            .catalog
+            .save_preset(selected)
+            .unwrap();
+        app.refresh_preset_picker_matches();
+        app.apply_selected_preset();
+        assert!(app.requires_filelist());
+    };
+    if already_required {
+        apply(&mut app, &root, PresetEntryType::File);
+        settle_preset(&mut app);
+    }
+    app.create_new_tab();
+    app.switch_to_tab_index(0);
+    let (request_tx, request_rx) = mpsc::channel();
+    let (response_tx, response_rx) = mpsc::channel();
+    app.shell.search = SearchCoordinator::new(request_tx, response_rx);
+    app.shell.runtime.query_state.query = "prototype".into();
+    app.enqueue_search_request();
+    let old = request_rx.try_recv().unwrap();
+    assert_eq!(old.entries[0].path, stale);
+
+    let target = if change_root {
+        root.join("other")
+    } else {
+        root.clone()
+    };
+    fs::create_dir_all(&target).unwrap();
+    let official = target.join("official");
+    fs::write(&official, []).unwrap();
+    fs::write(target.join("FileList.txt"), "official\n").unwrap();
+    apply(&mut app, &target, PresetEntryType::All);
+    app.switch_to_tab_index(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app
+        .shell
+        .tabs
+        .get(0)
+        .unwrap()
+        .index_state
+        .pending_index_request_id
+        .is_some()
+    {
+        app.poll_index_response();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let expected = vec![(official, 0.0)];
+    let check_background = |app: &FlistWalkerApp| {
+        let committed = &app.shell.tabs.get(0).unwrap().result_state.committed;
+        assert_eq!(committed.results, expected);
+        assert_eq!(committed.current_row, Some(0));
+    };
+    check_background(&app);
+    // Empty query + Score installs the list without submitting a new search.
+    let delayed = |request_id| SearchResponse {
+        request_id,
+        results: vec![(stale.clone(), 1.0)],
+        total_match_count: 1,
+        sort_mode: old.sort_mode,
+        sort_scope: old.sort_scope,
+        error: None,
+    };
+    response_tx.send(delayed(old.request_id)).unwrap();
+    app.poll_search_response();
+    check_background(&app);
+    assert!(old.cancel.load(Ordering::Acquire));
+    // Routing alone cannot authorize a response once the tab has settled.
+    let orphan = app.shell.search.allocate_request_id();
+    let owner = app.shell.tabs.get(0).unwrap().id;
+    app.shell.search.bind_request_tab(orphan, owner);
+    response_tx.send(delayed(orphan)).unwrap();
+    app.poll_search_response();
+    check_background(&app);
+    app.switch_to_tab_index(0);
+    assert_eq!(app.shell.runtime.results, expected);
+    assert_eq!(app.shell.runtime.current_row, Some(0));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn preset_ignore_is_tab_local_through_creation_and_session_save() {
+    for reuse in [true, false] {
+        let scope = test_settings_scope("preset-ignore-owner");
+        let root = test_root("preset-ignore-owner");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("prototype"), []).unwrap();
+        fs::write(root.join("official"), []).unwrap();
+        let mut app = scope.app(root.clone(), 50, String::new());
+        app.shell.runtime.use_filelist = false;
+        app.shell.ui.ignore_list_enabled = true;
+        app.shell.runtime.ignore_list_terms = Arc::new(vec!["prototype".into()]);
+        app.request_index_refresh();
+        settle_preset(&mut app);
+        assert_eq!(app.shell.runtime.results.len(), 1);
+        app.create_new_tab();
+        let mut selected = preset("Show all", &root, "");
+        selected.entry_type = PresetEntryType::All;
+        selected.ignore_enabled = false;
+        app.shell
+            .features
+            .presets
+            .catalog
+            .save_preset(selected)
+            .unwrap();
+        app.refresh_preset_picker_matches();
+        app.apply_selected_preset();
+        settle_preset(&mut app);
+        assert!(!app.shell.ui.ignore_list_enabled);
+        assert_eq!(app.shell.runtime.results.len(), 2);
+        let ui = scope.saved_roots_path().with_extension("ui.json");
+        app.save_ui_state_to_path(&ui);
+        assert!(FlistWalkerApp::load_ui_state_from_path(&ui).ignore_list_enabled);
+        app.create_new_tab();
+        settle_preset(&mut app);
+        assert!(app.shell.ui.ignore_list_enabled);
+        assert_eq!(app.shell.runtime.results.len(), 1);
+        app.switch_to_tab_index(0);
+        assert!(app.shell.ui.ignore_list_enabled);
+        app.request_index_refresh();
+        // Complete A's request while B's visible Ignore checkbox is off.
+        app.switch_to_tab_index(1);
+        assert!(!app.shell.ui.ignore_list_enabled);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app
+            .shell
+            .tabs
+            .get(0)
+            .unwrap()
+            .index_state
+            .pending_index_request_id
+            .is_some()
+        {
+            app.poll_index_response();
+            app.poll_search_response();
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        app.switch_to_tab_index(0);
+        settle_preset(&mut app);
+        assert_eq!(app.shell.runtime.results.len(), 1);
+        if !reuse {
+            app.shell
+                .runtime
+                .snapshot_freshness_mut()
+                .unwrap()
+                .reusable_walker_follow_links = None;
+        }
+        app.create_filelist();
+        let until = Instant::now() + Duration::from_secs(10);
+        let list = root.join("FileList.txt");
+        while !list.exists() || app.shell.features.filelist.workflow.in_progress {
+            app.poll_index_response();
+            app.try_finish_active_index_after_pending_drain();
+            app.poll_filelist_response();
+            if app
+                .shell
+                .features
+                .filelist
+                .workflow
+                .pending_ancestor_confirmation
+                .is_some()
+            {
+                app.skip_pending_filelist_ancestor_propagation();
+            }
+            assert!(Instant::now() < until, "{}", app.shell.runtime.notice);
+            thread::yield_now();
+        }
+        assert_eq!(fs::read_to_string(list).unwrap(), "official\n");
+        app.switch_to_tab_index(1);
+        assert!(!app.shell.ui.ignore_list_enabled);
+        app.shell.ui.ignore_list_enabled = true;
+        app.commit_ignore_default();
+        assert!(app.shell.tabs.get(1).unwrap().preset_ignore.is_none());
+        assert!(app.shell.ui.ignore_default());
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

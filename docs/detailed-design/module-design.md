@@ -57,7 +57,8 @@ Responsibility: [query.rs](../../rust/src/query.rs) parses user query syntax, [s
 - Exact, exclude, anchored, OR alternative, literal bonus, and exact bonus terms are compiled into `CompiledQuery`.
 - The execution path chooses sequential or parallel collection based on candidate count and environment-tuned thresholds.
 - Prefix cache is used when a new query extends the previous query over the same snapshot.
-- Ignore list filtering is a separate global candidate filter sourced from the executable directory; it uses the same `!`-style exclusion comparison as query exclude tokens, but is toggled via a persisted GUI checkbox before search dispatch and empty-query result rendering.
+- Ignore list filtering uses the executable-directory list and the same `!`-style comparison as query exclusions before search dispatch and empty-query rendering. Each `AppTabState` can override the shared default through a preset. The GUI checkbox and background filtering use the effective tab value. Session snapshots save the shared default.
+- The tab also owns the preset's FileList requirement. Each `IndexResponseMailbox` freezes it at request allocation. The worker protocol defaults an absent `require_filelist` to false and rejects a Walker start for a required FileList request.
 
 Failure modes:
 

@@ -939,6 +939,7 @@ fn stream_walker_index(
 fn build_index_request(
     sink: &impl IndexResponseSink,
     req: &IndexRequest,
+    require_filelist: bool,
     shutdown: &AtomicBool,
     latest_request_ids: &Mutex<HashMap<u64, u64>>,
     resolve_root: &dyn Fn(&Path) -> PathBuf,
@@ -968,7 +969,7 @@ fn build_index_request(
     if !request_is_current() {
         return Err("superseded".into());
     }
-    if req.use_filelist {
+    if req.use_filelist || require_filelist {
         match find_filelist_in_first_level_cancellable(&root, || !request_is_current()) {
             Err(_) => Err("superseded".into()),
             Ok(Some(filelist)) => stream_filelist_index(
@@ -980,6 +981,7 @@ fn build_index_request(
                 latest_request_ids,
             ),
             Ok(None) if !request_is_current() => Err("superseded".into()),
+            Ok(None) if require_filelist => Err("FileList was required but none was found in the root. Restore it and use Refresh Index.".into()),
             Ok(None) => stream_walker_index(sink, req, &root, shutdown, latest_request_ids),
         }
     } else {
@@ -1259,6 +1261,7 @@ fn spawn_index_workers_with_pool(
                     build_index_request(
                         &tx_res_worker,
                         &req,
+                        tx_res_worker.mailbox.require_filelist,
                         shutdown_worker.as_ref(),
                         latest_request_ids_worker.as_ref(),
                         resolve_root_worker.as_ref(),

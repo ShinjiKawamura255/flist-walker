@@ -230,6 +230,47 @@ fn tc_193_fw_dispatches_hidden_restart_before_cli_argument_parsing() {
 }
 
 #[test]
+fn tc_174_required_source_preset_rejects_missing_list_before_search_or_terminal_setup() {
+    let root = test_root("preset-required-cli");
+    let settings = test_root("preset-required-settings");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(root.join("prototype"), []).unwrap();
+    let saved = cli_command_in_settings(&settings)
+        .args(["--cli", "--root"])
+        .arg(&root)
+        .args(["--source", "filelist", "--save-preset", "required"])
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    for interactive in [false, true] {
+        let mut command = cli_command_in_settings(&settings);
+        command.args(["--cli", "--preset", "required"]);
+        if interactive {
+            command.arg("--interactive");
+        }
+        let out = command.output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("FileList was required"), "{error}");
+    }
+    fs::write(root.join("FileList.txt"), "official\n").unwrap();
+    fs::write(root.join("official"), []).unwrap();
+    let out = cli_command_in_settings(&settings)
+        .args(["--cli", "--preset", "required"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "official");
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(settings).unwrap();
+}
+
+#[test]
 fn tc_174_named_roots_and_search_presets_round_trip_without_reserving_query_words() {
     let root = test_root("named-preset");
     let settings_root = test_root("named-preset-settings");
