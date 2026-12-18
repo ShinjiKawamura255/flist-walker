@@ -240,7 +240,8 @@ pub(super) fn render_at<W: Rows>(
     } else {
         height.saturating_sub(4) as usize
     };
-    state.viewport_rows = visible.max(1);
+    // Reserve two markers, an ellipsis and a full-width path character.
+    state.viewport_rows = if list_width < 5 { 0 } else { visible };
     state.ensure_selection_visible();
     if let Some(modal) = &state.preset_modal {
         super::presets::render_presets(
@@ -317,7 +318,14 @@ pub(super) fn render_at<W: Rows>(
                 format!("Enter {total} / {hidden} hidden")
             }
         };
-        terminal_output.heading(0, 0, &clip_to_width(&title, list_width as usize))?;
+        let title = if list_width < 5 {
+            "↔5"
+        } else if state.viewport_rows == 0 {
+            "Enlarge terminal to show results"
+        } else {
+            &title
+        };
+        terminal_output.heading(0, 0, &clip_to_width(title, list_width as usize))?;
         if height > 1 {
             terminal_output.text(1, &query_line_for_width(state, list_width as usize))?;
         }
@@ -340,7 +348,7 @@ pub(super) fn render_at<W: Rows>(
         } else {
             None
         };
-        let rows = &state.results[start..state.results.len().min(start + visible)];
+        let rows = &state.results[start..state.results.len().min(start + state.viewport_rows)];
         let labels =
             visible_result_labels(rows, &state.root, list_width.saturating_sub(2) as usize);
         for (row, ((path, _score), label)) in rows.iter().zip(labels).enumerate() {
