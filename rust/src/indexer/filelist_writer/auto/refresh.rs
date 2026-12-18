@@ -5,8 +5,8 @@ use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        mpsc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc, OnceLock,
     },
     time::Instant,
 };
@@ -23,9 +23,17 @@ pub(in crate::indexer) struct Changes {
 
 #[derive(Default)]
 pub(in crate::indexer) struct Budget {
-    stopped: AtomicBool,
+    // Publish the cause and the stop signal together. A sibling observing
+    // the stop must never replace the original failure with its cancellation.
+    failure: OnceLock<anyhow::Error>,
     count: AtomicUsize,
     bytes: AtomicUsize,
+}
+
+impl Budget {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.failure.get().is_some()
+    }
 }
 
 #[derive(Default)]
@@ -42,7 +50,7 @@ impl Listing {
         descend: bool,
         budget: &Budget,
     ) -> Result<()> {
-        ensure!(!budget.stopped.load(Relaxed), "Scan canceled");
+        ensure!(!budget.is_stopped(), "Scan canceled");
         let is_list = name.eq_ignore_ascii_case("filelist.txt");
         ensure!(!is_list || dir.is_empty(), "Nested FileList detected");
         let exclude = dir.is_empty() && (is_list || management_entry(name));
@@ -279,7 +287,7 @@ pub(in crate::indexer) fn enumerate(
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(WORKERS)
         .build()?;
-    let budget = &Budget::default();
+    let mut budget = Budget::default();
     let mut queue = VecDeque::from([String::new()]);
     let (mut limit, mut prior) = (2, None);
     while !queue.is_empty() {
@@ -289,15 +297,17 @@ pub(in crate::indexer) fn enumerate(
         let mut slots: Vec<_> = dirs.iter().map(|_| None).collect();
         let list = &list;
         pool.in_place_scope(|scope| {
+            let budget = &budget;
             let (tx, rx) = mpsc::channel::<()>();
             for (slot, dir) in slots.iter_mut().zip(&dirs) {
                 let tx = tx.clone();
                 scope.spawn(move |_| {
-                    let result = list(dir, budget);
-                    if result.is_err() {
-                        budget.stopped.store(true, Relaxed);
+                    match list(dir, budget) {
+                        Ok(listing) => *slot = Some(listing),
+                        Err(error) => {
+                            let _ = budget.failure.set(error);
+                        }
                     }
-                    *slot = Some(result);
                     drop(tx);
                 });
             }
@@ -310,12 +320,15 @@ pub(in crate::indexer) fn enumerate(
             {
                 let n = budget.count.load(Relaxed);
                 if n != progress && stop() {
-                    budget.stopped.store(true, Relaxed);
+                    let _ = budget.failure.set(anyhow::anyhow!("Canceled"));
                     break;
                 }
                 progress = n;
             }
         });
+        if let Some(error) = budget.failure.take() {
+            return Err(error);
+        }
         let elapsed = now.elapsed();
         if dirs.len() == limit {
             if let Some(prev) = prior {
@@ -328,7 +341,7 @@ pub(in crate::indexer) fn enumerate(
             prior = Some(elapsed);
         }
         for (dir, slot) in dirs.iter().zip(slots) {
-            let listing = slot.context("Missing directory listing")??;
+            let listing = slot.context("Missing directory listing")?;
             ensure!(!stop(), "Canceled");
             merge.accept(dir, &listing.names, stop)?;
             queue.extend(listing.children);
