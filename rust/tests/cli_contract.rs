@@ -2601,3 +2601,92 @@ fn tc_193_tracing_never_contaminates_print0_results() {
         }
     }
 }
+
+#[test]
+fn tc_174_named_root_preserves_trailing_space_before_creation() {
+    let root = test_root("exact-root");
+    let settings = test_root("exact-settings");
+    fs::create_dir_all(&settings).unwrap();
+    for suffix in [
+        "\u{3000}",
+        "\u{3000}\u{3000}",
+        #[cfg(unix)]
+        " ",
+    ] {
+        let base = format!("data{}", suffix.len());
+        let intended = root.join(format!("{base}{suffix}"));
+        let other = root.join(&base);
+        for (path, name) in [(&intended, "right"), (&other, "wrong")] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join(name), "").unwrap();
+        }
+        let run = |args: &[&str]| {
+            let result = cli_command_in_settings(&settings)
+                .arg("--cli")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result);
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let direct = run(&["--root", intended.to_str().unwrap()]);
+        assert_eq!(direct.trim(), "right");
+        run(&[
+            "--add-named-root",
+            &format!(" {base} ={}", intended.display()),
+        ]);
+        write_persisted_roots(&settings, None, &[other.clone(), intended.clone()]);
+        assert_eq!(run(&["--saved-root", "2"]), direct);
+        assert_eq!(run(&["--saved-root", "1"]).trim(), "wrong");
+        let selected = run(&["--named-root", &base]);
+        run(&["--named-root", &base, "--create-filelist"]);
+        assert!(
+            !other.join("FileList.txt").exists(),
+            "wrote into the other directory"
+        );
+        assert!(intended.join("FileList.txt").is_file());
+        assert_eq!(selected, direct);
+    }
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(settings).unwrap();
+}
+
+#[test]
+fn tc_174_invalid_regex_does_not_replace_saved_preset() {
+    let root = test_root("invalid-preset");
+    let home = test_root("invalid-home");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(root.join("visible"), "").unwrap();
+    let run = |args: &[&str]| {
+        cli_command_in_settings(&home)
+            .arg("--cli")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&[
+        "--root",
+        root.to_str().unwrap(),
+        "--save-preset",
+        "ok",
+        "visible"
+    ])
+    .status
+    .success());
+    let rejected = run(&[
+        "--root",
+        root.to_str().unwrap(),
+        "--save-preset",
+        "ok",
+        "--regex",
+        "[",
+    ]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("invalid regex"));
+    let result = run(&["--preset", "ok"]);
+    assert!(result.status.success());
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "visible");
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(home).unwrap();
+}

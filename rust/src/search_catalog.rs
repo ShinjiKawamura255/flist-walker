@@ -111,6 +111,21 @@ pub struct SearchCatalog {
     pub extra: BTreeMap<String, Value>,
 }
 
+// Validate only the incoming change. Legacy entries must remain loadable for repair.
+fn validate_preset_query(preset: &SearchPreset) -> Result<()> {
+    if preset.regex {
+        crate::query::CompiledQuery::compile(
+            preset.query.trim(),
+            crate::query::QueryOptions {
+                use_regex: true,
+                ignore_case: preset.ignore_case,
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
 impl Default for SearchCatalog {
     fn default() -> Self {
         Self {
@@ -208,6 +223,7 @@ impl SearchCatalog {
 
     pub fn save_preset(&mut self, mut preset: SearchPreset) -> Result<()> {
         preset.name = validate_catalog_name(&preset.name)?;
+        validate_preset_query(&preset)?;
         preset.root_path = normalize_windows_path_buf(preset.root_path);
         if let Some(root_name) = preset.root_name.as_deref() {
             preset.root_name = Some(validate_catalog_name(root_name)?);
@@ -226,6 +242,7 @@ impl SearchCatalog {
 
     pub fn add_preset(&mut self, mut preset: SearchPreset) -> Result<()> {
         preset.name = validate_catalog_name(&preset.name)?;
+        validate_preset_query(&preset)?;
         preset.root_path = normalize_windows_path_buf(preset.root_path);
         if let Some(root_name) = preset.root_name.as_deref() {
             preset.root_name = Some(validate_catalog_name(root_name)?);
@@ -250,6 +267,7 @@ impl SearchCatalog {
             return Err(anyhow!("search preset is not configured: {original_name}"));
         };
         preset.name = validate_catalog_name(&preset.name)?;
+        validate_preset_query(&preset)?;
         preset.root_path = normalize_windows_path_buf(preset.root_path);
         if let Some(root_name) = preset.root_name.as_deref() {
             preset.root_name = Some(validate_catalog_name(root_name)?);
@@ -456,6 +474,23 @@ mod tests {
             follow_links: false,
             extra: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn invalid_regex_is_rejected_before_any_preset_mutation() {
+        let mut catalog = SearchCatalog::default();
+        let original = preset("kept", Path::new("root"));
+        catalog.add_preset(original.clone()).unwrap();
+        let mut bad = original.clone();
+        bad.regex = true;
+        bad.query = "[".into();
+        assert!(catalog.save_preset(bad.clone()).is_err());
+        bad.name = "another".into();
+        assert!(catalog.add_preset(bad.clone()).is_err());
+        assert!(catalog.replace_preset("kept", bad.clone()).is_err());
+        assert_eq!(catalog.presets, [original]);
+        bad.regex = false;
+        catalog.add_preset(bad).unwrap();
     }
 
     #[test]

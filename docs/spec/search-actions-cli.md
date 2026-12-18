@@ -214,6 +214,7 @@
 
 ### Preconditions / Postconditions
 - Preconditions: runtime settings directory が解決でき、名前は trim 後に非空で制御文字と `=` を含まず、GUIで入力するnamed-root pathはabsoluteかつworkerで既存directoryとして解決できる。
+- 名前付きルート、保存済みルートと検索プリセットのパスは再読込時も末尾の空白を保持して解決する。正規表現モードのプリセットを新規保存・上書き・編集するときは検索と同じ条件で正規表現を検証する。不正な正規表現なら保存せず、既存の登録は読み込み・修正できる。[TC-174](../../rust/src/search_catalog.rs)
 - Postconditions: 成功した mutation は atomic catalog へ反映され、旧 saved-root file と action state は変更されない。
 
 ### Edge / Error

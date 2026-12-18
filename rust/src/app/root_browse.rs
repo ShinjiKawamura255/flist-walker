@@ -53,7 +53,7 @@ impl FlistWalkerApp {
         let root = if input.trim().is_empty() {
             self.shell.runtime.root.clone()
         } else {
-            PathBuf::from(input.trim())
+            PathBuf::from(input)
         };
         match self
             .shell
