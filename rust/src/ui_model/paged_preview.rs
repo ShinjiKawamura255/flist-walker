@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use encoding_rs::{DecoderResult, EUC_JP, SHIFT_JIS, WINDOWS_1252};
+use sha2::{Digest, Sha256};
 
 use super::preview_time::format_local_system_time;
 use super::{
@@ -235,6 +236,8 @@ struct PageCursor {
     identity: FileIdentity,
     encoding: PreviewEncoding,
     read_offset: u64,
+    prefix: Sha256,
+    verified_len: usize,
     pending_raw: Vec<u8>,
     pending_index: usize,
     line_open: bool,
@@ -291,10 +294,9 @@ impl PagedTextPreview {
         }
         let header = PreviewHeader::from_metadata(path, Some(&metadata), symlink_metadata.as_ref());
         let sample_cap = metadata.len().min(INITIAL_BYTE_LIMIT as u64) as usize;
-        let mut sample_window = vec![0u8; sample_cap];
-        file.read_exact(&mut sample_window)
-            .map_err(classify_io_error)?;
-        let mut lookahead = (&mut file).take(metadata.len() - sample_cap as u64);
+        let mut sample = vec![0u8; metadata.len().min((sample_cap + 3) as u64) as usize];
+        file.read_exact(&mut sample).map_err(classify_io_error)?;
+        let (sample_window, mut lookahead) = sample.split_at(sample_cap);
         let sample_boundary = sample_window
             .iter()
             .enumerate()
@@ -303,18 +305,20 @@ impl PagedTextPreview {
             .map_or(sample_cap, |(index, _)| index + 1);
         let (mut encoding, bom_len) =
             detect_encoding(&sample_window[..sample_boundary], &mut lookahead)?;
-        if encoding == PreviewEncoding::Utf8
-            && sample_window[..sample_boundary].iter().all(u8::is_ascii)
-            && sample_boundary < sample_cap
-        {
+        let ascii_head = encoding == PreviewEncoding::Utf8
+            && sample_window[..sample_boundary].iter().all(u8::is_ascii);
+        // Early EUC-JP lines may also be legal Shift-JIS. Use the remaining
+        // bounded sample to disambiguate before committing a legacy decoder.
+        if (ascii_head || encoding == PreviewEncoding::ShiftJis) && sample_boundary < sample_cap {
             // ASCII is shared by UTF-8 and the legacy codecs. A bounded probe may
             // identify text on the next page without accepting late NULs or
             // treating an isolated invalid byte as Windows-1252.
-            if let Ok((candidate, _)) = detect_encoding(&sample_window, &mut lookahead) {
+            if let Ok((candidate, _)) = detect_encoding(sample_window, &mut lookahead) {
                 if matches!(
                     candidate,
                     PreviewEncoding::ShiftJis | PreviewEncoding::EucJp
-                ) || (candidate == PreviewEncoding::Windows1252
+                ) || (ascii_head
+                    && candidate == PreviewEncoding::Windows1252
                     && starts_with_latin_word(&sample_window[sample_boundary..]))
                 {
                     encoding = candidate;
@@ -331,6 +335,8 @@ impl PagedTextPreview {
                 identity,
                 encoding,
                 read_offset: bom_len as u64,
+                prefix: Sha256::new_with_prefix(&sample),
+                verified_len: sample.len(),
                 pending_raw: Vec::new(),
                 pending_index: 0,
                 line_open: false,
@@ -355,11 +361,12 @@ impl PagedTextPreview {
         if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) || canceled() {
             return false;
         }
-        let Ok((file, metadata)) = open_preview_file(path) else {
+        let Ok((mut file, metadata)) = open_preview_file(path) else {
             return false;
         };
         FileIdentity::from_file(&file, &metadata) == self.cursor.identity
             && PreviewHeader::read(path, canceled).as_ref() == Some(&self.header)
+            && self.verify_prefix(&mut file, canceled).is_ok()
             && self.verify_identity(path, &file).is_ok()
             && !canceled()
     }
@@ -383,8 +390,7 @@ impl PagedTextPreview {
         if identity != self.cursor.identity {
             return Err(PreviewPageError::Changed);
         }
-        file.seek(SeekFrom::Start(self.cursor.read_offset))
-            .map_err(classify_io_error)?;
+        self.verify_prefix(&mut file, canceled)?;
         let mut next = self.clone();
         next.read_page(&mut file, MORE_LINE_LIMIT, MORE_BYTE_LIMIT, canceled)?;
         next.verify_identity(path, &file)?;
@@ -475,6 +481,36 @@ impl PagedTextPreview {
                 syntax.finish(&self.body);
             }
         }
+    }
+
+    // Re-read exactly the bytes fetched by previous pages (including
+    // lookahead). This positions the new handle at read_offset, at most 1 MiB.
+    fn verify_prefix(
+        &self,
+        file: &mut File,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<(), PreviewPageError> {
+        let mut remaining = self.cursor.verified_len;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; READ_BLOCK];
+        while remaining > 0 {
+            if canceled() {
+                return Err(PreviewPageError::Canceled);
+            }
+            let n = remaining.min(READ_BLOCK);
+            file.read_exact(&mut buffer[..n])
+                .map_err(classify_io_error)?;
+            hash.update(&buffer[..n]);
+            remaining -= n;
+        }
+        if hash.finalize() != self.cursor.prefix.clone().finalize() {
+            return Err(PreviewPageError::Changed);
+        }
+        if self.cursor.read_offset < self.cursor.verified_len as u64 {
+            file.seek(SeekFrom::Start(self.cursor.read_offset))
+                .map_err(classify_io_error)?;
+        }
+        Ok(())
     }
 
     fn verify_identity(&self, path: &Path, file: &File) -> Result<(), PreviewPageError> {
@@ -676,7 +712,17 @@ impl PagedTextPreview {
             if read == 0 {
                 return Ok(RawAvailability::Eof);
             }
+            // The decoder sample can extend beyond the first 100 lines.
+            // Hash only bytes that were not already covered by the sample.
             self.cursor.read_offset += read as u64;
+            let end = self.cursor.read_offset as usize;
+            if end > self.cursor.verified_len {
+                let newly_read = end - self.cursor.verified_len;
+                self.cursor
+                    .prefix
+                    .update(&self.cursor.pending_raw[old_len + read - newly_read..]);
+                self.cursor.verified_len = end;
+            }
             *page_read += read;
         }
         Ok(RawAvailability::Available)
@@ -1333,6 +1379,26 @@ mod tests {
     }
 
     #[test]
+    fn tc_219_comment_start_crosses_byte_boundary() {
+        for n in [65534, 65535, 65536] {
+            let prefix = " ".repeat(n);
+            check_page_color(
+                "c",
+                &format!("{prefix}/* return */\n"),
+                crate::ui_model::SyntaxTokenKind::Comment,
+            );
+        }
+    }
+
+    #[test]
+    fn tc_219_escape_crosses_byte_boundary() {
+        for n in [65534, 65535, 65536] {
+            let input = format!("\"{}\\\"return\";\n", "a".repeat(n - 1));
+            check_page_color("c", &input, crate::ui_model::SyntaxTokenKind::String);
+        }
+    }
+
+    #[test]
     fn tc_219_comment_end_crosses_byte_boundary() {
         for len in [732, 733, 734] {
             let input = format!(
@@ -1342,6 +1408,77 @@ mod tests {
             );
             check_page_color("c", &input, crate::ui_model::SyntaxTokenKind::Keyword);
         }
+    }
+
+    #[test]
+    fn tc_219_euc_jp_at_initial_line_boundary() {
+        for lines in [99, 98, 100] {
+            let text = format!("{}テスト\n日本語\n", "heading\n".repeat(lines));
+            let path = fixture("euc-boundary", &EUC_JP.encode(&text).0);
+            let mut page = PagedTextPreview::initial(&path, &|| false).unwrap();
+            assert_eq!(page.encoding(), PreviewEncoding::EucJp);
+            if page.state() == PreviewPageState::More {
+                page = page.read_more(&path, &|| false).unwrap();
+            }
+            assert_eq!(page.body(), text);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn tc_219_revalidate_encoding_evidence_beyond_first_page() {
+        let text = format!(
+            "{}テスト\n{}日本語\n",
+            "heading\n".repeat(99),
+            " ".repeat(5000)
+        );
+        let mut bytes = EUC_JP.encode(&text).0.into_owned();
+        let path = fixture("encoding-evidence", &bytes);
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let first = PagedTextPreview::initial(&path, &|| false).unwrap();
+        assert_eq!(first.encoding(), PreviewEncoding::EucJp);
+        let start = bytes.len() - 7;
+        bytes[start..start + 6].copy_from_slice(&[0x82, 0xa0].repeat(3));
+        fs::write(&path, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(
+            PagedTextPreview::initial(&path, &|| false)
+                .unwrap()
+                .encoding(),
+            PreviewEncoding::ShiftJis
+        );
+        assert!(!first.unchanged(&path, &|| false));
+        assert_eq!(
+            first.read_more(&path, &|| false).unwrap_err(),
+            PreviewPageError::Changed
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tc_219_preserved_mtime_cannot_mix_pages() {
+        let path = fixture("rewrite", "旧版\n".repeat(1500).as_bytes());
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let first = PagedTextPreview::initial(&path, &|| false).unwrap();
+        assert!(first.unchanged(&path, &|| false));
+        fs::write(&path, "新版\n".repeat(1500)).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(
+            first.read_more(&path, &|| false).unwrap_err(),
+            PreviewPageError::Changed
+        );
+        assert!(!first.unchanged(&path, &|| false));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

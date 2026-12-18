@@ -173,7 +173,12 @@ impl SyntaxHighlight {
                             return;
                         }
                         if !triple && bytes[i] == b'\\' {
-                            i = (i + 2).min(bytes.len());
+                            if i + 1 == bytes.len() {
+                                self.push(start..i, SyntaxTokenKind::String);
+                                self.parsed_bytes = i;
+                                return;
+                            }
+                            i += 2;
                             continue;
                         }
                         if triple && bytes[i..].starts_with(&[quote, quote, quote]) {
@@ -308,6 +313,9 @@ impl SyntaxHighlight {
                         self.mode = Mode::HtmlComment;
                         i += 4;
                         self.push(start..i, SyntaxTokenKind::Comment);
+                    } else if supports_block_comment(language) && &bytes[i..] == b"/" {
+                        self.parsed_bytes = i;
+                        return;
                     } else if supports_block_comment(language) && bytes[i..].starts_with(b"/*") {
                         self.mode = Mode::BlockComment;
                         i += 2;
@@ -359,6 +367,17 @@ impl SyntaxHighlight {
                         self.mode = Mode::RawCpp;
                         i += 3;
                         self.push(start..i, SyntaxTokenKind::String);
+                    } else if language == SyntaxLanguage::Rust
+                        && bytes[i] == b'\''
+                        && rust_lifetime(&body[i..])
+                    {
+                        // A page may end at the apostrophe or the first letter
+                        // of a character literal. Wait for its closing quote.
+                        if body[i..].chars().nth(2).is_none() {
+                            self.parsed_bytes = i;
+                            return;
+                        }
+                        i += 1;
                     } else if is_quote(language, bytes[i]) {
                         let quote = bytes[i];
                         if language == SyntaxLanguage::Python
@@ -417,6 +436,10 @@ impl SyntaxHighlight {
     pub fn finish(&mut self, body: &str) {
         let bytes = body.as_bytes();
         match self.mode {
+            Mode::Quoted(_) => {
+                self.push(self.parsed_bytes..bytes.len(), SyntaxTokenKind::String);
+                self.parsed_bytes = bytes.len();
+            }
             Mode::BlockComment | Mode::HtmlComment => {
                 self.push(self.parsed_bytes..bytes.len(), SyntaxTokenKind::Comment);
                 self.parsed_bytes = bytes.len();
@@ -512,6 +535,13 @@ fn is_line_comment(l: SyntaxLanguage, tail: &[u8]) -> bool {
         _ => false,
     }
 }
+fn rust_lifetime(tail: &str) -> bool {
+    let mut chars = tail[1..].chars();
+    chars
+        .next()
+        .is_none_or(|c| (c == '_' || c.is_alphabetic()) && chars.next() != Some('\''))
+}
+
 fn is_quote(l: SyntaxLanguage, b: u8) -> bool {
     match l {
         SyntaxLanguage::Json => b == b'"',
@@ -919,6 +949,28 @@ mod tests {
             span.kind == SyntaxTokenKind::Column(1)
                 && &eof_source[span.range.start as usize..span.range.end as usize] == "\"x\""
         }));
+    }
+
+    #[test]
+    fn tc_219_rust_lifetimes_do_not_color_following_functions() {
+        for word in ["'static", "'a", "'_", "'日本語"] {
+            let text = format!("type A = &{word} str;\nfn example() {{let c='a';}}");
+            let mut syntax = SyntaxHighlight::new(SyntaxLanguage::Rust);
+            syntax.append(&text, &|| false);
+            for (needle, kind) in [
+                ("fn", SyntaxTokenKind::Keyword),
+                ("a';", SyntaxTokenKind::String),
+            ] {
+                let index = text.find(needle).unwrap() as u32;
+                assert!(
+                    syntax
+                        .spans()
+                        .iter()
+                        .any(|s| s.range.contains(&index) && s.kind == kind),
+                    "{word} {needle}"
+                );
+            }
+        }
     }
 
     #[test]
