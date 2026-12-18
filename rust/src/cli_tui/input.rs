@@ -534,10 +534,10 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
             (KeyCode::Up, _) => state.help_scroll = state.help_scroll.saturating_sub(1),
             (KeyCode::Down, _) => state.help_scroll = state.help_scroll.saturating_add(1),
             (KeyCode::PageUp, _) => {
-                state.help_scroll = state.help_scroll.saturating_sub(state.viewport_rows)
+                state.help_scroll = state.help_scroll.saturating_sub(state.viewport_rows.max(1))
             }
             (KeyCode::PageDown, _) => {
-                state.help_scroll = state.help_scroll.saturating_add(state.viewport_rows)
+                state.help_scroll = state.help_scroll.saturating_add(state.viewport_rows.max(1))
             }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => return KeyAction::Cancel,
             (KeyCode::Enter, _)
@@ -559,6 +559,23 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
     }
     if state.filelist_confirmation.is_some() {
         return handle_filelist_confirmation_key(state, key);
+    }
+    // Discovery and creation still show the result list. Enter must not
+    // enqueue a selection intent while its target is hidden.
+    if state.history.is_none()
+        && state.viewport_rows == 0
+        && (matches!(
+            key.code,
+            KeyCode::Enter
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        ) || (key.code == KeyCode::Char('o') && key.modifiers == KeyModifiers::CONTROL))
+    {
+        return KeyAction::Continue;
     }
     if state.active_filelist.is_some() {
         return handle_active_filelist_key(state, key);

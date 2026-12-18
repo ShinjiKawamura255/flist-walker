@@ -4369,3 +4369,94 @@ fn tc_162_help_only_advertises_available_history() {
         assert_eq!(String::from_utf8_lossy(&bytes).contains("Ctrl+R"), enabled);
     }
 }
+
+#[test]
+fn tc_162_no_row_space_blocks_selection_navigation_and_actions_until_redrawn() {
+    let mut state = TuiState::new("");
+    state.results = test_rows(vec![("one".into(), 1.0), ("two".into(), 0.0)]);
+    for (width, height) in [(40, 4), (40, 3), (2, 8)] {
+        let mut output = vec![];
+        render_at(&mut output, &mut state, false, width, height).unwrap();
+        for (key, mods) in [
+            (KeyCode::Down, KeyModifiers::NONE),
+            (KeyCode::Tab, KeyModifiers::NONE),
+            (KeyCode::Char('o'), KeyModifiers::CONTROL),
+            (KeyCode::Enter, KeyModifiers::SHIFT),
+            (KeyCode::Enter, KeyModifiers::NONE),
+        ] {
+            assert!(matches!(
+                handle_key(&mut state, KeyEvent::new(key, mods)),
+                KeyAction::Continue
+            ));
+            assert_eq!(state.selected, 0);
+            assert!(state.pinned.is_empty());
+        }
+    }
+    render_at(&mut vec![], &mut state, false, 40, 5).unwrap();
+    handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(state.selected, 1);
+    render_at(&mut vec![], &mut state, false, 40, 5).unwrap();
+    assert!(matches!(
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        KeyAction::Select
+    ));
+}
+
+#[test]
+fn tc_162_no_space_keeps_help_paging_and_f6_cancel() {
+    for discovery in [true, false] {
+        let mut state = TuiState::new("");
+        state.results = test_rows(vec![("one".into(), 1.0), ("two".into(), 0.0)]);
+        if discovery {
+            state.open_filelist_if_ready().unwrap();
+        } else {
+            state.next_filelist_request(false, false);
+        }
+        render_at(&mut vec![], &mut state, false, 40, 4).unwrap();
+        for key in [KeyCode::Down, KeyCode::Enter] {
+            assert!(matches!(
+                handle_key(&mut state, KeyEvent::new(key, KeyModifiers::NONE)),
+                KeyAction::Continue
+            ));
+            assert_eq!(state.selected, 0);
+        }
+        assert!(matches!(
+            handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::Cancel
+        ));
+    }
+}
+
+#[test]
+fn tc_162_no_space_help_pages() {
+    let mut state = TuiState::new("");
+    state.open_help();
+    render_at(&mut vec![], &mut state, false, 40, 4).unwrap();
+    handle_key(
+        &mut state,
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+    );
+    assert!(state.help_scroll > 0);
+}
+
+#[test]
+fn tc_162_no_space_fullwidth_label() {
+    let mut state = TuiState::new("");
+    state.results = test_rows(vec![("東京都".into(), 1.0)]);
+    for width in [3, 4, 5] {
+        render_at(&mut vec![], &mut state, false, width, 5).unwrap();
+        assert_eq!(
+            matches!(
+                handle_key(
+                    &mut state,
+                    KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)
+                ),
+                KeyAction::DispatchAction(_)
+            ),
+            width == 5
+        );
+    }
+}
