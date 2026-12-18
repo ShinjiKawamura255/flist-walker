@@ -384,12 +384,17 @@ struct PreviewRetirementLedger {
 
 impl PreviewRetirementLedger {
     fn try_reserve(&self, resources: &ReclaimPayload) -> bool {
+        // Index retirement and the following tab retirement can overlap.
+        // Empty payloads consume a queue slot but no preview budget.
+        let payload_allocations = resources.preview_allocations();
+        if payload_allocations.is_empty() {
+            return true;
+        }
         let mut allocations = match self.allocations.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => return false,
         };
-        let payload_allocations = resources.preview_allocations();
         let addition = payload_allocations
             .iter()
             .filter(|(identity, _)| !allocations.contains_key(identity))
@@ -412,6 +417,9 @@ impl PreviewRetirementLedger {
     }
 
     fn release(&self, payload_allocations: &[(usize, usize)]) {
+        if payload_allocations.is_empty() {
+            return;
+        }
         let mut allocations = self
             .allocations
             .lock()
@@ -1128,6 +1136,16 @@ impl Drop for TabResourceReclaimer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_220_index_retirement_without_preview_does_not_contend_for_preview_bytes() {
+        let ledger = PreviewRetirementLedger::default();
+        let payload = ReclaimPayload::IndexBuild(Box::new(RetiredIndexBuildResources::empty()));
+        let held = ledger.allocations.lock().unwrap();
+        assert!(ledger.try_reserve(&payload));
+        assert!(held.is_empty());
+        assert_eq!(ledger.bytes(), 0);
+    }
 
     #[test]
     fn tc_220_preview_retirement_handle_is_bounded_and_returns_ownership_on_backpressure() {
