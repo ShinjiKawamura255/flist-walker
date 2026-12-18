@@ -48,6 +48,16 @@ impl FlistWalkerApp {
         let walked_root = snapshot
             .filter(|s| s.root == root)
             .and_then(|s| s.walked_root.clone());
+        self.request_walked_filelist_creation(tab_id, root, entries, walked_root);
+    }
+
+    pub(in crate::app) fn request_walked_filelist_creation(
+        &mut self,
+        tab_id: u64,
+        root: PathBuf,
+        entries: Vec<PathBuf>,
+        walked_root: Option<crate::indexer::WalkedRoot>,
+    ) {
         let commands = self.shell.features.filelist.start_preflight_commands(
             tab_id,
             root,

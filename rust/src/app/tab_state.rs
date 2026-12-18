@@ -115,6 +115,7 @@ pub(super) struct TabBuildPayload {
     pub(super) incremental_filtered_entries: Vec<Entry>,
     pub(super) incremental_filter_identity: Option<super::active_filter::IncrementalFilterIdentity>,
     pub(super) live_results_only: bool,
+    pub(super) creation_only: bool,
     pub(super) entry_kind_cache: EntryKindCacheState,
 }
 
@@ -134,6 +135,7 @@ impl Default for TabBuildPayload {
             incremental_filtered_entries: Vec::new(),
             incremental_filter_identity: None,
             live_results_only: false,
+            creation_only: false,
             entry_kind_cache: EntryKindCacheState::default(),
         }
     }

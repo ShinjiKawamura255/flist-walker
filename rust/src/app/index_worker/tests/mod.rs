@@ -2513,3 +2513,58 @@ fn tc_235_process_sink_keeps_child_freshness_without_parent_probe() {
         IndexSource::FileList(PathBuf::from("child-observation-only/FileList.txt"))
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn tc_165_creation_rejects_unreadable_subtree_but_search_continues() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = test_root("partial-list");
+    let root = base.join("project");
+    let private = root.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("known.txt"), "content").unwrap();
+    let list = root.join("FileList.txt");
+    let ancestor = base.join("FileList.txt");
+    std::fs::write(&list, "private/known.txt\n").unwrap();
+    std::fs::write(&ancestor, "keep\n").unwrap();
+    let scan = |complete_walker_snapshot| {
+        let req = IndexRequest {
+            request_id: 19,
+            tab_id: 3,
+            root: root.clone(),
+            use_filelist: false,
+            include_files: true,
+            include_dirs: true,
+            max_depth: MaxDepth::unlimited(),
+            follow_links: false,
+            complete_walker_snapshot,
+        };
+        let (tx, rx) = mpsc::channel();
+        let result = stream_walker_index(
+            &tx,
+            &req,
+            &root,
+            &AtomicBool::new(false),
+            &Mutex::new(HashMap::from([(3, 19)])),
+        );
+        let known = rx.try_iter().any(|r| matches!(r, IndexResponse::Batch { entries, .. } if entries.iter().any(|e| e.path.ends_with("known.txt"))));
+        (result, known)
+    };
+    let mode = private.metadata().unwrap().permissions();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let inaccessible = std::fs::read_dir(&private).is_err();
+    let partial = scan(true);
+    let ordinary = scan(false);
+    std::fs::set_permissions(&private, mode).unwrap();
+    if inaccessible {
+        assert!(partial.0.unwrap_err().contains("incomplete"));
+        assert_eq!(ordinary, (Ok(IndexSource::Walker), false));
+    }
+    assert_eq!(
+        std::fs::read_to_string(&list).unwrap(),
+        "private/known.txt\n"
+    );
+    assert_eq!(std::fs::read_to_string(&ancestor).unwrap(), "keep\n");
+    assert_eq!(scan(true), (Ok(IndexSource::Walker), true));
+    std::fs::remove_dir_all(base).unwrap();
+}

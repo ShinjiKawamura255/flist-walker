@@ -2990,3 +2990,55 @@ fn tc_161_generated_child_reference_quotes_comment_prefix_once() {
         );
     }
 }
+
+#[test]
+fn tc_161_same_directory_list_is_never_a_subtree_override() {
+    let tmp = TempDir::new("same-level");
+    let root = tmp.path().canonicalize().unwrap();
+    let primary = root.join("FileList.txt");
+    let alternate = root.join("filelist.txt");
+    fs::write(&primary, "A.txt\nfilelist.txt\n").unwrap();
+    let distinct = !alternate.exists();
+    if distinct {
+        fs::write(&alternate, "B.txt\n").unwrap();
+    }
+    let modified = alternate.metadata().unwrap().modified().unwrap();
+    let found = find_filelist_in_first_level(&root).unwrap();
+    assert_eq!(found, primary);
+    for referenced in [true, false] {
+        for time in [
+            modified - Duration::from_secs(60),
+            modified,
+            modified + Duration::from_secs(60),
+        ] {
+            let mut entries = vec![root.join("A.txt")];
+            if referenced {
+                entries.push(alternate.clone());
+            }
+            let before = entries.clone();
+            let changed = filelist_hierarchy::apply_nested_filelist_overrides(
+                &primary,
+                &root,
+                Some(time),
+                &mut entries,
+                (true, true),
+                MaxDepth::unlimited(),
+                &|| false,
+            )
+            .unwrap();
+            assert!(!changed);
+            assert_eq!(entries, before);
+        }
+    }
+    if distinct {
+        fs::File::options()
+            .write(true)
+            .open(&primary)
+            .unwrap()
+            .set_modified(modified - Duration::from_secs(60))
+            .unwrap();
+        let index = build_index_with_metadata(&root, true, true, true).unwrap();
+        assert!(contains_path(&index.entries, &root.join("A.txt")));
+        assert!(!contains_path(&index.entries, &root.join("B.txt")));
+    }
+}

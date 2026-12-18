@@ -249,7 +249,7 @@ where
             )?;
             enqueue_nested_filelists_from_entries(
                 &child_entries,
-                root_filelist,
+                &child_filelist,
                 root,
                 &mut discovered,
                 &mut pending,
@@ -287,7 +287,7 @@ where
 
 fn enqueue_nested_filelists_from_entries(
     entries: &[PathBuf],
-    root_filelist: &Path,
+    referring_filelist: &Path,
     root: &Path,
     discovered: &mut HashSet<PathBuf>,
     pending: &mut std::collections::BinaryHeap<(Reverse<usize>, u64, PathBuf)>,
@@ -298,10 +298,10 @@ fn enqueue_nested_filelists_from_entries(
         if should_cancel() {
             anyhow::bail!("superseded");
         }
-        if path == root_filelist {
-            continue;
-        }
-        if !path.starts_with(root) {
+        // A sibling spelling remains searchable, but cannot replace the
+        // referring list's subtree, including at deeper levels.
+        let parent = referring_filelist.parent().unwrap_or(root);
+        if path.parent() == Some(parent) || !path.starts_with(parent) || !path.starts_with(root) {
             continue;
         }
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
@@ -596,4 +596,26 @@ mod alignment_tests {
         assert!(probes < 50_000, "subtree index probes: {probes}");
         let _ = fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn tc_161_nested_list_cannot_delegate_to_a_sibling_spelling() {
+    let tmp = super::tests::TempDir::new("nested-case");
+    let root = tmp.path();
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let alias = sub.join("filelist.txt");
+    std::fs::write(&alias, "B.txt\n").unwrap();
+    let mut pending = std::collections::BinaryHeap::new();
+    enqueue_nested_filelists_from_entries(
+        &[alias],
+        &sub.join("FileList.txt"),
+        root,
+        &mut HashSet::new(),
+        &mut pending,
+        &mut 0,
+        &|| false,
+    )
+    .unwrap();
+    assert!(pending.is_empty());
 }

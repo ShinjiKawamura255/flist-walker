@@ -43,11 +43,13 @@ impl FlistWalkerApp {
         }
     }
 
-    fn reset_active_index_refresh_state(&mut self, reset_kind_resolution: bool) {
+    fn reset_active_index_refresh_state(&mut self, creation_only: bool) {
         debug_assert_eq!(self.shell.indexing.build.index.entries.capacity(), 0);
-        self.shell.indexing.build.index.source = IndexSource::None;
-        self.clear_preview_cache();
-        self.clear_highlight_cache();
+        if !creation_only {
+            self.shell.indexing.build.index.source = IndexSource::None;
+            self.clear_preview_cache();
+            self.clear_highlight_cache();
+        }
         debug_assert_eq!(
             self.shell
                 .indexing
@@ -72,7 +74,7 @@ impl FlistWalkerApp {
         debug_assert_eq!(self.shell.indexing.build.pending_entries.capacity(), 0);
         self.shell.indexing.pending_entries_request_id = None;
         debug_assert!(self.shell.indexing.pending_finish.is_none());
-        if reset_kind_resolution {
+        if creation_only {
             self.reset_kind_resolution_state();
         } else {
             debug_assert_eq!(self.shell.indexing.build.pending_kind_paths.capacity(), 0);
@@ -85,29 +87,31 @@ impl FlistWalkerApp {
             self.shell.indexing.kind_resolution_epoch =
                 self.shell.indexing.kind_resolution_epoch.saturating_add(1);
         }
-        self.shell.worker_bus.preview.pending_request_id = None;
-        self.shell.worker_bus.preview.in_progress = false;
+        if !creation_only || !self.shell.indexing.committed_snapshot_present() {
+            self.shell.worker_bus.preview.pending_request_id = None;
+            self.shell.worker_bus.preview.in_progress = false;
+        }
         self.shell.indexing.last_incremental_results_refresh = Instant::now();
         self.shell.indexing.last_search_snapshot_len = 0;
     }
 
-    fn prepare_active_index_refresh_request(
-        &mut self,
-        request_id: u64,
-        reset_kind_resolution: bool,
-    ) {
-        if let Some(snapshot) = self.shell.runtime.snapshot_freshness_mut() {
-            snapshot.reusable_walker_follow_links = None;
+    fn prepare_active_index_refresh_request(&mut self, request_id: u64, creation_only: bool) {
+        // A dedicated walk owns only the scratch build. The committed
+        // catalog and its in-flight search still belong to the current tab.
+        self.shell.indexing.build.creation_only = creation_only;
+        if !creation_only {
+            if let Some(snapshot) = self.shell.runtime.snapshot_freshness_mut() {
+                snapshot.reusable_walker_follow_links = None;
+            }
+            self.shell.search.clear_active_request_state();
         }
         let query_non_empty = !self.shell.runtime.query_state.query.trim().is_empty();
         self.shell
             .indexing
-            .begin_active_refresh(request_id, query_non_empty);
+            .begin_active_refresh(request_id, !creation_only && query_non_empty);
         self.shell.indexing.refresh_after_pending_finish = None;
         self.shell.indexing.root_after_pending_finish = None;
-        self.shell.search.set_pending_request_id(None);
-        self.shell.search.set_in_progress(false);
-        self.reset_active_index_refresh_state(reset_kind_resolution);
+        self.reset_active_index_refresh_state(creation_only);
     }
 
     pub(super) fn request_index_refresh(&mut self) {
@@ -208,6 +212,12 @@ impl FlistWalkerApp {
         };
         self.enqueue_index_request(req);
         self.dispatch_index_queue();
+    }
+
+    // The dedicated walk is input to the writer, not a refresh of the
+    // currently searchable FileList. A tab transition cancels its intent.
+    pub(super) fn collecting_filelist_only(&self) -> bool {
+        self.shell.indexing.build.creation_only
     }
 
     pub(super) fn request_create_filelist_walker_refresh(&mut self) {
@@ -1677,6 +1687,54 @@ impl FlistWalkerApp {
                 self.set_notice(format!("Root changed: {}", self.root_display_text()));
                 return true;
             }
+        }
+        if self.collecting_filelist_only() {
+            let id = pending_finish.request_id;
+            let root = self.shell.runtime.root.clone();
+            let snapshot = self.acquired_index_snapshot(id, pending_finish.source, root.clone());
+            let owns_intent = self
+                .shell
+                .features
+                .filelist
+                .workflow
+                .pending_after_index
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.index_request_id == Some(id)
+                        && Some(pending.tab_id) == self.current_tab_id()
+                        && pending.root == root
+                });
+            let paths = self
+                .shell
+                .indexing
+                .background_finalizations
+                .get_mut(&id)
+                .filter(|_| owns_intent)
+                .and_then(|state| state.filelist_paths.take());
+            if !self.try_retire_active_index_build_resources() {
+                // Backpressure must keep the snapshot with its original request.
+                if let Some(state) = self.shell.indexing.background_finalizations.get_mut(&id) {
+                    state.filelist_paths = paths;
+                }
+                return false;
+            }
+            if owns_intent {
+                self.shell.features.filelist.workflow.pending_after_index = None;
+            }
+            if let Some(entries) = paths {
+                self.request_walked_filelist_creation(
+                    self.current_tab_id().expect("owned creation request"),
+                    root,
+                    entries,
+                    snapshot.walked_root,
+                );
+            } else if owns_intent {
+                self.set_notice("Create File List snapshot was not captured; retry the operation");
+            }
+            if let Some(mode) = self.shell.indexing.refresh_after_pending_finish.take() {
+                self.resume_index_refresh(mode);
+            }
+            return true;
         }
         // A finalization replaces the incremental scratch; unfiltered completion
         // does not need it. Admit its retirement before touching committed owners
