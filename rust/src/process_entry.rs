@@ -9,6 +9,7 @@ fn init_tracing_if_requested() {
     };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_writer(std::io::stderr)
         .with_target(true)
         .without_time()
         .compact()

@@ -111,6 +111,7 @@
 - MUST: `--list-saved-roots` は exclusive batch operation とし、indexing/action/write を行わない。通常は one-based index と absolute stored path を newline で、`--print0` では path-only record を NUL で出力する。
 - MUST: `--create-filelist` は query search/action/listing と排他的であり、non-default search/filter/sort option を拒否する。`--overwrite-filelist` と `--propagate-ancestors` は `--create-filelist` を必要とし、root selector は有効である。
 - MUST: batch CLI の既定出力は root 相対 path の改行区切りとし、スコアや ANSI 装飾を付加してはならない。既定の一致なしは stdout 空・exit 0 とする。
+- 診断ログを有効にしてもログは標準エラーに出力する。専用版と統合版で、`--print0` の出力と該当なしの空出力を維持する。[出力契約試験](../../rust/tests/cli_contract.rs) `tc_193_tracing_never_contaminates_print0_results`。
 - Compatibility: query 指定時に `[score] absolute-path` を出力していた旧形式は、script-safe な単一path形式へ意図的に置き換える。旧 invocation は維持するが旧出力 framing は維持せず、絶対pathが必要なconsumerは `--absolute` へ移行する。score出力はCLI契約に含めない。
 - MUST: batch CLI は `--absolute`、`--print0`、`--fail-no-match`、`--type all|file|files|f|folder|folders|directory|directories|dir|d`、`--regex`、`--case-sensitive`、`--source auto|filelist|walker`、`--ignore-file PATH`、`--no-ignore`、`--progress` を受理する。`files|f` は `file`、`folders|directory|directories|dir|d` は `folder` と同じ候補集合を選ぶ。`--absolute` は path 形式だけ、`--print0` は delimiter だけを変更し、`--fail-no-match` は一致なしを exit 1 にする。
 - MUST: batch CLI の `--progress` は indexing 開始、候補件数と所要時間、全一致件数・返却件数と検索所要時間を stderr へ出力し、stdout framing を変更してはならない。返却件数が全一致件数より少ない場合は `--limit` による切り詰めを明示する warning とし、既定の `--progress` なし実行はこの warning を出さない。path 出力は全出力を別 buffer に複製せず、上限付き writer で逐次書き込む。

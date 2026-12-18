@@ -2575,3 +2575,29 @@ fn tc_169_saved_update_opt_out_is_read_only_for_both_entrypoints() {
         fs::remove_dir_all(&root).unwrap();
     }
 }
+
+#[test]
+fn tc_193_tracing_never_contaminates_print0_results() {
+    let root = test_root("tracing-stdout");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("alpha"), b"body").unwrap();
+    for (query, expected) in [
+        ("alpha", b"alpha\0".as_slice()),
+        ("impossible", b"".as_slice()),
+    ] {
+        let mut universal = cli_command("tracing-universal");
+        universal.arg("--cli");
+        for mut command in [fw_command_with_settings("tracing-fw"), universal] {
+            let output = command
+                .env("RUST_LOG", "debug")
+                .arg("--root")
+                .arg(&root)
+                .args(["--print0", query])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, expected);
+            assert!(!output.stderr.is_empty());
+        }
+    }
+}
