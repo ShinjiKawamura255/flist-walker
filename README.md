@@ -32,6 +32,8 @@ The GUI source label shows when its index snapshot was loaded (FileList) or inde
 
 Open `Index...` and choose `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexing, or `Stop All Indexing` to stop every tab. The last committed results remain available. An explicit refresh resumes only that tab; new tabs also stay paused after a global stop. An unavailable server can still fail to load. If the OS cannot terminate old work and the process budget is exhausted, the application reports the failure instead of spawning unlimited replacements.
 
+A creation scan keeps the current list searchable until the replacement is saved and reloaded. Canceling the overwrite or encountering an unreadable folder leaves the list intact. Restore access before trying again.
+
 ### Automatic FileList updates
 
 Load the existing list with `Use FileList` and open `File List...`. Select `Check FileList settings` if needed. If you see `Review FileList before enabling updates`, select it and wait for the check to finish. Choose `Enable auto-update` in the same menu. This saves settings without rescanning the folder or replacing the listed paths. The setting and interval apply to all PCs using this list.
@@ -43,6 +45,8 @@ For scheduled updates and `Update Now`, select `Let this PC update the FileList`
 Keep `Check root FileList for changes` enabled under `Settings` → `Search`. The selected tab continues scheduled updates while you use another app or minimize the window. Switching tabs changes the target. Quitting the app stops updates.
 
 Open `File List...` to see `Last checked` and `Next update`. The menu shows `No record` if there is no recorded check, or `Unavailable` if this PC lacks permission to retrieve it. A more recent save appears as `Last saved`. The next update is due one interval after the later of the last save and check. Input, searches and updates on another PC can delay the scan.
+
+If another PC checked the list before `Update Now` could scan, select `Check FileList settings` and try again. Use the same check after fixing a paused scan or a failed permission change. Revoke permission again if still enabled. `Change check delayed` means another check is taking longer than expected. The time shown is the last successful observation for this tab.
 
 Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList including its settings exceeds 256 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
 
@@ -83,6 +87,8 @@ cargo run --bin flistwalker -- --root ..
 6. Press `Ctrl+R` to fuzzy-search query history, then `Enter` / `Ctrl+J` / `Ctrl+M` to load it into the search box.
 
 Shift+Enter / Shift+double-click selects the original files in Explorer or Finder. Linux uses FileManager1 when available and otherwise opens the parent folder. Selected folders still open their contents. Multiple files in one folder are revealed together.
+
+Use `Apply` or `Cancel` to finish editing `Depth`. If sorting changes the selected target and the action is withheld, check the highlighted row and try again. Preview keeps your reading position per tab and follows the current row when shown again.
 
 ### Main Shortcuts
 
@@ -129,6 +135,8 @@ Tab switching still uses `Ctrl+Tab` / `Ctrl+Shift+Tab` on macOS.
 - History is not written on every keystroke. It is committed after a short idle period or when result navigation starts.
 - Intermediate IME composition text is not stored; only committed query text is kept.
 
+**History and the last query in each tab are stored separately.** Turning off `Save search history` preserves existing history. Turning off `Restore search queries` starts restored tabs with empty search boxes. Even with both off, the session file can contain the last input in `tabs[].query`.
+
 ## Session Restore
 
 - Right-click a tab and choose **Protect tab** to replace its close button with a lock and block middle-click and Ctrl+W (Cmd+W on macOS). Choose **Unprotect tab** to close it again. Enable **Restore previous tabs** in Settings to keep protected tabs across restarts.
@@ -137,6 +145,8 @@ Tab switching still uses `Ctrl+Tab` / `Ctrl+Shift+Tab` on macOS.
 - Restored fields include `root`, `query`, `Use FileList`, `Regex`, `Files`, `Folders`, and the active tab.
 - If you explicitly pass `--root` or a startup query, those values take precedence over restore.
 - When this feature is enabled, `Set as default` is disabled because the startup root is determined by tab restore.
+
+Both `--check-update` and `--update` honor the saved CLI setting `disable_self_update=true` without creating or rewriting configuration files. If the app does not reopen or recovery is uncertain, follow the [recovery guide](docs/UPDATER_RECOVERY.md).
 
 ## Runtime Configuration
 
@@ -235,6 +245,8 @@ In CLI mode:
 
 ### Named Roots and Search Presets
 
+A preset with source `FileList` requires a list directly under the root. Clearing `FileList required` selects Walker. Checking it again selects Auto. Preset ignore settings apply to the current tab. Changing the checkbox manually clears that override and updates the shared default. Other tab overrides remain in effect. After a restart, reapply the preset for a required list or a tab-specific override. Restored tabs use the usual list preference and shared ignore default.
+
 Named roots assign a stable name to a search root. Presets save a named root or root snapshot together with the query, entry type, source, regex, case-sensitivity, ignore, sort, and maximum-depth settings. They never save an action or external command. In the GUI, use `Presets...` or press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS), type to fuzzy-filter preset names or their optional search text, use `Up` / `Down`, and press `Enter` to apply the selected preset to the current tab or `Esc` to close without changing the current search. Applying a preset changes only the active tab; its depth remains in effect until changed from the `Depth: All` / `Depth: ≤ N` control or by another preset. Other tabs are unchanged, new tabs start at `All`, and the state is restored with the tab session. The depth control is on the second main-panel row after `Folders` and before `Preview`. Use `Add` to open a draft initialized from the current tab's pure-search state. The optional `Search text` field in Add/Edit lets a preset named `写真` also match `syashin`. Name matches rank before search-text-only matches; duplicate search text is allowed, and no automatic romanization is performed. This field does not change the saved query or the displayed name. Press `F2` or use `Edit` to edit the selected preset, and use the `Delete` button to remove it after confirmation. `Ctrl+Enter` (`Cmd+Enter` on macOS) or `Save` updates only the catalog and does not apply the preset. Use `Manage named roots...` in the picker heading or `Manage...` in the preset editor to list, add, rename/repath, or delete named roots. Renames update preset references; deletes leave each preset's saved path snapshot available as its fallback. `Esc` / `Cancel` discards a draft or deletion confirmation. The GUI picker never opens or executes a search result; the main panel exposes only the launcher button while preset selection and management remain in the modal.
 
 ```bash
@@ -300,6 +312,8 @@ The Windows release uses `FlistWalker.exe` for the GUI and the separately distri
 The TUI reads the same runtime shortcut settings as the GUI. With `emacs_keybindings_enabled=true`, it accepts `Ctrl+N` / `Ctrl+P`, `Ctrl+V` / `Alt+V`, `Ctrl+I`, `Ctrl+J` / `Ctrl+M`, `Ctrl+G` / `Ctrl+R`, and Emacs-style editing in both the normal query and history filter. The contextual help reflects whether these shortcuts are enabled. `tab_pin_moves_to_next_row` controls whether `Tab`, `Shift+Tab`, and enabled `Ctrl+I` advance after toggling a pin.
 
 The TUI Walker uses the same adaptive traversal limits and `walker_max_entries` cap as the GUI. When the cap is reached, the status line reports the applied limit. FileList creation still builds a complete fresh Walker snapshot and is not truncated by the display-index cap.
+
+With pins, the heading shows how many paths Enter will return and how many are absent from the current results. After editing the query, confirm the current row again when the new results appear. Ctrl+C cancels queued output even during the F6 existence check.
 
 This starts a lightweight terminal UI. `--root`, `--use-default-root`, and `--saved-root` select its startup root; `--max-depth` fixes the startup/preset depth for the TUI session, `--sort` sets its initial ordering, and `--no-ignore` starts with Ignore visibly disabled. The F2 options overlay does not edit maximum depth. CLI output is plain by default; use `--color` (or `--color auto`) to highlight matched text on a TTY, `--color always` to force it, or `--color never` to disable it. `auto` respects a non-empty `NO_COLOR` environment variable, while piped paths remain plain. Edit with `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` or paste; navigate with `Up` / `Down` / `PageUp` / `PageDown`; press `Tab` / `Shift+Tab` to pin results in output order and `Enter` to print them.
 

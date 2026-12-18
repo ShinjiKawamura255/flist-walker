@@ -31,6 +31,8 @@ GUIのSource表示には、FileListを読み込んだ時刻／Walkerで取得し
 
 GUI の `Index...` メニューで、`Refresh Index` は現在のタブを再試行します。応答待ちの探索を止めるには `Stop Indexing`、全タブを止めるには `Stop All Indexing` を使います。停止後も直前の確定結果は残り、明示的なRefreshで対象タブだけを再開できます。全停止後は新規タブも自動で探索を始めません。サーバ停止中は読み取りに失敗します。OSが子処理を終了できず資源上限に達した場合は、理由を表示して再試行を停止します。
 
+作成専用の走査でしか見つからない項目は、保存が成功して一覧を読み直した後に検索できます。上書きを取り消した場合や子フォルダーを列挙できなかった場合は、元の一覧を維持します。アクセスを戻してから再作成してください。
+
 ### FileList の自動更新
 
 `Use FileList` で既存の一覧を読み込み、`File List...` を開きます。設定が表示されない場合は `Check FileList settings` を選びます。`Review FileList before enabling updates` が表示されたら、選んで確認を待ちます。同じメニューで `Enable auto-update` をオンにすると、フォルダーを再走査せず、一覧の本文を保ったまま設定を保存します。自動更新の有効・無効と更新間隔は、同じ一覧を使うすべての PC に適用されます。
@@ -42,6 +44,8 @@ GUI の `Index...` メニューで、`Refresh Index` は現在のタブを再試
 `Settings` → `Search` の `Check root FileList for changes` をオンにして対象タブを選んでおくと、別のアプリを使用中も、最小化中も定期更新が続きます。別のタブに切り替えると対象が移り、アプリを終了すると停止します。
 
 `File List...` の `Last checked` は最終確認日時、`Next update` は次回予定です。確認記録がない場合は `No record`、この PC に更新許可がなく記録を取得できない場合は `Unavailable`、保存の方が新しい場合は `Last saved` も表示します。次回予定は保存と確認の新しい方を基準にします。入力・検索中や他の PC の更新中は開始が遅れることがあります。
+
+他の PC が先に確認したため `Update Now` が走査を見送ったときは、`Check FileList settings` で再確認してからもう一度実行します。走査が停止した場合も、原因を解消して同じメニューで再確認します。許可の解除に失敗したら、状態を再確認し、まだオンなら改めて解除してください。`Change check delayed` は別の確認が長引いている状態です。併記した日時はこのタブで最後に確認できた時刻です。
 
 自動更新は毎回全フォルダーを並列で確認します。上限は 300 万件、FileList のサイズは設定行を含めて 256 MiB です。上限を超えた場合や読み取れないフォルダーがある場合は、前回の一覧を保持します。走査中にファイルを確認済みの場所へ移動した場合は、移動が終わってから `Update Now` で再確認できます。
 
@@ -82,6 +86,8 @@ cargo run -- --root ..
 6. `Ctrl+R` で検索履歴をファジー検索し、`Enter` / `Ctrl+J` / `Ctrl+M` で検索欄へ展開
 
 Shift+Enter / Shift+ダブルクリックは Explorer / Finder で元ファイルを選択表示します。Linux は FileManager1 対応時に選択し、非対応時は親フォルダを開きます。フォルダを選んだ場合は従来どおりその中を開き、同じ親の複数ファイルはまとめて選択表示します。
+
+`Depth` の編集は `Apply` で反映し、`Cancel` で破棄します。並べ替えなどで選択対象が入れ替わり実行が見送られたら、強調行を確認して再操作してください。タブごとにプレビューの読書位置を保持し、再表示すると現在行の内容を確認できます。
 
 ### 主なショートカット
 
@@ -126,6 +132,8 @@ macOS では次の「主要ショートカット」を `Ctrl` から `Cmd` に�
 - 履歴検索中は `Enter` / `Ctrl+J` / `Ctrl+M` で選択中の履歴を検索欄へ展開し、`Esc` / `Ctrl+G` でキャンセルして元の query に戻れます。
 - 履歴は打鍵ごとには保存されず、入力が少し止まった時点、または結果移動を始めた時点で確定します。
 - IME の未確定文字列は履歴に保存されず、確定後の検索語だけが残ります。
+
+**履歴とタブの最終入力は別に保存されます。** `Save search history` をオフにしても既存の履歴は削除されません。`Restore search queries` をオフにすると、復元時の検索欄は空になります。両方オフでも、各タブの最終入力はセッションファイルの `tabs[].query` に残り得ます。
 
 ### セッション復元（opt-in）
 
@@ -175,6 +183,8 @@ Linux で永続設定（bash）:
 ```bash
 echo 'export FLISTWALKER_RESTORE_TABS=1' >> ~/.bashrc
 ```
+
+CLI の `--check-update` と `--update` も保存済みの `disable_self_update=true` を尊重します。これらのコマンドだけでは設定ファイルを作成・書き換えしません。更新後に画面が戻らない場合や復旧状態が不明な場合は、[復旧手順](docs/UPDATER_RECOVERY.md)に従ってください。
 
 ### runtime config
 
@@ -258,6 +268,8 @@ CLI では:
 
 ### 名前付き root と検索 preset
 
+Source が `FileList` のプリセットはルート直下の一覧を必須とします。GUI で `FileList required` を外すと Walker、再びオンにすると一覧優先の Auto になります。プリセットの Ignore 設定は適用したタブだけで有効です。手動で切り替えると、そのタブの上書きを解除して共通の既定値を更新します。他のタブの上書きは維持します。再起動後は通常の一覧優先と共通の既定値に戻るため、必須指定や個別設定が必要なら再適用してください。
+
 名前付き root は検索 root に安定した名前を付けます。preset は名前付き root または root の snapshot と、query、対象種別、source、regex、case、ignore、sort、最大深さ、リンク追跡の設定を保存します。action や外部 command は保存しません。GUI では `Presets...` button または `Ctrl+Shift+P`（macOS は `Cmd+Shift+P`）で同じpickerを開き、preset 名または任意の検索用文字列を fuzzy filter して `Up` / `Down` で選択し、`Enter` で現在 tab へ適用するか `Esc` で現在の検索状態を変えず閉じます。preset 適用で変わるのは active tab だけで、深さは2行目の `Depth: All` / `Depth: ≤ N` control または別 preset で変更するまで維持されます。他 tab へは波及せず、新規 tab は `All` で始まり、session 復元でも tab ごとに保持されます。depth control は `Folders` の後、`Preview` の前です。`Add`は現在tabのpure-search stateから新規draftを作ります。追加・編集画面の任意欄 `Search text` に `syashin` を登録すると、表示名が「写真」のままでも `syashin` で見つけられます。名前の一致を検索用文字列だけの一致より優先し、同じ検索用文字列の重複登録を許可します。自動ローマ字変換は行わず、保存 query や表示名も変更しません。選択中に `F2` または `Edit` を使うと draft editor が開き、名前、root/query/type/source/regex/case/ignore/sort/max depth/follow links を編集でき、`Delete`から確認付きで削除できます。`Ctrl+Enter`（macOS は `Cmd+Enter`）または `Save` は catalog だけを更新し、現在 tab へ適用しません。picker 見出しの `Manage named roots...` または preset editor の `Manage...` から名前付き root の一覧、追加、名称・path編集、削除を行えます。名称変更は参照中presetも追従し、削除後は各presetの保存済みpath snapshotを利用します。`Esc` / `Cancel` は未保存 draft または削除確認を破棄します。GUI picker は検索結果を開く／実行せず、メインpanelにはlauncher buttonだけを置いてpresetの選択・管理をmodal内に保ちます。
 
 ```bash
@@ -319,6 +331,8 @@ fw --interactive --root ..
 ```
 
 `--max-depth` は起動時または preset の深さとして TUI session 中固定され、F2 options overlay からは変更しません。
+
+PIN があると、画面上部に Enter で渡す合計と、現在の結果にない件数（hidden）が表示されます。入力を変更したら、新しい結果を確認してから現在行を確定してください。F6 の存在確認中も Ctrl+C が出力予約より優先されます。
 
 軽量な TUI が起動します。`--root`、`--use-default-root`、`--saved-root` で起動 root を選択でき、`--sort` は初期並び順、`--no-ignore` は Ignore が無効と表示される初期状態へ反映されます。`--color auto|always|never` で CLI の色を制御できます。batch の既定 `auto` は stdout が TTY のときだけ色を出し、空でない `NO_COLOR` 環境変数を尊重するため、pipe/redirect のパス出力はそのままです。`←` / `→` / `Home` / `End` / `Backspace` / `Delete` と貼り付けで query を編集し、`↑` / `↓` / `PageUp` / `PageDown` で移動します。`Tab` は選択項目を出力順に pin し、`Enter` は選択結果を確定します。`F2` は Files、Folders、Regex、Ignore Case、起動時に読み込んだ Ignore terms、Source（`Auto` / `FileList` / `Walker`）を確定/取消できる options overlay を開きます。Source と Files/Folders の変更は再インデックスし、検索だけに関わる変更は現在の snapshot を再利用します。`F3` は Score、名前、更新日時、作成日時、サイズの並び順（該当する昇順/降順）を選択し、Score 以外は limit 適用前に全 match を並べ替えます。`F4` は保存済みrootを開いて強調行へ切り替え、`F5` は現在rootを更新します。`F6` は root のみ／ancestor までの作成範囲を選んで FileList を作成し、root に既存 FileList がある場合は別途上書き確認を要求します。作成はバックグラウンドで行われ、選択・終了・root 切替の要求は commit/cancel/rollback の完了後にだけ反映されます。root切替では旧選択とpinを消去しますが、query・履歴・optionsは維持し、更新時はpinを維持します。`Ctrl+O` は現在行だけを開く/実行し、`Shift+Enter` は現在行の格納フォルダだけを開きます。pin された行がこれらの副作用操作に含まれることはありません。`Ctrl+G` は query と pin をクリアし、`Alt+P` は幅に応じて表示される preview を切り替え、履歴永続化が有効なときの `Ctrl+R` は query 履歴検索を開き、`F1` は文脈に応じた help を開きます。履歴、help、options、sort、root、FileList の overlay 中は、`Enter` / `Esc` / `Ctrl+G` はその overlay だけを確定または閉じ、`Ctrl-C` は常に TUI 全体をキャンセルします。通常状態の `Esc` / `Ctrl-C` は端末を復旧して何も出力せず exit 130 で終了します。標準入力と標準エラー出力には TTY が必要ですが、標準出力はリダイレクトできるため、`fw --interactive > selection.txt` を利用できます。画面・status は標準エラー出力だけを使い、端末復旧後に選択パスを標準出力へ書くか、明示した `-x` command へ渡します。
 
