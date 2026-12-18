@@ -82,6 +82,7 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let pending_edits = self.shell.ui.pending_tab_edits.take();
         self.suppress_held_accept_keys(ctx);
         let restore_query_after_held_escape = self.suppress_held_preview_exit(ctx);
         if self.handle_selection_inspector_shortcuts(ctx) {
@@ -149,6 +150,14 @@ impl FlistWalkerApp {
             ctx.memory_mut(|memory| memory.request_focus(self.shell.ui.query_input_id));
         }
         let query_focused = ctx.memory(|m| m.has_focus(self.shell.ui.query_input_id));
+        if let Some((tab, mut edits)) = pending_edits {
+            if self.current_tab_id() == Some(tab) && query_focused {
+                ctx.input_mut(|i| {
+                    edits.append(&mut i.events);
+                    i.events = edits;
+                });
+            }
+        }
         self.handle_shortcuts_with_focus(ctx, query_focused);
     }
 
@@ -422,8 +431,12 @@ impl FlistWalkerApp {
         }
         let (toggle_seen, toggle_fresh) = Self::consume_preview_primary(ctx, true);
         if toggle_seen {
+            let leaving = self.paged_preview_view.controls_focused;
+            if leaving {
+                self.handle_result_commands(ctx, false, false);
+            }
             if toggle_fresh {
-                if self.paged_preview_view.controls_focused {
+                if leaving {
                     self.paged_preview_view.exit_key_held = Some(egui::Key::L);
                     self.leave_preview_controls(ctx);
                 } else {
@@ -461,6 +474,7 @@ impl FlistWalkerApp {
             ),
         ] {
             if seen {
+                self.handle_result_commands(ctx, false, false);
                 if fresh {
                     self.paged_preview_view.exit_key_held = Some(key);
                     self.leave_preview_controls(ctx);
@@ -497,62 +511,30 @@ impl FlistWalkerApp {
                 self.paged_preview_view.scroll_pages += pages;
             }
         }
-        let pin = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
-            || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab))
-            || self.consume_emacs_shortcut(ctx, egui::Key::I, false);
-        if pin && self.current_row_matches_paint() && self.row_destination_matches_paint() {
-            self.toggle_pin_current_from_tab();
-        }
+        // PIN may advance to a directory and clear preview focus. Process it
+        // after the preview has consumed its keys. Never fall through to results.
+        self.handle_result_commands(ctx, false, false);
         true
     }
 
     // egui-winit can deliver Event::Copy instead of Key::C. When both
     // arrive, the key still identifies the chord after Shift is released.
-    fn consume_path_copy_shortcut(ctx: &egui::Context) -> bool {
-        let key = Self::consume_gui_shortcut(ctx, egui::Key::C, true);
-        let modifiers = ctx.input(|i| i.modifiers);
-        #[cfg(target_os = "macos")]
-        let primary_pressed = modifiers.mac_cmd || modifiers.command;
-        #[cfg(not(target_os = "macos"))]
-        let primary_pressed = modifiers.ctrl || modifiers.command;
-
-        if !(key || primary_pressed && modifiers.shift) {
-            return false;
-        }
-
-        ctx.input_mut(|i| {
-            let before = i.events.len();
-            i.events.retain(|event| !matches!(event, egui::Event::Copy));
-            key || i.events.len() != before
-        })
+    fn path_copy_key(event: &egui::Event) -> bool {
+        matches!(event,
+            egui::Event::Key { key: egui::Key::C, modifiers, pressed: true, .. }
+                if modifiers.shift && !modifiers.alt && Self::primary_modifier(*modifiers)
+        )
     }
 
-    fn consume_ctrl_v_page_down_shortcut(&self, ctx: &egui::Context) -> bool {
-        if !self.shell.runtime.emacs_keybindings_enabled {
-            return false;
+    fn primary_modifier(modifiers: egui::Modifiers) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            modifiers.mac_cmd || modifiers.command
         }
-        let ctrl_v_mods = egui::Modifiers {
-            ctrl: true,
-            ..Default::default()
-        };
-        if ctx.input_mut(|i| i.consume_key(ctrl_v_mods, egui::Key::V)) {
-            return true;
+        #[cfg(not(target_os = "macos"))]
+        {
+            modifiers.ctrl || modifiers.command
         }
-
-        let modifiers = ctx.input(|i| i.modifiers);
-        if !modifiers.ctrl || modifiers.alt || modifiers.shift {
-            return false;
-        }
-
-        ctx.input_mut(|i| {
-            let mut consumed = false;
-            i.events.retain(|event| {
-                let is_paste_event = matches!(event, egui::Event::Paste(_));
-                consumed |= is_paste_event;
-                !is_paste_event
-            });
-            consumed
-        })
     }
 
     pub(in crate::app) fn consume_tab_switch_shortcut(
@@ -658,10 +640,19 @@ impl FlistWalkerApp {
 
     // Apply changes to the selection and activation in input order. Later
     // Esc/Tab events must never retarget an earlier Enter in the same frame.
-    fn handle_result_commands(&mut self, ctx: &egui::Context, query_focused: bool) {
+    fn handle_result_commands(
+        &mut self,
+        ctx: &egui::Context,
+        query_focused: bool,
+        opens_history: bool,
+    ) {
         use egui::{Event, Key, Modifiers};
         enum Command {
+            Copy,
             Move(isize),
+            Page(isize),
+            First,
+            Last,
             Pin { tab: bool },
             History,
             Clear,
@@ -669,8 +660,45 @@ impl FlistWalkerApp {
         }
         let mut commands = Vec::new();
         let mut editing = false;
+        let preview = self.paged_preview_view.controls_focused;
+        let emacs_pages =
+            !preview && !query_focused && self.shell.runtime.emacs_keybindings_enabled;
         ctx.input_mut(|input| {
+            let path_copy = input.events.iter().any(Self::path_copy_key)
+                || (input.modifiers.shift && Self::primary_modifier(input.modifiers));
+            let mut copied = false;
+            // Some backends send Paste instead of Ctrl+V. Coalesce both forms.
+            // egui-winit may omit the key press and release Ctrl before the frame ends.
+            let ctrl_v = input.modifiers.matches_logically(Modifiers::CTRL) && !input.modifiers.shift;
+            let released_v = input.events.iter().any(|event| matches!(event,
+                Event::Key { key: Key::V, pressed: false, modifiers, .. }
+                    if !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd
+            ));
+            let has_ctrl_v_key = input.events.iter().any(|event| matches!(event,
+                Event::Key { key: Key::V, pressed: true, modifiers, .. } if modifiers.matches_logically(Modifiers::CTRL)
+            ));
+            let mut paste_page = emacs_pages && (ctrl_v || released_v) && !has_ctrl_v_key;
+            let mut ambiguous_paste = false;
             input.events.retain(|event| {
+                if path_copy && (matches!(event, Event::Copy) || Self::path_copy_key(event)) {
+                    if !copied && !opens_history {
+                        commands.push(Command::Copy);
+                    }
+                    copied = true;
+                    return false;
+                }
+                if emacs_pages && matches!(event, Event::Paste(_)) {
+                    if paste_page {
+                        paste_page = false;
+                        commands.push(Command::Page(1));
+                    } else if !has_ctrl_v_key {
+                        // With no modifier or V event left we cannot tell Paste
+                        // from page-down. Require a fresh confirmation or PIN.
+                        ambiguous_paste = true;
+                        editing = true;
+                    }
+                    return false;
+                }
                 // TextEdit consumes these later. Keep them for the widget, but
                 // never accept the pre-edit row on a subsequent key in this pass.
                 if query_focused && self.query_edit_event(event) {
@@ -691,6 +719,11 @@ impl FlistWalkerApp {
                     && modifiers.matches_logically(Modifiers::CTRL);
                 let plain = modifiers.matches_logically(Modifiers::NONE);
                 commands.push(match key {
+                    Key::Tab if plain && ambiguous_paste => return false,
+                    Key::I if emacs && ambiguous_paste => return false,
+                    Key::Tab if plain => Command::Pin { tab: !preview },
+                    Key::I if emacs => Command::Pin { tab: false },
+                    _ if preview => return true,
                     Key::R if emacs => Command::History,
                     Key::Escape if plain => Command::Clear,
                     Key::G if emacs => Command::Clear,
@@ -704,12 +737,16 @@ impl FlistWalkerApp {
                         reveal: false,
                         editing,
                     },
+                    Key::Home if !query_focused && plain => Command::First,
+                    Key::End if !query_focused && plain => Command::Last,
+                    Key::PageDown if !query_focused && plain => Command::Page(1),
+                    Key::PageUp if !query_focused && plain => Command::Page(-1),
+                    Key::V if emacs_pages && emacs => Command::Page(1),
+                    Key::V if emacs_pages && modifiers.matches_logically(Modifiers::ALT) => Command::Page(-1),
                     Key::N if emacs => Command::Move(1),
                     Key::P if emacs => Command::Move(-1),
-                    Key::I if emacs => Command::Pin { tab: false },
                     Key::ArrowDown if plain => Command::Move(1),
                     Key::ArrowUp if plain => Command::Move(-1),
-                    Key::Tab if plain => Command::Pin { tab: true },
                     _ => return true,
                 });
                 false
@@ -721,6 +758,8 @@ impl FlistWalkerApp {
             .iter()
             .any(|cmd| matches!(cmd, Command::Pin { .. }))
             && self.current_row_matches_paint();
+        let copy_allowed = commands.iter().any(|cmd| matches!(cmd, Command::Copy))
+            && self.selection_matches_paint();
         // Repeats were consumed above. Coalesce distinct accepts within a pass.
         let mut activated = false;
         for command in commands {
@@ -735,11 +774,21 @@ impl FlistWalkerApp {
                         self.accept_history_search();
                         break;
                     }
-                    Command::History | Command::Pin { .. } => {}
+                    Command::Copy
+                    | Command::History
+                    | Command::Pin { .. }
+                    | Command::Page(_)
+                    | Command::First
+                    | Command::Last => {}
                 }
                 continue;
             }
             match command {
+                Command::Copy => {
+                    if copy_allowed {
+                        self.queue_path_copy();
+                    }
+                }
                 Command::History => {
                     self.start_history_search();
                     if query_focused {
@@ -747,6 +796,9 @@ impl FlistWalkerApp {
                     }
                 }
                 Command::Move(delta) => self.move_row(delta),
+                Command::Page(delta) => self.move_page(delta),
+                Command::First => self.move_to_first_row(),
+                Command::Last => self.move_to_last_row(),
                 Command::Clear => self.clear_query_and_selection(),
                 Command::Activate { reveal, editing } => {
                     if editing || self.awaiting_result_row() {
@@ -822,11 +874,62 @@ impl FlistWalkerApp {
             });
         }
 
-        // The source editor must consume this frame's IME events before
-        // replacing its query buffer. Pointer tab changes already run here.
+        // The focused TextEdit must commit edits that precede a tab change.
+        let split = if query_focused && !composing {
+            ctx.input(|input| {
+                use egui::{Event, Key};
+                let mut edited = false;
+                for (index, event) in input.events.iter().enumerate() {
+                    if let Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        let tab = match key {
+                            Key::Tab => modifiers.matches_logically(egui::Modifiers::CTRL),
+                            Key::T
+                            | Key::W
+                            | Key::Num1
+                            | Key::Num2
+                            | Key::Num3
+                            | Key::Num4
+                            | Key::Num5
+                            | Key::Num6
+                            | Key::Num7
+                            | Key::Num8
+                            | Key::Num9 => Self::primary_modifier(*modifiers) && !modifiers.alt,
+                            _ => false,
+                        };
+                        if tab {
+                            return edited.then_some(index);
+                        }
+                    }
+                    edited |= self.query_edit_event(event);
+                }
+                None
+            })
+        } else {
+            None
+        };
         let tab_command = |app: &mut Self, command| {
             if composing {
                 app.queue_render_command(RenderCommand::TabBar(command));
+            } else if let Some(split) = split {
+                // The switch key has been consumed. Only query edits cross the
+                // boundary, never a deferred activation or a clipboard command.
+                let mut edits = Vec::new();
+                ctx.input_mut(|input| {
+                    for event in input.events.split_off(split.min(input.events.len())) {
+                        if app.query_edit_event(&event) {
+                            edits.push(event);
+                        } else {
+                            input.events.push(event);
+                        }
+                    }
+                });
+                app.queue_render_command(RenderCommand::TabAfterEdit(command, edits));
             } else {
                 app.dispatch_tab_bar_command(command);
             }
@@ -891,12 +994,6 @@ impl FlistWalkerApp {
             } if modifiers.matches_logically(egui::Modifiers::CTRL))
                 })
             });
-        if !self.shell.runtime.query_state.is_history_search_active()
-            && Self::consume_path_copy_shortcut(ctx)
-            && !opens_history
-        {
-            self.shell.ui.pending_copy_shortcut = self.selection_matches_paint();
-        }
         if self.handle_preview_controls_shortcuts(ctx, query_focused) {
             return;
         }
@@ -941,34 +1038,6 @@ impl FlistWalkerApp {
             return;
         }
 
-        self.handle_result_commands(ctx, query_focused);
-        if opens_history {
-            return;
-        }
-        // Regression guard: query focus must not disable row movement/pin toggle/execute shortcuts.
-        if query_focused {
-            return;
-        }
-
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
-            self.move_to_first_row();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
-            self.move_to_last_row();
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
-            self.move_page(-1);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
-            self.move_page(1);
-        }
-        if self.consume_ctrl_v_page_down_shortcut(ctx) {
-            self.move_page(1);
-        }
-        if self.shell.runtime.emacs_keybindings_enabled
-            && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::V))
-        {
-            self.move_page(-1);
-        }
+        self.handle_result_commands(ctx, query_focused, opens_history);
     }
 }

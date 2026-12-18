@@ -23,7 +23,7 @@ fn ctrl_shift_c_is_deferred_and_copies_selected_path_even_when_query_is_focused(
         }],
     );
 
-    assert!(!app.shell.ui.pending_copy_shortcut);
+    assert!(app.shell.ui.pending_copy_shortcut.is_none());
     assert!(app.shell.runtime.notice.contains(&format!(
         "Copied path: {}",
         normalize_path_for_display(&selected)
@@ -48,7 +48,7 @@ fn regression_ctrl_shift_c_copy_event_copies_selected_path_even_when_query_is_fo
         vec![egui::Event::Copy],
     );
 
-    assert!(!app.shell.ui.pending_copy_shortcut);
+    assert!(app.shell.ui.pending_copy_shortcut.is_none());
     assert!(app.shell.runtime.notice.contains(&format!(
         "Copied path: {}",
         normalize_path_for_display(&selected)
@@ -73,7 +73,7 @@ fn copy_event_without_shift_does_not_trigger_path_copy_shortcut() {
         vec![egui::Event::Copy],
     );
 
-    assert!(!app.shell.ui.pending_copy_shortcut);
+    assert!(app.shell.ui.pending_copy_shortcut.is_none());
     assert!(app.shell.runtime.notice.is_empty());
     let _ = fs::remove_dir_all(&root);
 }
@@ -424,12 +424,12 @@ fn deferred_copy_shortcut_copies_selected_path_even_with_query_text() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, "query text".to_string());
     app.shell.runtime.committed_for_test_mut().results = vec![(selected.clone(), 0.0)];
     app.shell.runtime.committed_for_test_mut().current_row = Some(0);
-    app.shell.ui.pending_copy_shortcut = true;
+    app.shell.ui.pending_copy_shortcut = Some(vec![selected.clone()]);
     let ctx = egui::Context::default();
 
     app.run_deferred_shortcuts(&ctx);
 
-    assert!(!app.shell.ui.pending_copy_shortcut);
+    assert!(app.shell.ui.pending_copy_shortcut.is_none());
     assert!(app.shell.ui.focus_query_requested);
     assert!(app.shell.runtime.notice.contains(&format!(
         "Copied path: {}",

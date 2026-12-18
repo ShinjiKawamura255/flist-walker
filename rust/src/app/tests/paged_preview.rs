@@ -3260,5 +3260,59 @@ fn input_ownership_preview_path_copy_preserves_body_selection_and_focus() {
         copied(frame(&mut app, vec![Event::Copy], shifted)),
         vec![normalize_path_for_display(&root.join("a.txt"))]
     );
+    assert_eq!(
+        copied(frame(
+            &mut app,
+            vec![
+                key_event(Key::C, shifted),
+                Event::Copy,
+                key_event(Key::Escape, M::NONE)
+            ],
+            M::NONE
+        )),
+        vec![normalize_path_for_display(&root.join("a.txt"))]
+    );
+    assert!(!app.paged_preview_view.controls_focused);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn input_ownership_preview_accept_does_not_escape_when_pin_moves_to_directory() {
+    use super::support::key_event;
+    use egui::{Key, Modifiers as M};
+    let (mut app, ctx, root) = preview_focus_fixture("pin-leaves-preview");
+    let next = root.join("folder");
+    app.shell
+        .runtime
+        .committed_for_test_mut()
+        .results
+        .push((next.clone(), 0.0));
+    app.set_entry_kind(&next, EntryKind::dir());
+    app.shell
+        .cache
+        .preview
+        .insert_bounded(next, "folder".into(), 4096);
+    app.shell.runtime.tab_pin_moves_to_next_row = true;
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    preview_key_frame(&mut app, &ctx, Key::L, gui_shortcut_modifiers(true), false);
+    assert!(app.paged_preview_view.controls_focused);
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            events: vec![key_event(Key::Enter, M::NONE), key_event(Key::Tab, M::NONE)],
+            ..Default::default()
+        },
+        |ui| app.run_ui_frame(ui),
+    );
+    assert_eq!(app.shell.runtime.current_row, Some(1));
+    assert!(app
+        .shell
+        .runtime
+        .pinned_paths
+        .contains(&root.join("sample.rs")));
+    assert!(
+        rx.try_recv().is_err(),
+        "preview Enter escaped to the pinned file"
+    );
     fs::remove_dir_all(root).unwrap();
 }

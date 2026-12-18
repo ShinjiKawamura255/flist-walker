@@ -6,6 +6,8 @@ This runbook covers one local FlistWalker installation that reports an ambiguous
 
 Once the updater has finished, reopen FlistWalker once to check the result. If **Previous Update Failed** confirms that the previous version was restored and verified, you can resume work and retry the update later. A missing message alone does not establish which version is installed. Check the running version before retrying.
 
+In either failure dialog, select the relevant details and press Ctrl+C (Command+C on macOS) before dismissing it. Remove private paths before sharing the message.
+
 ## When To Use This Runbook
 
 Use it when startup or update refuses a new update because transaction evidence is incomplete, inconsistent, or still present. Typical evidence includes updater marker, lock, acknowledgement, helper, new, backup, failed, or temporary files in the installation directory.

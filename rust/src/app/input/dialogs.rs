@@ -27,10 +27,12 @@ impl FlistWalkerApp {
         let close = self.consume_gui_accept(ctx) || self.consume_gui_cancel(ctx);
         ctx.input_mut(|input| {
             input.events.retain(|event| {
+                if matches!(event, egui::Event::Copy) {
+                    return !close;
+                }
                 !matches!(
                     event,
-                    egui::Event::Copy
-                        | egui::Event::Cut
+                    egui::Event::Cut
                         | egui::Event::Paste(_)
                         | egui::Event::Text(_)
                         | egui::Event::Key { .. }
@@ -54,10 +56,12 @@ impl FlistWalkerApp {
         let close = self.consume_gui_accept(ctx) || self.consume_gui_cancel(ctx);
         ctx.input_mut(|input| {
             input.events.retain(|event| {
+                if matches!(event, egui::Event::Copy) {
+                    return !close;
+                }
                 !matches!(
                     event,
-                    egui::Event::Copy
-                        | egui::Event::Cut
+                    egui::Event::Cut
                         | egui::Event::Paste(_)
                         | egui::Event::Text(_)
                         | egui::Event::Key { .. }
