@@ -76,6 +76,13 @@ pub(super) fn action_button<'a>(label: impl egui::IntoAtoms<'a>) -> impl egui::W
     baseline_button(egui::Button::new(label))
 }
 
+pub(super) fn action_menu(button: &egui::Response) -> egui::Popup<'_> {
+    // Keep compact rows but preserve the toolbar's theme-specific button states.
+    egui::Popup::menu(button)
+        .style(|style: &mut egui::Style| style.spacing.button_padding.y = 0.)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
 pub(super) fn baseline_button(button: egui::Button<'_>) -> impl egui::Widget + '_ {
     aligned_button(button, CaptionAlignment::SharedBaseline)
 }
