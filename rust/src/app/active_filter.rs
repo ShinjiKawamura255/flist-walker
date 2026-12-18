@@ -165,6 +165,7 @@ impl FlistWalkerApp {
 
     pub(super) fn try_publish_live_empty_query_results(&mut self, keep_scroll: bool) -> bool {
         if !self.shell.indexing.in_progress
+            || self.collecting_filelist_only()
             || self.shell.indexing.build.index.entries.is_empty()
             || !self.shell.runtime.query_state.query.trim().is_empty()
             || self.shell.runtime.result_sort_mode != super::ResultSortMode::Score
@@ -286,8 +287,9 @@ impl FlistWalkerApp {
             } else {
                 (VecDeque::new(), HashSet::new(), HashSet::new())
             };
-        let live =
-            self.shell.indexing.in_progress && !self.shell.indexing.build.index.entries.is_empty();
+        let live = self.shell.indexing.in_progress
+            && !self.collecting_filelist_only()
+            && !self.shell.indexing.build.index.entries.is_empty();
         let source = (!live).then(|| Arc::clone(&self.shell.runtime.all_entries));
         let needs_filter = !self.shell.runtime.include_files
             || !self.shell.runtime.include_dirs

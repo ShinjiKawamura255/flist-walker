@@ -535,6 +535,10 @@ impl FlistWalkerApp {
             .iter()
             .map(|(_, mailbox)| Arc::clone(mailbox))
             .collect::<Vec<_>>();
+        // Admission may fail and be retried. Only settle a live creation
+        // request once its exact build is retired, including explicit cancel.
+        let retiring_creation =
+            self.collecting_filelist_only() && self.shell.indexing.pending_request_id.is_some();
         let mut resources = self.take_active_index_build_resources();
         resources.set_background_states(background_states);
         resources.set_background_finalizations(background_finalizations);
@@ -543,6 +547,11 @@ impl FlistWalkerApp {
             Ok(()) => {
                 if !request_ids.is_empty() {
                     self.shell.indexing.settle_active_terminal_state();
+                }
+                if retiring_creation {
+                    self.shell
+                        .indexing
+                        .apply_resource_transition(TabResourceTransition::Cancel);
                 }
                 self.shell.indexing.build_reclaim_pending = false;
                 self.shell.indexing.build_reclaim_request_id = None;

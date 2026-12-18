@@ -1275,3 +1275,127 @@ fn create_filelist_shares_large_walker_snapshot_and_keeps_cancelable_preflight()
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tc_052_cancel_overwrite_preserves_committed_list_and_search_scope() {
+    let scope = test_settings_scope("filelist-isolation");
+    let root = test_root("filelist-isolation");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(&list, "released.txt\n").unwrap();
+    fs::write(root.join("released.txt"), "released").unwrap();
+    fs::write(root.join("prototype.txt"), "draft").unwrap();
+    let mut app = scope.app(root.clone(), 50, String::new());
+    app.request_index_refresh();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let poll = |app: &mut FlistWalkerApp| {
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_filelist_response();
+        app.poll_search_response();
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        thread::yield_now();
+    };
+    while app.shell.indexing.in_progress || app.shell.indexing.pending_finish.is_some() {
+        poll(&mut app);
+    }
+    let original = Arc::clone(&app.shell.runtime.all_entries);
+    assert_eq!(original.len(), 1);
+    let original_source = app.shell.indexing.build.index.source.clone();
+    assert!(matches!(original_source, IndexSource::FileList(_)));
+    app.create_filelist();
+    app.cancel_pending_filelist_use_walker();
+    assert!(Arc::ptr_eq(&original, &app.shell.runtime.all_entries));
+    for overwrite in [false, true] {
+        app.create_filelist();
+        app.confirm_pending_filelist_use_walker();
+        while app
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_confirmation
+            .is_none()
+        {
+            poll(&mut app);
+            assert!(!app
+                .shell
+                .runtime
+                .results
+                .iter()
+                .any(|(path, _)| path.ends_with("prototype.txt")));
+        }
+        if !overwrite {
+            app.cancel_pending_filelist_overwrite();
+            assert_eq!(fs::read_to_string(&list).unwrap(), "released.txt\n");
+            assert_eq!(app.shell.indexing.build.index.source, original_source);
+            assert!(Arc::ptr_eq(&original, &app.shell.runtime.all_entries));
+            assert!(!app.shell.indexing.in_progress);
+            assert_eq!(app.shell.runtime.entries.len(), 1);
+        } else {
+            app.confirm_pending_filelist_overwrite();
+            while app.shell.features.filelist.workflow.in_progress
+                || app.shell.indexing.in_progress
+                || app.shell.indexing.pending_finish.is_some()
+            {
+                if app
+                    .shell
+                    .features
+                    .filelist
+                    .workflow
+                    .pending_ancestor_confirmation
+                    .is_some()
+                {
+                    app.skip_pending_filelist_ancestor_propagation();
+                }
+                poll(&mut app);
+            }
+            assert!(fs::read_to_string(&list).unwrap().contains("prototype.txt"));
+            assert!(app
+                .shell
+                .runtime
+                .entries
+                .iter()
+                .any(|e| e.path.ends_with("prototype.txt")));
+        }
+    }
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_052_creation_only_cancel_restores_ready_and_keeps_pending_search() {
+    let scope = test_settings_scope("cancel-while-scanning");
+    let root = test_root("cancel-while-scanning");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = scope.app(root.clone(), 50, "needle".into());
+    reset_index_request_state_for_test(&mut app);
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.shell
+        .indexing
+        .set_lifecycle_for_test(TabResourceLifecycle::Ready);
+    app.shell
+        .indexing
+        .set_committed_snapshot_present_for_test(true);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.search.set_pending_request_id(Some(77));
+    app.shell.search.set_in_progress(true);
+    app.create_filelist();
+    app.confirm_pending_filelist_use_walker();
+    assert!(rx.try_recv().unwrap().complete_walker_snapshot);
+    assert_eq!(
+        app.shell.indexing.lifecycle(),
+        TabResourceLifecycle::Refreshing
+    );
+    app.cancel_create_filelist();
+    assert_eq!(
+        (
+            app.shell.indexing.lifecycle(),
+            app.shell.search.pending_request_id()
+        ),
+        (TabResourceLifecycle::Ready, Some(77))
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}

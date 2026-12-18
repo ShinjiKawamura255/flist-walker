@@ -4,6 +4,7 @@
 ### Requirements
 - MUST: FileList 優先モード有効時のみ、検索ルート直下で `FileList.txt` と `filelist.txt` を検出する。
 - MUST: 両方ある場合は `FileList.txt` を優先する。
+- 一覧中の別名一覧は同じ階層の候補を置換しない。明示参照された下位フォルダーの新しい一覧だけがその配下を置換できる（[TC-161](../../rust/src/indexer/tests/mod.rs) の `tc_161_same_directory_list_is_never_a_subtree_override`）。
 - MUST: 上記2名が無い場合、`filelist.txt` と大文字小文字のみ異なるファイル名（例: `FILELIST.TXT`）をルート直下から検出対象に含める。
 - MUST: 上記の非canonical名が複数存在できるfilesystemでは、case-sensitiveなファイル名の辞書順で最初の候補を選ぶ。`read_dir` の列挙順へ依存してはならず、読み込みとFileList作成の既存target選択は同じ `FileList.txt`、`filelist.txt`、非canonical辞書順の優先規則を使う。
 - MUST: FileList 検出中に同一 tab の新しい request_id が発行された場合、root 直下の discovery は次の候補確認前に中断し、旧 request は `Canceled` として終端しなければならない。
@@ -47,6 +48,8 @@
 - MUST: 祖先探索や親 FileList 更新で列挙失敗、権限不足、読込失敗、または更新準備失敗が発生した場合は root FileList 作成を失敗させず、その時点で追記処理のみを終了する。不完全な列挙で得た候補は破棄し、列挙とは独立に直接確認できた canonical `FileList.txt` / `filelist.txt` だけを処理した後、それより上位の祖先へ進んではならない。停止前に検証・計画済みの下位祖先 target は維持する。
 - MUST: GUI の Create File List は同じタブ・ルートで直前に完了した Walker がファイルとフォルダの両方を深さ無制限で走査し、件数の打ち切りと列挙エラーがなく、実体を識別でき、Follow links が一致するときにその結果を再利用する。検索語、並べ替え、表示件数には依存せず、作成時の Ignore List を適用する。走査後の変更を含めたい場合は先に Refresh Index を実行する。更新中、失敗・取消後、部分走査など再利用できない場合は従来の作成用走査を行う。作成成功後は新しい FileList を読み込む（TC-052）。
 - MUST: Source が FileList のタブで Create File List を実行する場合、新規タブを開かずに同一タブの裏で Walker indexing を実行し、その結果で FileList を作成しなければならない。作成完了後は同じタブを新しい FileList で再インデックスしなければならない。
+- 作成専用の走査中や上書き確認中に検索範囲を広げない。取消時は前の一覧と検索対象を保持し、再索引しない（[TC-052](../../rust/src/app/tests/index_pipeline/filelist_creation.rs) の `tc_052_cancel_overwrite_preserves_committed_list_and_search_scope`）。
+- 手動作成の走査で列挙エラーや打ち切りを検出した場合は、ルート・祖先ともに書き込まない。通常の Walker 検索は読める範囲で継続する（[TC-165](../../rust/src/app/index_worker/tests/mod.rs) の `tc_165_creation_rejects_unreadable_subtree_but_search_continues`、[TC-166](../../rust/src/cli_tui/tests.rs) の `tc_166_missing_walk_root_cannot_produce_empty_filelist`）。
 - MUST: 上記の FileList 作成完了後再インデックスは、元タブが非アクティブに変わっていても元タブに対して継続しなければならない。一方、完了前にその元タブの root が変更されていた場合は、旧 root 向けの再インデックスや `use_filelist` 復帰を行ってはならない。
 - MUST: Create File List worker 応答は request_id と requested root の組で相関し、requested root と一致しない stale completion / failure / cancel では pending / in_progress cleanup 以外の follow-up（`use_filelist` 復帰、再インデックス、notice 更新）を行ってはならない。
 - MUST: FileList create は root detection precedence で選択した既存 root target を再利用し、target が無い場合だけ `FileList.txt` を新規 target とする。canonical names と case variant が併存する fixture でも write plan は決定論的で、lower-priority target を暗黙に上書きしてはならない。

@@ -470,7 +470,7 @@ fn flush_walker_batch(
 }
 
 fn is_nested_filelist_candidate(path: &Path, root_filelist: &Path, root: &Path) -> bool {
-    if path == root_filelist || !path.starts_with(root) {
+    if path == root_filelist || path.parent() == Some(root) || !path.starts_with(root) {
         return false;
     }
     path.file_name()
@@ -879,7 +879,13 @@ fn stream_walker_index(
     }
 
     let reusable = req.covers_full_tree() && !truncated && metrics.read_dir_errors == 0;
-    if let Some(root) = walked.filter(|_| req.complete_walker_snapshot || reusable) {
+    if req.complete_walker_snapshot && !reusable {
+        return Err(format!(
+            "Walker scan incomplete ({} enumeration errors, truncated: {truncated}). No FileList was changed. Check access and retry.",
+            metrics.read_dir_errors
+        ));
+    }
+    if let Some(root) = walked.filter(|_| reusable) {
         tx_res
             .record_walked_root(root, reusable.then_some(req.follow_links))
             .map_err(|_| "Cannot record Walker root")?;

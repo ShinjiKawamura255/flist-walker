@@ -171,7 +171,9 @@ impl<'a> IndexResponseApplicationOwner<'a> {
     fn apply_active(&mut self, response: IndexResponse) -> IndexResponseApplicationEffect {
         match response {
             IndexResponse::Started { source, .. } => {
-                self.app.shell.indexing.build.index.source = source;
+                if !self.app.collecting_filelist_only() {
+                    self.app.shell.indexing.build.index.source = source;
+                }
                 self.app.refresh_status_line();
                 IndexResponseApplicationEffect::continue_after_message(false)
             }
@@ -316,6 +318,7 @@ impl<'a> IndexResponseApplicationOwner<'a> {
         let finished_current_request = self.app.try_finish_active_index_after_pending_drain();
         if !finished_current_request
             && self.app.shell.indexing.pending_finish.is_none()
+            && !self.app.collecting_filelist_only()
             && has_index_progress
         {
             if self.app.shell.runtime.query_state.query.trim().is_empty() {

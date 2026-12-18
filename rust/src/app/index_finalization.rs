@@ -197,13 +197,15 @@ impl PendingBackgroundIndexFinalize {
     }
 
     pub(super) fn is_complete(&self) -> bool {
+        let output_complete = match (&self.filtered_entries, &self.filelist_paths) {
+            (Some(_), _) => self.filter_cursor == self.completed_entries.len(),
+            (None, Some(paths)) => paths.len() == self.completed_entries.len(),
+            (None, None) => true,
+        };
         self.initial_entries.is_empty()
             && self.pending_entries.is_empty()
             && self.continuation_entries.is_empty()
-            && self
-                .filtered_entries
-                .as_ref()
-                .is_none_or(|_| self.filter_cursor == self.completed_entries.len())
+            && output_complete
             && (!matches!(self.source, IndexSource::Walker)
                 || (self.include_files && self.include_dirs)
                 || self.kind_cursor == self.completed_entries.len())
@@ -310,6 +312,19 @@ impl PendingBackgroundIndexFinalize {
     pub(super) fn advance(&mut self, max_entries: usize, frame_budget: std::time::Duration) {
         let started = std::time::Instant::now();
         let mut processed = 0usize;
+        // A policy change discards the output, not the consumed entries. With
+        // no filter, restore that prefix before appending any new input.
+        if self.filtered_entries.is_none() {
+            if let Some(paths) = self.filelist_paths.as_mut() {
+                while paths.len() < self.completed_entries.len() {
+                    if processed >= max_entries || started.elapsed() >= frame_budget {
+                        return;
+                    }
+                    paths.push(self.completed_entries[paths.len()].path.clone());
+                    processed += 1;
+                }
+            }
+        }
         while processed < max_entries && started.elapsed() < frame_budget {
             let next = self
                 .initial_entries
@@ -387,52 +402,81 @@ mod tests {
     #[test]
     fn filelist_paths_restart_from_empty_when_filter_policy_changes() {
         let root = PathBuf::from("root");
-        let entries = ["kept-0.txt", "ignored-1.txt", "kept-2.txt", "ignored-3.txt"]
-            .into_iter()
-            .map(|name| Entry::new(root.join(name), Some(EntryKind::file())))
-            .collect();
-        let mut finalizer = PendingBackgroundIndexFinalize::new(
-            BackgroundIndexFinalizeIdentity {
-                tab_id: 1,
-                request_id: 2,
-                source: IndexSource::Walker,
-            },
-            BackgroundIndexFinalizePolicy {
-                include_files: true,
-                include_dirs: true,
-                root: root.clone(),
-                prefer_relative: false,
-                ignore_case: true,
-                ignore_list_enabled: false,
-                ignore_terms_source: Arc::new(Vec::new()),
-            },
-            BackgroundIndexFinalizeInputs {
-                initial_entries: entries,
-                pending_entries: VecDeque::new(),
-                continuation_entries: VecDeque::new(),
-                discarded_entries: VecDeque::new(),
-                discarded_pending_entries: VecDeque::new(),
-                capture_filelist_paths: true,
-            },
-        );
+        let names = ["kept-0.txt", "ignored-1.txt", "kept-2.txt", "ignored-3.txt"];
+        let terms = Arc::new(vec!["ignored".to_string()]);
+        let empty = Arc::new(Vec::new());
+        for (before, after, initial_terms, next_terms) in [
+            (false, true, &empty, &terms),
+            (false, false, &terms, &terms),
+            (true, false, &terms, &terms),
+            (true, true, &empty, &empty),
+        ] {
+            let entries = names
+                .into_iter()
+                .map(|name| Entry::new(root.join(name), Some(EntryKind::file())))
+                .collect();
+            let mut finalizer = PendingBackgroundIndexFinalize::new(
+                BackgroundIndexFinalizeIdentity {
+                    tab_id: 1,
+                    request_id: 2,
+                    source: IndexSource::Walker,
+                },
+                BackgroundIndexFinalizePolicy {
+                    include_files: true,
+                    include_dirs: true,
+                    root: root.clone(),
+                    prefer_relative: false,
+                    ignore_case: true,
+                    ignore_list_enabled: before,
+                    ignore_terms_source: Arc::clone(initial_terms),
+                },
+                BackgroundIndexFinalizeInputs {
+                    initial_entries: entries,
+                    pending_entries: VecDeque::new(),
+                    continuation_entries: VecDeque::new(),
+                    discarded_entries: VecDeque::new(),
+                    discarded_pending_entries: VecDeque::new(),
+                    capture_filelist_paths: true,
+                },
+            );
 
-        finalizer.advance(2, Duration::from_secs(1));
-        let old_output = finalizer.take_filter_scratch();
-        finalizer.apply_filter_policy(
-            true,
-            true,
-            true,
-            true,
-            Arc::new(vec!["ignored".to_string()]),
-        );
-        drop(old_output);
-        while !finalizer.is_complete() {
-            finalizer.advance(16, Duration::from_secs(1));
+            // With filtering enabled, first drain all inputs, then filter two.
+            let filtering = before && !initial_terms.is_empty();
+            finalizer.advance(if filtering { 6 } else { 2 }, Duration::from_secs(1));
+            assert_eq!(
+                finalizer.filelist_paths.as_ref().unwrap().len(),
+                if filtering { 1 } else { 2 }
+            );
+            let old_output = finalizer.take_filter_scratch();
+            // Toggle case when Ignore List itself stays unchanged.
+            finalizer.apply_filter_policy(
+                true,
+                true,
+                before != after,
+                after,
+                Arc::clone(next_terms),
+            );
+            drop(old_output);
+            assert!(!finalizer.is_complete());
+            for _ in 0..8 {
+                let count = finalizer.filelist_paths.as_ref().unwrap().len();
+                finalizer.advance(1, Duration::from_secs(1));
+                assert!(finalizer.filelist_paths.as_ref().unwrap().len() <= count + 1);
+                if finalizer.is_complete() {
+                    break;
+                }
+            }
+            assert!(finalizer.is_complete());
+            let expected = if after && !next_terms.is_empty() {
+                vec![root.join("kept-0.txt"), root.join("kept-2.txt")]
+            } else {
+                names.map(|name| root.join(name)).to_vec()
+            };
+            assert_eq!(
+                finalizer.filelist_paths,
+                Some(expected),
+                "before={before} after={after}"
+            );
         }
-
-        assert_eq!(
-            finalizer.filelist_paths,
-            Some(vec![root.join("kept-0.txt"), root.join("kept-2.txt")])
-        );
     }
 }
