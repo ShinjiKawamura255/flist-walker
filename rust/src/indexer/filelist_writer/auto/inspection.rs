@@ -16,14 +16,21 @@ pub(crate) struct Info {
     pub reviewed: Option<[u8; 32]>,
 }
 
-pub(super) fn permitted(path: &Path) -> bool {
-    let mut bytes = [0; 6];
-    regular(path).ok().flatten().is_some_and(|m| m.len() == 5)
-        && fs::File::open(path).is_ok_and(|mut file| {
-            file.read_exact(&mut bytes[..5]).is_ok()
-                && &bytes[..5] == b"allow"
-                && matches!(file.read(&mut bytes[5..]), Ok(0))
-        })
+// Only a confirmed absence means "off". An unreadable or malformed record
+// must not be reported as a successful revocation.
+pub(super) fn permitted(path: &Path) -> Result<bool> {
+    let Some(meta) = regular(path)? else {
+        return Ok(false);
+    };
+    ensure!(meta.len() == 5, "Invalid local update permission");
+    let mut file = fs::File::open(path)?;
+    let mut bytes = [0; 5];
+    file.read_exact(&mut bytes)?;
+    ensure!(
+        &bytes == b"allow" && file.read(&mut [0])? == 0,
+        "Invalid local update permission"
+    );
+    Ok(true)
 }
 
 pub(super) fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>> {
@@ -138,7 +145,7 @@ pub(super) fn inspect(
         verified,
         reviewed,
     } = read_policy(path, usize::try_from(meta.len())?, review, cancel)?;
-    let approved = permitted(permit);
+    let approved = permitted(permit).context("Cannot verify update permission on this PC")?;
     let checked = if approved && p.enabled {
         last_check(root, p.digest.as_deref().unwrap_or_default())?
     } else {

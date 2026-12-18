@@ -1545,3 +1545,134 @@ fn tc_238_shared_pair_survives_update_with_mixed_separators() -> Result<()> {
     filelist_cache::with_test_dir(&root.join("reader"), verify);
     Ok(())
 }
+
+#[test]
+fn tc_238_revoke_requires_verifiable_absence_and_preserves_other_permissions() -> Result<()> {
+    let tmp = TempDir::new("revoke");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let other = tmp.path().canonicalize()?.join("pc2");
+    run(&file, &other, Action::Permit(true), &|| false)?;
+    let before = fs::read(&file)?;
+    let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    assert!(expected.approved && expected.due());
+    let permit = permit_path(&pc, root);
+    // Simulate an unreadable local permission without relying on Unix mode bits.
+    let saved = permit.with_extension("saved");
+    fs::rename(&permit, &saved)?;
+    fs::create_dir(&permit)?;
+    let error = run(&file, &pc, Action::Permit(false), &|| false).unwrap_err();
+    assert!(error.to_string().contains("revoke"));
+    assert!(run(&file, &pc, Action::Inspect, &|| false).is_err());
+    assert!(run(
+        &file,
+        &pc,
+        Action::Update {
+            now: false,
+            expected: expected.clone()
+        },
+        &|| false
+    )
+    .is_err());
+    fs::remove_dir(&permit)?;
+    fs::rename(saved, &permit)?;
+    assert!(revoke_permission(&permit, |_| Err(ErrorKind::PermissionDenied.into())).is_err());
+    assert!(run(&file, &pc, Action::Inspect, &|| false)?.info.approved);
+    for _ in 0..2 {
+        let off = run(&file, &pc, Action::Permit(false), &|| false)?;
+        assert_eq!(off.message, "Updates from this PC are off");
+        assert!(!run(&file, &pc, Action::Inspect, &|| false)?.info.approved);
+        assert!(!permit.try_exists()?);
+    }
+    assert!(
+        run(&file, &other, Action::Inspect, &|| false)?
+            .info
+            .approved
+    );
+    fs::write(root.join("new"), [])?;
+    assert!(run(
+        &file,
+        &pc,
+        Action::Update {
+            now: false,
+            expected
+        },
+        &|| false
+    )
+    .is_err());
+    assert_eq!(fs::read(&file)?, before);
+    let expected = run(&file, &pc, Action::Permit(true), &|| false)?.info;
+    assert!(
+        run(
+            &file,
+            &pc,
+            Action::Update {
+                now: false,
+                expected
+            },
+            &|| false
+        )?
+        .refresh
+    );
+    assert!(fs::read_to_string(&file)?.lines().any(|l| l == "new"));
+    Ok(())
+}
+
+#[test]
+fn tc_238_update_now_reports_peer_check_without_scanning_then_retries_once() -> Result<()> {
+    let tmp = TempDir::new("manual-after-peer");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let other = tmp.path().canonicalize()?.join("other");
+    let original = fs::read(&file)?;
+    let local = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    let expected = run(&file, &other, Action::Permit(true), &|| false)?.info;
+    let peer = run(
+        &file,
+        &other,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(!peer.refresh && peer.info.checked.is_some());
+    fs::write(root.join("new"), [])?;
+    let scans = std::cell::Cell::new(0);
+    let update = |expected| {
+        run_with(
+            &file,
+            &pc,
+            Action::Update {
+                now: true,
+                expected,
+            },
+            &|| false,
+            |dir, body, cancel| {
+                scans.set(scans.get() + 1);
+                refresh::scan(dir, body, cancel)
+            },
+        )
+    };
+    let skipped = update(local)?;
+    assert!(!skipped.refresh);
+    assert_eq!(scans.get(), 0);
+    assert_eq!(fs::read(&file)?, original);
+    assert!(
+        skipped.message.contains("check record")
+            && skipped.message.contains("No scan")
+            && skipped.message.contains("Update Now"),
+        "{}",
+        skipped.message
+    );
+    let rechecked = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    assert_eq!(skipped.info, rechecked);
+    let written = update(rechecked)?;
+    assert_eq!(scans.get(), 1);
+    assert!(written.refresh);
+    assert!(fs::read_to_string(&file)?.lines().any(|l| l == "new"));
+    run(&file, &pc, Action::Permit(false), &|| false)?;
+    assert!(update(written.info).is_err());
+    assert_eq!(scans.get(), 1);
+    Ok(())
+}

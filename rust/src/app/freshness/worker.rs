@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -57,6 +57,7 @@ struct CheckResponse {
     identity: CheckIdentity,
     observation: FileObservation,
     completed_at: Instant,
+    observed_at: SystemTime,
 }
 
 struct PendingCheck {
@@ -104,6 +105,7 @@ impl FreshnessMonitor {
                         identity,
                         observation,
                         completed_at: Instant::now(),
+                        observed_at: SystemTime::now(),
                     };
                     if responses.try_send(response).is_err() {
                         break;
@@ -120,6 +122,21 @@ impl FreshnessMonitor {
             },
             handle,
         )
+    }
+
+    pub(super) fn delayed(
+        &self,
+        snapshot: &SnapshotFreshness,
+        tab_id: Option<u64>,
+        root: &Path,
+    ) -> bool {
+        !snapshot.monitor_suspended
+            && snapshot.root == root
+            && snapshot.last_checked_at.elapsed() >= CHECK_INTERVAL
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.timed_out && !p.identity.matches(snapshot, tab_id, root))
     }
 
     pub(in crate::app) fn disconnect(&mut self) {
@@ -177,6 +194,9 @@ impl FreshnessMonitor {
                                         &snapshot.baseline,
                                         &response.observation,
                                     );
+                                }
+                                if response.observation != FileObservation::Unavailable {
+                                    snapshot.last_observed_at = Some(response.observed_at);
                                 }
                                 snapshot.latest = response.observation;
                             }
@@ -275,6 +295,125 @@ impl FreshnessMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_239_freshness_other_root_delay_is_visible_until_probe_resumes() {
+        use crate::app::tests::{egui, test_root, test_settings_scope, FlistWalkerApp};
+        use std::fs;
+        let scope = test_settings_scope("busy-monitor");
+        let x = test_root("monitor-x");
+        let y = test_root("monitor-y");
+        for root in [&x, &y] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("FileList.txt"), "first\n").unwrap();
+            fs::write(root.join("first"), []).unwrap();
+        }
+        let mut app = scope.app(x.clone(), 50, String::new());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settle = |app: &mut FlistWalkerApp| {
+            while app.shell.indexing.in_progress
+                || app.shell.indexing.pending_finish.is_some()
+                || app.shell.search.in_progress()
+            {
+                app.poll_index_response();
+                app.poll_search_response();
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        };
+        settle(&mut app);
+        app.create_new_tab();
+        app.apply_root_change(y.clone());
+        settle(&mut app);
+        app.switch_to_tab_index(0);
+        app.filelist_auto_check_enabled = true;
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocked = x.join("FileList.txt");
+        let (monitor, handle) =
+            FreshnessMonitor::spawn_with(Arc::new(AtomicBool::new(false)), move |path| {
+                let _ = entered_tx.send(path.to_owned());
+                if path == blocked {
+                    let _ = release_rx.recv();
+                    return FileObservation::Missing;
+                }
+                observe_file(path)
+            });
+        app.freshness_monitor = monitor;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut FlistWalkerApp| {
+            ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1050., 650.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.run_update_cycle(ui);
+                },
+            )
+        };
+        app.shell
+            .runtime
+            .snapshot_freshness_mut()
+            .unwrap()
+            .last_checked_at = Instant::now() - CHECK_INTERVAL;
+        frame(&mut app);
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            x.join("FileList.txt")
+        );
+        app.switch_to_tab_index(1);
+        fs::write(y.join("second"), []).unwrap();
+        fs::write(y.join("FileList.txt"), "first\nsecond\n").unwrap();
+        app.shell
+            .runtime
+            .snapshot_freshness_mut()
+            .unwrap()
+            .last_checked_at = Instant::now() - 3 * CHECK_INTERVAL;
+        frame(&mut app);
+        assert!(!app.source_text().contains("delayed"));
+        app.freshness_monitor.pending.as_mut().unwrap().started_at =
+            Instant::now() - 3 * CHECK_INTERVAL;
+        let output = frame(&mut app);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text().contains("Change check delayed") && text.galley.text().contains("UTC"))),
+            "{}", app.source_text());
+        assert!(entered_rx.try_recv().is_err());
+        assert_eq!(
+            app.shell.runtime.freshness.as_ref().unwrap().change,
+            FileListChange::Unchanged
+        );
+        release_tx.send(()).unwrap();
+        while app.freshness_monitor.in_progress() {
+            frame(&mut app);
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(entered_rx.try_recv().unwrap(), y.join("FileList.txt"));
+        assert!(!app.source_text().contains("delayed"));
+        assert_eq!(
+            app.shell.runtime.freshness.as_ref().unwrap().change,
+            FileListChange::Changed
+        );
+        app.refresh_changed_filelist();
+        settle(&mut app);
+        assert!(app
+            .shell
+            .runtime
+            .results
+            .iter()
+            .any(|r| r.0 == y.join("second")));
+        app.freshness_monitor.disconnect();
+        handle.join().unwrap();
+        drop(app);
+        for root in [x, y] {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn tc_239_disconnected_monitor_preserves_pending_change_notice() {
@@ -453,6 +592,7 @@ mod tests {
                 identity: stale,
                 observation: FileObservation::Missing,
                 completed_at: now,
+                observed_at: SystemTime::now(),
             })
             .unwrap();
         monitor.tick(Some(&mut snapshot), Some(1), &root, true, true, now);
@@ -464,6 +604,7 @@ mod tests {
                 identity,
                 observation: FileObservation::Missing,
                 completed_at: now,
+                observed_at: SystemTime::now(),
             })
             .unwrap();
         monitor.tick(Some(&mut snapshot), Some(1), &root, true, true, now);
