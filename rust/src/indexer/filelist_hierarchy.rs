@@ -304,10 +304,7 @@ fn enqueue_nested_filelists_from_entries<'a>(
         if path.parent() == Some(parent) || !path.starts_with(parent) || !path.starts_with(root) {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !matches!(name, "FileList.txt" | "filelist.txt") {
+        if !super::hierarchy_name_supported(path) {
             continue;
         }
         if !path.is_file() {

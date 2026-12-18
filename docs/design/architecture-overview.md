@@ -2,6 +2,7 @@
 
 ## Architecture overview
 - DES-001 Index Source Resolver
+- `auto/inspection.rs` の確認結果にルートの解決先を記録し、更新 worker が操作対象を解決して一致を確認する。権限ファイルのキーと以後の I/O に同じ解決先を使う。
 - `TabBuildPayload.creation_only` で作成専用の Walker 入力を識別する。検索には公開せず、完了時に要求・タブ・ルートが一致する場合だけパスと走査した実体の識別情報を保存前検査へ渡す。回収待ちでは元の要求が入力を保持する。通常検索とは別に、保存用の走査では列挙エラーを失敗として扱う。
 - 書き込み用ガードは、子プロセスが同じファイル記述を保持していても所有期間を延ばさないよう、処理終了時にロックを明示解除する（[TC-238](../../rust/src/indexer/filelist_writer/auto/lease.rs)）。
 - `indexer/filelist_writer/auto/policy.rs` は先頭の設定から明示値と行別の診断を抽出する。間隔の未指定時だけ worker が `auto/location.rs` で保存先を調べる。Windows は UNC とボリューム種別、macOS は MNT_LOCAL、Linux はファイルシステム種別を使い、ローカルと判定できた場合にだけ 1h とする。

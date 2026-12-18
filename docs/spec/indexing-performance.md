@@ -37,6 +37,8 @@
 - MUST: optional BOM と CR/LF を除く 1 論理行の encoded payload は 1 MiB 以下とする。上限超過は候補化せず、FileList path と上限を含むエラーで失敗しなければならない。
 - MUST: encoding preflight と line parse は 64 KiB 以下の chunk ごとに supersede/cancel を確認しなければならない。安定した不正 root FileList は callback/候補を 0 件に保ち、不正な階層 FileList はその local replacement 完成前に親由来 subtree を変更してはならない。
 - MUST: 階層 FileList 展開は、読み込み済み候補内でファイル名が `FileList.txt` / `filelist.txt` に完全一致するエントリのみを対象とする。
+- 子一覧の相対行は子の場所を優先する。深さや種類で候補が外れても同名の親側に切り替えない。種類を限定して実在を調べる場合、深さの範囲内で子の項目が存在しなければ親相対の互換候補を試す。[TC-180](../../rust/src/indexer/tests/mod.rs)
+- 別の大文字・小文字で既存一覧を上書きした場合、GUI と CLI の保存結果で親一覧から展開されないことを知らせる。[TC-165](../../rust/tests/cli_contract.rs)
 - フォルダー限定検索でも、深さの上限内で参照した新しい子一覧を各階層で適用する。一覧ファイル自体はフォルダーの候補や件数に含めない（[TC-161 種類・深さ・更新時刻](../../rust/src/indexer/tests/mod.rs) の `tc_161_nested_filelists_replace_folders_before_kind_filtering`、[TC-237 キャッシュ利用時](../../rust/src/indexer/tests/filelist_cache.rs) の `tc_237_typed_batch_keeps_newer_child_even_when_its_name_does_not_match`、[GUI プリセット](../../rust/src/app/index_worker/tests/mod.rs) の `filelist_stream_folder_preset_applies_nested_override_without_emitting_lists`）。
 - GUI が候補の一部を表示した後で親一覧を読み直すときは、同じ読込で得た候補と子一覧参照を使って階層を置換する。[親一覧の途中差し替え試験](../../rust/src/app/index_worker/tests/mod.rs) `filelist_stream_late_folder_override_uses_reloaded_parent_references`。
 - MUST: 階層 FileList 展開中も supersede（新しい request_id）で中断できること。子 FileList の解析だけでなく候補探索でも各候補の確認前に取消を確認する。
@@ -216,6 +218,8 @@
 - 権限不足や消失 path の扱いは SP-001 / SP-002 の既存契約を維持する。
 
 ## 共有一覧の更新と監視（SP-001・SP-026）
+
+- 設定表示時に解決したルートと処理時の解決先が違えば、端末の許可・解除、設定変更、更新を実行しない。フォルダーを再確認して操作し直す。[TC-238 のリンク差替え](../../rust/src/app/filelist/shared.rs)
 
 - PC ごとの更新許可は、許可ファイルが存在しないと確認できた場合だけオフと表示する。読めない、形式が不正、解除に失敗した場合はエラーを表示し、更新しない。アクセス復旧後に `Check FileList settings` で状態を確認し、まだ許可されていれば改めて解除する。
 - この PC に更新許可があり、共有先の確認記録（`.filelist-auto.checked` または旧名 `.flistwalker-auto.checked`）が読めないか不正な場合、定期更新と `Update Now` を停止する。走査中に異常を検出した場合も、一覧と確認記録を置き換えない。`File List...` で対象の記録名と停止状態を確認でき、`Let this PC update the FileList` で許可を解除できる。アクセス復旧または記録の修復後に `Check FileList settings` で再確認する。解除した許可は自動で復元しない。[TC-238 書き込み防止](../../rust/src/indexer/filelist_writer/auto/tests.rs) と [メニューでの解除](../../rust/src/app/filelist/shared.rs) の `tc_238_bad_check_record_` で確認する。

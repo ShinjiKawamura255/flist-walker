@@ -3121,3 +3121,44 @@ fn tc_161_same_directory_list_is_never_a_subtree_override() {
         assert!(!contains_path(&index.entries, &root.join("B.txt")));
     }
 }
+
+#[test]
+fn tc_180_nested_filters_do_not_retarget_entries() {
+    let temp = TempDir::new("nested-stable");
+    let root = temp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("sub/src")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("sub/src/project.rs"), "child").unwrap();
+    fs::write(root.join("src/project.rs"), "other").unwrap();
+    fs::write(root.join("sub/FileList.txt"), "src/project.rs\nsrc\n").unwrap();
+    let parent = root.join("FileList.txt");
+    fs::write(&parent, "sub/FileList.txt\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&parent)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    for files_only in [false, true] {
+        for depth in [3, 2] {
+            let rows = build_index_with_max_depth(
+                &root,
+                true,
+                true,
+                !files_only,
+                MaxDepth::limited(depth).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                contains_path(&rows, &root.join("sub/src/project.rs")),
+                depth == 3
+            );
+            assert!(!contains_path(&rows, &root.join("src/project.rs")));
+        }
+    }
+    fs::remove_file(root.join("src/project.rs")).unwrap();
+    fs::remove_dir(root.join("src")).unwrap();
+    fs::write(root.join("src"), "not the directory").unwrap();
+    let rows = build_index_with_max_depth(&root, true, true, false, MaxDepth::unlimited()).unwrap();
+    assert!(!contains_path(&rows, &root.join("src")));
+}

@@ -10,6 +10,17 @@ pub(crate) use filelist_writer::{
 mod depth;
 mod filelist_cache;
 mod filelist_hierarchy;
+
+pub(crate) fn hierarchy_name_supported(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("FileList.txt" | "filelist.txt")
+    )
+}
+
+pub(crate) fn hierarchy_name_warning(path: &Path) -> Option<&'static str> {
+    (!hierarchy_name_supported(path)).then_some("Parent lists only expand FileList.txt or filelist.txt. Open this folder directly or use one of those names.")
+}
 mod filelist_reader;
 mod filelist_writer;
 mod walker;
