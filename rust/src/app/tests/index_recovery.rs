@@ -224,7 +224,8 @@ fn open_index_menu(
 
 #[test]
 fn tc_236_stop_buttons_render_and_pointer_follow_availability() {
-    for dark in [true, false] {
+    use crate::runtime_config::ThemeMode;
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
         for width in [560.0, 1000.0] {
             for label in ["Stop Indexing", "Stop All Indexing"] {
                 let root = test_root("tc236-stop-pointer");
@@ -233,11 +234,9 @@ fn tc_236_stop_buttons_render_and_pointer_follow_availability() {
                 reset_index_request_state_for_test(&mut app);
                 let tab = app.current_tab_id().unwrap();
                 let ctx = egui::Context::default();
-                ctx.set_visuals(if dark {
-                    egui::Visuals::dark()
-                } else {
-                    egui::Visuals::light()
-                });
+                crate::app::render_theme::apply_theme(&ctx, theme);
+                // Compare resting button colors, independent of the popup fade-in.
+                ctx.all_styles_mut(|style| style.animation_time = 0.);
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 900.0));
                 let mut frame = |app: &mut FlistWalkerApp, events| {
                     ctx.run_ui(
@@ -255,6 +254,8 @@ fn tc_236_stop_buttons_render_and_pointer_follow_availability() {
                 let idle = open_index_menu(&mut app, &ctx, screen);
                 let rect = index_button_rect(&idle, label);
                 assert!(screen.contains_rect(rect));
+                assert_menu_item_paint(&ctx, &idle, "Refresh Index", Some(true));
+                assert_menu_item_paint(&ctx, &idle, label, Some(false));
                 let click = |app: &mut FlistWalkerApp,
                              frame: &mut dyn FnMut(
                     &mut FlistWalkerApp,

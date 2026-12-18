@@ -2,7 +2,7 @@
 //! checks are on the worker, even when the server is unreachable.
 use crate::app::{
     freshness::{FileListChange, FileObservation},
-    render::{action_button, baseline_control},
+    render::{action_button, action_menu, baseline_control},
     render_panels::aligned_checkbox,
     FlistWalkerApp, TabResourceLifecycle,
 };
@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const FILELIST_BUSY: &str = "Wait for the current FileList operation to finish.";
 const UPDATE_SCOPE: &str = "Auto-update and its interval apply to all PCs using this FileList. Each PC needs separate permission to update it.";
 const LOCAL_PERMISSION: &str = "Applies only to this PC and this folder. Required for scheduled updates and Update Now.\n\n\
     Updates scan the whole folder and replace the FileList. This PC must be able to read every entry.";
@@ -157,12 +158,18 @@ fn interval_editor(ui: &mut egui::Ui, draft: &mut u64, hours: u64) -> bool {
             baseline_control(ui, |ui| ui.add(interval))
         };
         value.labelled_by(label.id).on_hover_text(UPDATE_SCOPE);
-        ui.add_enabled(
+        let apply = ui.add_enabled(
             *draft != hours,
             action_button(egui::RichText::new("Apply").text_style(style)),
-        )
-        .on_hover_text(UPDATE_SCOPE)
-        .clicked()
+        );
+        apply
+            .on_hover_text(UPDATE_SCOPE)
+            .on_disabled_hover_text(if ui.is_enabled() {
+                "Change the interval before applying it."
+            } else {
+                FILELIST_BUSY
+            })
+            .clicked()
     })
     .inner
 }
@@ -390,9 +397,7 @@ impl FlistWalkerApp {
     pub(in crate::app) fn shared_filelist_menu(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         let button = ui.add(action_button("File List..."));
-        let menu = egui::Popup::menu(&button)
-            .layout(egui::Layout::top_down(egui::Align::Min))
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let menu = action_menu(&button).layout(egui::Layout::top_down(egui::Align::Min));
         menu.show(|ui| {
             ui.set_max_width(340.0);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -502,7 +507,19 @@ impl FlistWalkerApp {
                     }
                 }
                 let ready = info.enabled && approved && !info.paused;
-                if ui.add_enabled(ready, action_button("Update Now")).clicked() {
+                let update = ui.add_enabled(ready, action_button("Update Now"));
+                if !update.enabled() {
+                    let reason = match (pending, info.paused, info.enabled, approved) {
+                        (true, ..) => FILELIST_BUSY,
+                        (_, true, ..) => "Resolve the issue shown beside Source first.",
+                        (_, _, false, false) => {
+                            "Enable auto-update and allow this PC to update the FileList."
+                        }
+                        (_, _, false, true) => "Enable auto-update first.",
+                        _ => "Select “Let this PC update the FileList” first.",
+                    };
+                    update.on_disabled_hover_text(reason);
+                } else if update.clicked() {
                     action = Some(Action::Update {
                         now: true,
                         expected: info.clone(),
@@ -1034,6 +1051,7 @@ mod tests {
 
     #[test]
     fn auto_update_menu_keeps_wrapped_text_and_actions_left_aligned() {
+        use crate::runtime_config::ThemeMode;
         let scope = test_settings_scope("auto-menu-layout");
         let root = test_root("auto-menu-layout");
         std::fs::create_dir_all(&root).unwrap();
@@ -1048,21 +1066,25 @@ mod tests {
             std::thread::yield_now();
         }
         app.shell.features.filelist.shared.owner = app.shared_owner();
-        for (scale, enabled, offset, hours) in [
-            (1.0, false, 0., 1),
-            (1., true, 0., 24),
-            (1., true, -3., 1),
-            (1.25, true, 3., 8760),
-            (2.0, true, 0., 1),
+        for (scale, enabled, approved, offset, hours, theme) in [
+            (1.0, false, false, 0., 1, ThemeMode::Dark),
+            (1., false, false, 0., 1, ThemeMode::Light),
+            (1., true, true, 0., 24, ThemeMode::Dark),
+            (1., true, false, 0., 1, ThemeMode::Light),
+            (1., true, true, -3., 1, ThemeMode::Dark),
+            (1.25, true, true, 3., 8760, ThemeMode::Dark),
+            (2.0, true, true, 0., 1, ThemeMode::Dark),
+            (2.0, true, true, 0., 1, ThemeMode::Light),
         ] {
             app.shell.features.filelist.shared.interval_draft = hours;
             app.shell.features.filelist.shared.info = Some(Info {
                 enabled,
-                approved: enabled,
+                approved,
                 hours: 1,
                 ..Default::default()
             });
             let ctx = egui::Context::default();
+            crate::app::render_theme::apply_theme(&ctx, theme);
             ctx.set_pixels_per_point(scale);
             let mut fonts = egui::FontDefinitions::default();
             for font in fonts.font_data.values_mut() {
@@ -1127,6 +1149,18 @@ mod tests {
             frame(click(open, false));
             frame(vec![]);
             let output = frame(vec![]);
+            let check = |caption, enabled| {
+                crate::app::tests::assert_menu_item_paint(&ctx, &output, caption, enabled);
+            };
+            check("Auto-update", None);
+            check("Create File List", Some(true));
+            check("Check FileList settings", Some(true));
+            check("Update Now", Some(enabled && approved));
+            if enabled {
+                check("Apply", Some(hours != 1));
+            } else {
+                check("Review FileList before enabling updates", Some(true));
+            }
             if enabled {
                 let baseline = |caption: &str| {
                     let (shape, clip) = text(&output, caption);
@@ -1244,16 +1278,26 @@ mod tests {
                 assert!(saw_permission_help, "missing keyboard permission tooltip");
             }
             let scope = "apply to all PCs using this FileList";
+            let center = |caption| text(&output, caption).0.visual_bounding_rect().center();
+            if !enabled || !approved {
+                let reason = if enabled {
+                    "Select “Let this PC"
+                } else {
+                    "Enable auto-update and allow"
+                };
+                let pos = center("Update Now");
+                hover(&mut frame, pos, reason);
+                frame(click(pos, true));
+                frame(click(pos, false));
+                // A disabled action must leave the menu open and idle.
+                text(&frame(vec![]), "Check FileList settings");
+            }
+            if enabled && hours == 1 {
+                hover(&mut frame, center("Apply"), "Change the interval");
+            }
             if enabled {
                 hover(&mut frame, checkbox(&output, "Enable auto-update").0, scope);
-                hover(
-                    &mut frame,
-                    text(&output, "Interval (hours)")
-                        .0
-                        .visual_bounding_rect()
-                        .center(),
-                    scope,
-                );
+                hover(&mut frame, center("Interval (hours)"), scope);
             }
             let permission = checkbox(&output, "Let this PC update the FileList").0;
             hover(&mut frame, permission, "only to this PC and this folder");

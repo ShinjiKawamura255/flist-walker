@@ -67,6 +67,55 @@ pub(super) fn dir_entry(path: PathBuf) -> Entry {
     Entry::dir(path)
 }
 
+/// Compare resting menu actions with the standard toolbar paint. A plain label
+/// has no enabled state and should have no button frame.
+pub(super) fn assert_menu_item_paint(
+    ctx: &egui::Context,
+    output: &egui::FullOutput,
+    caption: &str,
+    enabled: Option<bool>,
+) {
+    let text = output
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == caption => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing label: {caption}"));
+    let style = ctx.global_style();
+    let frame = output.shapes.iter().rev().find_map(|s| match &s.shape {
+        egui::Shape::Rect(r)
+            if r.rect.contains(text.center())
+                && r.rect.height() < text.height() + style.spacing.interact_size.y =>
+        {
+            Some(r)
+        }
+        _ => None,
+    });
+    let Some(enabled) = enabled else {
+        assert!(frame.is_none(), "unexpected button around {caption}");
+        return;
+    };
+    let frame = frame.unwrap_or_else(|| panic!("missing button around {caption}"));
+    let visuals = &style.visuals;
+    let fill = visuals.widgets.inactive.weak_bg_fill;
+    let expected = if enabled {
+        fill
+    } else if visuals.dark_mode {
+        visuals.disable(fill)
+    } else {
+        visuals.disable(visuals.panel_fill)
+    };
+    assert_eq!(frame.fill, expected, "{caption} fill");
+    assert_eq!(
+        frame.stroke.is_empty(),
+        enabled || visuals.dark_mode,
+        "{caption} outline"
+    );
+}
+
 pub(super) fn text_contrast(foreground: egui::Color32, background: egui::Color32) -> f64 {
     fn luminance(color: egui::Color32) -> f64 {
         let linear = [color.r(), color.g(), color.b()].map(|channel| {

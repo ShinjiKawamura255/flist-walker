@@ -1,4 +1,4 @@
-use crate::app::render::{action_button, baseline_button};
+use crate::app::render::{action_button, action_menu, baseline_button};
 use crate::app::render::{
     single_line_display_text, single_line_ink_bounds, single_line_reference_center_y,
     single_line_text_bounds,
@@ -152,24 +152,23 @@ pub(super) fn update_max_depth_draft_for_unlimited(draft: &mut usize, unlimited:
 
 fn index_menu(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
     let button = ui.add(action_button("Index..."));
-    egui::Popup::menu(&button)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            for label in FlistWalkerApp::INDEX_ACTIONS {
-                let response = ui.add_enabled(app.top_action_enabled(label), action_button(label));
-                let response = match label {
-                    "Stop Indexing" => response
-                        .on_disabled_hover_text("No indexing is running or waiting in this tab."),
-                    "Stop All Indexing" => response
-                        .on_disabled_hover_text("No indexing is running or waiting in any tab."),
-                    _ => response,
-                };
-                if response.clicked() {
-                    app.queue_top_action(label);
-                    ui.close();
+    action_menu(&button).show(|ui| {
+        for label in FlistWalkerApp::INDEX_ACTIONS {
+            let response = ui.add_enabled(app.top_action_enabled(label), action_button(label));
+            let response = match label {
+                "Stop Indexing" => response
+                    .on_disabled_hover_text("No indexing is running or waiting in this tab."),
+                "Stop All Indexing" => {
+                    response.on_disabled_hover_text("No indexing is running or waiting in any tab.")
                 }
+                _ => response,
+            };
+            if response.clicked() {
+                app.queue_top_action(label);
+                ui.close();
             }
-        });
+        }
+    });
 }
 
 pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
