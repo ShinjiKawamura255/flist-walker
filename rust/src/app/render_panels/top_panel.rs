@@ -352,7 +352,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 || "Depth: All".to_string(),
                 |depth| format!("Depth: ≤ {depth}"),
             );
-            let depth_popup_id = egui::Id::new("max-depth-popup");
+            let depth_popup_id = FlistWalkerApp::depth_popup_id();
             let depth_response = ui.add(action_button(depth_label));
             if depth_response.clicked() {
                 app.shell.ui.max_depth_draft = app.shell.runtime.max_depth.value().unwrap_or(0);
@@ -658,7 +658,24 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 if label == "Presets..." {
                     response = response.on_hover_text(FlistWalkerApp::preset_top_action_tooltip());
                 }
+                if label == "Open / Execute" && count == 0 {
+                    // Several repaints can occur between pressing and releasing the button.
+                    let press = response.id.with("pressed-selection");
+                    if ui.input(|i| i.pointer.primary_pressed())
+                        && (response.is_pointer_button_down_on() || response.clicked())
+                    {
+                        ui.data_mut(|data| data.insert_temp(press, app.shell.ui.painted_selection.clone()));
+                    }
+                    if response.clicked_by(egui::PointerButton::Primary)
+                        && ui.data(|data| data.get_temp(press)) != Some(app.shell.ui.painted_selection.clone())
+                    {
+                        continue;
+                    }
+                }
                 if !response.clicked() {
+                    continue;
+                }
+                if label == "Open / Execute" && !app.selection_matches_paint() {
                     continue;
                 }
                 app.queue_top_action(label);

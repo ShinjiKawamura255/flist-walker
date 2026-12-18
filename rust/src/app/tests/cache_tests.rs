@@ -1044,3 +1044,162 @@ fn regression_gui_sort_pending_empty_all_matches_to_shown_keeps_selected_sort() 
     assert_eq!(app.shell.runtime.results[0].0, root.join("a.txt"));
     assert!(!app.shell.search.in_progress());
 }
+
+fn run_sort_input_frame(ctx: &egui::Context, app: &mut FlistWalkerApp, keys: &[egui::Key]) {
+    use egui::{Key, Modifiers};
+    let events = keys
+        .iter()
+        .map(|&key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if key == Key::I {
+                Modifiers::CTRL
+            } else {
+                Modifiers::NONE
+            },
+        })
+        .collect();
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            app.poll_search_response();
+            app.run_ui_frame(ui);
+        },
+    );
+}
+
+#[test]
+fn gui_metadata_sort_enter_uses_only_the_last_painted_selection_or_pins() {
+    use egui::Key;
+    for (change, pinned, pin_key) in [
+        (true, false, None),
+        (false, false, None),
+        (true, true, None),
+        (true, false, Some(Key::Tab)),
+        (true, true, Some(Key::Tab)),
+        (true, false, Some(Key::I)),
+    ] {
+        let settings = test_settings_scope("sort-enter");
+        let root = test_root("sort-enter");
+        fs::create_dir_all(&root).unwrap();
+        let small = root.join("item.txt");
+        let large = root.join("item-long-name.txt");
+        fs::write(&small, b"x").unwrap();
+        fs::write(&large, b"much larger file").unwrap();
+        let mut app = settings.app(root.clone(), 1, "item".into());
+        app.shell.ui.show_preview = false;
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        app.shell.runtime.committed_for_test_mut().entries =
+            Arc::new(vec![file_entry(small.clone()), file_entry(large.clone())]);
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        let (answers, answers_rx) = mpsc::channel();
+        app.shell.search.rx = answers_rx;
+        let (actions, recorded) = bounded_request_channel::<ActionRequest>(4);
+        app.shell.worker_bus.action.tx = actions;
+        app.enqueue_search_request();
+        answers
+            .send(sort_transition_response(&rx.try_recv().unwrap()))
+            .unwrap();
+        let ctx = egui::Context::default();
+        run_sort_input_frame(&ctx, &mut app, &[]);
+        assert_eq!(app.shell.runtime.results[0].0, small);
+        if pinned {
+            app.toggle_pin_current();
+        }
+        app.select_result_sort_mode(if change {
+            ResultSortMode::SizeDesc
+        } else {
+            ResultSortMode::SizeAsc
+        });
+        answers
+            .send(sort_transition_response(&rx.try_recv().unwrap()))
+            .unwrap();
+        let mut keys = pin_key.into_iter().collect::<Vec<_>>();
+        keys.push(Key::Enter);
+        run_sort_input_frame(&ctx, &mut app, &keys);
+        let expected = if change { &large } else { &small };
+        assert_eq!(&app.shell.runtime.results[0].0, expected);
+        if change {
+            assert!(
+                !app.shell.runtime.pinned_paths.contains(&large),
+                "unseen replacement pinned by {pin_key:?}"
+            );
+            assert_eq!(app.shell.runtime.pinned_paths.contains(&small), pinned);
+        }
+        if change && !pinned {
+            assert!(
+                recorded.try_recv().is_err(),
+                "unseen replacement dispatched"
+            );
+            run_sort_input_frame(&ctx, &mut app, &[Key::Enter]);
+        }
+        assert_eq!(
+            recorded.try_recv().unwrap().paths,
+            vec![if pinned { small } else { expected.clone() }]
+        );
+        assert!(recorded.try_recv().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn gui_metadata_sort_move_pin_checks_the_last_painted_destination() {
+    use egui::Key;
+    for replace_second in [false, true] {
+        let settings = test_settings_scope("sort-move-pin");
+        let root = test_root("sort-move-pin");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("item.txt");
+        let b = root.join("item-b.txt");
+        let c = root.join("item-c-long.txt");
+        fs::write(&a, b"aaaa").unwrap();
+        fs::write(&b, b"bb").unwrap();
+        fs::write(&c, if replace_second { "ccc" } else { "c" }).unwrap();
+        let mut app = settings.app(root.clone(), 2, "item".into());
+        app.shell.ui.show_preview = false;
+        app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![
+            file_entry(a.clone()),
+            file_entry(b.clone()),
+            file_entry(c.clone()),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        let (answers, answers_rx) = mpsc::channel();
+        app.shell.search.rx = answers_rx;
+        let (actions, recorded) = bounded_request_channel::<ActionRequest>(4);
+        app.shell.worker_bus.action.tx = actions;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut FlistWalkerApp, keys: &[Key]| {
+            let answer = sort_transition_response(&rx.try_recv().unwrap());
+            assert_eq!(answer.results[0].0, a);
+            answers.send(answer).unwrap();
+            run_sort_input_frame(&ctx, app, keys);
+        };
+        app.enqueue_search_request();
+        frame(&mut app, &[]);
+        assert_eq!(app.shell.runtime.current_row, Some(0));
+        assert_eq!(app.shell.runtime.results[1].0, b);
+        app.select_result_sort_mode(ResultSortMode::SizeDesc);
+        frame(&mut app, &[Key::ArrowDown, Key::Tab, Key::Enter]);
+        assert_eq!(app.shell.runtime.current_row, Some(1));
+        if replace_second {
+            assert_eq!(app.shell.runtime.results[1].0, c);
+            assert!(
+                app.shell.runtime.pinned_paths.is_empty(),
+                "replacement pinned"
+            );
+        } else {
+            assert_eq!(app.shell.runtime.results[1].0, b);
+            assert!(app.shell.runtime.pinned_paths.contains(&b));
+            assert_eq!(recorded.try_recv().unwrap().paths, vec![b]);
+        }
+        assert!(recorded.try_recv().is_err(), "unexpected action");
+        fs::remove_dir_all(root).unwrap();
+    }
+}

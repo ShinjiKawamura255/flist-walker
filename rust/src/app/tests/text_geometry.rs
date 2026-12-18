@@ -872,3 +872,154 @@ fn tab_menu_protection_blocks_middle_click_and_shortcut_until_unprotected() {
     }
     assert_eq!(app.shell.tabs.len(), 1);
 }
+
+#[test]
+fn depth_popup_owns_numeric_editor_keys_until_closed() {
+    use egui::{Event, Key, Modifiers};
+    for pin in [false, true] {
+        let settings = test_settings_scope("depth-popup");
+        let root = test_root("depth-popup");
+        let mut app = settings.app(root.clone(), 20, "visible".into());
+        let visible = root.join("visible.txt");
+        let hidden = root.join("hidden.txt");
+        app.shell.runtime.committed_for_test_mut().results = vec![(visible.clone(), 1.0)];
+        app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+        if pin {
+            app.shell.runtime.pinned_paths.insert(hidden.clone());
+        }
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut FlistWalkerApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.run_ui_frame(ui),
+            )
+        };
+        let click = |app: &mut FlistWalkerApp, label: &str| {
+            frame(app, vec![]);
+            let output = frame(app, vec![]);
+            let pos = painted_text(&output, label)
+                .0
+                .visual_bounding_rect()
+                .center();
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let key = |key, modifiers| Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            repeat: false,
+            physical_key: None,
+        };
+        let before = app.shell.indexing.next_request_id;
+        click(&mut app, "Depth: All");
+        click(&mut app, "Unlimited");
+        assert_eq!(app.shell.ui.max_depth_draft, 1);
+        click(&mut app, "1");
+        frame(&mut app, vec![Event::Text("2".into())]);
+        assert_eq!(app.shell.ui.max_depth_draft, 2);
+        for (code, modifiers) in [
+            (Key::Enter, Modifiers::NONE),
+            (Key::Enter, Modifiers::SHIFT),
+            (Key::J, emacs_shortcut_modifiers(false)),
+            (Key::M, emacs_shortcut_modifiers(false)),
+            (Key::Tab, Modifiers::NONE),
+        ] {
+            frame(&mut app, vec![key(code, modifiers)]);
+            assert!(rx.try_recv().is_err(), "unexpected action for {code:?}");
+            assert_eq!(app.shell.runtime.pinned_paths.len(), usize::from(pin));
+        }
+        click(&mut app, "Cancel");
+        assert_eq!(app.shell.runtime.max_depth.value(), None);
+        assert_eq!(app.shell.indexing.next_request_id, before);
+        frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(
+            rx.try_recv().unwrap().paths,
+            vec![if pin { hidden } else { visible }]
+        );
+        assert!(rx.try_recv().is_err());
+
+        click(&mut app, "Depth: All");
+        click(&mut app, "Unlimited");
+        click(&mut app, "Apply");
+        assert_eq!(app.shell.runtime.max_depth.value(), Some(1));
+        assert_eq!(app.shell.indexing.next_request_id, before + 1);
+    }
+}
+
+#[test]
+fn toolbar_execute_rejects_a_row_repainted_while_pressed() {
+    let settings = test_settings_scope("execute-press");
+    let root = test_root("execute-press");
+    let mut app = settings.app(root.clone(), 1, String::new());
+    app.shell.runtime.committed_for_test_mut().results = vec![(root.join("a.txt"), 0.)];
+    app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+    let (tx, actions) = bounded_request_channel::<ActionRequest>(2);
+    app.shell.worker_bus.action.tx = tx;
+    let ctx = egui::Context::default();
+    let frame = |app: &mut FlistWalkerApp, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.run_ui_frame(ui),
+        )
+    };
+    frame(&mut app, vec![]);
+    let output = frame(&mut app, vec![]);
+    let pos = painted_text(&output, "Open / Execute")
+        .0
+        .visual_bounding_rect()
+        .center();
+    let button = |pressed| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    frame(&mut app, button(true));
+    let replacement = root.join("b.txt");
+    app.shell.runtime.committed_for_test_mut().results = vec![(replacement.clone(), 0.)];
+    frame(&mut app, vec![]);
+    frame(&mut app, button(false));
+    assert!(
+        actions.try_recv().is_err(),
+        "replacement dispatched on release"
+    );
+    frame(&mut app, button(true));
+    frame(&mut app, button(false));
+    assert_eq!(actions.try_recv().unwrap().paths, vec![replacement]);
+    assert!(actions.try_recv().is_err());
+}

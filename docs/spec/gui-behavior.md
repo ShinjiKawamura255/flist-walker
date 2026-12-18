@@ -167,6 +167,12 @@
 - 非対象範囲: TextEdit 内の通常 `Ctrl+C` / `Cmd+C` による query text コピー。
 - 関連テストID: TC-018.
 
+### 確定操作の対象と入力順
+- `Depth` を開いている間は数値編集とポップアップがキー入力を受け取る。閉じるフレームも背後の結果を実行・固定しない。深さは `Apply` で変更があった場合だけ適用し、`Cancel` は編集を破棄する。[depth_popup_owns_numeric_editor_keys_until_closed](../../rust/src/app/tests/text_geometry.rs)
+- PIN がない場合、並べ替えなどで現在行のタブまたはパスが直前の描画から変わったときは確定を見送り、表示を確認してからもう一度操作する。[ツールバーでの実行](../../rust/src/app/tests/text_geometry.rs) も、ボタンを押してから離すまでに対象が変わった場合は見送る（`toolbar_execute_rejects_a_row_repainted_while_pressed`）。PIN があれば引き続き PIN を優先する。行のダブルクリックは両クリックの押下・解放時に同じタブの同じパスを指した場合に限る。[gui_metadata_sort_enter_uses_only_the_last_painted_selection_or_pins](../../rust/src/app/tests/cache_tests.rs)・[double_click_rejects_a_row_replaced_during_the_gesture](../../rust/src/app/tests/render_tests.rs)
+- 結果の上下移動と PIN 切替は同じフレームに届いても入力順に処理する。↓ の後に Tab を押すと移動先、Tab の後に ↓ を押すと移動前の項目を固定する。Emacs 風の同等キーにも同じ規則を適用する。[movement_and_pin_follow_event_order_across_frames](../../rust/src/app/tests/shortcut_pin_focus.rs)
+- キーによる PIN 切替には、入力開始時のタブと選択パスが直前の表示と一致し、固定・解除するパスも直前に同じ行に表示されていたことが必要。並べ替えで移動先だけが差し替わった場合も、切替を見送り、既存の PIN を維持する。[gui_metadata_sort_move_pin_checks_the_last_painted_destination](../../rust/src/app/tests/cache_tests.rs)
+
 ## SP-011 GUI 回帰テスト計画
 ### Requirements
 - MUST: GUI の主要フロー（起動、検索、選択、実行/オープン、再読込）を手順化する。

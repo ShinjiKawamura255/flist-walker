@@ -2,6 +2,12 @@ use super::super::{normalize_path_for_display, ActionRequest, FlistWalkerApp};
 use eframe::egui;
 use std::path::PathBuf;
 
+enum PaintTarget {
+    ExistingPins,
+    Selection,
+    PinDestination,
+}
+
 impl FlistWalkerApp {
     pub(in crate::app) fn execute_result_row_for_activation(
         &mut self,
@@ -12,6 +18,55 @@ impl FlistWalkerApp {
             return;
         };
         self.execute_paths_with_options(vec![path.clone()], open_parent_for_files);
+    }
+
+    pub(in crate::app) fn selection_matches_paint(&mut self) -> bool {
+        self.target_matches_paint(if self.shell.runtime.pinned_paths.is_empty() {
+            PaintTarget::Selection
+        } else {
+            PaintTarget::ExistingPins
+        })
+    }
+
+    pub(super) fn current_row_matches_paint(&mut self) -> bool {
+        self.target_matches_paint(PaintTarget::Selection)
+    }
+
+    pub(super) fn pin_destination_matches_paint(&mut self) -> bool {
+        self.target_matches_paint(PaintTarget::PinDestination)
+    }
+
+    fn target_matches_paint(&mut self, target: PaintTarget) -> bool {
+        let Some((tab, painted)) = &self.shell.ui.painted_selection else {
+            // No result surface has been presented yet.
+            return true;
+        };
+        let selected = self.shell.runtime.current_row.and_then(|row| {
+            self.shell
+                .runtime
+                .results
+                .get(row)
+                .map(|(path, _)| (row, path))
+        });
+        let matches = self.current_tab_id() == Some(*tab)
+            && match target {
+                PaintTarget::ExistingPins => true,
+                PaintTarget::Selection => {
+                    selected.is_some_and(|(_, path)| Some(path) == painted.as_ref())
+                }
+                PaintTarget::PinDestination => selected.is_some_and(|(row, path)| {
+                    let rows = &self.shell.ui.painted_rows;
+                    rows.binary_search_by_key(&row, |entry| entry.row)
+                        .is_ok_and(|index| rows[index].path == *path)
+                }),
+            };
+        if !matches && self.shell.runtime.current_row.is_some() {
+            self.request_scroll_to_current();
+            self.set_notice(
+                "Selection changed or was out of view. Check the highlighted row and try again.",
+            );
+        }
+        matches
     }
 
     /// pinned selection 優先で action 対象 path を列挙する。
