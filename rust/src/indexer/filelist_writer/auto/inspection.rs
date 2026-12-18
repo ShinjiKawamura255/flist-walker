@@ -192,14 +192,16 @@ impl Info {
         }
     }
 
+    pub(crate) fn next_update_at(&self) -> Option<SystemTime> {
+        if !self.enabled || !self.approved || self.paused {
+            return None;
+        }
+        let interval = Duration::from_secs(self.hours.checked_mul(3600)?);
+        self.modified.max(self.checked)?.checked_add(interval)
+    }
+
     pub(crate) fn due(&self) -> bool {
-        self.enabled
-            && self.approved
-            && !self.paused
-            && self
-                .modified
-                .max(self.checked)
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|d| d.as_secs() >= self.hours * 3600)
+        self.next_update_at()
+            .is_some_and(|t| t <= SystemTime::now())
     }
 }

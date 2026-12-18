@@ -38,7 +38,11 @@ Load the existing list with `Use FileList` and open `File List...`. Select `Chec
 
 To generate a new list, choose `File List...` → `Create File List`. You can select `Enable auto-update on creation` before creation. Rebuilding a managed list keeps auto-update enabled.
 
-For scheduled updates and `Update Now`, select `Let this PC update the FileList`. This permission applies only to this PC and this folder. Each update replaces the list with a full scan, so enable it only on PCs that can read every entry. Keep the GUI and tab active for scheduled updates. Use `Update Now` to scan sooner.
+For scheduled updates and `Update Now`, select `Let this PC update the FileList`. This permission applies only to this PC and this folder. Each update replaces the list with a full scan, so enable it only on PCs that can read every entry. Use `Update Now` to scan sooner.
+
+Keep `Check root FileList for changes` enabled under `Settings` → `Search`. The selected tab continues scheduled updates while you use another app or minimize the window. Switching tabs changes the target. Quitting the app stops updates.
+
+Open `File List...` to see `Last checked` and `Next update`. The menu shows `No record` if there is no recorded check, or `Unavailable` if this PC lacks permission to retrieve it. A more recent save appears as `Last saved`. The next update is due one interval after the later of the last save and check. Input, searches and updates on another PC can delay the scan.
 
 Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList including its settings exceeds 256 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
 

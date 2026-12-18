@@ -2,6 +2,39 @@ use super::*;
 use crate::indexer::tests::TempDir;
 
 #[test]
+fn tc_238_next_update_uses_newer_save_or_verified_check() {
+    let saved = SystemTime::now() - Duration::from_secs(7200);
+    let checked = saved + Duration::from_secs(5400);
+    let mut info = Info {
+        enabled: true,
+        approved: true,
+        hours: 1,
+        modified: Some(saved),
+        ..Default::default()
+    };
+    assert!(info.due());
+    info.checked = Some(checked);
+    assert_eq!(
+        info.next_update_at(),
+        Some(checked + Duration::from_secs(3600))
+    );
+    assert!(!info.due());
+    info.modified = Some(checked + Duration::from_secs(300));
+    assert_eq!(
+        info.next_update_at(),
+        Some(checked + Duration::from_secs(3900))
+    );
+    info.paused = true;
+    assert!(info.next_update_at().is_none());
+    info.paused = false;
+    info.approved = false;
+    assert!(info.next_update_at().is_none());
+    info.approved = true;
+    info.enabled = false;
+    assert!(info.next_update_at().is_none());
+}
+
+#[test]
 fn tc_238_directive_defaults_and_opt_in() {
     for header in [
         "",

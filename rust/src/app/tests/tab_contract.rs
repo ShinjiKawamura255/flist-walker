@@ -234,6 +234,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
         result_state,
         notice: "contract notice".to_string(),
         filelist_notice_search_id: None,
+        last_filelist_scan: None,
         protection_notice_owner: None,
         pending_request_id: Some(31),
         pending_preview_request_id: Some(32),
