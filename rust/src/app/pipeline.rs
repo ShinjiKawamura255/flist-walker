@@ -470,12 +470,24 @@ impl FlistWalkerApp {
         dirs_changed: bool,
         ignore_list_changed: bool,
     ) {
-        let user_changed_filter =
-            use_filelist_changed || files_changed || dirs_changed || ignore_list_changed;
-        let mut reindex = use_filelist_changed;
-        reindex |= files_changed || dirs_changed || ignore_list_changed;
+        let source_or_kind_changed = use_filelist_changed || files_changed || dirs_changed;
+        let user_changed_filter = source_or_kind_changed || ignore_list_changed;
+        let mut reindex = user_changed_filter;
+        // A FileList locks manual editing, but a preset can already own a
+        // narrower scope. Rendering or changing Ignore must not broaden it.
+        let active = self.shell.tabs.active_tab_index();
+        if source_or_kind_changed {
+            if let Some(tab) = self.shell.tabs.get_mut(active) {
+                tab.preset_filelist_kind = false;
+            }
+        }
         if self.use_filelist_requires_locked_filters()
             && (!self.shell.runtime.include_files || !self.shell.runtime.include_dirs)
+            && !self
+                .shell
+                .tabs
+                .get(active)
+                .is_some_and(|tab| tab.preset_filelist_kind)
         {
             self.shell.runtime.include_files = true;
             self.shell.runtime.include_dirs = true;

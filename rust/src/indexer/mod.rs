@@ -34,6 +34,7 @@ pub use filelist_reader::{
     parse_filelist, parse_filelist_stream, parse_filelist_stream_with_max_depth,
     parse_filelist_with_max_depth, FileListDiscoveryCanceled,
 };
+pub(crate) use filelist_reader::{FileListRow, FileListSelection};
 #[cfg(test)]
 pub(crate) use filelist_writer::plan_filelist_write_cancellable_with_ancestor_boundary;
 pub use filelist_writer::{

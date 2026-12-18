@@ -2161,6 +2161,132 @@ fn settle_preset(app: &mut FlistWalkerApp) {
 }
 
 #[test]
+fn preset_filelist_kind_survives_render_index_and_redraw() {
+    check_nested_preset_kind(false);
+}
+
+#[test]
+fn preset_filelist_kind_survives_background_replacement_and_return() {
+    check_nested_preset_kind(true);
+}
+
+fn check_nested_preset_kind(background: bool) {
+    let scope = test_settings_scope("nested-preset-kind");
+    let root = test_root("nested-preset-kind");
+    let team = root.join("team");
+    let folder = team.join("approved");
+    let file = team.join("report.txt");
+    fs::create_dir_all(team.join("draft")).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, []).unwrap();
+    let parent = root.join("FileList.txt");
+    fs::write(&parent, "team/draft\nteam/FileList.txt\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&parent)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    fs::write(team.join("FileList.txt"), "approved\nreport.txt\n").unwrap();
+    let mut app = scope.app(root.clone(), 50, String::new());
+    settle_preset(&mut app);
+    app.create_new_tab();
+    app.switch_to_tab_index(0);
+    let ctx = egui::Context::default();
+    let render = |app: &mut FlistWalkerApp| {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_panels::render_top_panel(app, ui);
+        });
+    };
+    for source in [PresetSource::Filelist, PresetSource::Auto] {
+        for (kind, expected) in [
+            (PresetEntryType::Folder, &folder),
+            (PresetEntryType::File, &file),
+        ] {
+            let mut selected = preset("Scoped", &root, "");
+            selected.source = source;
+            selected.entry_type = kind;
+            app.shell
+                .features
+                .presets
+                .catalog
+                .save_preset(selected)
+                .unwrap();
+            app.refresh_preset_picker_matches();
+            app.apply_selected_preset();
+            let next = app.shell.indexing.next_request_id;
+            if background {
+                app.switch_to_tab_index(1);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while app
+                    .shell
+                    .tabs
+                    .get(0)
+                    .unwrap()
+                    .index_state
+                    .pending_index_request_id
+                    .is_some()
+                {
+                    app.poll_index_response();
+                    assert!(Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                let committed = &app.shell.tabs.get(0).unwrap().result_state.committed;
+                assert_eq!(committed.results, [(expected.clone(), 0.0)]);
+                app.switch_to_tab_index(0);
+            } else {
+                render(&mut app);
+                assert_eq!(app.shell.indexing.next_request_id, next);
+            }
+            settle_preset(&mut app);
+            render(&mut app);
+            assert_eq!(app.shell.indexing.next_request_id, next);
+            assert_eq!(
+                (
+                    app.shell.runtime.include_files,
+                    app.shell.runtime.include_dirs
+                ),
+                kind.include_flags()
+            );
+            assert_eq!(app.shell.runtime.results, [(expected.clone(), 0.0)]);
+        }
+    }
+    if !background {
+        // Ignore has independent ownership, and the existing FileList creation
+        // confirmation remains mandatory even for a single-kind preset.
+        app.commit_ignore_default();
+        render(&mut app);
+        assert!(!app.shell.runtime.include_dirs);
+        app.create_filelist();
+        assert!(app
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_use_walker_confirmation
+            .is_some());
+        app.cancel_pending_filelist_use_walker();
+        let saved = crate::app::tab_state::AppTabState::saved_from_shell(&app, false);
+        for enabled in [false, true] {
+            app.shell.runtime.use_filelist = enabled;
+            app.maybe_reindex_from_filter_toggles(true, false, false, false);
+            settle_preset(&mut app);
+            render(&mut app);
+            settle_preset(&mut app);
+        }
+        assert!(app.shell.runtime.include_files && app.shell.runtime.include_dirs);
+        // Session storage carries the flags but not preset ownership.
+        assert!(!saved.include_dirs);
+        app.initialize_tabs_from_saved(vec![saved], 0);
+        render(&mut app);
+        settle_preset(&mut app);
+        assert!(app.shell.runtime.include_files && app.shell.runtime.include_dirs);
+    }
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn preset_filelist_requires_root_list_even_after_auto_used_walker() {
     let scope = test_settings_scope("preset-required");
     let root = test_root("preset-required");

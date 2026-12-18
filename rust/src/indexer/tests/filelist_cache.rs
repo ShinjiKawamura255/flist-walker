@@ -818,8 +818,27 @@ fn tc_237_typed_batch_keeps_newer_child_even_when_its_name_does_not_match() {
                 .iter()
                 .map(|entry| entry.path.clone())
                 .collect::<Vec<_>>(),
-            [new]
+            std::slice::from_ref(&new)
         );
+        // The cache supplies paths, but the live kinds can change between queries.
+        for path in [&paths[0], &new] {
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+        }
+        cache::CACHE_BYTES.set(0);
+        let (folders, count) = build_from_discovery(
+            &root,
+            true,
+            Some(list.clone()),
+            (false, true),
+            WalkOptions::default(),
+            Some("needle"),
+            || false,
+        )
+        .unwrap();
+        assert!(cache::CACHE_BYTES.get() > 0);
+        assert_eq!(count, 1);
+        assert_eq!(folders.entries[0].path, new);
     });
 }
 
