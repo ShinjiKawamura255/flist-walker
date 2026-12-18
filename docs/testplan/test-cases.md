@@ -42,7 +42,7 @@
 | TC-025 | unit | FileList ストリーミング時に種別不明候補を先行表示し、LINK identity とリンク先種別を分離して、解決後に FILE/DIR/LINK 表示とフィルタ状態を反映する。OTHER/解決不能の終端状態は再解決しない | SP-001, SP-010, SP-007 |
 | TC-026 | unit | 回帰: 検索窓フォーカス中でも `ArrowUp` / `ArrowDown` で current row が移動する | SP-010 |
 | TC-027 | unit | 回帰: `Ctrl+I` は検索窓フォーカス有無を問わず PIN をトグルし current row を維持する | SP-010 |
-| TC-028 | unit | 回帰: 検索窓フォーカス中でも `Ctrl+J` / `Ctrl+M` が `Enter` 同等に実行/オープンを起動する | SP-010 |
+| TC-028 | unit | 回帰: 検索窓フォーカス中でも `Ctrl+J` / `Ctrl+M` が `Enter` 同等に実行/オープンを起動する。編集直後・処理中・再描画前の旧行確定を防ぎ、長押しは1回、離して再入力したら再び1回だけ要求する | SP-010 |
 | TC-029 | unit | プロセス shutdown フラグが set/clear 可能で、シグナル経由の終了要求を保持できる | SP-010, SP-008 |
 | TC-030 | unit+regression | 階層 FileList 展開は候補集合中の `FileList.txt` / `filelist.txt` 完全一致エントリのみを対象にし、単一 discovery 後も root と検出済み FileList を同じ canonical path basis で比較して新しい nested FileList の subtree/depth override を維持し、非canonical大小文字名でsubtreeを置換せず、候補探索・子 FileList 解析中も supersede で中断できる | SP-001, SP-007 |
 | TC-031 | unit | indexing 中の非空クエリ自動再検索は小差分では抑制し、十分な差分蓄積時のみ再検索する | SP-007, SP-010 |

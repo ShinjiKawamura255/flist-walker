@@ -625,6 +625,37 @@ impl FlistWalkerApp {
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     }
 
+    fn query_edit_event(&self, event: &egui::Event) -> bool {
+        use egui::{Event, Key, Modifiers};
+        match event {
+            Event::Text(_) | Event::Paste(_) | Event::Cut => true,
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                matches!(key, Key::Backspace | Key::Delete | Key::Space)
+                    || (modifiers.command && matches!(key, Key::Z | Key::Y))
+                    // TextEdit handles these even when app-level Emacs keys are off.
+                    || (modifiers.ctrl && matches!(key, Key::H | Key::K | Key::U | Key::W))
+                    || (self.shell.runtime.emacs_keybindings_enabled
+                        && modifiers.matches_logically(Modifiers::CTRL)
+                        && matches!(key, Key::D | Key::Y))
+            }
+            _ => false,
+        }
+    }
+
+    fn awaiting_result_row(&self) -> bool {
+        self.shell.runtime.pinned_paths.is_empty()
+            && (self.shell.search.in_progress()
+                || self.active_entry_filter_pending()
+                || self.shell.worker_bus.sort.in_progress
+                || self.shell.runtime.query_state.sort_failed
+                || self.current_search_error().is_some())
+    }
+
     // Apply changes to the selection and activation in input order. Later
     // Esc/Tab events must never retarget an earlier Enter in the same frame.
     fn handle_result_commands(&mut self, ctx: &egui::Context, query_focused: bool) {
@@ -634,15 +665,23 @@ impl FlistWalkerApp {
             Pin { tab: bool },
             History,
             Clear,
-            Activate { reveal: bool },
+            Activate { reveal: bool, editing: bool },
         }
         let mut commands = Vec::new();
+        let mut editing = false;
         ctx.input_mut(|input| {
             input.events.retain(|event| {
+                // TextEdit consumes these later. Keep them for the widget, but
+                // never accept the pre-edit row on a subsequent key in this pass.
+                if query_focused && self.query_edit_event(event) {
+                    editing = true;
+                    return true;
+                }
                 let Event::Key {
                     key,
                     modifiers,
                     pressed: true,
+                    repeat,
                     ..
                 } = event
                 else {
@@ -655,10 +694,16 @@ impl FlistWalkerApp {
                     Key::R if emacs => Command::History,
                     Key::Escape if plain => Command::Clear,
                     Key::G if emacs => Command::Clear,
+                    Key::Enter if plain && *repeat => return false,
+                    Key::J | Key::M if emacs && *repeat => return false,
                     Key::Enter if plain => Command::Activate {
                         reveal: modifiers.shift,
+                        editing,
                     },
-                    Key::J | Key::M if emacs => Command::Activate { reveal: false },
+                    Key::J | Key::M if emacs => Command::Activate {
+                        reveal: false,
+                        editing,
+                    },
                     Key::N if emacs => Command::Move(1),
                     Key::P if emacs => Command::Move(-1),
                     Key::I if emacs => Command::Pin { tab: false },
@@ -676,7 +721,7 @@ impl FlistWalkerApp {
             .iter()
             .any(|cmd| matches!(cmd, Command::Pin { .. }))
             && self.current_row_matches_paint();
-        // Coalesce activation within a frame, including key repeats.
+        // Repeats were consumed above. Coalesce distinct accepts within a pass.
         let mut activated = false;
         for command in commands {
             if self.shell.runtime.query_state.is_history_search_active() {
@@ -703,8 +748,10 @@ impl FlistWalkerApp {
                 }
                 Command::Move(delta) => self.move_row(delta),
                 Command::Clear => self.clear_query_and_selection(),
-                Command::Activate { reveal } => {
-                    if !activated && self.selection_matches_paint() {
+                Command::Activate { reveal, editing } => {
+                    if editing || self.awaiting_result_row() {
+                        self.set_notice("Check the new results and confirm again.");
+                    } else if !activated && self.selection_matches_paint() {
                         self.execute_selected_for_activation(reveal);
                     }
                     activated = true;

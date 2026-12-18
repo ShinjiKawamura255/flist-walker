@@ -212,7 +212,7 @@ impl FlistWalkerApp {
         }
     }
 
-    fn current_search_error(&self) -> Option<&str> {
+    pub(super) fn current_search_error(&self) -> Option<&str> {
         self.shell
             .runtime
             .query_state
