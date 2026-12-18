@@ -2058,6 +2058,7 @@ fn index_completion_retains_loaded_preview_pages_through_revalidation() {
                 );
                 assert!(Arc::ptr_eq(after, &before));
                 assert_eq!(app.paged_preview_view.display_generation, generation);
+                assert_eq!(app.shell.runtime.preview_display_id, generation);
                 assert!(!app.paged_preview_view.revalidate_pending);
             }
         }
@@ -2941,5 +2942,236 @@ fn retirement_deferred_revalidation_survives_tab_switch_and_rechecks_changes() {
             _ => unreachable!(),
         }
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn comparison_preview_fixture(
+    settings: &super::support::TestSettingsScope,
+) -> (FlistWalkerApp, PathBuf) {
+    let root = test_root("comparison-preview");
+    fs::create_dir_all(&root).unwrap();
+    for prefix in ["a", "b"] {
+        let body: String = (1..=601)
+            .map(|line| format!("{prefix}-line-{line}\n"))
+            .collect();
+        fs::write(root.join(format!("{prefix}.txt")), body).unwrap();
+    }
+    fs::write(root.join("FileList.txt"), "a.txt\nb.txt\n").unwrap();
+    let mut app = settings.app(root.clone(), 50, "'b.txt".into());
+    app.shell.ui.show_preview = true;
+    app.request_index_refresh();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_runtime_events();
+        if app.shell.indexing.pending_request_id.is_none()
+            && !app.shell.search.in_progress()
+            && app.paged_preview_for_current().is_some()
+            && !app.shell.worker_bus.preview.in_progress
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "initial search did not settle");
+        thread::yield_now();
+    }
+    app.request_paged_preview_more();
+    settle_preview(&mut app);
+    assert_eq!(app.paged_preview_for_current().unwrap().line_count(), 600);
+    (app, root)
+}
+
+#[test]
+fn preview_reading_position_is_per_tab_and_document() {
+    let settings = test_settings_scope("preview-read-position");
+    let (mut app, root) = comparison_preview_fixture(&settings);
+    let ctx = egui::Context::default();
+    let frame = |app: &mut FlistWalkerApp, prefix: &str| {
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.run_ui_frame(ui),
+        );
+        let first_line = out
+            .shapes
+            .iter()
+            .filter_map(|item| {
+                let egui::Shape::Text(text) = &item.shape else {
+                    return None;
+                };
+                if !item.clip_rect.intersects(text.visual_bounding_rect()) {
+                    return None;
+                }
+                text.galley
+                    .text()
+                    .strip_prefix(prefix)?
+                    .parse::<usize>()
+                    .ok()
+            })
+            .min()
+            .expect("visible numbered text");
+        (first_line, app.paged_preview_view.scroll_offset)
+    };
+    frame(&mut app, "b-line-");
+    app.paged_preview_view.scroll_pages = 1;
+    let (page, _) = frame(&mut app, "b-line-");
+    assert!(page > 1);
+    app.paged_preview_view.scroll_pages = (350 / (page - 1) - 1) as i32;
+    let before = frame(&mut app, "b-line-");
+    assert!((280..=410).contains(&before.0), "{before:?}");
+    app.set_entry_kind(&root.join("a.txt"), EntryKind::file());
+    app.create_new_tab();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.paged_preview_for_current().is_none() || app.shell.worker_bus.preview.in_progress {
+        app.poll_runtime_events();
+        assert!(Instant::now() < deadline, "second tab did not load");
+        thread::yield_now();
+    }
+    frame(&mut app, "a-line-");
+    app.paged_preview_view.scroll_pages = 1;
+    let other = frame(&mut app, "a-line-");
+    assert!(other.0 > 1 && other.0 < 100);
+    app.move_tab(0, 1);
+    app.switch_to_tab_index(1);
+    settle_preview(&mut app);
+    assert_eq!(app.paged_preview_for_current().unwrap().line_count(), 600);
+    assert_eq!(frame(&mut app, "b-line-"), before);
+    app.reload_paged_preview();
+    settle_preview(&mut app);
+    assert_eq!(frame(&mut app, "b-line-"), (1, 0.0));
+    app.switch_to_tab_index(0);
+    settle_preview(&mut app);
+    assert_eq!(frame(&mut app, "a-line-"), other);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn background_search_rechecks_retained_preview_on_return() {
+    for change in ["changed", "deleted", "unchanged"] {
+        let settings = test_settings_scope("preview-on-return");
+        let (mut app, root) = comparison_preview_fixture(&settings);
+        let path = root.join("b.txt");
+        let before = app.paged_preview_for_current().unwrap().clone();
+        let (tx, requests) = mpsc::channel();
+        let (responses, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        app.shell.search.rx = rx;
+        app.shell.runtime.query_state.query = "b".into();
+        app.enqueue_search_request();
+        let request = requests.try_recv().unwrap();
+        app.create_new_tab();
+        settle_preview(&mut app);
+        match change {
+            "changed" => fs::write(&path, "replacement body\n").unwrap(),
+            "deleted" => fs::remove_file(&path).unwrap(),
+            _ => {}
+        }
+        responses
+            .send(SearchResponse {
+                request_id: request.request_id,
+                results: vec![(path, 1.0)],
+                total_match_count: 1,
+                sort_mode: request.sort_mode,
+                sort_scope: request.sort_scope,
+                error: None,
+            })
+            .unwrap();
+        app.poll_search_response();
+        assert!(!app.shell.tabs.get(0).unwrap().search_in_progress);
+        app.switch_to_tab_index(0);
+        settle_preview(&mut app);
+        let current = app.paged_preview_for_current();
+        match change {
+            "changed" => assert!(
+                current.unwrap().body() == "replacement body\n",
+                "retained obsolete text"
+            ),
+            "deleted" => {
+                assert!(current.is_none());
+                assert!(app.shell.runtime.preview.contains("file not found"));
+            }
+            _ => assert!(Arc::ptr_eq(&before, current.unwrap())),
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn preview_checkbox_reopens_current_row_and_discards_hidden_response() {
+    let settings = test_settings_scope("preview-toggle");
+    let root = test_root("preview-toggle");
+    fs::create_dir_all(&root).unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    fs::write(&a, "old body\n").unwrap();
+    fs::write(&b, "current body\n").unwrap();
+    let mut app = settings.app(root.clone(), 20, String::new());
+    app.shell.ui.show_preview = true;
+    for path in [&a, &b] {
+        app.set_entry_kind(path, EntryKind::file());
+    }
+    app.replace_results_snapshot(vec![(a.clone(), 1.), (b.clone(), 0.)], true);
+    let old_request = app.shell.worker_bus.preview.pending_request_id.unwrap();
+    let ctx = egui::Context::default();
+    let toggle = |app: &mut FlistWalkerApp| {
+        let frame = |app: &mut FlistWalkerApp, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.run_ui_frame(ui),
+            )
+        };
+        frame(app, vec![]);
+        let output = frame(app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|item| {
+                text_shape(&item.shape, "Preview").map(|text| text.visual_bounding_rect().center())
+            })
+            .unwrap();
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    toggle(&mut app);
+    assert!(!app.shell.ui.show_preview);
+    assert!(app.shell.worker_bus.preview.pending_request_id.is_none());
+    assert!(app.preview_request_tab(old_request).is_none());
+    app.move_row(1);
+    app.poll_preview_response();
+    assert!(app.paged_preview_for_current().is_none());
+    let before = app.shell.worker_bus.preview.next_request_id;
+    toggle(&mut app);
+    assert!(app.shell.ui.show_preview);
+    settle_preview(&mut app);
+    assert_eq!(app.shell.worker_bus.preview.next_request_id, before + 1);
+    let current = app.paged_preview_for_current().unwrap();
+    assert_eq!(current.header.path, b);
+    assert_eq!(current.body(), "current body\n");
+    toggle(&mut app);
+    app.replace_results_snapshot(vec![], true);
+    toggle(&mut app);
+    assert_eq!(app.shell.worker_bus.preview.next_request_id, before + 1);
     fs::remove_dir_all(root).unwrap();
 }

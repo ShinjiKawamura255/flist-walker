@@ -123,6 +123,7 @@ pub(super) struct RetainedActiveResultSnapshot {
     results: Option<Vec<(PathBuf, f64)>>,
     preview: String,
     preview_document: Option<Arc<PagedTextPreview>>,
+    preview_display_id: u64,
     preview_page_error: Option<crate::ui_model::PreviewPageError>,
     preview_stale: bool,
     total_match_count: usize,
@@ -276,6 +277,7 @@ impl RetiredActiveResources {
             results: preserve_results.then(|| std::mem::take(&mut self.committed.results)),
             preview: std::mem::take(&mut self.committed.preview),
             preview_document: self.committed.preview_document.take(),
+            preview_display_id: self.committed.preview_display_id,
             preview_page_error: self.committed.preview_page_error.take(),
             preview_stale: std::mem::take(&mut self.committed.preview_stale),
             total_match_count: self.committed.total_match_count,
@@ -298,6 +300,7 @@ impl RetainedActiveResultSnapshot {
         debug_assert!(committed.preview_document.is_none());
         committed.preview = self.preview;
         committed.preview_document = self.preview_document;
+        committed.preview_display_id = self.preview_display_id;
         committed.preview_page_error = self.preview_page_error;
         committed.preview_stale = self.preview_stale;
         if let Some(results) = self.results {

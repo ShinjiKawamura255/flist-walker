@@ -205,6 +205,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
             current_row: Some(0),
             preview: "preview".to_string(),
             preview_document: None,
+            preview_display_id: 0,
             preview_page_error: None,
             preview_stale: false,
         },

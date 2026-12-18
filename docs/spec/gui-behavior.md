@@ -229,6 +229,7 @@
 - MUST: GUI のファイルプレビューは最初に100論理行または64 KiBの先着上限まで読み、利用者が `Load more` を選ぶたびに最大500追加行または256 KiBを読み込む。累計は5,000行または1 MiBの先着上限とし、終端と上限を区別する。全体行数の事前走査は行わない。
 - MUST: 本文、行番号、ファイル情報、追加操作を別の表示要素とする。本文は読み取り専用で選択可能とし、コピーに行番号・色分け・省略記号を含めない。長い行の画面表示は先頭4,096文字で省略を明示し、元データの表示範囲を誤認させない。
 - MUST: Index/search/sortの結果再適用で同じtab/pathに留まる場合は、確定済みPreviewと既読ページ・scroll identityを維持して既存workerで再確認する。同じfile ID・size・mtimeと表示メタデータなら文書を再構築しない。実変更・削除は反映し、directory/error表示も更新確認する。対象変更・空結果・preview非表示で旧応答を採用せず、読込中の再確認は最後の要求を読込完了後に1回へまとめる。UI threadでfilesystem確認しない。
+- タブごとに表示中の文書と読書位置を関連付ける。別タブで別の文書を読んだ後やタブを並べ替えた後も、元のタブで同じ本文を保持していれば元の位置へ戻る。背景で検索・並べ替えが完了した場合は、選択パスが同じでも復帰時に再確認する。Preview をオフにすると表示中の要求を無効化し、オンに戻すとその時点の現在行を表示する。[描画・非同期回帰試験](../../rust/src/app/tests/paged_preview.rs) の `preview_reading_position_is_per_tab_and_document`、`background_search_rechecks_retained_preview_on_return`、`preview_checkbox_reopens_current_row_and_discards_hidden_response` で確認する。
 - MUST: 更新中も確定済み本文を維持する。追加読込に失敗した場合は背景タブでも本文を変更せず、理由をそのタブだけに表示し、binary/復号失敗/ファイル変更/上限到達後の続行は停止する。明示的な再読込は先頭から開始する。空ファイル、権限不足、削除、on-demand、I/O失敗を区別する。
 - MUST: UTF-8、BOM付きUTF-16 LE/BE、Shift-JIS、EUC-JP、Windows-1252を既存の優先順位で扱い、後続ページで最初に選んだ復号方式を変更しない。UTF-8 判定試料の末尾が未完の文字なら最大3 byte の有効な継続を先読みしてから方式を確定し、不正な継続は legacy 候補へ戻す。文字・CRLF・行途中のページ境界で重複や欠落を生じさせない。
 - MUST: 追加要求は実行中1件と最新待機1件までとし、古い要求や別タブの応答を本文へ混入させない。ファイルの取得可能なID、size、mtimeの変化は `Changed` として拒否する。Windows の on-demand 判定は初回と追加時の両方で行う。

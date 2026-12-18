@@ -48,6 +48,11 @@ fn invalidate_background_preview_if_selection_changed(
     previous_path: Option<&PathBuf>,
 ) -> bool {
     if selected_tab_path(tab) == previous_path {
+        // Keep the confirmed pages and any in-flight load. The tab consumes
+        // this coalesced check on activation, just like a background index.
+        if previous_path.is_some() && tab.result_state.committed.preview_document.is_some() {
+            tab.mark_preview_reload_pending();
+        }
         return false;
     }
     // Regression guard: an inactive tab may receive search/sort after its preview.
@@ -581,6 +586,9 @@ pub(super) fn apply_background_preview_response(
                     .is_some_and(|current| std::sync::Arc::ptr_eq(current, &document))
                 {
                     tab.result_state.committed.preview.clear();
+                    if !response.is_more {
+                        tab.result_state.committed.preview_display_id = response.request_id;
+                    }
                     tab.result_state.committed.preview_document = Some(document);
                     tab.result_state.committed.preview_page_error = None;
                 }

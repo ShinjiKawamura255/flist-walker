@@ -117,6 +117,33 @@ impl FlistWalkerApp {
         self.find_entry_kind(path)
     }
 
+    pub(super) fn set_preview_visible(&mut self, visible: bool) {
+        self.shell.ui.set_show_preview(visible);
+        if !visible {
+            self.clear_preview_cache();
+            if let Some(id) = self.shell.worker_bus.preview.pending_request_id {
+                self.take_preview_request_tab(id);
+                let _ = self.shell.worker_bus.preview.freshness.compare_exchange(
+                    id,
+                    u64::MAX,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+        } else if self.shell.worker_bus.preview.in_progress
+            && self
+                .shell
+                .runtime
+                .current_row
+                .and_then(|row| self.shell.runtime.results.get(row))
+                .is_some_and(|(path, _)| self.preview_view_matches_current(path))
+        {
+            return;
+        }
+        // The normal preview path also settles a hidden or empty selection.
+        self.request_preview_for_current();
+    }
+
     pub(super) fn request_preview_for_current(&mut self) {
         self.request_preview(false);
     }

@@ -197,6 +197,8 @@ pub(super) struct TabCommittedPayload {
     pub(super) results: Vec<(PathBuf, f64)>,
     pub(super) preview: String,
     pub(super) preview_document: Option<Arc<crate::ui_model::PagedTextPreview>>,
+    // Request that installed this document, preserved across appended pages.
+    pub(super) preview_display_id: u64,
     pub(super) preview_page_error: Option<crate::ui_model::PreviewPageError>,
     pub(super) preview_stale: bool,
     pub(super) total_match_count: usize,
@@ -214,6 +216,7 @@ impl Default for TabCommittedPayload {
             results: Vec::new(),
             preview: String::new(),
             preview_document: None,
+            preview_display_id: 0,
             preview_page_error: None,
             preview_stale: false,
             total_match_count: 0,
