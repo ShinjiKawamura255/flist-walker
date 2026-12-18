@@ -135,7 +135,7 @@ macOS では次の「主要ショートカット」を `Ctrl` から `Cmd` に�
 
 - 検索履歴は全タブ共通で最大100件まで保持され、通常終了時の UI state へ永続化されます。
 - 永続化先は Windows では `%LocalAppData%\flistwalker\`、Linux/macOS では `~/.flistwalker/` のセッションファイルです。検索語やパスに機微情報を含める運用では注意してください。
-- `FLISTWALKER_DISABLE_HISTORY_PERSIST=1` を設定すると、検索履歴の読み込みと保存を無効化できます。
+- 既存の GUI では Settings の `Save search history` をオフにして保存すると、次回起動時から検索履歴を読み込まず、終了時にも保存しません。
 - `Ctrl+R` で履歴検索モードに入り、同じ検索欄で履歴をファジー検索できます。
 - 履歴検索中は `Enter` / `Ctrl+J` / `Ctrl+M` で選択中の履歴を検索欄へ展開し、`Esc` / `Ctrl+G` でキャンセルして元の query に戻れます。
 - 履歴は打鍵ごとには保存されず、入力が少し止まった時点、または結果移動を始めた時点で確定します。
@@ -145,56 +145,16 @@ macOS では次の「主要ショートカット」を `Ctrl` から `Cmd` に�
 
 ### セッション復元（opt-in）
 
-- `FLISTWALKER_RESTORE_TABS=1` を設定すると、終了時のタブ状態を次回起動時に復元できます。
+- Settings で `Restore previous tabs` をオンにして保存すると、終了時のタブ状態を次回起動時に復元できます。
 - 復元対象は `root`、`query`、`Use FileList`、`Regex`、`Files`、`Folders`、active tab です。
 - 起動時に `--root` や query を明示した場合は、復元よりそちらを優先します。
 - この機能が有効な間は、起動 root がタブ復元で決まるため `Set as default` は無効化されます。
 
-Windows PowerShell でユーザー環境変数として永続設定:
-
-```powershell
-[Environment]::SetEnvironmentVariable("FLISTWALKER_RESTORE_TABS", "1", "User")
-```
-
-Windows PowerShell で現在セッションだけ有効化:
-
-```powershell
-$env:FLISTWALKER_RESTORE_TABS = "1"
-```
-
-Windows CMD の現在セッションだけ有効化:
-
-```cmd
-set FLISTWALKER_RESTORE_TABS=1
-```
-
-macOS の現在セッションだけ有効化:
-
-```bash
-export FLISTWALKER_RESTORE_TABS=1
-```
-
-macOS で永続設定（zsh）:
-
-```bash
-echo 'export FLISTWALKER_RESTORE_TABS=1' >> ~/.zshrc
-```
-
-Linux の現在セッションだけ有効化:
-
-```bash
-export FLISTWALKER_RESTORE_TABS=1
-```
-
-Linux で永続設定（bash）:
-
-```bash
-echo 'export FLISTWALKER_RESTORE_TABS=1' >> ~/.bashrc
-```
-
-CLI の `--check-update` と `--update` も保存済みの `disable_self_update=true` を尊重します。これらのコマンドだけでは設定ファイルを作成・書き換えしません。更新後に画面が戻らない場合や復旧状態が不明な場合は、[復旧手順](docs/UPDATER_RECOVERY.md)に従ってください。
+`FLISTWALKER_DISABLE_HISTORY_PERSIST=1` と `FLISTWALKER_RESTORE_TABS=1` は、引き継ぐ設定がない初回の設定作成時に使えます。作成済みの値は起動時に環境変数で変更できません。GUI と CLI の設定は別々に確認してください。
 
 ### runtime config
+
+CLI の `--check-update` と `--update` も保存済みの `disable_self_update=true` を尊重します。これらのコマンドだけでは設定ファイルを作成・書き換えしません。更新後に画面が戻らない場合や復旧状態が不明な場合は、[復旧手順](docs/UPDATER_RECOVERY.md)に従ってください。
 
 - タブを右クリックして「Protect tab」を選ぶと、× が鍵に変わり、中クリックや Ctrl+W（macOS は Cmd+W）でも閉じなくなります。解除は同じメニューの「Unprotect tab」です。再起動後も保護したタブを使うには、設定の「Restore previous tabs」をオンにしてください。
 - 「Restore previous tabs」の子設定「Restore search queries」（`restore_queries_enabled`、既定オン）をオフにすると、検索欄を空にしてタブを復元します。テーマは「System / Dark / Light」（`theme`: `system` / `dark` / `light`、既定 `system`）から選べます。テーマは保存後すぐに反映し、クエリ復元設定は次回のタブ復元に使います。
