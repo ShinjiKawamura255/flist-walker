@@ -70,7 +70,7 @@ fn open_help_consumes_background_copy_shortcut() {
         vec![key_event(egui::Key::C, gui_shortcut_modifiers(true))],
     );
 
-    assert!(!app.shell.ui.pending_copy_shortcut);
+    assert!(app.shell.ui.pending_copy_shortcut.is_none());
     assert!(app.shell.ui.help_open);
     let _ = fs::remove_dir_all(&root);
 }

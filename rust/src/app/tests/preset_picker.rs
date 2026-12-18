@@ -1123,7 +1123,7 @@ fn open_picker_consumes_background_shortcuts_and_escape_preserves_search() {
         vec![key_event(egui::Key::C, gui_shortcut_modifiers(true))],
     );
     assert!(app.shell.features.presets.picker.open);
-    assert!(!app.shell.ui.pending_copy_shortcut);
+    assert!(app.shell.ui.pending_copy_shortcut.is_none());
 
     run_shortcuts_frame(
         &mut app,

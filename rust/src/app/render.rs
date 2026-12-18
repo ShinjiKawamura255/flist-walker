@@ -312,7 +312,7 @@ pub(super) enum RenderTabBarCommand {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum RenderCommand {
     TopAction(RenderTopActionCommand),
     OpenSettingsDialog,
@@ -323,6 +323,7 @@ pub(super) enum RenderCommand {
     UpdateDialog(RenderUpdateDialogCommand),
     RootListDialog(RenderRootListDialogCommand),
     TabBar(RenderTabBarCommand),
+    TabAfterEdit(RenderTabBarCommand, Vec<egui::Event>),
 }
 
 #[derive(Clone, Copy)]
@@ -799,6 +800,10 @@ impl FlistWalkerApp {
             self.render_selection_inspector(&ctx);
         }
 
+        // Let selectable failure details see Copy, but never the query behind the modal.
+        if previous_update_failure_visible || update_install_failure_visible {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Copy)));
+        }
         render_panels::render_top_panel(self, ui);
         render_panels::render_status_panel(self, ui);
         if !previous_update_failure_visible && !update_install_failure_visible {
@@ -1027,6 +1032,19 @@ impl FlistWalkerApp {
                 }
                 RenderCommand::RootListDialog(RenderRootListDialogCommand::Cancel) => {
                     self.cancel_manage_root_list();
+                }
+                RenderCommand::TabAfterEdit(command, edits) => {
+                    let source = self.current_tab_id();
+                    self.dispatch_tab_bar_command(command);
+                    if let Some(tab) = self.current_tab_id().filter(|_| !edits.is_empty()) {
+                        if Some(tab) != source {
+                            // Do not apply the source cursor/selection to a different query.
+                            egui::text_edit::TextEditState::default()
+                                .store(ctx, self.shell.ui.query_input_id);
+                        }
+                        self.shell.ui.pending_tab_edits = Some((tab, edits));
+                        ctx.request_repaint();
+                    }
                 }
                 RenderCommand::TabBar(command) => {
                     let source = self.current_tab_id();

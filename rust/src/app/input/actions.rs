@@ -209,12 +209,22 @@ impl FlistWalkerApp {
     /// 選択 path を clipboard 用文字列へ変換して UI 出力へ流す。
     pub(in crate::app) fn copy_selected_paths(&mut self, ctx: &egui::Context) {
         if self.selection_matches_paint() {
-            self.copy_paths_to_clipboard(ctx);
+            self.copy_paths_to_clipboard(ctx, self.selected_paths());
         }
     }
 
-    fn copy_paths_to_clipboard(&mut self, ctx: &egui::Context) {
-        let paths = self.selected_paths();
+    pub(super) fn queue_path_copy(&mut self) {
+        let valid = if self.shell.runtime.pinned_paths.is_empty() {
+            self.row_destination_matches_paint()
+        } else {
+            self.selection_matches_paint()
+        };
+        if valid {
+            self.shell.ui.pending_copy_shortcut = Some(self.selected_paths());
+        }
+    }
+
+    fn copy_paths_to_clipboard(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
@@ -240,20 +250,12 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn run_deferred_shortcuts(&mut self, ctx: &egui::Context) {
-        if !self.shell.ui.pending_copy_shortcut {
+        // TextEdit has now processed its input. Use the paths at the shortcut,
+        // even if a later key moved the cursor or changed the pins.
+        let Some(paths) = self.shell.ui.pending_copy_shortcut.take() else {
             return;
-        }
-        self.shell.ui.pending_copy_shortcut = false;
-        // The shortcut checked the initial selection before navigation.
-        // A move in the same frame may target another previously visible row.
-        let valid = if self.shell.runtime.pinned_paths.is_empty() {
-            self.row_destination_matches_paint()
-        } else {
-            self.selection_matches_paint()
         };
-        if valid {
-            self.copy_paths_to_clipboard(ctx);
-        }
+        self.copy_paths_to_clipboard(ctx, paths);
         if !self.paged_preview_view.controls_focused {
             self.request_focus_query();
         }

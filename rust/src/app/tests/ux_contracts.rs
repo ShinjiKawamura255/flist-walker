@@ -1522,3 +1522,229 @@ fn input_ownership_history_open_confines_page_movement_and_copy() {
         }
     }
 }
+
+#[test]
+fn input_ownership_page_movement_precedes_activation_and_pin() {
+    use egui::{Key::*, Modifiers as M};
+    for (movement, mods, from) in [
+        (PageDown, M::NONE, 0),
+        (End, M::NONE, 0),
+        (PageUp, M::NONE, 1),
+        (Home, M::NONE, 1),
+        (V, M::CTRL, 0),
+        (V, M::ALT, 1),
+        (V, M::NONE, 0),
+    ] {
+        for command in [Enter, Tab] {
+            let scope = test_settings_scope("page-before-accept");
+            let root = test_root("page-before-accept");
+            let mut app = scope.app(root.clone(), 50, String::new());
+            let paths = [root.join("a.txt"), root.join("b.txt")];
+            prepare(&mut app, &paths);
+            app.set_current_row(Some(from));
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            gui.idle(&mut app);
+            gui.ctx
+                .memory_mut(|m| m.surrender_focus(app.shell.ui.query_input_id));
+            gui.frame(
+                &mut app,
+                vec![
+                    if movement == V && mods == M::NONE {
+                        egui::Event::Paste("fixture".into())
+                    } else {
+                        key_event(movement, mods)
+                    },
+                    release_key(movement, mods),
+                    key_event(command, M::NONE),
+                    release_key(command, M::NONE),
+                ],
+                M::NONE,
+            );
+            assert_eq!(
+                app.shell.runtime.current_row,
+                Some(1 - from),
+                "{movement:?} {mods:?} {command:?}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "old row activated after {movement:?}"
+            );
+            if command == Tab {
+                assert!(app.shell.runtime.pinned_paths.contains(&paths[1 - from]));
+            } else {
+                gui.frame(&mut app, vec![key_event(Enter, M::NONE)], M::NONE);
+                assert_eq!(rx.try_recv().unwrap().paths, [paths[1 - from].clone()]);
+            }
+        }
+    }
+}
+
+#[test]
+fn input_ownership_edit_before_tab_switch_stays_in_source() {
+    use egui::{Event, Key, Modifiers as M};
+    for (edit, expected) in [
+        (Event::Text("X".into()), "itemX"),
+        (Event::Paste("X".into()), "itemX"),
+        (key_event(Key::Backspace, M::NONE), "ite"),
+    ] {
+        for (first, both) in [(true, false), (false, false), (true, true)] {
+            let scope = test_settings_scope("edit-before-tab");
+            let root = test_root("edit-before-tab");
+            let mut app = scope.app(root.clone(), 50, "item".into());
+            prepare(&mut app, &[root.join("item1")]);
+            app.create_new_tab();
+            app.shell.runtime.query_state.query = "other".into();
+            app.switch_to_tab_index(0);
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            gui.ctx
+                .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+            let switch = key_event(Key::Tab, M::CTRL);
+            let events = if both {
+                vec![edit.clone(), switch, Event::Text("Y".into())]
+            } else if first {
+                vec![edit.clone(), switch]
+            } else {
+                vec![switch, edit.clone()]
+            };
+            gui.frame(&mut app, events, M::CTRL);
+            assert_eq!(app.shell.tabs.active_tab_index(), 1);
+            if both {
+                gui.idle(&mut app);
+            }
+            let dest = if both {
+                "otherY"
+            } else if first {
+                "other"
+            } else if expected == "ite" {
+                "othe"
+            } else {
+                "otherX"
+            };
+            assert_eq!(app.shell.runtime.query_state.query, dest);
+            app.switch_to_tab_index(0);
+            assert_eq!(
+                app.shell.runtime.query_state.query,
+                if first { expected } else { "item" }
+            );
+        }
+    }
+}
+
+#[test]
+fn input_ownership_copy_uses_pins_and_row_at_shortcut() {
+    use egui::{Event, Key, Modifiers as M};
+    for event in [Key::ArrowDown, Key::Escape, Key::Tab] {
+        let scope = test_settings_scope("copy-then-move");
+        let root = test_root("copy-then-move");
+        let mut app = scope.app(root.clone(), 50, String::new());
+        let a = root.join("a.txt");
+        prepare(&mut app, &[a.clone(), root.join("b.txt")]);
+        let expected = if event == Key::ArrowDown {
+            a
+        } else {
+            let hidden = root.join("hidden.txt");
+            app.shell.runtime.pinned_paths.insert(hidden.clone());
+            hidden
+        };
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.idle(&mut app);
+        let events = vec![
+            key_event(Key::C, gui_shortcut_modifiers(true)),
+            Event::Copy,
+            key_event(event, M::NONE),
+        ];
+        assert_eq!(
+            copied(gui.frame(&mut app, events, M::NONE)),
+            vec![normalize_path_for_display(&expected)]
+        );
+        match event {
+            Key::ArrowDown => assert_eq!(app.shell.runtime.current_row, Some(1)),
+            Key::Escape => assert!(app.shell.runtime.pinned_paths.is_empty()),
+            _ => assert_eq!(app.shell.runtime.pinned_paths.len(), 2),
+        }
+    }
+}
+
+#[test]
+fn input_ownership_update_details_copy_is_confined_to_the_modal() {
+    use egui::{Event, Modifiers as M};
+    for previous in [false, true] {
+        let scope = test_settings_scope("copy-update-detail");
+        let root = test_root("copy-update-detail");
+        let mut app = scope.app(root.clone(), 50, "private-query".into());
+        prepare(&mut app, &[root.join("private-path")]);
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        let details = "fixture-12345-message";
+        if previous {
+            app.shell.features.update.state.previous_update_failure = Some(details.into());
+        } else {
+            app.shell.features.update.state.install_failure =
+                Some(crate::app::state::UpdateInstallFailureState {
+                    candidate: None,
+                    error: details.into(),
+                });
+        }
+        gui.idle(&mut app);
+        gui.idle(&mut app);
+        let primary = gui_shortcut_modifiers(false);
+        let out = gui.frame(&mut app, vec![Event::Copy], primary);
+        assert!(copied(out.clone()).is_empty());
+        let rect = text_rect(&out, |t| t == details);
+        let a = rect.left_center() + egui::vec2(1., 0.);
+        let b = rect.right_center() - egui::vec2(1., 0.);
+        let hit = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        for e in [
+            Event::PointerMoved(a),
+            hit(a, true),
+            Event::PointerMoved(b),
+            hit(b, false),
+        ] {
+            gui.frame(&mut app, vec![e], M::NONE);
+        }
+        assert_eq!(
+            copied(gui.frame(&mut app, vec![Event::Copy], primary)),
+            vec![details.to_string()]
+        );
+        assert_eq!(app.shell.runtime.query_state.query, "private-query");
+    }
+}
+
+#[test]
+fn input_ownership_ambiguous_paste_cannot_target_old_row() {
+    use egui::{Event, Key, Modifiers as M};
+    for command in [Key::Enter, Key::Tab] {
+        let settings = test_settings_scope("ambiguous-paste");
+        let root = test_root("ambiguous-paste");
+        let mut app = settings.app(root.clone(), 50, String::new());
+        prepare(&mut app, &[root.join("one"), root.join("two")]);
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.surrender_focus(app.shell.ui.query_input_id));
+        gui.frame(
+            &mut app,
+            vec![Event::Paste("fixture".into()), key_event(command, M::NONE)],
+            M::NONE,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(app.shell.runtime.pinned_paths.is_empty());
+        gui.frame(&mut app, vec![release_key(Key::V, M::NONE)], M::NONE);
+        assert!(rx.try_recv().is_err());
+    }
+}

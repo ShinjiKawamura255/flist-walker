@@ -189,7 +189,7 @@ fn ux_inspector_contains_input_on_first_and_closing_frames() {
             rx.try_recv().is_err(),
             "modal must block Enter and Emacs activation"
         );
-        assert!(!app.shell.ui.pending_copy_shortcut);
+        assert!(app.shell.ui.pending_copy_shortcut.is_none());
         assert!(
             !output
                 .platform_output
