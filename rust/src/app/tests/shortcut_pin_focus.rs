@@ -252,3 +252,71 @@ fn regression_ctrl_i_toggles_pin_regardless_of_query_focus() {
     assert_eq!(app.shell.runtime.current_row, Some(0));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn movement_and_pin_follow_event_order_across_frames() {
+    use egui::{Event, Key, Modifiers};
+    let key = |key, modifiers| Event::Key {
+        key,
+        modifiers,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+    };
+    for split in [false, true] {
+        for emacs in [false, true] {
+            for move_first in [true, false] {
+                let settings = test_settings_scope("ordered-pin");
+                let root = test_root("ordered-pin");
+                let mut app = settings.app(root.clone(), 2, String::new());
+                app.shell.ui.show_preview = false;
+                let a = root.join("a.txt");
+                let b = root.join("b.txt");
+                app.shell.runtime.committed_for_test_mut().results =
+                    vec![(a.clone(), 1.0), (b.clone(), 0.0)];
+                app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+                app.shell.runtime.emacs_keybindings_enabled = emacs;
+                let (tx, rx) = bounded_request_channel::<ActionRequest>(2);
+                app.shell.worker_bus.action.tx = tx;
+                let movement = if emacs {
+                    key(Key::N, emacs_shortcut_modifiers(false))
+                } else {
+                    key(Key::ArrowDown, Modifiers::NONE)
+                };
+                let pin = key(Key::Tab, Modifiers::NONE);
+                let [first, second] = if move_first {
+                    [movement, pin]
+                } else {
+                    [pin, movement]
+                };
+                let ctx = egui::Context::default();
+                let frame = |app: &mut FlistWalkerApp, events| {
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| app.run_ui_frame(ui),
+                    );
+                };
+                frame(&mut app, vec![]);
+                if split {
+                    frame(&mut app, vec![first]);
+                    frame(&mut app, vec![second]);
+                } else {
+                    frame(&mut app, vec![first, second]);
+                }
+                assert_eq!(app.shell.runtime.current_row, Some(1));
+                let expected = if move_first { b } else { a };
+                assert!(app.shell.runtime.pinned_paths.contains(&expected));
+                frame(&mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+                assert_eq!(
+                    rx.try_recv().unwrap().paths,
+                    vec![expected],
+                    "split={split}, emacs={emacs}, move_first={move_first}"
+                );
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+}

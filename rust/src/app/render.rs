@@ -768,6 +768,10 @@ impl FlistWalkerApp {
         self.capture_window_geometry(&ctx);
         self.apply_stable_window_geometry(false);
         self.poll_ui_state_persistence();
+        if self.shell.ui.painted_selection.is_none() {
+            // A first-frame response has no previously visible current row.
+            self.shell.ui.painted_selection = self.current_tab_id().map(|tab| (tab, None));
+        }
         // Handle app shortcuts before widget rendering so Tab is not consumed by egui focus traversal.
         self.handle_shortcuts(&ctx);
         // Register the modal layer before background widgets so first-frame input cannot leak.

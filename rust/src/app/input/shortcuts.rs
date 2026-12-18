@@ -2,6 +2,10 @@ use super::super::FlistWalkerApp;
 use eframe::egui;
 
 impl FlistWalkerApp {
+    pub(in crate::app) fn depth_popup_id() -> egui::Id {
+        egui::Id::new("max-depth-popup")
+    }
+
     pub(in crate::app) fn primary_shortcut_label() -> &'static str {
         #[cfg(target_os = "macos")]
         {
@@ -40,6 +44,11 @@ impl FlistWalkerApp {
             return;
         }
         if self.shell.features.presets.picker.open && self.handle_preset_picker_shortcuts(ctx) {
+            return;
+        }
+        // The popup renders later in this frame. Leave its key events for
+        // DragValue, including Enter when committing a typed depth.
+        if egui::Popup::is_id_open(ctx, Self::depth_popup_id()) {
             return;
         }
         if self.handle_help_dialog_shortcuts(ctx) {
@@ -434,10 +443,10 @@ impl FlistWalkerApp {
                 self.paged_preview_view.scroll_pages += pages;
             }
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
+        let pin = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
             || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab))
-            || self.consume_emacs_shortcut(ctx, egui::Key::I, false)
-        {
+            || self.consume_emacs_shortcut(ctx, egui::Key::I, false);
+        if pin && self.current_row_matches_paint() && self.pin_destination_matches_paint() {
             self.toggle_pin_current_from_tab();
         }
         true
@@ -563,6 +572,70 @@ impl FlistWalkerApp {
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     }
 
+    // Consume only the main list's movement and PIN events, in the order
+    // delivered. Grouping by key would apply Tab before a preceding Down.
+    fn handle_result_navigation(&mut self, ctx: &egui::Context, query_focused: bool) {
+        use egui::{Event, Key, Modifiers};
+        enum Command {
+            Move(isize),
+            Pin { tab: bool },
+        }
+        let mut commands = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let emacs = self.shell.runtime.emacs_keybindings_enabled
+                    && modifiers.matches_logically(Modifiers::CTRL);
+                let plain = modifiers.matches_logically(Modifiers::NONE);
+                commands.push(match key {
+                    Key::N if emacs => Command::Move(1),
+                    Key::P if emacs => Command::Move(-1),
+                    Key::I if emacs => Command::Pin { tab: false },
+                    Key::ArrowDown if plain => Command::Move(1),
+                    Key::ArrowUp if plain => Command::Move(-1),
+                    Key::Tab if plain => Command::Pin { tab: true },
+                    _ => return true,
+                });
+                false
+            });
+        });
+        // Compare the applied response with the previous paint before intentional
+        // movement. Existing pins authorize execution, never a new PIN target.
+        let initial_selection_matches = commands
+            .iter()
+            .any(|cmd| matches!(cmd, Command::Pin { .. }))
+            && self.current_row_matches_paint();
+        for command in commands {
+            match command {
+                Command::Move(delta) => self.move_row(delta),
+                Command::Pin { tab } => {
+                    if initial_selection_matches && self.pin_destination_matches_paint() {
+                        self.toggle_pin_current_from_tab();
+                    }
+                    if !tab {
+                        continue;
+                    }
+                    // Tab and Shift+Tab must not traverse egui focus.
+                    ctx.memory_mut(|m| {
+                        if query_focused {
+                            m.request_focus(self.shell.ui.query_input_id);
+                        } else {
+                            m.stop_text_input();
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     pub(in crate::app) fn handle_shortcuts_with_focus(
         &mut self,
         ctx: &egui::Context,
@@ -682,12 +755,7 @@ impl FlistWalkerApp {
             return;
         }
 
-        if self.consume_emacs_shortcut(ctx, egui::Key::N, false) {
-            self.move_row(1);
-        }
-        if self.consume_emacs_shortcut(ctx, egui::Key::P, false) {
-            self.move_row(-1);
-        }
+        self.handle_result_navigation(ctx, query_focused);
         if self.consume_emacs_shortcut(ctx, egui::Key::R, false) {
             self.start_history_search();
             if query_focused {
@@ -704,39 +772,12 @@ impl FlistWalkerApp {
         if self.consume_gui_cancel(ctx) {
             self.clear_query_and_selection();
         }
-        let tab_forward = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
-        if tab_forward {
-            self.toggle_pin_current_from_tab();
-            // Keep Tab dedicated to pin toggle without changing query focus active/inactive state.
-            if query_focused {
-                ctx.memory_mut(|m| m.request_focus(self.shell.ui.query_input_id));
-            } else {
-                ctx.memory_mut(|m| m.stop_text_input());
-            }
-        }
-        let tab_backward = ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
-        if tab_backward {
-            self.toggle_pin_current_from_tab();
-            // Keep Shift+Tab dedicated to pin toggle without changing query focus active/inactive state.
-            if query_focused {
-                ctx.memory_mut(|m| m.request_focus(self.shell.ui.query_input_id));
-            } else {
-                ctx.memory_mut(|m| m.stop_text_input());
-            }
-        }
-        if self.consume_emacs_shortcut(ctx, egui::Key::I, false) {
-            self.toggle_pin_current_from_tab();
-        }
-        if self.consume_gui_next(ctx) {
-            self.move_row(1);
-        }
-        if self.consume_gui_previous(ctx) {
-            self.move_row(-1);
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter))
+            && self.selection_matches_paint()
+        {
             self.execute_selected_open_folder();
         }
-        if self.consume_gui_accept(ctx) {
+        if self.consume_gui_accept(ctx) && self.selection_matches_paint() {
             self.execute_selected();
         }
 

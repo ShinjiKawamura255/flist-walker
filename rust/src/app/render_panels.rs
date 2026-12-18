@@ -793,7 +793,9 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
     let modifier_pin = pins_with(click_modifiers);
     let mut clicked_row: Option<usize> = None;
     let mut pin_path = None;
-    let pin_gesture_id = egui::Id::new("result-modifier-pin-gesture");
+    type RowTarget = (u64, std::path::PathBuf);
+    let press_id = egui::Id::new("result-press");
+    let click_id = egui::Id::new("result-first-click");
     let pressed_at = ui.input(|i| {
         i.events.iter().find_map(|event| match event {
             egui::Event::PointerButton {
@@ -805,29 +807,30 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             _ => None,
         })
     });
-    let visible_targets_id = egui::Id::new("result-visible-pointer-targets");
     if let Some((pos, modifiers)) = pressed_at {
-        let previous_target = ui
-            .ctx()
-            .data(|data| {
-                data.get_temp::<Vec<(u64, egui::Rect, std::path::PathBuf)>>(visible_targets_id)
-            })
-            .and_then(|targets| {
-                targets
-                    .into_iter()
-                    .find(|(tab, rect, _)| Some(*tab) == app.current_tab_id() && rect.contains(pos))
-            })
-            .map(|(tab, _, path)| (tab, path));
+        let previous_target = app
+            .shell
+            .ui
+            .painted_selection
+            .as_ref()
+            .filter(|(tab, _)| Some(*tab) == app.current_tab_id())
+            .and_then(|(tab, _)| {
+                app.shell
+                    .ui
+                    .painted_rows
+                    .iter()
+                    .find(|row| row.rect.contains(pos))
+                    .map(|row| (*tab, row.path.clone()))
+            });
         ui.ctx().data_mut(|data| {
-            data.remove::<(u64, std::path::PathBuf)>(pin_gesture_id);
-            if pins_with(modifiers) {
-                if let Some(target) = previous_target {
-                    data.insert_temp(pin_gesture_id, target);
-                }
+            data.remove::<(RowTarget, bool)>(press_id);
+            if let Some(target) = previous_target {
+                data.insert_temp(press_id, (target, pins_with(modifiers)));
             }
         });
     }
-    let mut visible_targets = Vec::new();
+    let mut painted_current = None;
+    app.shell.ui.painted_rows.clear();
     let pointer_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
     let mut execute_row: Option<usize> = None;
     let prefer_relative = app.prefer_relative_display();
@@ -896,11 +899,10 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 prefer_relative,
                 text_center,
             );
-            visible_targets.push((
-                app.current_tab_id().unwrap_or_default(),
-                rect.intersect(ui.clip_rect()),
-                path.clone(),
-            ));
+            let visible = ui.is_rect_visible(rect);
+            if is_current && visible {
+                painted_current = Some(path.clone());
+            }
             #[cfg(test)]
             let test_interaction = record_rendered_result_row(i, rect);
             #[cfg(test)]
@@ -916,21 +918,49 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             #[cfg(not(test))]
             let test_double_clicked = false;
             let double_clicked = response.double_clicked() || test_double_clicked;
-            if response.clicked() || test_clicked || (modifier_pin && double_clicked) {
+            if response.clicked() || test_clicked || double_clicked {
                 clicked_row = Some(i);
-                let same_pressed_target = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<(u64, std::path::PathBuf)>(pin_gesture_id))
-                    .is_some_and(|(tab, pressed)| {
-                        Some(tab) == app.current_tab_id() && pressed == path
-                    });
-                if modifier_pin && !double_clicked && (same_pressed_target || test_clicked) {
-                    // Capture the rendered path, never a row resolved after an index update.
+                // A double click must resolve to the same tab and path at
+                // both clicks, even if the row index and widget ID survived.
+                let matches = |(tab, pressed): &RowTarget| {
+                    Some(*tab) == app.current_tab_id() && *pressed == path
+                };
+                let (verified, first_matches) = ui.ctx().data_mut(|data| {
+                    let first_matches = data
+                        .get_temp::<RowTarget>(click_id)
+                        .as_ref()
+                        .is_some_and(matches);
+                    data.remove::<RowTarget>(click_id);
+                    let pressed = data.get_temp::<(RowTarget, bool)>(press_id);
+                    let verified = pressed
+                        .as_ref()
+                        .is_some_and(|(target, pin)| matches(target) && *pin == modifier_pin);
+                    if !double_clicked && !modifier_pin && verified {
+                        if let Some((target, _)) = pressed {
+                            data.insert_temp(click_id, target);
+                        }
+                    }
+                    (verified, first_matches)
+                });
+                if modifier_pin && !double_clicked && (verified || test_clicked) {
                     pin_path = Some(path.clone());
                 }
+                if double_clicked
+                    && !modifier_pin
+                    && (test_double_clicked || verified && first_matches)
+                {
+                    execute_row = Some(i);
+                }
             }
-            if double_clicked && !modifier_pin {
-                execute_row = Some(i);
+            if visible {
+                app.shell
+                    .ui
+                    .painted_rows
+                    .push(super::ui_state::PaintedResultRow {
+                        row: i,
+                        rect: rect.intersect(ui.clip_rect()),
+                        path,
+                    });
             }
         }
     });
@@ -946,11 +976,10 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
     });
     #[cfg(not(test))]
     let _ = scroll_output;
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(visible_targets_id, visible_targets));
+    app.shell.ui.painted_selection = app.current_tab_id().map(|tab| (tab, painted_current));
     if pointer_released {
         ui.ctx()
-            .data_mut(|data| data.remove::<(u64, std::path::PathBuf)>(pin_gesture_id));
+            .data_mut(|data| data.remove::<(RowTarget, bool)>(press_id));
     }
     if let Some(i) = clicked_row {
         if app.shell.runtime.current_row != Some(i) {

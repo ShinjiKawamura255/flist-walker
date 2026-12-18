@@ -2,9 +2,17 @@ use super::{SavedWindowGeometry, TabDragState};
 use eframe::egui;
 use std::time::Instant;
 
+pub(super) struct PaintedResultRow {
+    pub(super) row: usize,
+    pub(super) rect: egui::Rect,
+    pub(super) path: std::path::PathBuf,
+}
+
 pub(super) struct RuntimeUiState {
     pub(super) search_assist: super::search_assist::SearchAssist,
     pub(super) selection_inspector: Option<super::selection_ux::SelectionInspector>,
+    pub(super) painted_selection: Option<(u64, Option<std::path::PathBuf>)>,
+    pub(super) painted_rows: Vec<PaintedResultRow>,
     pub(super) pending_copy_shortcut: bool,
     pub(super) root_dropdown_highlight: Option<usize>,
     pub(super) scroll_to_current: bool,
@@ -42,6 +50,8 @@ impl RuntimeUiState {
         Self {
             search_assist: Default::default(),
             selection_inspector: None,
+            painted_selection: None,
+            painted_rows: Vec::new(),
             pending_copy_shortcut: false,
             root_dropdown_highlight: None,
             scroll_to_current: true,

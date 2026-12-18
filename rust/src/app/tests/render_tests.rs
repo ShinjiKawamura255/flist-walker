@@ -3023,11 +3023,7 @@ fn modifier_click_uses_event_modifiers_across_press_and_release_frames() {
 #[test]
 fn modifier_click_without_painted_target_remains_fail_closed() {
     let mut h = ModifierPointerHarness::new(true);
-    h.ctx.data_mut(|data| {
-        data.remove::<Vec<(u64, egui::Rect, PathBuf)>>(egui::Id::new(
-            "result-visible-pointer-targets",
-        ));
-    });
+    h.app.shell.ui.painted_rows.clear();
     h.click(
         ModifierPointerHarness::primary(),
         ModifierPointerHarness::primary(),
@@ -3041,4 +3037,35 @@ fn modifier_click_without_painted_target_remains_fail_closed() {
         h.app.shell.runtime.pinned_paths.is_empty(),
         "an unverified painted target cannot be pinned"
     );
+}
+
+#[test]
+fn double_click_rejects_a_row_replaced_during_the_gesture() {
+    for after_press in [true, false] {
+        let mut h = ModifierPointerHarness::new(true);
+        let plain = egui::Modifiers::NONE;
+        h.click(plain, plain);
+        let pos = h.pos;
+        let button = move |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: plain,
+        };
+        if after_press {
+            h.frame(plain, true, vec![button(true)]);
+        }
+        h.app
+            .shell
+            .runtime
+            .committed_for_test_mut()
+            .results
+            .swap(0, 1);
+        if !after_press {
+            h.frame(plain, true, vec![]);
+            h.frame(plain, true, vec![button(true)]);
+        }
+        let result = h.frame(plain, true, vec![button(false)]);
+        assert!(result.action_rows.is_empty(), "replacement executed");
+    }
 }
