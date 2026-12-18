@@ -2,6 +2,8 @@
 
 ## Architecture overview
 - DES-001 Index Source Resolver
+- `TabBuildPayload.creation_only` で作成専用の Walker 入力を識別する。検索には公開せず、完了時に要求・タブ・ルートが一致する場合だけパスと走査した実体の識別情報を保存前検査へ渡す。回収待ちでは元の要求が入力を保持する。通常検索とは別に、保存用の走査では列挙エラーを失敗として扱う。
+- 書き込み用ガードは、子プロセスが同じファイル記述を保持していても所有期間を延ばさないよう、処理終了時にロックを明示解除する（[TC-238](../../rust/src/indexer/filelist_writer/auto/lease.rs)）。
 - `indexer/filelist_writer/auto/policy.rs` は先頭の設定から明示値と行別の診断を抽出する。間隔の未指定時だけ worker が `auto/location.rs` で保存先を調べる。Windows は UNC とボリューム種別、macOS は MNT_LOCAL、Linux はファイルシステム種別を使い、ローカルと判定できた場合にだけ 1h とする。
 - 取得時の識別情報とは別に直近の監視結果を保持する。変更通知の表示中も新しい保存を検出すると設定を再確認し、以前の確認結果を表示しない。`app/filelist/issues.rs` はタブと取得世代に対応する診断を表示する。
 - `app/filelist/shared.rs` はタブ、ルート、正本パス、取得世代に結び付けた 1 件だけを専用 worker に渡す。`indexer/filelist_writer/auto.rs` は更新権を取得し、正本を読み直してから走査する。差分がなければ `.filelist-auto.checked` に本文ハッシュを保存し、その mtime を共有する。同じ本文に対する新旧の確認記録がある場合は新しい時刻を使う。差分があれば置換前に正本と所有権を再検証し、既存の書込処理で確定する。
@@ -56,6 +58,7 @@
 - 実装: `rust/src/app/coordinator.rs`, `rust/src/app/input/actions.rs`, `rust/src/app/response_flow.rs`, `rust/src/app/state.rs`, `rust/src/app/tabs.rs`, `rust/src/app/shell_support.rs`, `rust/src/app/worker/bus.rs`, `rust/src/app/worker/protocol.rs`, `rust/src/app/worker/tasks.rs`, `rust/src/actions.rs`
 
 - DES-005 CLI Adapter
+- TUI は入力変更時に進行中の検索を無効化し、該当する要求の正常応答まで現在行に依存する操作を保留せず棄却する。F6 の存在確認・作成中は `route_key` で終了取消を記録し、確定とルート変更がこれを上書きしない。
 - TUI producerは公開前にretirement workerへArc guardを登録する。retirementは保持4件＋queue4件に制限し、満杯時はproducerだけがcancel-aware待機する。indexはrequest単位のbatch owner、search/catalogは共有snapshotを持ち、UIで最後のPathBuf配列ownerを解放しない。
 - TUI presetはF7 modalと容量1の専用catalog workerを持ち、request-owned search snapshotから保存する。表示のcloseとmutation settlementを分離し、pending中の出力はpath/root snapshot、取消は優先intentとして保持する。
 - 役割: `clap` 引数を typed CLI options へ変換し、GUI、batch CLI、interactive CLI を明示 dispatch する。Linux/macOS universal の legacy `--cli` と全 platform の `fw` 契約を維持し、CLI-only option の依存/競合と mode-specific initialization/exit status を所有する。
@@ -164,6 +167,7 @@
 - 実装: `rust/src/app/mod.rs`, `rust/src/app/render.rs`, `rust/src/app/cache.rs`, `rust/src/app/worker/tasks.rs`, `rust/src/app/state.rs`, `rust/src/app/pipeline.rs`
 
 - DES-014 Self Update Coordinator
+- GUI は起動時の復旧判定を警告の表示状態から分離し、未確定ならセッション終了まで適用を禁止する。CLI の明示更新は初回設定の継承元まで読み取り専用で無効設定を照合する。
 - 役割: GitHub Releases の最新 version 確認、対象 asset と sidecar 文書 (`*.README.txt`, `*.LICENSE.txt`, `*.THIRD_PARTY_NOTICES.txt`) の選択、`SHA256SUMS.sig` と `SHA256SUMS` の検証、Windows/Linux 向け staged update と再起動を制御する。
 - 実装: `rust/src/updater.rs`, `rust/src/updater/release.rs`, `rust/src/updater/staging.rs`, `rust/src/updater/manifest.rs`, `rust/src/updater/apply.rs`, `rust/src/updater/transaction.rs`, `rust/src/updater/transaction/model.rs`, `rust/src/updater/transaction/filesystem.rs`, `rust/src/updater/transaction/platform.rs`, `rust/src/main.rs`, `rust/src/app/update.rs`, `rust/src/app/render.rs`, `rust/src/app/worker/tasks.rs`, `rust/src/app/state.rs`
 - 役割補足: `check_for_update()` は release fetch と candidate 解決を分け、candidate 解決側では release asset 選択と support classification を helper 化して contract を小さく保つ。
