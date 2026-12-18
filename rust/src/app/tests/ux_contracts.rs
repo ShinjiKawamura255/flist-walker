@@ -1146,11 +1146,7 @@ fn input_ownership_edit_cannot_accept_the_previous_row() {
 #[test]
 fn input_ownership_emacs_edit_before_accept_cannot_run_old_query() {
     use egui::{Key, Modifiers as M};
-    for key in [
-        Key::U,
-        #[cfg(target_os = "macos")]
-        Key::W,
-    ] {
+    fn check_edit(key: Key) {
         let scope = test_settings_scope("kill-before-enter");
         let root = test_root("kill-before-enter");
         let mut app = scope.app(root.clone(), 50, "alpha".into());
@@ -1172,6 +1168,9 @@ fn input_ownership_emacs_edit_before_accept_cannot_run_old_query() {
         assert_eq!(app.shell.runtime.query_state.query, "");
         assert!(rx.try_recv().is_err());
     }
+    check_edit(Key::U);
+    #[cfg(target_os = "macos")]
+    check_edit(Key::W);
 }
 
 #[test]
