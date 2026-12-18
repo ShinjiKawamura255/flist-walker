@@ -101,6 +101,15 @@ fn force_tui_color_output(color_enabled: bool) {
 }
 
 pub fn run_cli_tui(root: &Path, options: &CliTuiOptions) -> Result<CliTuiOutcome> {
+    run_cli_tui_with_ignore_source(root, options, false)
+}
+
+/// An explicit ignore file cannot be represented by the preset's on/off flag.
+pub(crate) fn run_cli_tui_with_ignore_source(
+    root: &Path,
+    options: &CliTuiOptions,
+    custom_ignore_file: bool,
+) -> Result<CliTuiOutcome> {
     let initial_source = TuiRuntimeOptions::from_startup(options).source;
     let initial_filelist_discovery =
         initial_filelist_discovery_with(root, initial_source, find_filelist_in_first_level)?;
@@ -145,6 +154,7 @@ pub fn run_cli_tui(root: &Path, options: &CliTuiOptions) -> Result<CliTuiOutcome
                 action_freshness: workers.action_freshness(),
                 cancellation: workers.cancellation(),
             },
+            custom_ignore_file,
         )
     });
     workers.shutdown();
@@ -191,6 +201,7 @@ where
 fn run_event_loop<W: Write>(
     terminal_output: &mut W,
     context: EventLoopContext<'_>,
+    custom_ignore_file: bool,
 ) -> Result<TuiExit> {
     let EventLoopContext {
         preset_worker,
@@ -221,6 +232,7 @@ fn run_event_loop<W: Write>(
     state.follow_links = options.follow_links;
     state.sort_mode = options.sort_mode;
     state.ignore_terms = Arc::new(options.ignore_terms.clone());
+    state.custom_ignore_file = custom_ignore_file;
     state.history_enabled = history_enabled;
     state.history_entries = history_entries;
     let update_rx = spawn_tui_update_check();
@@ -647,6 +659,7 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
             if state.active_index_request.as_ref() != Some(&(request_id, root)) {
                 return Ok(());
             }
+            state.active_index_request = None;
             state.indexed = true;
             // Explicit Walker intentionally performs no discovery while indexing;
             // F6 owns the cancellable lazy existence check instead.
@@ -682,6 +695,8 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
         } => {
             if state.active_index_request.as_ref() == Some(&(request_id, root)) {
                 state.active_index_request = None;
+                state.cancel_active_search();
+                state.last_query_change = None;
                 state.indexed = false;
                 state.apply_index_discovery(has_root_filelist);
                 state.status = format!("Indexing failed: {error}. Adjust options in F2 and retry.");
@@ -742,7 +757,7 @@ fn route_key(state: &mut TuiState, key: crossterm::event::KeyEvent) -> KeyAction
             KeyAction::Continue
         }
         action @ (KeyAction::Select | KeyAction::DispatchAction(_))
-            if state.awaiting_input_results
+            if (state.awaiting_input_results || state.refresh_target.is_some())
                 && (state.pinned.is_empty() || !matches!(action, KeyAction::Select)) =>
         {
             if state.last_query_change.is_some() || state.active_search_request_id.is_some() {

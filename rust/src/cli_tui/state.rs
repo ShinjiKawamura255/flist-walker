@@ -33,6 +33,8 @@ pub(super) struct TuiState {
     pub(super) dirty: bool,
     // Incremental batches for the same input do not invalidate a displayed row.
     pub(super) awaiting_input_results: bool,
+    // A partial refresh may not contain the previous row yet.
+    pub(super) refresh_target: Option<PathBuf>,
     pub(super) last_query_change: Option<Instant>,
     pub(super) indexed: bool,
     pub(super) root_filelist_known: bool,
@@ -46,6 +48,7 @@ pub(super) struct TuiState {
     pub(super) max_depth: MaxDepth,
     pub(super) follow_links: bool,
     pub(super) ignore_terms: Arc<Vec<String>>,
+    pub(super) custom_ignore_file: bool,
     pub(super) sort_mode: SearchSortMode,
     pub(super) source_changed_on_apply: bool,
     pub(super) next_index_request_id: u64,
@@ -71,6 +74,7 @@ pub(super) struct TuiState {
     pub(super) history_entries: Vec<String>,
     pub(super) history: Option<HistoryOverlay>,
     pub(super) help: Option<HelpContext>,
+    pub(super) help_scroll: usize,
     pub(super) options_overlay: Option<OptionsOverlay>,
     pub(super) sort_picker: Option<SortPicker>,
     pub(super) filelist_confirmation: Option<FileListConfirmation>,
@@ -232,6 +236,7 @@ impl TuiState {
         root: PathBuf,
     ) {
         self.root = root.clone();
+        self.refresh_target = None;
         self.clear_pins();
         self.clear_preview();
         self.cancel_active_search();
@@ -243,6 +248,9 @@ impl TuiState {
     }
 
     pub(super) fn prepare_refresh(&mut self) {
+        if self.refresh_target.is_none() && !self.awaiting_input_results {
+            self.refresh_target = self.current_path().cloned();
+        }
         self.sort_mode = SearchSortMode::Score;
         self.cancel_active_search();
         self.status = format!("Refreshing {}...", tui_path_label(&self.root));
@@ -265,6 +273,7 @@ impl TuiState {
             update_notice: None,
             dirty: true,
             awaiting_input_results: false,
+            refresh_target: None,
             last_query_change: Some(Instant::now()),
             indexed: false,
             root_filelist_known: false,
@@ -285,6 +294,7 @@ impl TuiState {
             max_depth: MaxDepth::unlimited(),
             follow_links: false,
             ignore_terms: Arc::new(Vec::new()),
+            custom_ignore_file: false,
             sort_mode: SearchSortMode::Score,
             source_changed_on_apply: false,
             next_index_request_id: 0,
@@ -310,6 +320,7 @@ impl TuiState {
             history_entries: Vec::new(),
             history: None,
             help: None,
+            help_scroll: 0,
             options_overlay: None,
             sort_picker: None,
             filelist_confirmation: None,
@@ -324,6 +335,12 @@ impl TuiState {
     }
 
     pub(super) fn status_line(&self) -> String {
+        if self.refresh_target.is_some()
+            && self.active_index_request.is_some()
+            && !self.results.is_empty()
+        {
+            return "Restoring selection... Move to choose another row.".into();
+        }
         match &self.update_notice {
             Some(notice) => format!("{notice} | {}", self.status),
             None => self.status.clone(),
@@ -340,10 +357,17 @@ impl TuiState {
         results: Arc<super::protocol::SearchRows>,
         error: Option<String>,
     ) {
-        self.selected = self
-            .current_path()
-            .and_then(|path| results.position(path))
-            .unwrap_or(0);
+        let target = self.refresh_target.as_ref().or_else(|| self.current_path());
+        let position = target.and_then(|path| results.position(path));
+        self.selected = position.unwrap_or(0);
+        // Index completion schedules one last search. A partial response can
+        // still be in the same queue ahead of that search's dispatch.
+        if position.is_some()
+            || error.is_some()
+            || (self.active_index_request.is_none() && self.last_query_change.is_none())
+        {
+            self.refresh_target = None;
+        }
         self.awaiting_input_results = error.is_some();
         // Toggling a visible row cannot change the hidden count. Recount
         // only on result replacement, using the worker-built path index.
@@ -464,13 +488,17 @@ impl TuiState {
         if self.results.is_empty() {
             return;
         }
-        self.selected = if delta.is_negative() {
+        let next = if delta.is_negative() {
             self.selected.saturating_sub(delta.unsigned_abs())
         } else {
             self.selected
                 .saturating_add(delta as usize)
                 .min(self.results.len() - 1)
         };
+        if next != self.selected {
+            self.refresh_target = None;
+            self.selected = next;
+        }
         self.ensure_selection_visible();
     }
 
@@ -480,6 +508,7 @@ impl TuiState {
     }
 
     pub(super) fn invalidate_input_results(&mut self) {
+        self.refresh_target = None;
         self.cancel_active_search();
         self.awaiting_input_results = true;
         self.last_query_change = Some(Instant::now());
@@ -691,6 +720,7 @@ impl TuiState {
     }
 
     pub(super) fn open_help(&mut self) {
+        self.help_scroll = 0;
         self.help = Some(if self.active_filelist.is_some() {
             HelpContext::FileList
         } else if self.history.is_some() {

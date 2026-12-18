@@ -368,7 +368,7 @@ pub struct Args {
     #[arg(long, default_value_t = false, requires = "cli")]
     pub(super) list_presets: bool,
 
-    /// Save the current pure search options as NAME and exit without indexing.
+    /// Save the current search as NAME without indexing. Custom --ignore-file paths cannot be saved.
     #[arg(long, value_name = "NAME", requires = "cli")]
     pub(super) save_preset: Option<String>,
 
@@ -540,6 +540,12 @@ fn validate_catalog_args(args: &Args) -> std::result::Result<(), String> {
     }
     if args.preset.is_some() && management_count > 0 {
         return Err("--preset cannot be combined with catalog management options".to_string());
+    }
+    if args.save_preset.is_some() && args.ignore_file.is_some() {
+        return Err(
+            "--save-preset cannot store --ignore-file. Run the search directly with --ignore-file."
+                .to_string(),
+        );
     }
     for (option, name) in [
         ("--named-root", args.named_root.as_deref()),

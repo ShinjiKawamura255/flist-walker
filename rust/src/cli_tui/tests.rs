@@ -495,6 +495,191 @@ fn tc_162_tui_navigation_and_result_refresh_100k() {
 }
 
 #[test]
+fn tc_162_f5_restores_only_the_same_path_until_the_user_moves() {
+    for case in ["retained", "removed", "moved", "edited", "root", "repeat"] {
+        let mut state = TuiState::new("");
+        state.root = "root".into();
+        let rows =
+            |paths: &[&str]| test_rows(paths.iter().map(|p| (PathBuf::from(p), 1.0)).collect());
+        state.results = rows(&["a", "b"]);
+        state.selected = 1;
+        let press =
+            |state: &mut TuiState, code| route_key(state, KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(matches!(
+            press(&mut state, KeyCode::F(5)),
+            KeyAction::Refresh
+        ));
+        state.prepare_refresh();
+        let mut request = state.next_index_request(state.root.clone());
+        state.set_results(rows(&["a"]), None);
+        for code in [KeyCode::Up, KeyCode::Down] {
+            press(&mut state, code);
+            assert!(matches!(
+                press(&mut state, KeyCode::Enter),
+                KeyAction::Continue
+            ));
+        }
+        state.set_results(rows(&["a", "c"]), None);
+        press(&mut state, KeyCode::Up);
+        assert!(
+            matches!(press(&mut state, KeyCode::Enter), KeyAction::Continue),
+            "{case}"
+        );
+        match case {
+            "moved" => {
+                press(&mut state, KeyCode::Down);
+            }
+            "edited" => {
+                state.mark_query_changed();
+            }
+            "repeat" => {
+                state.prepare_refresh();
+                request = state.next_index_request(state.root.clone());
+            }
+            "root" => {
+                state.prepare_root_switch(&TuiActionFreshness::new(), "other".into());
+                request = state.next_index_request(state.root.clone());
+            }
+            _ => {}
+        }
+        apply_worker_response(
+            &mut state,
+            WorkerResponse::IndexedFinished {
+                request_id: request.request_id,
+                root: request.root,
+                has_root_filelist: false,
+            },
+        )
+        .unwrap();
+        state.last_query_change = None;
+        let found = if case == "removed" {
+            rows(&["a", "c"])
+        } else {
+            rows(&["a", "c", "b"])
+        };
+        state.set_results(found, None);
+        let expected = match case {
+            "retained" | "repeat" => "b",
+            "moved" => "c",
+            _ => "a",
+        };
+        assert_eq!(state.current_path().unwrap(), Path::new(expected), "{case}");
+        assert!(matches!(
+            press(&mut state, KeyCode::Enter),
+            KeyAction::Select
+        ));
+        state.set_results(rows(&["a", "b", "c"]), None);
+        assert_eq!(state.current_path().unwrap(), Path::new(expected), "{case}");
+    }
+}
+
+#[test]
+fn tc_162_failed_f5_never_confirms_an_intermediate_fallback() {
+    let mut state = TuiState::new("");
+    state.results = test_rows(vec![("selected".into(), 1.0)]);
+    state.prepare_refresh();
+    let request = state.next_index_request(state.root.clone());
+    state.set_results(test_rows(vec![("partial".into(), 1.0)]), None);
+    let search = state.next_search_request(state.root.clone(), 10);
+    apply_worker_response(
+        &mut state,
+        WorkerResponse::IndexFailed {
+            request_id: request.request_id,
+            root: request.root,
+            has_root_filelist: true,
+            error: "interrupted".into(),
+        },
+    )
+    .unwrap();
+    apply_search_response(
+        &mut state,
+        search.request_id,
+        &search.root,
+        &search.query,
+        search.options,
+        test_rows(vec![("stale".into(), 1.0)]),
+        None,
+    );
+    assert!(state.status_line().contains("interrupted"));
+    for code in [KeyCode::Enter, KeyCode::Tab] {
+        assert!(matches!(
+            route_key(&mut state, KeyEvent::new(code, KeyModifiers::NONE)),
+            KeyAction::Continue
+        ));
+    }
+    assert!(state.pinned.is_empty());
+    assert!(state.status_line().contains("interrupted"));
+    state.prepare_refresh();
+    state.next_index_request(state.root.clone());
+    state.set_results(
+        test_rows(vec![("other".into(), 1.0), ("selected".into(), 0.5)]),
+        None,
+    );
+    assert_eq!(state.current_path().unwrap(), Path::new("selected"));
+}
+
+#[test]
+fn tc_162_long_result_keeps_distinct_suffix_and_original_highlights() {
+    for width in [40, 80, 120] {
+        for suffix in ["one", "two"] {
+            let path = format!("project/{}界👩‍💻-{suffix}.rs", "a".repeat(130));
+            let mut bytes = Vec::new();
+            let hit = path.chars().count() - 6;
+            print_highlighted(
+                &mut bytes,
+                0,
+                "> ",
+                &path,
+                &(hit..hit + 3).collect(),
+                width,
+                true,
+            )
+            .unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(
+                text.contains("project/") && text.contains('…') && text.contains("界👩‍💻-"),
+                "{text}"
+            );
+            assert!(text.contains(&format!("m{suffix}\x1b[")), "{text}");
+            assert!(text.ends_with(".rs"));
+        }
+    }
+}
+
+#[test]
+fn tc_162_narrow_help_wraps_and_scrolls_without_moving_the_selection() {
+    let mut state = TuiState::new("");
+    state.results = test_rows(vec![("a".into(), 1.0), ("b".into(), 0.0)]);
+    state.open_help();
+    let draw = |state: &mut TuiState, height| {
+        let mut bytes = Vec::new();
+        render_at(&mut bytes, state, false, 40, height).unwrap();
+        String::from_utf8(bytes).unwrap()
+    };
+    for phrase in [
+        "Ctrl+C exit",
+        "Shift+Enter reveal current",
+        "F7 presets",
+        "Alt+P preview",
+    ] {
+        assert!(draw(&mut state, 24).contains(phrase), "{phrase}");
+    }
+    assert!(!draw(&mut state, 6).contains("Alt+P preview"));
+    for _ in 0..5 {
+        handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+        draw(&mut state, 6);
+    }
+    assert!(draw(&mut state, 6).contains("Alt+P preview"));
+    assert_eq!(state.selected, 0);
+    state.close_help();
+    state.open_help();
+    assert!(draw(&mut state, 6).contains("close help"));
+}
+
+#[test]
 fn tc_162_result_refresh_preserves_the_selected_path() {
     let mut state = TuiState::new("");
     state.results = test_rows(vec![
@@ -1595,16 +1780,30 @@ fn tc_162_help_and_history_overlays_clear_the_full_terminal() {
 #[test]
 fn tc_162_help_overlay_matches_emacs_runtime_config() {
     let mut enabled_output = Vec::new();
-    render_help_overlay(&mut enabled_output, HelpContext::Normal, true, 100, 10)
-        .expect("render enabled help");
+    render_help_overlay(
+        &mut enabled_output,
+        HelpContext::Normal,
+        true,
+        100,
+        10,
+        &mut 0,
+    )
+    .expect("render enabled help");
     let enabled_text = String::from_utf8_lossy(&enabled_output);
     assert!(enabled_text.contains("Ctrl+N"));
     assert!(enabled_text.contains("Ctrl+G"));
     assert!(enabled_text.contains("Ctrl+R"));
 
     let mut disabled_output = Vec::new();
-    render_help_overlay(&mut disabled_output, HelpContext::Normal, false, 100, 10)
-        .expect("render disabled help");
+    render_help_overlay(
+        &mut disabled_output,
+        HelpContext::Normal,
+        false,
+        100,
+        10,
+        &mut 0,
+    )
+    .expect("render disabled help");
     let disabled_text = String::from_utf8_lossy(&disabled_output);
     assert!(disabled_text.contains("Emacs shortcuts disabled"));
     assert!(!disabled_text.contains("Ctrl+N"));

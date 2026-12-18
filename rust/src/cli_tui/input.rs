@@ -531,6 +531,14 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
     }
     if state.help.is_some() {
         match (key.code, key.modifiers) {
+            (KeyCode::Up, _) => state.help_scroll = state.help_scroll.saturating_sub(1),
+            (KeyCode::Down, _) => state.help_scroll = state.help_scroll.saturating_add(1),
+            (KeyCode::PageUp, _) => {
+                state.help_scroll = state.help_scroll.saturating_sub(state.viewport_rows)
+            }
+            (KeyCode::PageDown, _) => {
+                state.help_scroll = state.help_scroll.saturating_add(state.viewport_rows)
+            }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => return KeyAction::Cancel,
             (KeyCode::Enter, _)
             | (KeyCode::Esc, _)
@@ -702,6 +710,9 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
             } else {
                 return KeyAction::Select;
             }
+        }
+        (KeyCode::Tab, _) | (KeyCode::BackTab, _) if state.refresh_target.is_some() => {
+            // Leave the refresh or failure diagnostic visible.
         }
         (KeyCode::Tab, _) | (KeyCode::BackTab, _) if state.awaiting_input_results => {
             state.status = "Waiting for current results before pinning".into();
