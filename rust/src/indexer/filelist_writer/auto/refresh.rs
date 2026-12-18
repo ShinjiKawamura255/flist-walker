@@ -236,8 +236,9 @@ impl<'a> Merge<'a> {
         if !original.contains('/') && !original.contains('#') {
             text = text.replace('/', "\\");
         }
+        // Policy::render checks the actual header plus body before commit.
         ensure!(
-            text.len() + 4096 <= LIMIT,
+            text.len() <= LIMIT,
             "FileList exceeds automatic update limit"
         );
         changes.body = text;

@@ -221,9 +221,9 @@ impl FlistWalkerApp {
                         path.file_name().unwrap_or_default().to_string_lossy()
                     ),
                     IndexSource::Walker => "Walker".into(),
-                    IndexSource::None => "Detecting…".into(),
+                    IndexSource::None => "Detecting...".into(),
                 };
-                return format!("Source: {source} · Indexing…");
+                return format!("Source: {source} · Indexing...");
             }
             return "Source: None · Not loaded".into();
         };
@@ -238,7 +238,7 @@ impl FlistWalkerApp {
         };
         match self.shell.indexing.lifecycle() {
             TabResourceLifecycle::Refreshing => {
-                format!("{text} · Refreshing… · Last successful acquisition")
+                format!("{text} · Refreshing... · Last successful acquisition")
             }
             TabResourceLifecycle::Failed => {
                 format!("{text} · Refresh failed · Last successful acquisition")

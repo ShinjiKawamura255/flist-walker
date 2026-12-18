@@ -66,9 +66,9 @@ impl Maintenance {
                 return None;
             }
             return Some(if job.updating {
-                "Updating FileList in background…"
+                "Updating FileList in background..."
             } else {
-                "Checking FileList…"
+                "Checking FileList..."
             });
         }
         (!self.message.is_empty()).then_some(self.message.as_str())
@@ -365,6 +365,9 @@ impl FlistWalkerApp {
         let Some(tab) = self.current_tab_id() else {
             return;
         };
+        if self.current_filelist_dialog_kind().is_some() {
+            ui.label("If auto-update is already enabled, it stays on.");
+        }
         let root = &self.shell.runtime.root;
         let state = &mut self.shell.features.filelist.shared;
         let mut enabled = state
@@ -386,95 +389,124 @@ impl FlistWalkerApp {
 
     pub(in crate::app) fn shared_filelist_menu(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
-        let button = ui.add(action_button("Auto-update…"));
+        let button = ui.add(action_button("File List..."));
         let menu = egui::Popup::menu(&button)
             .layout(egui::Layout::top_down(egui::Align::Min))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         menu.show(|ui| {
             ui.set_max_width(340.0);
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            self.shared_creation_toggle(ui);
-            ui.separator();
-            if !self.filelist_auto_check_enabled {
-                ui.label(r#"For scheduled updates, enable "Check root FileList for changes" under Search in Settings."#);
-            }
-            let owner = self.shared_owner();
-            let state = &mut self.shell.features.filelist.shared;
-            let Some(owner) = owner.filter(|o| Some(o) == state.owner.as_ref()) else {
-                ui.label("Load a FileList to manage auto-update.");
-                return;
-            };
-            ui.label(format!("FileList settings for {}", owner.path.display())).on_hover_text(UPDATE_SCOPE);
-            let pending = state.pending.is_some();
-            if let Some(info) = &state.info {
-                ui.add_enabled_ui(!pending, |ui| {
-                    if info.enabled && !info.paused {
-                        if interval_editor(ui, &mut state.interval_draft, info.hours) {
-                            action = Some(Action::SetInterval {
-                                hours: state.interval_draft,
-                                expected: info.clone(),
-                            });
-                        }
-                    } else if !info.paused {
-                        ui.label(format!("Interval: {} h", info.hours)).on_hover_text(UPDATE_SCOPE);
-                    }
-                    let mut enabled = info.enabled;
-                    if !enabled && info.paused {
-                        ui.label("Fix the FileList settings before enabling updates.");
-                    } else if !enabled && info.reviewed.is_none() {
-                        if ui.add(action_button("Review FileList before enabling updates")).clicked() {
-                            action = Some(Action::Review);
-                        }
-                    } else if aligned_checkbox(ui, &mut enabled, "Enable auto-update")
-                        .on_hover_text(UPDATE_SCOPE)
-                        .changed() {
-                        action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
-                    }
-                    let mut approved = info.approved;
-                    if aligned_checkbox(ui, &mut approved, "Let this PC update the FileList")
-                        .on_hover_text(LOCAL_PERMISSION)
-                        .changed() {
-                        action = Some(Action::Permit(approved));
-                    }
-                    ui.label("When enabled, this PC scans the whole folder and replaces the FileList. It must be able to read every entry.");
-                    if info.paused {
-                        ui.label("Select the icon beside Source for details.");
-                        if info.enabled && info.reviewed.is_some() && ui.add(action_button("Accept edits and resume")).clicked() {
-                            action = Some(Action::Configure { enable: true, reviewed: info.reviewed });
-                        }
-                    }
-                    let ready = info.enabled && approved && !info.paused;
-                    if ui.add_enabled(ready, action_button("Update Now")).clicked() {
-                        action = Some(Action::Update { now: true, expected: info.clone() });
-                    }
-                });
-            }
-            if pending {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    if let Some(label) = state.activity() {
-                        ui.label(label);
-                    }
-                });
-            } else if ui.add(action_button("Check FileList settings")).clicked() {
-                action = Some(Action::Inspect);
-            }
-            if !state.message.is_empty() {
-                ui.label(&state.message);
-            } else if !pending {
-                if let Some(info) = state.info.as_ref().filter(|info| info.enabled && !info.paused) {
-                    ui.label(info.permission_status())
-                        .on_hover_text(LOCAL_PERMISSION);
-                }
-            }
-            if action.is_some() && !matches!(action, Some(Action::Inspect)) {
-                ui.close();
-            }
+            ui.set_max_height((ui.ctx().content_rect().height() - 24.).max(100.));
+            action = egui::ScrollArea::vertical()
+                .show(ui, |ui| self.filelist_menu_contents(ui, button.clicked()))
+                .inner;
         });
         if let Some(op) = action {
             self.start_shared(op);
             ui.ctx().request_repaint();
         }
+    }
+
+    fn filelist_menu_contents(&mut self, ui: &mut egui::Ui, opened: bool) -> Option<Action> {
+        let mut action = None;
+        let create = self.create_filelist_label();
+        if ui.add(action_button(create)).clicked() {
+            self.queue_top_action(create);
+            ui.close();
+            return None;
+        }
+        ui.separator();
+        ui.strong("Auto-update");
+        let Some(owner) = self.shared_owner() else {
+            if self.use_filelist_requires_locked_filters() {
+                ui.label("Wait for indexing to finish or use Index... → Refresh Index.");
+            } else {
+                self.shared_creation_toggle(ui);
+                ui.label("To manage an existing list, turn on Use FileList and load it.");
+            }
+            return None;
+        };
+        if !self.filelist_auto_check_enabled {
+            ui.label(r#"For scheduled updates, enable "Check root FileList for changes" under Search in Settings."#);
+        }
+        let state = &mut self.shell.features.filelist.shared;
+        if state.owner.as_ref() != Some(&owner) {
+            return None;
+        }
+        ui.label(format!("FileList settings for {}", owner.path.display()))
+            .on_hover_text(UPDATE_SCOPE);
+        let pending = state.pending.is_some();
+        if let Some(info) = &state.info {
+            ui.add_enabled_ui(!pending, |ui| {
+                if info.enabled && !info.paused {
+                    if interval_editor(ui, &mut state.interval_draft, info.hours) {
+                        action = Some(Action::SetInterval {
+                            hours: state.interval_draft,
+                            expected: info.clone(),
+                        });
+                    }
+                } else if !info.paused {
+                    ui.label(format!("Interval: {} h", info.hours)).on_hover_text(UPDATE_SCOPE);
+                }
+                let mut enabled = info.enabled;
+                if !enabled && info.paused {
+                    ui.label("Fix the FileList settings before enabling updates.");
+                } else if !enabled && info.reviewed.is_none() {
+                    if ui.add(action_button("Review FileList before enabling updates")).clicked() {
+                        action = Some(Action::Review);
+                    }
+                } else if aligned_checkbox(ui, &mut enabled, "Enable auto-update")
+                    .on_hover_text(UPDATE_SCOPE)
+                    .changed() {
+                    action = Some(Action::Configure { enable: enabled, reviewed: info.reviewed });
+                }
+                let mut approved = info.approved;
+                if aligned_checkbox(ui, &mut approved, "Let this PC update the FileList")
+                    .on_hover_text(LOCAL_PERMISSION)
+                    .changed() {
+                    action = Some(Action::Permit(approved));
+                }
+                ui.label("When enabled, this PC scans the whole folder and replaces the FileList. It must be able to read every entry.");
+                if info.paused {
+                    ui.label("Select the icon beside Source for details.");
+                    if info.enabled && info.reviewed.is_some() && ui.add(action_button("Accept edits and resume")).clicked() {
+                        action = Some(Action::Configure { enable: true, reviewed: info.reviewed });
+                    }
+                }
+                let ready = info.enabled && approved && !info.paused;
+                if ui.add_enabled(ready, action_button("Update Now")).clicked() {
+                    action = Some(Action::Update { now: true, expected: info.clone() });
+                }
+            });
+        }
+        if pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if let Some(label) = state.activity() {
+                    ui.label(label);
+                }
+            });
+        } else if (opened && self.filelist_auto_check_enabled && state.info.is_none())
+            || ui.add(action_button("Check FileList settings")).clicked()
+        {
+            action = Some(Action::Inspect);
+        }
+        if !state.message.is_empty() {
+            ui.label(&state.message);
+        } else if !pending {
+            if let Some(info) = state
+                .info
+                .as_ref()
+                .filter(|info| info.enabled && !info.paused)
+            {
+                ui.label(info.permission_status())
+                    .on_hover_text(LOCAL_PERMISSION);
+            }
+        }
+        if action.is_some() && !matches!(action, Some(Action::Inspect | Action::Review)) {
+            ui.close();
+        }
+        action
     }
 
     pub(in crate::app) fn shared_settings_problem(&mut self, ui: &mut egui::Ui) -> bool {
@@ -744,7 +776,7 @@ mod tests {
             .shapes
         };
         assert_eq!(app.shell.features.filelist.shared.interval_draft, 6);
-        let button = text_rect(&menu(&mut app, vec![]), "Auto-update")
+        let button = text_rect(&menu(&mut app, vec![]), "File List...")
             .unwrap()
             .center();
         menu(&mut app, vec![egui::Event::PointerMoved(button)]);
@@ -788,6 +820,73 @@ mod tests {
     }
 
     #[test]
+    fn tc_238_review_then_enable_in_place_keeps_the_existing_body() {
+        use super::super::issues::tests::{click, text_rect};
+        let scope = test_settings_scope("review-enable");
+        let root = test_root("review-enable");
+        fs::create_dir_all(&root).unwrap();
+        let list = root.join("FileList.txt");
+        let body = "# curated comment\r\n".repeat(256) + "original.txt\r\n";
+        fs::write(&list, &body).unwrap();
+        fs::write(root.join("unlisted.txt"), []).unwrap();
+        let mut app = scope.app(root.clone(), 30, String::new());
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.shared_owner().is_none() {
+            app.poll_index_response();
+            app.poll_search_response();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        app.filelist_auto_check_enabled = true;
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.tick_shared_filelist(&ctx);
+                    app.shared_filelist_menu(ui);
+                },
+            )
+            .shapes
+        };
+        for caption in [
+            "File List...",
+            "Review FileList before enabling updates",
+            "Enable auto-update",
+        ] {
+            let pos = loop {
+                let output = frame(vec![]);
+                if text_rect(&output, caption).is_some() {
+                    if let Some(rect) = text_rect(&frame(vec![]), caption) {
+                        break rect.center();
+                    }
+                }
+                assert!(Instant::now() < deadline, "missing {caption}");
+                std::thread::yield_now();
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            frame(click(pos));
+        }
+        assert!(app.shell.features.filelist.shared.pending.is_some());
+        while app.shell.features.filelist.shared.pending.is_some() {
+            app.tick_shared_filelist(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let written = fs::read_to_string(&list).unwrap();
+        assert!(written.starts_with("#@FlistWalker AutoUpdate=true\n"));
+        assert!(written.ends_with(&body));
+        assert!(!written.contains("unlisted.txt"));
+        assert!(!app.can_cancel_create_filelist());
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tc_238_check_keeps_menu_open_and_update_keeps_panel_height() {
         use super::super::issues::tests::{click, text_rect};
         use crate::app::render_panels::{render_status_panel, render_top_panel};
@@ -825,7 +924,7 @@ mod tests {
             .shapes
         };
         frame(&mut app, vec![]);
-        let button = text_rect(&frame(&mut app, vec![]), "Auto-update…")
+        let button = text_rect(&frame(&mut app, vec![]), "File List...")
             .unwrap()
             .center();
         frame(&mut app, vec![egui::Event::PointerMoved(button)]);
@@ -842,7 +941,7 @@ mod tests {
             text_rect(&during, "FileList settings for").is_some(),
             "Check closed the menu"
         );
-        assert_eq!(text_rect(&during, "Auto-update…").unwrap().center(), button);
+        assert_eq!(text_rect(&during, "File List...").unwrap().center(), button);
         // The progress label inside the popup must stay as legible as its
         // heading, even when the settings below it cannot be edited.
         let opacity = |prefix: &str| {
@@ -872,6 +971,8 @@ mod tests {
         }
         frame(&mut app, vec![]);
         let after = frame(&mut app, vec![]);
+        assert!(text_rect(&after, "Create File List").is_some());
+        assert!(text_rect(&after, "Enable auto-update on creation").is_none());
         assert!(text_rect(&after, "Enable auto-update").is_some());
         assert!(text_rect(&after, "Let this PC update the FileList").is_some());
         assert!(text_rect(&after, "Check FileList settings").is_some());
@@ -887,14 +988,14 @@ mod tests {
         });
         let updating = frame(&mut app, vec![]);
         assert_eq!(
-            text_rect(&updating, "Auto-update…").unwrap().center(),
+            text_rect(&updating, "File List...").unwrap().center(),
             button
         );
         assert!(text_rect(&updating, "Updating FileList").unwrap().top() > 650.);
         drop(tx);
         app.tick_shared_filelist(&ctx);
         let failed = frame(&mut app, vec![]);
-        assert_eq!(text_rect(&failed, "Auto-update…").unwrap().center(), button);
+        assert_eq!(text_rect(&failed, "File List...").unwrap().center(), button);
         assert!(text_rect(&failed, "Automatic update paused").unwrap().top() > 650.);
         drop(app);
         fs::remove_dir_all(root).unwrap();
@@ -946,7 +1047,9 @@ mod tests {
             });
             // Let the click suppression and hover delay expire without sleeping.
             let mut time = 0.0;
+            let creation = std::cell::Cell::new(false);
             let mut frame = |events| {
+                app.shell.runtime.use_filelist = !creation.get();
                 time += 0.4;
                 ctx.run_ui(
                     egui::RawInput {
@@ -985,7 +1088,7 @@ mod tests {
                 ]
             };
             frame(vec![]);
-            let open = text(&frame(vec![]), "Auto-update…")
+            let open = text(&frame(vec![]), "File List...")
                 .0
                 .visual_bounding_rect()
                 .center();
@@ -1036,8 +1139,8 @@ mod tests {
                 );
                 assert!(clip.contains_rect(label.visual_bounding_rect()));
             }
-            let checkbox = |caption: &str| {
-                let (label, clip) = text(&output, caption);
+            let checkbox = |output: &egui::FullOutput, caption: &str| {
+                let (label, clip) = text(output, caption);
                 let row = &label.galley.rows[0];
                 let ink = row
                     .visuals
@@ -1072,7 +1175,9 @@ mod tests {
                 );
                 (icon.center(), label)
             };
-            let mut hover = |pos, expected: &str| {
+            let hover = |frame: &mut dyn FnMut(Vec<egui::Event>) -> egui::FullOutput,
+                         pos,
+                         expected: &str| {
                 frame(vec![egui::Event::PointerMoved(pos)]);
                 frame(vec![]);
                 frame(vec![]);
@@ -1086,8 +1191,9 @@ mod tests {
             };
             let scope = "apply to all PCs using this FileList";
             if enabled {
-                hover(checkbox("Enable auto-update").0, scope);
+                hover(&mut frame, checkbox(&output, "Enable auto-update").0, scope);
                 hover(
+                    &mut frame,
                     text(&output, "Interval (hours)")
                         .0
                         .visual_bounding_rect()
@@ -1095,11 +1201,14 @@ mod tests {
                     scope,
                 );
             }
-            let permission = checkbox("Let this PC update the FileList").0;
-            hover(permission, "only to this PC and this folder");
-            hover(permission, "scheduled updates and Update Now");
-            let (icon, toggle) = checkbox("Enable auto-update on creation");
-            hover(icon, scope);
+            let permission = checkbox(&output, "Let this PC update the FileList").0;
+            hover(&mut frame, permission, "only to this PC and this folder");
+            hover(&mut frame, permission, "scheduled updates and Update Now");
+            creation.set(true);
+            frame(vec![]);
+            let creation_output = frame(vec![]);
+            let (icon, toggle) = checkbox(&creation_output, "Enable auto-update on creation");
+            hover(&mut frame, icon, scope);
             if offset != 0. {
                 assert!(toggle.galley.rows.len() > 1);
             }

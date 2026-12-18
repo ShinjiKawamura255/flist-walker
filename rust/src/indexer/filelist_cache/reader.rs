@@ -96,7 +96,9 @@ impl Cache {
             return None;
         }
         let split = portable || magic == INDEXED || magic == CONTENT;
-        if !split && len > MAX {
+        // Legacy writers never emitted larger images. Keep their allocation bound.
+        const LEGACY_MAX: usize = 128 * 1024 * 1024;
+        if !split && (len > LEGACY_MAX || size > LEGACY_MAX) {
             return None;
         }
         let (head, mut payload) = if split || magic == INLINE_INDEXED || magic == INLINE_CONTENT {
@@ -107,7 +109,7 @@ impl Cache {
         } else {
             return None;
         };
-        let header_limit = if split { MAX_DIRECTORY } else { MAX };
+        let header_limit = if split { MAX_DIRECTORY } else { LEGACY_MAX };
         if !(start.len() + 32..=header_limit).contains(&head) {
             return None;
         }

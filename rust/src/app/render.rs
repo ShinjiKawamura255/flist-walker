@@ -606,28 +606,37 @@ impl FlistWalkerApp {
         ui.add(baseline_button(button))
     }
 
+    pub(super) fn create_filelist_label(&self) -> &'static str {
+        if self.shell.features.filelist.workflow.in_progress {
+            "Create File List (Running...)"
+        } else {
+            "Create File List"
+        }
+    }
+
     pub(super) fn top_action_labels(&self) -> Vec<&'static str> {
         if self.shell.runtime.query_state.history_search_active {
             return vec!["Apply History", "Cancel History Search", "Help"];
         }
 
-        let create_label = if self.shell.features.filelist.workflow.in_progress {
-            "Create File List (Running...)"
-        } else {
-            "Create File List"
-        };
         vec![
             "Open / Execute",
             "Copy Path(s)",
             "Clear Selected",
-            create_label,
-            "Auto-update…",
-            "Refresh Index",
-            "Stop Indexing",
-            "Stop All Indexing",
+            "File List...",
+            "Index...",
             "Presets...",
             "Help",
         ]
+    }
+
+    pub(super) const INDEX_ACTIONS: [&'static str; 3] =
+        ["Refresh Index", "Stop Indexing", "Stop All Indexing"];
+
+    pub(super) fn queue_top_action(&mut self, label: &str) {
+        if let Some(command) = Self::top_action_command(label) {
+            self.queue_render_command(RenderCommand::TopAction(command));
+        }
     }
 
     pub(super) fn top_action_command(label: &str) -> Option<RenderTopActionCommand> {

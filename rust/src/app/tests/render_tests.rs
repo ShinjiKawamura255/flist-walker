@@ -759,7 +759,7 @@ fn top_action_labels_show_history_actions_while_history_search_is_active() {
 }
 
 #[test]
-fn top_action_labels_show_default_create_label_when_idle() {
+fn top_action_labels_group_list_and_index_commands_when_idle() {
     let root = test_root("render-default-actions");
     fs::create_dir_all(&root).expect("create dir");
     let app = FlistWalkerApp::new(root.clone(), 50, String::new());
@@ -770,11 +770,8 @@ fn top_action_labels_show_default_create_label_when_idle() {
             "Open / Execute",
             "Copy Path(s)",
             "Clear Selected",
-            "Create File List",
-            "Auto-update…",
-            "Refresh Index",
-            "Stop Indexing",
-            "Stop All Indexing",
+            "File List...",
+            "Index...",
             "Presets...",
             "Help",
         ]
@@ -789,7 +786,7 @@ fn top_action_labels_show_running_create_label_when_filelist_is_in_progress() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     app.shell.features.filelist.workflow.in_progress = true;
 
-    assert_eq!(app.top_action_labels()[3], "Create File List (Running...)");
+    assert_eq!(app.create_filelist_label(), "Create File List (Running...)");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1437,11 +1434,8 @@ fn gui_surface_snapshot_for_idle_app_is_stable() {
                 "Open / Execute",
                 "Copy Path(s)",
                 "Clear Selected",
-                "Create File List",
-                "Auto-update…",
-                "Refresh Index",
-                "Stop Indexing",
-                "Stop All Indexing",
+                "File List...",
+                "Index...",
                 "Presets...",
                 "Help"
             ],
@@ -1537,11 +1531,8 @@ fn gui_surface_snapshot_exposes_preset_picker_only_while_open() {
             "Open / Execute",
             "Copy Path(s)",
             "Clear Selected",
-            "Create File List",
-            "Auto-update…",
-            "Refresh Index",
-            "Stop Indexing",
-            "Stop All Indexing",
+            "File List...",
+            "Index...",
             "Presets...",
             "Help"
         ])
@@ -1947,11 +1938,8 @@ fn gui_surface_snapshot_for_dialog_state_is_stable() {
                 "Open / Execute",
                 "Copy Path(s)",
                 "Clear Selected",
-                "Create File List",
-                "Auto-update…",
-                "Refresh Index",
-                "Stop Indexing",
-                "Stop All Indexing",
+                "File List...",
+                "Index...",
                 "Presets...",
                 "Help"
             ],

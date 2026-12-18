@@ -184,11 +184,11 @@ fn freshness_background_success_keeps_distinct_filelist_root_source_time_and_gen
 fn freshness_initial_indexing_source_is_visible_at_compact_widths() {
     for width in [640.0, 1000.0] {
         for (source, expected) in [
-            (IndexSource::None, "Source: Detecting… · Indexing…"),
-            (IndexSource::Walker, "Source: Walker · Indexing…"),
+            (IndexSource::None, "Source: Detecting... · Indexing..."),
+            (IndexSource::Walker, "Source: Walker · Indexing..."),
             (
                 IndexSource::FileList(PathBuf::from("fixture/FileList.txt")),
-                "Source: FileList (FileList.txt) · Indexing…",
+                "Source: FileList (FileList.txt) · Indexing...",
             ),
         ] {
             let scope = test_settings_scope("freshness-initial-source-visible");

@@ -410,11 +410,8 @@ fn top_toolbar_geometry_preserves_order_baselines_and_query_space() {
         "Open / Execute",
         "Copy Path(s)",
         "Clear Selected",
-        "Create File List",
-        "Auto-update…",
-        "Refresh Index",
-        "Stop Indexing",
-        "Stop All Indexing",
+        "File List...",
+        "Index...",
         "Presets...",
         "Help",
     ];
@@ -457,7 +454,34 @@ fn top_toolbar_geometry_preserves_order_baselines_and_query_space() {
                 assert!(filters.bottom() < query.top() && query.bottom() < actions.top(),
                     "filters, query, actions retain vertical order: {filters:?}, {query:?}, {actions:?}");
                 if size.x == 640.0 {
-                    let (first, _) = painted_text(&output, "Open / Execute");
+                    app.shell.runtime.pinned_paths.insert(test_root("pin"));
+                    let mut output = egui::FullOutput::default();
+                    for _ in 0..4 {
+                        output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| crate::app::render_panels::render_top_panel(&mut app, ui),
+                        );
+                    }
+                    app.shell.runtime.pinned_paths.clear();
+                    assert_toolbar_run(
+                        &output,
+                        &[
+                            "Open selected (1)",
+                            "Copy selected (1)",
+                            "Pinned (1)...",
+                            "Clear Selected",
+                            "File List...",
+                            "Index...",
+                            "Presets...",
+                            "Help",
+                        ],
+                        screen,
+                        scale,
+                    );
+                    let (first, _) = painted_text(&output, "Open selected (1)");
                     let (last, _) = painted_text(&output, "Help");
                     assert!(
                         last.pos.y > first.pos.y,
@@ -736,7 +760,7 @@ fn ordinary_buttons_keep_a_common_baseline_and_center_cap_height() {
 }
 
 #[test]
-fn auto_update_shares_button_baseline_with_create_even_with_font_offset() {
+fn toolbar_menus_share_baseline_even_with_font_offset() {
     let scope = test_settings_scope("auto-update-ink");
     let mut app = scope.app(test_root("auto-update-ink"), 30, String::new());
     for (scale, offset) in [(1.0, -4.0), (1.25, 0.0), (2.0, 4.0)] {
@@ -754,13 +778,8 @@ fn auto_update_shares_button_baseline_with_create_even_with_font_offset() {
                 },
             );
         }
-        assert_toolbar_run(
-            &output,
-            &["Create File List", "Auto-update…"],
-            screen,
-            scale,
-        );
-        let (text, _) = painted_text(&output, "Auto-update…");
+        assert_toolbar_run(&output, &["File List...", "Index..."], screen, scale);
+        let (text, _) = painted_text(&output, "Index...");
         let ink = text.visual_bounding_rect();
         let frame = output
             .shapes

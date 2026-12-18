@@ -95,7 +95,7 @@ impl FlistWalkerApp {
         let cache = match cache_skip {
             None => "Cache saved next to FileList.txt",
             Some(TooSmall) => "Cache skipped: under 256 KiB",
-            Some(TooLarge) => "Cache skipped: over 128 MiB",
+            Some(TooLarge) => "Cache skipped: over 256 MiB",
             Some(SourceUnavailable) => "Cache skipped: cannot identify or read FileList",
             Some(Storage) => "Cache skipped: check cache locations and permissions",
             Some(SharedStorage) => "Local cache saved. Shared cache skipped: check for conflicting files or permissions",

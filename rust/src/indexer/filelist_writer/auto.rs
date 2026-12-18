@@ -252,7 +252,7 @@ fn run_with(
             return finish(
                 info,
                 false,
-                "FileList checked. Review settings in Auto-update…",
+                "FileList checked. Review settings in File List...",
             );
         }
         Action::Permit(enable) => {

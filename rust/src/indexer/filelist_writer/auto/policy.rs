@@ -219,7 +219,7 @@ impl Policy {
         );
         ensure!(
             data.len() + body.len() <= LIMIT,
-            "Managed FileList exceeds 128 MiB"
+            "Managed FileList exceeds 256 MiB"
         );
         data.extend(body);
         Ok(data)
