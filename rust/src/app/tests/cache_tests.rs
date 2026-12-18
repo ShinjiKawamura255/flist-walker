@@ -1073,6 +1073,48 @@ fn run_sort_input_frame(ctx: &egui::Context, app: &mut FlistWalkerApp, keys: &[e
     );
 }
 
+fn queue_metadata_sort_replacement(
+    app: &mut FlistWalkerApp,
+    ctx: &egui::Context,
+    small: &Path,
+    large: &Path,
+    change: bool,
+    pinned: bool,
+) -> crate::app::worker::channel::BoundedReceiver<ActionRequest> {
+    fs::write(small, b"x").unwrap();
+    fs::write(large, b"much larger file").unwrap();
+    app.shell.ui.show_preview = false;
+    app.shell.runtime.emacs_keybindings_enabled = true;
+    app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![
+        file_entry(small.to_owned()),
+        file_entry(large.to_owned()),
+    ]);
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    let (answers, answers_rx) = mpsc::channel();
+    app.shell.search.rx = answers_rx;
+    let (actions, recorded) = bounded_request_channel::<ActionRequest>(4);
+    app.shell.worker_bus.action.tx = actions;
+    app.enqueue_search_request();
+    answers
+        .send(sort_transition_response(&rx.try_recv().unwrap()))
+        .unwrap();
+    run_sort_input_frame(ctx, app, &[]);
+    assert_eq!(app.shell.runtime.results[0].0, small);
+    if pinned {
+        app.toggle_pin_current();
+    }
+    app.select_result_sort_mode(if change {
+        ResultSortMode::SizeDesc
+    } else {
+        ResultSortMode::SizeAsc
+    });
+    answers
+        .send(sort_transition_response(&rx.try_recv().unwrap()))
+        .unwrap();
+    recorded
+}
+
 #[test]
 fn gui_metadata_sort_enter_uses_only_the_last_painted_selection_or_pins() {
     use egui::Key;
@@ -1089,37 +1131,10 @@ fn gui_metadata_sort_enter_uses_only_the_last_painted_selection_or_pins() {
         fs::create_dir_all(&root).unwrap();
         let small = root.join("item.txt");
         let large = root.join("item-long-name.txt");
-        fs::write(&small, b"x").unwrap();
-        fs::write(&large, b"much larger file").unwrap();
         let mut app = settings.app(root.clone(), 1, "item".into());
-        app.shell.ui.show_preview = false;
-        app.shell.runtime.emacs_keybindings_enabled = true;
-        app.shell.runtime.committed_for_test_mut().entries =
-            Arc::new(vec![file_entry(small.clone()), file_entry(large.clone())]);
-        let (tx, rx) = mpsc::channel();
-        app.shell.search.tx = tx;
-        let (answers, answers_rx) = mpsc::channel();
-        app.shell.search.rx = answers_rx;
-        let (actions, recorded) = bounded_request_channel::<ActionRequest>(4);
-        app.shell.worker_bus.action.tx = actions;
-        app.enqueue_search_request();
-        answers
-            .send(sort_transition_response(&rx.try_recv().unwrap()))
-            .unwrap();
         let ctx = egui::Context::default();
-        run_sort_input_frame(&ctx, &mut app, &[]);
-        assert_eq!(app.shell.runtime.results[0].0, small);
-        if pinned {
-            app.toggle_pin_current();
-        }
-        app.select_result_sort_mode(if change {
-            ResultSortMode::SizeDesc
-        } else {
-            ResultSortMode::SizeAsc
-        });
-        answers
-            .send(sort_transition_response(&rx.try_recv().unwrap()))
-            .unwrap();
+        let recorded =
+            queue_metadata_sort_replacement(&mut app, &ctx, &small, &large, change, pinned);
         let mut keys = pin_key.into_iter().collect::<Vec<_>>();
         keys.push(Key::Enter);
         run_sort_input_frame(&ctx, &mut app, &keys);
@@ -1200,6 +1215,44 @@ fn gui_metadata_sort_move_pin_checks_the_last_painted_destination() {
             assert_eq!(recorded.try_recv().unwrap().paths, vec![b]);
         }
         assert!(recorded.try_recv().is_err(), "unexpected action");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn input_ownership_metadata_sort_copy_requires_painted_selection_or_pins() {
+    use super::support::copied;
+    for (change, pinned) in [(true, false), (false, false), (true, true)] {
+        let settings = test_settings_scope("sort-copy");
+        let root = test_root("sort-copy");
+        fs::create_dir_all(&root).unwrap();
+        let small = root.join("item.txt");
+        let large = root.join("item-long-name.txt");
+        let mut app = settings.app(root.clone(), 1, "item".into());
+        let ctx = egui::Context::default();
+        let recorded =
+            queue_metadata_sort_replacement(&mut app, &ctx, &small, &large, change, pinned);
+        let copy = |app: &mut FlistWalkerApp| {
+            copied(ctx.run_ui(
+                egui::RawInput {
+                    modifiers: gui_shortcut_modifiers(true),
+                    events: vec![egui::Event::Copy],
+                    ..Default::default()
+                },
+                |ui| {
+                    app.poll_search_response();
+                    app.run_ui_frame(ui);
+                },
+            ))
+        };
+        let first = copy(&mut app);
+        if change && !pinned {
+            assert!(first.is_empty());
+            assert_eq!(copy(&mut app), vec![normalize_path_for_display(&large)]);
+        } else {
+            assert_eq!(first, vec![normalize_path_for_display(&small)]);
+        }
+        assert!(recorded.try_recv().is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

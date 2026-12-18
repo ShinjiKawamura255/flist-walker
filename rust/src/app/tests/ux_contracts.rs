@@ -1,5 +1,6 @@
 //! GUI contract tests use real pointer/key events and capture worker requests at the channel.
 //! They do not use render probes that short-circuit production callbacks or launch OS actions.
+use super::support::{copied, key_event};
 use super::*;
 use crate::app::tab_state::TabResourceTransition;
 
@@ -550,5 +551,516 @@ fn ux_contract_pin_indicator_tracks_repeated_tab_and_hidden_pins() {
         let pos = text_rect(&output, |text| text == "Pinned (2)...").center();
         gui.click(&mut app, pos, egui::Modifiers::NONE);
         assert!(app.shell.ui.selection_inspector.is_some());
+    }
+}
+
+fn release_key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers,
+    }
+}
+
+#[test]
+fn input_ownership_popup_blocks_background_actions_until_closed() {
+    use egui::{Key, Modifiers as M};
+    for label in [
+        "Score",
+        "Shown results",
+        "File List...",
+        "Index...",
+        "Depth",
+    ] {
+        let scope = test_settings_scope("popup-keys");
+        let root = test_root("popup-keys");
+        let mut app = scope.app(root.clone(), 50, "item".into());
+        prepare(&mut app, &[root.join("item1.txt"), root.join("item2.txt")]);
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        let pin = root.join("hidden.txt");
+        app.shell.runtime.pinned_paths.insert(pin.clone());
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        for (key, mods) in [
+            (Key::ArrowDown, M::NONE),
+            (Key::Enter, M::NONE),
+            (Key::Enter, M::SHIFT),
+            (Key::J, M::CTRL),
+            (Key::M, M::CTRL),
+            (Key::Tab, M::NONE),
+            (Key::Tab, M::SHIFT),
+            (Key::I, M::CTRL),
+            (Key::G, M::CTRL),
+            (Key::Escape, M::NONE),
+        ] {
+            if !egui::Popup::is_any_open(&gui.ctx) {
+                let out = gui.idle(&mut app);
+                let pos = text_rect(&out, |s| {
+                    if label == "Depth" {
+                        s.starts_with("Depth")
+                    } else {
+                        s == label
+                    }
+                })
+                .center();
+                gui.click(&mut app, pos, M::NONE);
+                gui.idle(&mut app);
+            }
+            assert!(egui::Popup::is_any_open(&gui.ctx), "{label} before {key:?}");
+            gui.frame(
+                &mut app,
+                vec![key_event(key, mods), release_key(key, mods)],
+                mods,
+            );
+            assert!(rx.try_recv().is_err(), "{label} dispatched {key:?}");
+            assert_eq!(
+                app.shell.runtime.query_state.query, "item",
+                "{label} {key:?}"
+            );
+            assert_eq!(app.shell.runtime.current_row, Some(0), "{label} {key:?}");
+            assert_eq!(app.shell.runtime.pinned_paths.len(), 1, "{label} {key:?}");
+            assert!(app.shell.runtime.pinned_paths.contains(&pin));
+        }
+        assert!(!egui::Popup::is_any_open(&gui.ctx), "{label} Escape");
+        gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+        assert_eq!(rx.try_recv().unwrap().paths, vec![pin]);
+    }
+}
+
+#[test]
+fn input_ownership_ime_preedit_and_commit_do_not_activate_results() {
+    use egui::{Event, ImeEvent, Key, Modifiers as M};
+    for (key, mods) in [
+        (Key::Enter, M::NONE),
+        (Key::Enter, M::SHIFT),
+        (Key::J, M::CTRL),
+        (Key::M, M::CTRL),
+    ] {
+        let scope = test_settings_scope("ime-activation");
+        let root = test_root("ime-activation");
+        let mut app = scope.app(root.clone(), 50, "item".into());
+        prepare(&mut app, &[root.join("item.txt")]);
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        let pin = root.join("hidden.txt");
+        app.shell.runtime.pinned_paths.insert(pin.clone());
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        let preedit = Event::Ime(ImeEvent::Preedit {
+            text: "か".into(),
+            active_range_chars: None,
+        });
+        let commit = || Event::Ime(ImeEvent::Commit("蚊".into()));
+        for events in [
+            vec![preedit, key_event(key, mods)],
+            vec![key_event(key, mods)],
+            vec![commit(), key_event(key, mods)],
+            vec![key_event(key, mods), commit()],
+        ] {
+            gui.frame(&mut app, events, mods);
+            assert!(rx.try_recv().is_err(), "IME leaked {key:?}");
+        }
+        assert!(!app.shell.ui.ime_composition_active);
+        assert_eq!(app.shell.runtime.query_state.query, "item蚊蚊");
+        gui.idle(&mut app);
+        // egui marks a second down event without an intervening release as a repeat.
+        for _ in 0..2 {
+            gui.frame(&mut app, vec![key_event(key, mods)], mods);
+            assert!(rx.try_recv().is_err(), "held IME key leaked {key:?}");
+        }
+        gui.frame(
+            &mut app,
+            vec![release_key(key, mods), key_event(key, mods)],
+            mods,
+        );
+        assert_eq!(rx.try_recv().unwrap().paths, vec![pin.clone()]);
+        assert!(rx.try_recv().is_err());
+        // Repeating a press that started on Results retains ordinary action behavior.
+        gui.frame(&mut app, vec![key_event(key, mods)], mods);
+        assert_eq!(rx.try_recv().unwrap().paths, vec![pin]);
+    }
+}
+
+#[test]
+fn input_ownership_copy_button_checks_press_and_release_across_repaints() {
+    use egui::{Event, Modifiers as M};
+    for repaint in [false, true] {
+        let scope = test_settings_scope("copy-press");
+        let root = test_root("copy-press");
+        let mut app = scope.app(root.clone(), 50, "item".into());
+        let a = root.join("item1.txt");
+        let b = root.join("item2.txt");
+        prepare(&mut app, &[a.clone(), b.clone()]);
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        let out = gui.idle(&mut app);
+        let pos = text_rect(&out, |s| s == "Copy Path(s)").center();
+        let hit = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        gui.frame(&mut app, vec![Event::PointerMoved(pos), hit(true)], M::NONE);
+        app.replace_results_snapshot(vec![(b.clone(), 1.), (a, 0.)], false);
+        if repaint {
+            gui.idle(&mut app);
+        }
+        assert!(copied(gui.frame(&mut app, vec![hit(false)], M::NONE)).is_empty());
+        assert_eq!(
+            copied(gui.click(&mut app, pos, M::NONE)),
+            vec![normalize_path_for_display(&b)]
+        );
+    }
+}
+
+#[test]
+fn input_ownership_copy_after_movement_checks_the_painted_destination() {
+    use egui::{Event, Key, Modifiers as M};
+    let scope = test_settings_scope("copy-move");
+    let root = test_root("copy-move");
+    let mut app = scope.app(root.clone(), 50, "item".into());
+    let a = root.join("item1.txt");
+    let b = root.join("item2.txt");
+    let c = root.join("item3.txt");
+    prepare(&mut app, &[a.clone(), b.clone()]);
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    gui.idle(&mut app);
+    let copy = |gui: &mut Gui, app: &mut FlistWalkerApp| {
+        copied(gui.frame(
+            app,
+            vec![key_event(Key::ArrowDown, M::NONE), Event::Copy],
+            gui_shortcut_modifiers(true),
+        ))
+    };
+    assert_eq!(
+        copy(&mut gui, &mut app),
+        vec![normalize_path_for_display(&b)]
+    );
+    gui.frame(&mut app, vec![key_event(Key::ArrowUp, M::NONE)], M::NONE);
+    app.replace_results_snapshot(vec![(a, 1.), (c, 0.)], false);
+    assert!(copy(&mut gui, &mut app).is_empty());
+    assert_eq!(app.shell.runtime.current_row, Some(1));
+}
+
+#[test]
+fn input_ownership_popup_tab_cannot_activate_background_toolbar() {
+    use egui::{Key, Modifiers as M};
+    let scope = test_settings_scope("popup-tab");
+    let root = test_root("popup-tab");
+    let mut app = scope.app(root.clone(), 50, "item".into());
+    prepare(&mut app, &[root.join("item.txt")]);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    let out = gui.idle(&mut app);
+    let pos = text_rect(&out, |s| s == "Score").center();
+    gui.click(&mut app, pos, M::NONE);
+    let out = gui.idle(&mut app);
+    let name = text_rect(&out, |s| s == ResultSortMode::NameAsc.label()).center();
+    for _ in 0..30 {
+        gui.frame(&mut app, vec![key_event(Key::Tab, M::NONE)], M::NONE);
+        assert!(egui::Popup::is_any_open(&gui.ctx));
+        if let Some(widget) = gui
+            .ctx
+            .memory(|m| m.focused())
+            .and_then(|id| gui.ctx.read_response(id))
+        {
+            assert!(
+                egui::Popup::is_id_open(&gui.ctx, widget.layer_id.id),
+                "Tab left popup: {:?}",
+                widget.rect
+            );
+            if widget.rect.contains(name) && widget.rect.height() < 36. {
+                gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+                assert!(rx.try_recv().is_err());
+                assert_eq!(app.shell.runtime.result_sort_mode, ResultSortMode::NameAsc);
+                // Some ComboBox selections leave the menu open until Escape.
+                if egui::Popup::is_any_open(&gui.ctx) {
+                    gui.frame(&mut app, vec![key_event(Key::Escape, M::NONE)], M::NONE);
+                }
+                assert!(!egui::Popup::is_any_open(&gui.ctx));
+                gui.idle(&mut app);
+                gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+                assert!(rx.try_recv().is_err(), "held popup Enter activated Results");
+                gui.frame(&mut app, vec![release_key(Key::Enter, M::NONE)], M::NONE);
+                gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+                assert_eq!(rx.try_recv().unwrap().paths, vec![root.join("item.txt")]);
+                assert!(rx.try_recv().is_err());
+                return;
+            }
+        }
+    }
+    panic!("Tab did not reach the sort options");
+}
+
+#[test]
+fn input_ownership_ime_focus_loss_resumes_shortcuts_without_a_commit() {
+    use egui::{Event, ImeEvent, Key, Modifiers as M};
+    let scope = test_settings_scope("ime-focus-loss");
+    let root = test_root("ime-focus-loss");
+    let mut app = scope.app(root.clone(), 50, "item".into());
+    let second = root.join("item2.txt");
+    prepare(&mut app, &[root.join("item1.txt"), second.clone()]);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    gui.ctx
+        .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+    gui.frame(
+        &mut app,
+        vec![Event::Ime(ImeEvent::Preedit {
+            text: "か".into(),
+            active_range_chars: None,
+        })],
+        M::NONE,
+    );
+    assert!(app.shell.ui.ime_composition_active);
+    assert_eq!(app.shell.runtime.query_state.query, "itemか");
+    gui.ctx
+        .memory_mut(|m| m.surrender_focus(app.shell.ui.query_input_id));
+    gui.idle(&mut app);
+    assert!(!app.shell.ui.ime_composition_active);
+    assert_eq!(app.shell.runtime.query_state.query, "item");
+    commit_query_history_for_test(&mut app);
+    assert!(!app
+        .shell
+        .runtime
+        .query_state
+        .query_history
+        .iter()
+        .any(|q| q.contains("か")));
+    gui.frame(&mut app, vec![key_event(Key::ArrowDown, M::NONE)], M::NONE);
+    assert_eq!(app.shell.runtime.current_row, Some(1));
+    gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+    assert_eq!(rx.try_recv().unwrap().paths, vec![second]);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn input_ownership_abandoned_preedit_never_replaces_another_query() {
+    use egui::{Event, ImeEvent, Modifiers as M};
+    for case in ["replacement", "tab", "empty", "same_text"] {
+        let scope = test_settings_scope("ime-owner");
+        let root = test_root("ime-owner");
+        let mut app = scope.app(root.clone(), 50, "item".into());
+        prepare(&mut app, &[root.join("item1.txt"), root.join("item2.txt")]);
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        let preedit = |s: &str| {
+            Event::Ime(ImeEvent::Preedit {
+                text: s.to_string(),
+                active_range_chars: None,
+            })
+        };
+        for text in ["か", "かな"] {
+            gui.frame(&mut app, vec![preedit(text)], M::NONE);
+            assert!(app.shell.ui.ime_composition_active);
+        }
+        match case {
+            "replacement" => {
+                app.shell.runtime.query_state.query = "new".into();
+                app.mark_query_edited();
+                gui.ctx
+                    .memory_mut(|m| m.surrender_focus(app.shell.ui.query_input_id));
+                gui.idle(&mut app);
+                assert_eq!(app.shell.runtime.query_state.query, "new");
+            }
+            "same_text" => {
+                // An independent query replacement may be textually identical.
+                app.shell.runtime.query_state.query = "itemかな".into();
+                app.mark_query_edited();
+                gui.ctx
+                    .memory_mut(|m| m.surrender_focus(app.shell.ui.query_input_id));
+                gui.idle(&mut app);
+                assert!(!app.shell.ui.ime_composition_active);
+                assert_eq!(app.shell.runtime.query_state.query, "itemかな");
+                continue;
+            }
+            "tab" => {
+                app.create_new_tab();
+                app.shell.runtime.query_state.query = "other".into();
+                gui.idle(&mut app);
+                assert_eq!(app.shell.runtime.query_state.query, "other");
+                app.switch_to_tab_index(0);
+                assert_eq!(app.shell.runtime.query_state.query, "item");
+            }
+            "empty" => {
+                gui.frame(&mut app, vec![preedit("")], M::NONE);
+                assert_eq!(app.shell.runtime.query_state.query, "item");
+            }
+            _ => unreachable!(),
+        }
+        assert!(!app.shell.ui.ime_composition_active);
+        commit_query_history_for_test(&mut app);
+        assert!(app
+            .shell
+            .runtime
+            .query_state
+            .query_history
+            .iter()
+            .all(|q| !q.contains('か')));
+    }
+}
+
+#[test]
+fn input_ownership_ime_keeps_committed_part_before_next_preedit() {
+    use egui::{
+        text::{CCursor, CCursorRange},
+        widgets::text_edit::TextEditState,
+        Event, ImeEvent, Modifiers as M,
+    };
+    let preedit = |s: &str| {
+        Event::Ime(ImeEvent::Preedit {
+            text: s.into(),
+            active_range_chars: None,
+        })
+    };
+    for (initial, range, accepted, expected, caret, delayed) in [
+        (
+            "item",
+            4..4,
+            Some(Event::Ime(ImeEvent::Commit("蚊".into()))),
+            "item蚊",
+            5..5,
+            None,
+        ),
+        (
+            "あXYZい",
+            1..4,
+            Some(Event::Ime(ImeEvent::Commit("蚊".into()))),
+            "あ蚊い",
+            2..2,
+            None,
+        ),
+        (
+            "あXYZい",
+            1..4,
+            Some(Event::Text("日本".into())),
+            "あ日本い",
+            3..3,
+            None,
+        ),
+        ("あXYZい", 1..4, None, "あXYZい", 1..4, Some(preedit(""))),
+        (
+            "あXYZい",
+            1..4,
+            None,
+            "あXYZい",
+            1..4,
+            Some(Event::Ime(ImeEvent::Commit(String::new()))),
+        ),
+    ] {
+        let scope = test_settings_scope("ime-mixed");
+        let root = test_root("ime-mixed");
+        let mut app = scope.app(root.clone(), 50, initial.into());
+        prepare(&mut app, &[root.join("item.txt")]);
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        let id = app.shell.ui.query_input_id;
+        gui.ctx.memory_mut(|m| m.request_focus(id));
+        let mut state = TextEditState::load(&gui.ctx, id).unwrap();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(range.start),
+            CCursor::new(range.end),
+        )));
+        if delayed.is_some() {
+            let mut undoer = state.undoer();
+            undoer.add_undo(&(CCursorRange::default(), "before".to_owned()));
+            state.set_undoer(undoer);
+        }
+        state.store(&gui.ctx, id);
+        if matches!(accepted, Some(Event::Ime(_))) {
+            gui.frame(&mut app, vec![preedit("か")], M::NONE);
+        }
+        let committed = accepted.is_some();
+        let mut events = accepted.into_iter().collect::<Vec<_>>();
+        events.push(preedit("な"));
+        gui.frame(&mut app, events, M::NONE);
+        assert!(app.shell.ui.ime_composition_active);
+        assert!(app.shell.runtime.query_state.query.contains('な'));
+        gui.ctx.memory_mut(|m| m.surrender_focus(id));
+        gui.idle(&mut app);
+        assert_eq!(app.shell.runtime.query_state.query, expected);
+        commit_query_history_for_test(&mut app);
+        if committed {
+            assert_eq!(
+                app.shell.runtime.query_state.query_history.back().unwrap(),
+                expected
+            );
+        }
+        gui.ctx.memory_mut(|m| m.request_focus(id));
+        gui.idle(&mut app);
+        if let Some(event) = delayed.as_ref() {
+            gui.frame(&mut app, vec![event.clone()], M::NONE);
+            assert_eq!(app.shell.runtime.query_state.query, expected, "{event:?}");
+        }
+        let actual = TextEditState::load(&gui.ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap()
+            .as_sorted_char_range();
+        assert_eq!(actual.start.0..actual.end.0, caret);
+        if delayed.is_some() {
+            let primary = M {
+                command: true,
+                ..gui_shortcut_modifiers(false)
+            };
+            gui.frame(&mut app, vec![key_event(egui::Key::Z, primary)], primary);
+            assert_eq!(app.shell.runtime.query_state.query, "before");
+        }
+    }
+}
+
+#[test]
+fn input_ownership_ime_tab_switch_keeps_text_on_the_source_tab() {
+    use egui::{Event, ImeEvent, Key, Modifiers as M};
+    let preedit = |s: &str| {
+        Event::Ime(ImeEvent::Preedit {
+            text: s.into(),
+            active_range_chars: None,
+        })
+    };
+    for (ime_event, expected) in [
+        (Event::Ime(ImeEvent::Commit("蚊".into())), "item蚊"),
+        (preedit("かな"), "item"),
+    ] {
+        let scope = test_settings_scope("ime-tab-input");
+        let root = test_root("ime-tab-input");
+        let mut app = scope.app(root.clone(), 50, "item".into());
+        prepare(&mut app, &[root.join("item1.txt"), root.join("item2.txt")]);
+        app.create_new_tab();
+        app.shell.runtime.query_state.query = "other".into();
+        app.switch_to_tab_index(0);
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        gui.frame(&mut app, vec![preedit("か")], M::NONE);
+        gui.frame(
+            &mut app,
+            vec![ime_event, key_event(Key::Tab, M::CTRL)],
+            M::CTRL,
+        );
+        assert_eq!(app.shell.tabs.active_tab_index(), 1);
+        assert_eq!(app.shell.runtime.query_state.query, "other");
+        assert!(!app.shell.ui.ime_composition_active);
+        gui.frame(&mut app, vec![Event::Text("!".into())], M::NONE);
+        assert_eq!(app.shell.runtime.query_state.query, "other!");
+        app.switch_to_tab_index(0);
+        assert_eq!(app.shell.runtime.query_state.query, expected);
     }
 }

@@ -3,6 +3,119 @@ use crate::text_editing::{char_count, insert_at_char, remove_char_range, selecte
 use eframe::egui;
 
 impl FlistWalkerApp {
+    // TextEdit puts preedit text directly into the live search buffer. Keep
+    // the last committed text until a commit or an explicit empty preedit.
+    pub(in crate::app) fn finish_query_ime_frame(
+        &mut self,
+        before_widget: &str,
+        dirty_before: Option<std::time::Instant>,
+        output: &mut egui::text_edit::TextEditOutput,
+        events: &[egui::Event],
+    ) {
+        use egui::{
+            text::{CCursor, CCursorRange},
+            Event, ImeEvent,
+        };
+        if !output.response.has_focus() {
+            if let Some(cursor) = self.cancel_query_preedit() {
+                // egui keeps the cursor's IME purpose private. Restore a
+                // normal selection so a delayed empty commit cannot erase it.
+                let undoer = output.state.undoer();
+                output.state = egui::text_edit::TextEditState::default();
+                output.state.set_undoer(undoer);
+                output.state.cursor.set_char_range(Some(cursor));
+                output
+                    .state
+                    .clone()
+                    .store(&output.response.ctx, output.response.id);
+            }
+            return;
+        }
+        if !self.shell.ui.ime_composition_active {
+            self.shell.ui.query_preedit = None;
+            return;
+        }
+        let tab_id = self.current_tab_id();
+        if self
+            .shell
+            .ui
+            .query_preedit
+            .as_ref()
+            .is_some_and(|draft| draft.tab_id != tab_id || draft.displayed != before_widget)
+        {
+            self.shell.ui.query_preedit = None;
+            self.shell.ui.ime_composition_active = false;
+            return;
+        }
+        let Some((last, preedit)) =
+            events
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(i, event)| match event {
+                    Event::Ime(ImeEvent::Preedit { text, .. }) => Some((i, text)),
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        // egui selects just the final preedit in character coordinates.
+        // An earlier commit or text entry in the same pass is already part
+        // of the new committed query, even in the middle of a selection.
+        let displayed = &self.shell.runtime.query_state.query;
+        let Some(range) = output
+            .state
+            .cursor
+            .char_range()
+            .filter(|r| r.slice_str(displayed) == preedit)
+        else {
+            return;
+        };
+        let span = range.as_sorted_char_range();
+        let accepted = events[..last].iter().any(|event| {
+            matches!(event,
+            Event::Ime(ImeEvent::Commit(t)) | Event::Text(t) | Event::Paste(t) if !t.is_empty())
+        });
+        if accepted {
+            let mut committed = displayed.clone();
+            remove_char_range(&mut committed, span.start.0, span.end.0);
+            self.shell.ui.query_preedit = Some(super::super::ui_state::QueryPreedit {
+                tab_id,
+                committed,
+                cursor: CCursorRange::one(CCursor::new(span.start.0)),
+                displayed: displayed.clone(),
+                history_dirty_since: self.shell.runtime.query_state.query_history_dirty_since,
+            });
+        } else if let Some(draft) = &mut self.shell.ui.query_preedit {
+            draft.displayed.clone_from(displayed);
+        } else {
+            let suffix_len = char_count(displayed).saturating_sub(span.end.0);
+            let end = char_count(before_widget).saturating_sub(suffix_len);
+            self.shell.ui.query_preedit = Some(super::super::ui_state::QueryPreedit {
+                tab_id,
+                committed: before_widget.to_owned(),
+                cursor: CCursorRange::two(CCursor::new(span.start.0), CCursor::new(end)),
+                displayed: displayed.clone(),
+                history_dirty_since: dirty_before,
+            });
+        }
+    }
+
+    pub(in crate::app) fn cancel_query_preedit(&mut self) -> Option<egui::text::CCursorRange> {
+        self.shell.ui.ime_composition_active = false;
+        let draft = self.shell.ui.query_preedit.take()?;
+        if draft.tab_id != self.current_tab_id()
+            || draft.displayed != self.shell.runtime.query_state.query
+        {
+            return None;
+        }
+        self.shell.runtime.query_state.query = draft.committed;
+        self.mark_query_edited();
+        self.set_query_history_dirty_since(draft.history_dirty_since);
+        self.update_results();
+        Some(draft.cursor)
+    }
+
     pub(in crate::app) fn process_query_input_events(
         &mut self,
         ctx: &egui::Context,
@@ -30,6 +143,7 @@ impl FlistWalkerApp {
 
         for event in events {
             match event {
+                egui::Event::Ime(_) if !query_focused => {}
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
                     let was_active = self.shell.ui.ime_composition_active;
                     self.shell.ui.ime_composition_active = !text.is_empty();

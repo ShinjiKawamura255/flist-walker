@@ -540,6 +540,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         }
         let events = ctx.input(|i| i.events.clone());
         if !editing_history_search {
+            let dirty_before = app.shell.runtime.query_state.query_history_dirty_since;
             let (query_event_changed, query_cursor_after_fallback) = app
                 .process_query_input_events(
                     &ctx,
@@ -549,7 +550,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     output.state.cursor.char_range(),
                 );
             if query_event_changed {
-                app.mark_query_edited();
+                app.mark_query_widget_edited();
                 if output.response.has_focus() {
                     let end = query_cursor_after_fallback
                         .unwrap_or_else(|| char_count(&app.shell.runtime.query_state.query));
@@ -564,7 +565,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 app.update_results();
             }
             if app.apply_emacs_query_shortcuts(&ctx, &mut output, &text_before_widget) {
-                app.mark_query_edited();
+                app.mark_query_widget_edited();
                 app.update_results();
             }
             if output.response.changed() {
@@ -581,13 +582,19 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                         )));
                     output.state.clone().store(&ctx, output.response.id);
                 }
-                app.mark_query_edited();
+                app.mark_query_widget_edited();
                 FlistWalkerApp::append_window_trace(
                     "query_text_changed",
                     &FlistWalkerApp::query_trace_summary(&app.shell.runtime.query_state.query),
                 );
                 app.update_results();
             }
+            app.finish_query_ime_frame(
+                &text_before_widget,
+                dirty_before,
+                &mut output,
+                &events,
+            );
         } else {
             let emacs_text_changed =
                 app.apply_emacs_history_search_shortcuts(&ctx, &mut output, &text_before_widget);
@@ -661,7 +668,8 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 if label == "Presets..." {
                     response = response.on_hover_text(FlistWalkerApp::preset_top_action_tooltip());
                 }
-                if label == "Open / Execute" && count == 0 {
+                let uses_selection = matches!(label, "Open / Execute" | "Copy Path(s)");
+                if uses_selection && count == 0 {
                     // Several repaints can occur between pressing and releasing the button.
                     let press = response.id.with("pressed-selection");
                     if ui.input(|i| i.pointer.primary_pressed())
@@ -678,7 +686,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 if !response.clicked() {
                     continue;
                 }
-                if label == "Open / Execute" && !app.selection_matches_paint() {
+                if uses_selection && !app.selection_matches_paint() {
                     continue;
                 }
                 app.queue_top_action(label);

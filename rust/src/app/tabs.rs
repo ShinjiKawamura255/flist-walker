@@ -262,6 +262,7 @@ impl FlistWalkerApp {
     }
 
     fn deactivate_active_tab_for_transition_at(&mut self, now: Instant) -> usize {
+        self.cancel_query_preedit();
         self.clear_tab_drag_state();
         let previous_active = self.shell.tabs.active_tab_index();
         let revalidate_preview = self.paged_preview_view.revalidate_pending;

@@ -947,7 +947,14 @@ fn depth_popup_owns_numeric_editor_keys_until_closed() {
             (Key::M, emacs_shortcut_modifiers(false)),
             (Key::Tab, Modifiers::NONE),
         ] {
-            frame(&mut app, vec![key(code, modifiers)]);
+            let release = Event::Key {
+                key: code,
+                modifiers,
+                pressed: false,
+                repeat: false,
+                physical_key: None,
+            };
+            frame(&mut app, vec![key(code, modifiers), release]);
             assert!(rx.try_recv().is_err(), "unexpected action for {code:?}");
             assert_eq!(app.shell.runtime.pinned_paths.len(), usize::from(pin));
         }

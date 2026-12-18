@@ -381,3 +381,25 @@ pub(crate) fn settle_root_browse(app: &mut FlistWalkerApp) {
         std::thread::yield_now();
     }
 }
+
+pub(super) fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+pub(super) fn copied(output: egui::FullOutput) -> Vec<String> {
+    output
+        .platform_output
+        .commands
+        .into_iter()
+        .filter_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        })
+        .collect()
+}

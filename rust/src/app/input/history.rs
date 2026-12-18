@@ -117,6 +117,15 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn mark_query_edited(&mut self) {
+        // A new edit supersedes an outstanding preedit even when the strings
+        // happen to match. The IME widget updates its own draft separately.
+        if self.shell.ui.query_preedit.take().is_some() {
+            self.shell.ui.ime_composition_active = false;
+        }
+        self.mark_query_widget_edited();
+    }
+
+    pub(in crate::app) fn mark_query_widget_edited(&mut self) {
         self.shell.ui.search_assist.note_query_edit();
         self.shell.runtime.query_state.search_error = None;
         self.shell.tabs.mark_active_tab_meaningfully_engaged();

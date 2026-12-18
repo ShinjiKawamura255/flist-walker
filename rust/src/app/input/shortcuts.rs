@@ -1,4 +1,7 @@
-use super::super::FlistWalkerApp;
+use super::super::{
+    render::{RenderCommand, RenderTabBarCommand},
+    FlistWalkerApp,
+};
 use eframe::egui;
 
 impl FlistWalkerApp {
@@ -17,7 +20,61 @@ impl FlistWalkerApp {
         }
     }
 
+    // A press accepted by a popup or IME cannot turn into an action when
+    // its owner disappears. Preserve event order for release + new press.
+    fn suppress_held_accept_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Event, Key};
+        let reserved = egui::Popup::is_any_open(ctx) || self.query_composing(ctx);
+        let held = &mut self.shell.ui.held_accept_keys;
+        if !reserved && held.is_empty() {
+            return;
+        }
+        let emacs = self.shell.runtime.emacs_keybindings_enabled;
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                match event {
+                    Event::Key {
+                        key,
+                        pressed: false,
+                        ..
+                    } => {
+                        held.remove(key);
+                    }
+                    Event::Key {
+                        key,
+                        modifiers,
+                        pressed: true,
+                        ..
+                    } => {
+                        if held.contains(key) {
+                            return false;
+                        }
+                        if reserved
+                            && (*key == Key::Enter
+                                || (emacs && modifiers.ctrl && matches!(key, Key::J | Key::M)))
+                        {
+                            held.insert(*key);
+                        }
+                    }
+                    Event::WindowFocused(false) => held.clear(),
+                    _ => {}
+                }
+                true
+            });
+        });
+    }
+
+    pub(in crate::app) fn query_composing(&self, ctx: &egui::Context) -> bool {
+        self.shell.ui.ime_composition_active
+            || ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Ime(_)))
+            })
+    }
+
     pub(in crate::app) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        self.suppress_held_accept_keys(ctx);
         let restore_query_after_held_escape = self.suppress_held_preview_exit(ctx);
         if self.handle_selection_inspector_shortcuts(ctx) {
             return;
@@ -46,10 +103,25 @@ impl FlistWalkerApp {
         if self.shell.features.presets.picker.open && self.handle_preset_picker_shortcuts(ctx) {
             return;
         }
-        // The popup renders later in this frame. Leave its key events for
-        // DragValue, including Enter when committing a typed depth.
-        if egui::Popup::is_id_open(ctx, Self::depth_popup_id()) {
-            return;
+        // Check before rendering so a popup owns its closing frame too.
+        // Leave widget input intact (e.g. Enter commits the depth editor).
+        if egui::Popup::is_any_open(ctx) {
+            // egui can move focus out of a popup via Tab/arrows. Enter and
+            // Space synthesize clicks independently of application shortcuts.
+            if let Some(widget) = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id))
+            {
+                if !egui::Popup::is_id_open(ctx, widget.layer_id.id) {
+                    widget.surrender_focus();
+                }
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)) {
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            }
+            if !self.is_root_dropdown_open(ctx) {
+                return;
+            }
         }
         if self.handle_help_dialog_shortcuts(ctx) {
             return;
@@ -62,13 +134,7 @@ impl FlistWalkerApp {
         if restore_query_after_held_escape
             && !self.shell.runtime.query_state.is_history_search_active()
             && !self.is_root_dropdown_open(ctx)
-            && !self.shell.ui.ime_composition_active
-            && !ctx.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::Ime(_)))
-            })
+            && !self.query_composing(ctx)
         {
             self.clear_unfocus_query_request();
             self.request_focus_query();
@@ -334,27 +400,7 @@ impl FlistWalkerApp {
         ctx: &egui::Context,
         query_focused: bool,
     ) -> bool {
-        let blocked = self.shell.runtime.query_state.is_history_search_active()
-            || self.shell.ui.ime_composition_active
-            || ctx.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, egui::Event::Ime(_)))
-            })
-            || self.is_root_dropdown_open(ctx);
-        if blocked {
-            if self.paged_preview_view.controls_focused
-                && (self.shell.ui.ime_composition_active
-                    || ctx.input(|input| {
-                        input
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, egui::Event::Ime(_)))
-                    }))
-            {
-                return true;
-            }
+        if self.shell.runtime.query_state.is_history_search_active() {
             return false;
         }
         if self.paged_preview_for_current().is_none() && !self.preview_controls_loading_current() {
@@ -446,31 +492,30 @@ impl FlistWalkerApp {
         let pin = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
             || ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab))
             || self.consume_emacs_shortcut(ctx, egui::Key::I, false);
-        if pin && self.current_row_matches_paint() && self.pin_destination_matches_paint() {
+        if pin && self.current_row_matches_paint() && self.row_destination_matches_paint() {
             self.toggle_pin_current_from_tab();
         }
         true
     }
 
-    fn consume_copy_event_shortcut(ctx: &egui::Context) -> bool {
+    // egui-winit can deliver Event::Copy instead of Key::C. When both
+    // arrive, the key still identifies the chord after Shift is released.
+    fn consume_path_copy_shortcut(ctx: &egui::Context) -> bool {
+        let key = Self::consume_gui_shortcut(ctx, egui::Key::C, true);
         let modifiers = ctx.input(|i| i.modifiers);
         #[cfg(target_os = "macos")]
         let primary_pressed = modifiers.mac_cmd || modifiers.command;
         #[cfg(not(target_os = "macos"))]
         let primary_pressed = modifiers.ctrl || modifiers.command;
 
-        if !primary_pressed || !modifiers.shift {
+        if !(key || primary_pressed && modifiers.shift) {
             return false;
         }
 
         ctx.input_mut(|i| {
-            let mut consumed = false;
-            i.events.retain(|event| {
-                let is_copy_event = matches!(event, egui::Event::Copy);
-                consumed |= is_copy_event;
-                !is_copy_event
-            });
-            consumed
+            let before = i.events.len();
+            i.events.retain(|event| !matches!(event, egui::Event::Copy));
+            key || i.events.len() != before
         })
     }
 
@@ -617,7 +662,7 @@ impl FlistWalkerApp {
             match command {
                 Command::Move(delta) => self.move_row(delta),
                 Command::Pin { tab } => {
-                    if initial_selection_matches && self.pin_destination_matches_paint() {
+                    if initial_selection_matches && self.row_destination_matches_paint() {
                         self.toggle_pin_current_from_tab();
                     }
                     if !tab {
@@ -660,16 +705,43 @@ impl FlistWalkerApp {
             }
             if self.consume_gui_cancel(ctx) {
                 self.close_root_dropdown(ctx);
-                return;
             }
+            return;
         }
 
+        // The TextEdit updates composition state later in this frame. Keep
+        // Commit/Preedit, but don't let Enter surrender focus before Commit.
+        let composing = self.query_composing(ctx);
+        if composing {
+            ctx.input_mut(|input| {
+                input.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                })
+            });
+        }
+
+        // The source editor must consume this frame's IME events before
+        // replacing its query buffer. Pointer tab changes already run here.
+        let tab_command = |app: &mut Self, command| {
+            if composing {
+                app.queue_render_command(RenderCommand::TabBar(command));
+            } else {
+                app.dispatch_tab_bar_command(command);
+            }
+        };
         if Self::consume_gui_shortcut(ctx, egui::Key::T, true) {
-            self.restore_recently_closed_tab();
+            tab_command(self, RenderTabBarCommand::RestoreClosedTab);
             return;
         }
         if Self::consume_gui_shortcut(ctx, egui::Key::T, false) {
-            self.create_new_tab();
+            tab_command(self, RenderTabBarCommand::CreateNewTab);
             return;
         }
         // Regression guard: focused query editing owns Ctrl+W before the global tab
@@ -684,15 +756,15 @@ impl FlistWalkerApp {
             && !cfg!(target_os = "macos");
         if !ctrl_w_reserved_for_search_edit && Self::consume_gui_shortcut(ctx, egui::Key::W, false)
         {
-            self.close_active_tab();
+            tab_command(self, RenderTabBarCommand::CloseActiveTab);
             return;
         }
         if Self::consume_tab_switch_shortcut(ctx, egui::Key::Tab, true) {
-            self.activate_previous_tab();
+            tab_command(self, RenderTabBarCommand::PreviousTab);
             return;
         }
         if Self::consume_tab_switch_shortcut(ctx, egui::Key::Tab, false) {
-            self.activate_next_tab();
+            tab_command(self, RenderTabBarCommand::NextTab);
             return;
         }
         for (shortcut_number, key) in [
@@ -707,9 +779,17 @@ impl FlistWalkerApp {
             (9, egui::Key::Num9),
         ] {
             if Self::consume_gui_shortcut(ctx, key, false) {
-                self.activate_tab_shortcut(shortcut_number);
+                tab_command(self, RenderTabBarCommand::NumberedTab(shortcut_number));
                 return;
             }
+        }
+        if composing {
+            return;
+        }
+        if !self.shell.runtime.query_state.is_history_search_active()
+            && Self::consume_path_copy_shortcut(ctx)
+        {
+            self.shell.ui.pending_copy_shortcut = self.selection_matches_paint();
         }
         if self.handle_preview_controls_shortcuts(ctx, query_focused) {
             return;
@@ -762,13 +842,6 @@ impl FlistWalkerApp {
                 ctx.memory_mut(|m| m.request_focus(self.shell.ui.query_input_id));
             }
         }
-        if Self::consume_gui_shortcut(ctx, egui::Key::C, true)
-            || Self::consume_copy_event_shortcut(ctx)
-        {
-            // Regression guard: egui-winit may translate Ctrl/Cmd+Shift+C into
-            // Event::Copy before widgets see Key::C; keep both paths as path-copy.
-            self.shell.ui.pending_copy_shortcut = true;
-        }
         if self.consume_gui_cancel(ctx) {
             self.clear_query_and_selection();
         }
@@ -781,9 +854,6 @@ impl FlistWalkerApp {
             self.execute_selected();
         }
 
-        if self.shell.ui.ime_composition_active {
-            return;
-        }
         // Regression guard: query focus must not disable row movement/pin toggle/execute shortcuts.
         if query_focused {
             return;

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 enum PaintTarget {
     ExistingPins,
     Selection,
-    PinDestination,
+    RowDestination,
 }
 
 impl FlistWalkerApp {
@@ -32,8 +32,8 @@ impl FlistWalkerApp {
         self.target_matches_paint(PaintTarget::Selection)
     }
 
-    pub(super) fn pin_destination_matches_paint(&mut self) -> bool {
-        self.target_matches_paint(PaintTarget::PinDestination)
+    pub(super) fn row_destination_matches_paint(&mut self) -> bool {
+        self.target_matches_paint(PaintTarget::RowDestination)
     }
 
     fn target_matches_paint(&mut self, target: PaintTarget) -> bool {
@@ -54,7 +54,7 @@ impl FlistWalkerApp {
                 PaintTarget::Selection => {
                     selected.is_some_and(|(_, path)| Some(path) == painted.as_ref())
                 }
-                PaintTarget::PinDestination => selected.is_some_and(|(row, path)| {
+                PaintTarget::RowDestination => selected.is_some_and(|(row, path)| {
                     let rows = &self.shell.ui.painted_rows;
                     rows.binary_search_by_key(&row, |entry| entry.row)
                         .is_ok_and(|index| rows[index].path == *path)
@@ -213,6 +213,12 @@ impl FlistWalkerApp {
 
     /// 選択 path を clipboard 用文字列へ変換して UI 出力へ流す。
     pub(in crate::app) fn copy_selected_paths(&mut self, ctx: &egui::Context) {
+        if self.selection_matches_paint() {
+            self.copy_paths_to_clipboard(ctx);
+        }
+    }
+
+    fn copy_paths_to_clipboard(&mut self, ctx: &egui::Context) {
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -243,7 +249,18 @@ impl FlistWalkerApp {
             return;
         }
         self.shell.ui.pending_copy_shortcut = false;
-        self.copy_selected_paths(ctx);
-        self.request_focus_query();
+        // The shortcut checked the initial selection before navigation.
+        // A move in the same frame may target another previously visible row.
+        let valid = if self.shell.runtime.pinned_paths.is_empty() {
+            self.row_destination_matches_paint()
+        } else {
+            self.selection_matches_paint()
+        };
+        if valid {
+            self.copy_paths_to_clipboard(ctx);
+        }
+        if !self.paged_preview_view.controls_focused {
+            self.request_focus_query();
+        }
     }
 }
