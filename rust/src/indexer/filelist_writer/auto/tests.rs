@@ -1991,3 +1991,94 @@ fn tc_241_staged_managed_overwrite_filters_and_cancels_before_commit() -> Result
         Ok(())
     })
 }
+
+#[test]
+fn tc_238_case_alias_only_excludes_actual_root_management_files() -> Result<()> {
+    let tmp = TempDir::new("case-variants");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    fs::rename(root.join(GUARD), root.join("renaming"))?;
+    let upper = GUARD.to_ascii_uppercase();
+    fs::rename(root.join("renaming"), root.join(&upper))?;
+    let aliases = root.join(GUARD).exists();
+    let nested = root.join("sub");
+    fs::create_dir(&nested)?;
+    fs::write(nested.join(&upper), [])?;
+    let temp = "..FILELIST-AUTO.CHECKED.12.345.6.TMP";
+    fs::write(root.join(temp), [])?;
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    run(
+        &list,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    let body = fs::read_to_string(&list)?.replace('\\', "/");
+    for name in [&upper[..], temp] {
+        assert_eq!(body.lines().any(|line| line == name), !aliases, "{body}");
+    }
+    assert!(body.lines().any(|line| line == format!("sub/{upper}")));
+    assert!(root.join(temp).is_file());
+    Ok(())
+}
+
+#[test]
+fn tc_241_staged_management_case_alias_keeps_other_kind_rows() -> Result<()> {
+    use crate::entry::EntryKind;
+    let tmp = TempDir::new("managed-case-stage");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    fs::write(&list, Policy::default().render(&root, true, b"", b"old\n")?)?;
+    let mut entries = crate::indexer::WalkSnapshot::default();
+    let upper = GUARD.to_ascii_uppercase();
+    fs::write(root.join(&upper), [])?;
+    let aliases = root.join(GUARD).exists();
+    entries.push(root.join(&upper), Some(EntryKind::file()));
+    for i in 0..14000 {
+        entries.push(
+            root.join(format!("folder_name_{i:06}_example")),
+            Some(EntryKind::dir()),
+        );
+    }
+    let plan = plan_snapshot(
+        &root,
+        &entries,
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(plan.created_entries, 14000 + usize::from(!aliases));
+    let kinds = &plan.targets[0].kinds;
+    assert_eq!(kinds.len(), plan.created_entries);
+    assert!(kinds[usize::from(!aliases)..]
+        .iter()
+        .all(|kind| *kind == crate::indexer::kind_code(Some(EntryKind::dir()))));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn tc_238_management_identity_includes_hardlinks() -> Result<()> {
+    let tmp = TempDir::new("management-identity");
+    let real = tmp.path().join("guard");
+    let other = tmp.path().join("other");
+    fs::create_dir(&real)?;
+    fs::create_dir(&other)?;
+    fs::write(real.join(GUARD), [])?;
+    let name = GUARD.to_ascii_uppercase();
+    fs::hard_link(real.join(GUARD), other.join(&name))?;
+    assert_eq!(management_alias(&other, &name), other.join(GUARD).exists());
+    if !other.join(GUARD).exists() {
+        fs::write(other.join(GUARD), [])?;
+        assert!(!management_alias(&other, &name));
+        fs::hard_link(real.join(GUARD), real.join(&name))?;
+        assert!(management_alias(&real, &name));
+    }
+    Ok(())
+}

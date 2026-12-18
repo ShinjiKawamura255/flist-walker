@@ -102,8 +102,63 @@ fn management_entry(name: &str) -> bool {
         && fields.next().is_none()
 }
 
-pub(in crate::indexer) fn excluded(line: &str) -> bool {
-    line.eq_ignore_ascii_case("filelist.txt") || management_entry(line)
+// Only probe real management spellings. A differently cased file on a
+// case-sensitive volume is an ordinary entry, even beside a live guard.
+fn management_alias(root: &Path, name: &str) -> bool {
+    if !name.starts_with('.')
+        || name.contains(['/', '\\'])
+        || !name.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if !management_entry(&lower) {
+        return false;
+    }
+    let actual = root.join(name);
+    let standard = root.join(lower);
+    let (Ok(a), Ok(b)) = (actual.symlink_metadata(), standard.symlink_metadata()) else {
+        return false;
+    };
+    if !a.is_file() || !b.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (a.dev(), a.ino()) == (b.dev(), b.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let identity = |path: &Path| {
+            let file = fs::File::options()
+                .access_mode(0)
+                .custom_flags(0x00200000)
+                .open(path)
+                .ok()?; // FILE_FLAG_OPEN_REPARSE_POINT
+            crate::ui_model::windows_file_identity(&file)
+        };
+        identity(&actual)
+            .zip(identity(&standard))
+            .is_some_and(|(x, y)| x == y)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        actual
+            .canonicalize()
+            .ok()
+            .zip(standard.canonicalize().ok())
+            .is_some_and(|(x, y)| x == y)
+    }
+}
+
+pub(in crate::indexer) fn excluded(list: &Path, line: &str) -> bool {
+    line.eq_ignore_ascii_case("filelist.txt")
+        || management_entry(line)
+        || list
+            .parent()
+            .is_some_and(|root| management_alias(root, line))
 }
 
 fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -> Result<usize> {
@@ -145,7 +200,7 @@ fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -
     let mut body = Vec::with_capacity(target.content.len());
     let mut entry_count = 0;
     for (i, line) in std::str::from_utf8(&target.content)?.lines().enumerate() {
-        if excluded(line) {
+        if excluded(&target.path, line) {
             continue;
         }
         ensure!(
@@ -608,7 +663,7 @@ fn scan(root: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<String>> {
                 && path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(management_entry)
+                    .is_some_and(|s| management_entry(s) || management_alias(root, s))
             {
                 return true;
             }
