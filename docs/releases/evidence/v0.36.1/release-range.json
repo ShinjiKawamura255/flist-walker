@@ -1,0 +1,32 @@
+{
+  "previous": "3ef28751b8f537d58fba790eb750a6a5fb154868",
+  "source": "fe9a279a41be0c9463c1419b85ab5cbd33224ff6",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/3ef28751b8f537d58fba790eb750a6a5fb154868...fe9a279a41be0c9463c1419b85ab5cbd33224ff6",
+  "commits": [
+    {
+      "sha": "6b886faa918338b0a17ad4b762ee85b63478557d",
+      "subject": "Record v0.36.0 publication, native retests and verified downloads",
+      "classification": "v0.36.0 release evidence"
+    },
+    {
+      "sha": "de1f40a837f496f66dc02e810a8ca88c4e172174",
+      "subject": "Group File List and Index actions, clarify auto-update and support 256 MiB lists",
+      "classification": "File List and Index menus, auto-update review and 256 MiB limits"
+    },
+    {
+      "sha": "847f6852c1e18dce327fade897b0105aeec04d15",
+      "subject": "Move File List update permission details into a tooltip",
+      "classification": "compact menu and per-PC permission tooltip"
+    },
+    {
+      "sha": "78c072199a5e4979026a819f7d120488b7149bf7",
+      "subject": "Match File List and Index menu actions to toolbar button states",
+      "classification": "shared enabled and disabled button rendering"
+    },
+    {
+      "sha": "fe9a279a41be0c9463c1419b85ab5cbd33224ff6",
+      "subject": "Prepare FlistWalker v0.36.1 and verify updates from v0.36.0",
+      "classification": "version, changelog and v0.36.0 updater inventory"
+    }
+  ]
+}
