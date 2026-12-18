@@ -16,7 +16,8 @@ use std::thread;
 use unicode_width::UnicodeWidthChar;
 
 fn test_rows(rows: Vec<(PathBuf, f64)>) -> Arc<SearchRows> {
-    SearchRows::build(rows, || false).unwrap()
+    let total = rows.len();
+    SearchRows::build(rows, total, || false).unwrap()
 }
 
 fn settle_filelist_discovery_for_test(
@@ -453,7 +454,7 @@ fn tc_162_walker_kind_survives_tui_search_projection() {
 fn tc_162_tui_row_lookup_is_cancellable_and_preserves_first_duplicate() {
     let rows = vec![(PathBuf::from("repeated"), 0.0); 513];
     let polls = std::cell::Cell::new(0);
-    assert!(SearchRows::build(rows.clone(), || {
+    assert!(SearchRows::build(rows.clone(), rows.len(), || {
         polls.set(polls.get() + 1);
         polls.get() == 2
     })
@@ -616,6 +617,154 @@ fn tc_162_failed_f5_never_confirms_an_intermediate_fallback() {
         None,
     );
     assert_eq!(state.current_path().unwrap(), Path::new("selected"));
+}
+
+#[test]
+fn tc_162_middle_only_path_difference_is_visible() {
+    let mut state = TuiState::new("");
+    state.preview_preferred = true;
+    let paths = ["Osaka", "Kyoto", "Tokyo"].map(|city| {
+        PathBuf::from(format!(
+            "project/{}/{city}/{}/same.txt",
+            "a".repeat(100),
+            "b".repeat(100)
+        ))
+    });
+    state.set_results(
+        test_rows(paths.iter().cloned().map(|p| (p, 0.0)).collect()),
+        None,
+    );
+    for width in [40, 80, 120] {
+        let mut output = Vec::new();
+        render_at(&mut output, &mut state, false, width, 24).unwrap();
+        let frame = String::from_utf8(output).unwrap();
+        for city in ["Osaka", "Kyoto", "Tokyo"] {
+            assert!(frame.contains(city), "missing {city} at {width}: {frame}");
+        }
+        assert!(frame.contains("same.txt"));
+    }
+    assert_eq!(state.current_path(), Some(&paths[0]));
+}
+
+#[test]
+fn tc_162_clipped_groups_keep_both_differences_and_highlights() {
+    let mut state = TuiState::new("'same");
+    state.preview_preferred = true;
+    let parts = ["east/dev", "east/prod", "west/dev", "west/prod"];
+    for spacer in ["".to_string(), format!("{}/", "c".repeat(90))] {
+        state.set_results(
+            test_rows(
+                parts
+                    .map(|part| {
+                        let part = part.replace('/', &format!("/{spacer}"));
+                        (
+                            PathBuf::from(format!(
+                                "project/{}/{part}/{}/same.txt",
+                                "a".repeat(100),
+                                "b".repeat(100)
+                            )),
+                            0.0,
+                        )
+                    })
+                    .into(),
+            ),
+            None,
+        );
+        for width in [40, 80, 120] {
+            let mut output = Vec::new();
+            render_at(&mut output, &mut state, true, width, 24).unwrap();
+            let frame = String::from_utf8(output).unwrap();
+            for part in parts {
+                let expected = if spacer.is_empty() {
+                    part.to_string()
+                } else {
+                    part.replace('/', "/…")
+                };
+                assert!(
+                    frame.contains(&expected),
+                    "missing {expected} at {width}: {frame}"
+                );
+            }
+            assert_eq!(frame.matches("msame\x1b[").count(), 4, "{frame}");
+        }
+    }
+}
+
+#[test]
+fn tc_162_clipped_groups_keep_wide_distinguishing_characters() {
+    let mut state = TuiState::new("");
+    state.preview_preferred = true;
+    let parts = [
+        ("支店東京", "dev"),
+        ("支店東京", "prod"),
+        ("支店大阪", "dev"),
+        ("支店大阪", "prod"),
+    ];
+    state.set_results(
+        test_rows(
+            parts
+                .map(|(city, stage)| {
+                    (
+                        PathBuf::from(format!(
+                            "{}/{city}/{}/{stage}/{}/same.txt",
+                            "a".repeat(100),
+                            "b".repeat(90),
+                            "c".repeat(100)
+                        )),
+                        0.0,
+                    )
+                })
+                .into(),
+        ),
+        None,
+    );
+    for width in [40, 80, 120] {
+        let mut output = Vec::new();
+        render_at(&mut output, &mut state, false, width, 24).unwrap();
+        let frame = String::from_utf8(output).unwrap();
+        for (city, stage) in parts {
+            assert!(frame.contains(&format!("{city}/…{stage}")), "{frame}");
+        }
+    }
+}
+
+#[test]
+fn tc_162_limit_shows_total_from_the_same_worker_response() {
+    let mut state = TuiState::new("");
+    state.index_truncated_limit = Some(9);
+    let root = PathBuf::from("root");
+    state.root = root.clone();
+    state.entries.push(
+        (0..9)
+            .map(|i| root.join(format!("row-{i}")).into())
+            .collect(),
+    );
+    let workers = TuiWorkerSet::start().unwrap();
+    for (query, expected) in [("", "2 of 9"), ("row", "2 of 9"), ("row-1", "1 result(s)")] {
+        state.query = query.into();
+        workers
+            .search_tx()
+            .send(state.next_search_request(root.clone(), 2))
+            .unwrap();
+        let response = workers
+            .response_rx()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        apply_worker_response(&mut state, response).unwrap();
+        assert!(
+            state.status_line().contains(expected),
+            "{}",
+            state.status_line()
+        );
+        let mut output = Vec::new();
+        render_at(&mut output, &mut state, false, 80, 24).unwrap();
+        let frame = String::from_utf8(output).unwrap();
+        assert!(
+            frame.contains(expected) && frame.contains("Walker capped"),
+            "{frame}"
+        );
+    }
+    workers.shutdown();
 }
 
 #[test]

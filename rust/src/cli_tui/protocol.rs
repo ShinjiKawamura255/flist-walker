@@ -160,6 +160,7 @@ pub(super) struct SearchRequest {
 #[derive(Default)]
 pub(super) struct SearchRows {
     rows: Vec<(PathBuf, f64)>,
+    pub(super) total_match_count: usize,
     positions: std::collections::HashMap<PathBuf, usize>,
 }
 
@@ -168,6 +169,7 @@ impl SearchRows {
 
     pub(super) fn build(
         rows: Vec<(PathBuf, f64)>,
+        total_match_count: usize,
         canceled: impl Fn() -> bool,
     ) -> Option<Arc<Self>> {
         let mut positions = std::collections::HashMap::new();
@@ -180,7 +182,11 @@ impl SearchRows {
                 positions.entry(path.clone()).or_insert(index);
             }
         }
-        Some(Arc::new(Self { rows, positions }))
+        Some(Arc::new(Self {
+            rows,
+            total_match_count,
+            positions,
+        }))
     }
 
     pub(super) fn position(&self, selected: &Path) -> Option<usize> {

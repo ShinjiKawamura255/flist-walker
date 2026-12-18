@@ -128,6 +128,7 @@ impl TuiWorkerSet {
                     };
                     let Some(results) = super::protocol::SearchRows::build(
                         result_set.results,
+                        result_set.total_match_count,
                         cancellation_requested,
                     ) else {
                         continue;

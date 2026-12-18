@@ -340,7 +340,10 @@ pub(super) fn render_at<W: Rows>(
         } else {
             None
         };
-        for (row, (path, _score)) in state.results.iter().skip(start).take(visible).enumerate() {
+        let rows = &state.results[start..state.results.len().min(start + visible)];
+        let labels =
+            visible_result_labels(rows, &state.root, list_width.saturating_sub(2) as usize);
+        for (row, ((path, _score), label)) in rows.iter().zip(labels).enumerate() {
             let is_selected = start + row == state.selected;
             let is_pinned = state.pinned.contains(path);
             let marker = match (is_selected, is_pinned) {
@@ -349,7 +352,6 @@ pub(super) fn render_at<W: Rows>(
                 (false, true) => "* ",
                 (false, false) => "  ",
             };
-            let display = display_path_with_mode(path, &state.root, true);
             let positions = compiled
                 .map(|query| {
                     crate::ui_model::match_positions_for_path_with_compiled(
@@ -360,11 +362,11 @@ pub(super) fn render_at<W: Rows>(
                     )
                 })
                 .unwrap_or_default();
-            print_highlighted(
+            print_result_label(
                 terminal_output,
                 (row + 4) as u16,
                 marker,
-                &display,
+                label,
                 &positions,
                 list_width,
                 color_enabled,
@@ -776,6 +778,126 @@ pub(super) fn render_preview_pane<W: Rows>(
     Ok(())
 }
 
+struct ResultLabel {
+    text: String,
+    gap: Option<(usize, usize)>,
+    skipped: usize,
+    inner_gap: Option<(usize, usize)>,
+}
+
+// Compare only visible labels. When clipping hides the difference, start
+// just before the distinguishing grapheme and keep the filename at the end.
+fn visible_result_labels(
+    rows: &[(PathBuf, f64)],
+    root: &std::path::Path,
+    width: usize,
+) -> Vec<ResultLabel> {
+    let mut labels = Vec::with_capacity(rows.len());
+    let mut clipped = Vec::new();
+    for (index, (path, _)) in rows.iter().enumerate() {
+        let display = display_path_with_mode(path, root, true);
+        let (text, gap) = result_label(&display, width);
+        if gap.is_some() {
+            clipped.push((index, display));
+        }
+        labels.push(ResultLabel {
+            text,
+            gap,
+            skipped: 0,
+            inner_gap: None,
+        });
+    }
+    if width < 5 {
+        return labels;
+    }
+    // Use one common prefix per group. A second pass keeps its first
+    // distinction if a further, distant difference was still clipped.
+    for _ in 0..2 {
+        clipped.sort_unstable_by(|(i, a), (j, b)| {
+            labels[*i].text.cmp(&labels[*j].text).then_with(|| a.cmp(b))
+        });
+        let mut remaining = clipped.as_slice();
+        let mut changed = false;
+        while let Some((i, first)) = remaining.first() {
+            let count = remaining
+                .iter()
+                .take_while(|(j, _)| labels[*j].text == labels[*i].text)
+                .count();
+            let group;
+            (group, remaining) = remaining.split_at(count);
+            let last = &group[count - 1].1;
+            if first == last {
+                continue;
+            }
+            let prefix: usize = first
+                .graphemes(true)
+                .zip(last.graphemes(true))
+                .take_while(|(a, b)| a == b)
+                .map(|(g, _)| g.len())
+                .sum();
+            if prefix == 0 {
+                continue;
+            }
+            changed = true;
+            for (index, display) in group {
+                labels[*index] = focus_difference(&labels[*index], display, prefix, width);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    labels
+}
+
+fn focus_difference(old: &ResultLabel, display: &str, prefix: usize, width: usize) -> ResultLabel {
+    let mut head = String::new();
+    let mut inner_gap = None;
+    if width >= 18 && old.skipped > 0 {
+        // Keep up to four context cells, two wide characters and a separator.
+        head = clip_to_width(&old.text, 9);
+        if let Some(separator) = head.find(['/', '\\']) {
+            head.truncate(separator + 1);
+        }
+        let resume = display[..prefix].chars().count();
+        if old.skipped + head.chars().count() < resume {
+            inner_gap = Some((head.len(), resume - old.skipped));
+            head.push('…');
+        } else {
+            head.clear();
+        }
+    }
+    let available = width - 1 - cells(&head);
+    let mut budget = ((available - 1) / 3).saturating_sub(2).min(4);
+    let context = display[..prefix]
+        .grapheme_indices(true)
+        .rev()
+        .take_while(|(_, g)| !matches!(*g, "/" | "\\"))
+        .map_while(|(byte, g)| {
+            budget = budget.checked_sub(cluster_width(g))?;
+            Some(byte)
+        })
+        .last()
+        .unwrap_or(prefix);
+    let start = if inner_gap.is_some() { prefix } else { context };
+    let skipped = if inner_gap.is_some() {
+        old.skipped
+    } else {
+        display[..start].chars().count()
+    };
+    let (tail, gap) = result_label(&display[start..], available);
+    let gap =
+        gap.map(|(byte, resume)| (head.len() + byte, resume + inner_gap.map_or(0, |(_, n)| n)));
+    head.push_str(&tail);
+    ResultLabel {
+        text: head,
+        gap,
+        skipped,
+        inner_gap,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn print_highlighted<W: Rows>(
     terminal_output: &mut W,
     row: u16,
@@ -785,20 +907,61 @@ pub(super) fn print_highlighted<W: Rows>(
     width: u16,
     color_enabled: bool,
 ) -> Result<()> {
-    let marker = clip_to_width(marker, width as usize);
     let (text, gap) = result_label(text, width.saturating_sub(2) as usize);
-    let terminal_output = terminal_output.at(0, row, cells(&marker) + cells(&text))?;
+    print_result_label(
+        terminal_output,
+        row,
+        marker,
+        ResultLabel {
+            text,
+            gap,
+            skipped: 0,
+            inner_gap: None,
+        },
+        positions,
+        width,
+        color_enabled,
+    )
+}
+
+fn print_result_label<W: Rows>(
+    terminal_output: &mut W,
+    row: u16,
+    marker: &str,
+    label: ResultLabel,
+    positions: &HashSet<usize>,
+    width: u16,
+    color_enabled: bool,
+) -> Result<()> {
+    let marker = clip_to_width(marker, width as usize);
+    let ResultLabel {
+        text,
+        gap,
+        skipped,
+        inner_gap,
+    } = label;
+    let terminal_output = terminal_output.at(
+        0,
+        row,
+        cells(&marker) + cells(&text) + usize::from(skipped > 0),
+    )?;
     terminal_output.extend_from_slice(marker.as_bytes());
+    if skipped > 0 {
+        terminal_output.extend_from_slice("…".as_bytes());
+    }
     if !color_enabled || positions.is_empty() {
         terminal_output.extend_from_slice(text.as_bytes());
         return Ok(());
     }
     let mut highlighted = false;
-    let mut offset = 0;
+    let mut offset = skipped;
     for (byte, cluster) in text.grapheme_indices(true) {
         let end = offset + cluster.chars().count();
-        let next = if let Some((_, resume)) = gap.filter(|(at, _)| *at == byte) {
-            offset = resume;
+        let next = if let Some((_, resume)) = inner_gap
+            .filter(|(at, _)| *at == byte)
+            .or_else(|| gap.filter(|(at, _)| *at == byte))
+        {
+            offset = skipped + resume;
             false
         } else {
             let hit = (offset..end).any(|i| positions.contains(&i));
