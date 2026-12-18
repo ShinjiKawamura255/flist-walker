@@ -1424,6 +1424,7 @@ fn tc159_startup_recovery_reports_fixed_evidence_paths_for_ambiguous_state() {
         .expect_err("ambiguous startup recovery must require operator attention");
     let message = err.to_string();
 
+    assert!(message.contains("docs/UPDATER_RECOVERY.md"));
     assert!(message.contains(MARKER_FILE_NAME));
     assert!(message.contains(LOCK_FILE_NAME));
     assert!(prepared.marker_path().exists());
@@ -1863,5 +1864,37 @@ fn tc159_dangling_recovery_evidence_cannot_be_treated_as_absent() {
         std::os::unix::fs::symlink("missing", &evidence).unwrap();
         assert!(recover_current_installation(&fixture.current_exe()).is_err());
         assert_eq!(fs::read_link(evidence).unwrap(), Path::new("missing"));
+    }
+}
+
+#[test]
+fn tc159_startup_recovery_guides_on_orphans_and_changed_file_types() {
+    for orphan in [false, true] {
+        let fixture = Fixture::new();
+        let current_exe = fixture.current_exe();
+        let mut prepared = prepare_transaction_with_id(
+            &current_exe,
+            fixture.sources(),
+            "00112233445566778899aabbccddeeff",
+            u32::MAX,
+        )
+        .unwrap();
+        if orphan {
+            fs::remove_file(prepared.marker_path()).unwrap();
+        } else {
+            let readme = fixture.root.join("README.txt");
+            fs::remove_file(&readme).unwrap();
+            fs::create_dir(&readme).unwrap();
+        }
+        prepared.disarm();
+        let err = recover_current_installation(&current_exe).expect_err("cannot recover");
+        let msg = err.to_string();
+        assert!(msg.contains("docs/UPDATER_RECOVERY.md"), "{msg}");
+        assert!(
+            msg.contains(if orphan { "preserved" } else { "README.txt" }),
+            "{msg}"
+        );
+        assert!(prepared.lock_path().exists());
+        assert_eq!(prepared.marker_path().exists(), !orphan);
     }
 }
