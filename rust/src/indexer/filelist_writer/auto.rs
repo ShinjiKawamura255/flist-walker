@@ -191,6 +191,13 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
+fn revoke_permission(path: &Path, remove: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
+    if permitted(path)? {
+        remove(path)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     path: &Path,
     profile: &Path,
@@ -260,10 +267,15 @@ fn run_with(
             if enable {
                 fs::create_dir_all(permit.parent().unwrap())?;
                 crate::fs_atomic::write_bytes_atomic(&permit, b"allow")?;
-            } else if permitted(&permit) {
-                fs::remove_file(&permit)?;
+            } else {
+                revoke_permission(&permit, |path| fs::remove_file(path))
+                    .context("Could not revoke update permission on this PC")?;
             }
-            let info = status()?;
+            let info = status().context("Could not confirm update permission on this PC")?;
+            ensure!(
+                info.approved == enable,
+                "Update permission on this PC changed. Check it again"
+            );
             let message = info.permission_status();
             return finish(info, false, message);
         }
@@ -271,7 +283,7 @@ fn run_with(
     }
     if let Action::Update { now, ref expected } = action {
         ensure!(
-            permitted(&permit),
+            permitted(&permit)?,
             "This PC is not authorized to update this folder"
         );
         if !now && !expected.due() {
@@ -362,7 +374,7 @@ fn run_with(
         };
         let current = Info {
             enabled: p.enabled,
-            approved: permitted(&permit),
+            approved: permitted(&permit)?,
             paused: p.invalid || !p.matches(original),
             hours: p.hours(&root),
             problems: p.problems.clone(),
@@ -377,7 +389,20 @@ fn run_with(
             } else {
                 current
             };
-            return finish(info, false, "FileList already checked or changed");
+            let message = if now {
+                let same_settings = Info {
+                    checked: info.checked,
+                    ..expected
+                };
+                if info.checked != expected.checked && info == same_settings {
+                    "Another check record was detected. No scan ran. Use Check FileList settings, then Update Now."
+                } else {
+                    "FileList settings or content changed. No scan ran. Check FileList settings before retrying."
+                }
+            } else {
+                "FileList already checked or changed"
+            };
+            return finish(info, false, message);
         }
         ensure!(
             current.enabled && current.approved && !current.paused,
@@ -390,7 +415,7 @@ fn run_with(
         );
         let changes = walker(&root, body_text, &|| cancel() || claim.stopped())?;
         ensure!(
-            !cancel() && claim.current() && permitted(&permit),
+            !cancel() && claim.current() && permitted(&permit)?,
             "Update canceled or ownership changed"
         );
         let added = changes.added;
@@ -410,7 +435,7 @@ fn run_with(
                     revalidate_filelist_target(&target)?;
                     if cancel()
                         || !claim.current()
-                        || !permitted(&permit)
+                        || !permitted(&permit).unwrap_or(false)
                         || last_check(&root, &digest).ok() != Some(current.checked)
                     {
                         return Err(std::io::Error::other("FileList check canceled or changed"));
@@ -453,7 +478,9 @@ fn run_with(
                     }
                     capture_prepared_filelist_target(target, tmp, phase, fp)?;
                     if committing
-                        && (cancel() || !claim.current() || (updating && !permitted(&permit)))
+                        && (cancel()
+                            || !claim.current()
+                            || (updating && !permitted(&permit).unwrap_or(false)))
                     {
                         return Err(std::io::Error::other("Update canceled or lock lost"));
                     }

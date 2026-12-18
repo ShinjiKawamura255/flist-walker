@@ -251,7 +251,12 @@ pub(in crate::indexer) fn scan(
     body: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Changes> {
-    enumerate(body, stop, |dir, budget| read(root, dir, budget))
+    enumerate(body, stop, |dir, budget| {
+        read(root, dir, budget).map_err(|error| {
+            let folder = if dir.is_empty() { "." } else { dir };
+            anyhow::anyhow!("Could not scan {folder}: {error}")
+        })
+    })
 }
 
 pub(in crate::indexer) fn enumerate(

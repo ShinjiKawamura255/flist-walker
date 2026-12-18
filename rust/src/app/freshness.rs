@@ -93,7 +93,9 @@ pub(super) struct SnapshotFreshness {
     pub(super) baseline: FileObservation,
     pub(super) latest: FileObservation,
     pub(super) change: FileListChange,
+    // Scheduling tracks dispatches. Only a successful observation advances the displayed time.
     pub(super) last_checked_at: Instant,
+    last_observed_at: Option<SystemTime>,
     pub(super) monitor_suspended: bool,
 }
 
@@ -106,13 +108,15 @@ impl SnapshotFreshness {
         current: FileObservation,
     ) -> Self {
         let change = FileListChange::compare(&baseline, &current);
+        let acquired_at = SystemTime::now();
         Self {
             request_id,
             root,
             source,
             walked_root: None,
             reusable_walker_follow_links: None,
-            acquired_at: SystemTime::now(),
+            acquired_at,
+            last_observed_at: (current != FileObservation::Unavailable).then_some(acquired_at),
             baseline,
             latest: current,
             change,
@@ -236,6 +240,23 @@ impl FlistWalkerApp {
             IndexSource::Walker => format!("Source: Walker · Indexed {age}"),
             IndexSource::None => format!("Source: None · Acquired {age}"),
         };
+        if self.filelist_auto_check_enabled
+            && matches!(snapshot.source, IndexSource::FileList(_))
+            && self.shell.indexing.lifecycle() == TabResourceLifecycle::Ready
+            && self.freshness_monitor.delayed(
+                snapshot,
+                self.current_tab_id(),
+                &self.shell.runtime.root,
+            )
+        {
+            let last = snapshot
+                .last_observed_at
+                .and_then(crate::ui_model::format_system_time)
+                .unwrap_or_else(|| "Unavailable".into());
+            return format!(
+                "{text} · Change check delayed by another request · Last observation: {last}"
+            );
+        }
         match self.shell.indexing.lifecycle() {
             TabResourceLifecycle::Refreshing => {
                 format!("{text} · Refreshing... · Last successful acquisition")
