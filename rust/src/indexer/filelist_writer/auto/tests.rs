@@ -723,9 +723,14 @@ fn tc_238_recovery_ignores_only_root_management_temps_without_removing_them() {
         },
     )
     .unwrap();
+    let before = fs::read_to_string(&file).unwrap();
+    let report = execute_filelist_write_plan(&plan, &|| false);
     assert_eq!(
-        execute_filelist_write_plan(&plan, &|| false).status,
-        FileListWriteStatus::Completed
+        report.status,
+        FileListWriteStatus::Completed,
+        "manual overwrite after automatic update: {report:?}, before={before:?}, after={:?}, remaining={:?}",
+        fs::read_to_string(&file),
+        fs::read_dir(root).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>()
     );
     verify();
 }
