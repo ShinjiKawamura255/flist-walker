@@ -155,6 +155,14 @@ impl SyntaxHighlight {
                     if i < bytes.len() {
                         i += end.len();
                         self.mode = Mode::Normal;
+                    } else if let Some(n) = (1..end.len())
+                        .rev()
+                        .find(|&n| bytes[start..i].ends_with(&end[..n]))
+                    {
+                        // Revisit just the possible terminator, never the opening delimiter.
+                        self.parsed_bytes = i - n;
+                        self.push(start..i - n, SyntaxTokenKind::Comment);
+                        return;
                     }
                     self.push(start..i, SyntaxTokenKind::Comment);
                 }
@@ -409,6 +417,10 @@ impl SyntaxHighlight {
     pub fn finish(&mut self, body: &str) {
         let bytes = body.as_bytes();
         match self.mode {
+            Mode::BlockComment | Mode::HtmlComment => {
+                self.push(self.parsed_bytes..bytes.len(), SyntaxTokenKind::Comment);
+                self.parsed_bytes = bytes.len();
+            }
             Mode::DelimitedQuotedPending { delimiter, column } => {
                 let i = self.parsed_bytes;
                 if i < bytes.len() && bytes[i] == b'"' {

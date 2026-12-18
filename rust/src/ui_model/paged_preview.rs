@@ -467,8 +467,11 @@ impl PagedTextPreview {
 
     fn update_syntax(&mut self, canceled: &dyn Fn() -> bool) {
         if let Some(syntax) = &mut self.syntax {
-            syntax.append(&self.body, canceled);
-            if self.state != PreviewPageState::More {
+            if self.state == PreviewPageState::More {
+                // A following LF can still replace the trailing CR in append_char.
+                syntax.append(self.body.strip_suffix('\r').unwrap_or(&self.body), canceled);
+            } else {
+                syntax.append(&self.body, canceled);
                 syntax.finish(&self.body);
             }
         }
@@ -1291,6 +1294,53 @@ mod tests {
             let tui = PagedTextPreview::tui_head(&path, &|| false).expect("TUI head");
             assert_eq!(tui.encoding(), expected_encoding);
             fs::remove_file(path).expect("cleanup fixture");
+        }
+    }
+
+    #[test]
+    fn tc_219_delimited_crlf_crosses_byte_boundary() {
+        for (extension, delimiter) in [("csv", ","), ("tsv", "\t")] {
+            for len in [732, 733, 734] {
+                let input = format!(
+                    "{}a{delimiter}{}\r\n新{delimiter}return\r\n後{delimiter}正常\r\n",
+                    format!("a{delimiter}{}\r\n", "x".repeat(806)).repeat(80),
+                    "x".repeat(len)
+                );
+                check_page_color(
+                    extension,
+                    &input,
+                    crate::ui_model::SyntaxTokenKind::Column(1),
+                );
+            }
+        }
+    }
+
+    fn check_page_color(extension: &str, input: &str, expected: crate::ui_model::SyntaxTokenKind) {
+        let tmp = fixture("page-syntax", input.as_bytes());
+        let path = tmp.with_extension(extension);
+        fs::rename(tmp, &path).unwrap();
+        let first = PagedTextPreview::initial(&path, &|| false).unwrap();
+        let full = first.read_more(&path, &|| false).unwrap();
+        assert_eq!(full.body(), input.replace("\r\n", "\n"));
+        let offset = full.body().find("return").unwrap() as u32;
+        let token = full
+            .syntax_spans()
+            .iter()
+            .find(|s| s.range.contains(&offset))
+            .unwrap();
+        assert_eq!(token.kind, expected, "{extension} {} bytes", input.len());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tc_219_comment_end_crosses_byte_boundary() {
+        for len in [732, 733, 734] {
+            let input = format!(
+                "/*{}{}*/\nint f(void){{return 42;}}\n",
+                format!("{}\n", "x".repeat(809)).repeat(80),
+                "x".repeat(len)
+            );
+            check_page_color("c", &input, crate::ui_model::SyntaxTokenKind::Keyword);
         }
     }
 
