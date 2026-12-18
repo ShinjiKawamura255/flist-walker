@@ -923,6 +923,11 @@ pub(super) fn recover_current_installation(current_exe: &Path) -> Result<Option<
         STARTUP_RECOVERY_WAIT,
         RecoveryWaitMode::Startup,
     )
+    .map_err(|err| {
+        anyhow::anyhow!(
+            "{err:#}. Leave the installation unchanged and see docs/UPDATER_RECOVERY.md."
+        )
+    })
 }
 
 pub(super) fn recover_current_installation_after_internal_restart(
