@@ -88,6 +88,8 @@ cargo run --bin flistwalker -- --root ..
 5. Press `Ctrl+Shift+C` to copy the selected path (`Cmd+Shift+C` on macOS).
 6. Press `Ctrl+R` to fuzzy-search query history, then `Enter` / `Ctrl+J` / `Ctrl+M` to load it into the search box.
 
+If you confirm while editing the query, check the new results and press the key again. Holding an activation key does not repeat the action.
+
 Shift+Enter / Shift+double-click selects the original files in Explorer or Finder. Linux uses FileManager1 when available and otherwise opens the parent folder. Selected folders still open their contents. Multiple files in one folder are revealed together.
 
 Use `Apply` or `Cancel` to finish editing `Depth`. If sorting changes the selected target and the action is withheld, check the highlighted row and try again. Preview keeps your reading position per tab and follows the current row when shown again.

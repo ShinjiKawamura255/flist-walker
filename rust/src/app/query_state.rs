@@ -5,6 +5,8 @@ use std::time::Instant;
 /// Query and history-navigation payload owned by one tab in either foreground or background.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TabQueryState {
+    // Sorting may leave the previous query's rows visible after a worker failure.
+    pub(super) sort_failed: bool,
     pub(super) search_error: Option<(String, String)>,
     pub(super) query: String,
     pub(super) query_history: VecDeque<String>,
@@ -44,6 +46,7 @@ impl DerefMut for QueryState {
 impl TabQueryState {
     pub(super) fn new(query: String, query_history: VecDeque<String>) -> Self {
         Self {
+            sort_failed: false,
             search_error: None,
             query,
             query_history,

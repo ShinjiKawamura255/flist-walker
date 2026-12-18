@@ -231,7 +231,16 @@ impl FlistWalkerApp {
 
     /// sort worker の応答を cache と tab state へ適用する。
     pub(super) fn poll_sort_response(&mut self) {
-        while let Ok(response) = self.shell.worker_bus.sort.rx.try_recv() {
+        loop {
+            let response = match self.shell.worker_bus.sort.rx.try_recv() {
+                Ok(response) => response,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    result_reducer::fail_active_sort(self);
+                    self.shell.tabs.fail_background_sorts();
+                    break;
+                }
+            };
             for (path, metadata) in &response.entries {
                 self.cache_sort_metadata(path.clone(), *metadata);
             }

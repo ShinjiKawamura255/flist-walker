@@ -1049,16 +1049,18 @@ fn run_sort_input_frame(ctx: &egui::Context, app: &mut FlistWalkerApp, keys: &[e
     use egui::{Key, Modifiers};
     let events = keys
         .iter()
-        .map(|&key| egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: if key == Key::I {
-                Modifiers::CTRL
-            } else {
-                Modifiers::NONE
-            },
+        .flat_map(|&key| {
+            [true, false].map(move |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: if key == Key::I {
+                    Modifiers::CTRL
+                } else {
+                    Modifiers::NONE
+                },
+            })
         })
         .collect();
     let _ = ctx.run_ui(

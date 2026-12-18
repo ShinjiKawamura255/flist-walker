@@ -1601,6 +1601,21 @@ impl TabSessionState {
         self.request_tab_routing.clear_preview_for_tab(tab_id);
     }
 
+    pub(super) fn fail_background_sorts(&mut self) {
+        if self.request_tab_routing.sort.is_empty() {
+            return;
+        }
+        self.request_tab_routing.sort.clear();
+        let active = self.active_tab_index();
+        for (index, tab) in self.iter_mut().enumerate() {
+            if index != active && tab.result_state.sort_in_progress {
+                tab.result_state.clear_sort_request_state();
+                tab.query_state.sort_failed = true;
+                tab.notice = super::result_reducer::SORT_UNAVAILABLE.into();
+            }
+        }
+    }
+
     pub(super) fn clear_action_request_routing(&mut self) {
         self.request_tab_routing.clear_action();
     }

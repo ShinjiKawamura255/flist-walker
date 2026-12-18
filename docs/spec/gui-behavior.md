@@ -169,6 +169,8 @@
 - 関連テストID: TC-018.
 
 ### 確定操作の対象と入力順
+- 検索欄で文字入力・貼付け・削除の直後に同じ描画フレームで確定キーが届いた場合は実行を見送り、予約もしない。PIN がない場合、検索・候補の絞り込み・検索結果の並べ替えが未確定の間、現在の検索語にエラーがある場合、並べ替えに失敗した場合も古い行を確定しない。検索語をクリアしたり並べ替え方法を変えたりして結果が確定すれば、再び実行できる。新しい結果の表示を確認して押し直す。明示した PIN は検索中も実行対象として維持する。[入力順と検索応答の試験](../../rust/src/app/tests/ux_contracts.rs) `input_ownership_edit_cannot_accept_the_previous_row`、`input_ownership_emacs_edit_before_accept_cannot_run_old_query`、`input_ownership_clear_stale_error_restores_enter`、`input_ownership_metadata_wait_and_disconnect_block_old_row`。
+- 結果の実行は `Enter`、`Shift+Enter`、有効な `Ctrl+J`・`Ctrl+M` の新しい押下だけで受け付ける。長押しの自動反復では再実行しない。行移動の反復は維持する。[長押しと押し直しの試験](../../rust/src/app/tests/ux_contracts.rs) `input_ownership_held_accept_requires_a_new_press`。
 - 並べ替え、対象範囲、`File List...`、`Index...`、`Depth` のポップアップを開いている間は、閉じるフレームも含めて背後の結果の移動・実行、PIN 操作、検索のクリアを行わない。`Tab` によるフォーカス移動と `Enter` による決定はポップアップ内で行う。[入力試験](../../rust/src/app/tests/ux_contracts.rs) の `input_ownership_popup_blocks_background_actions_until_closed`、`input_ownership_popup_tab_cannot_activate_background_toolbar` で確認する。
 - 検索欄で IME 変換中の確定キーは結果を実行しない。変換開始・確定と同じフレームに届く `Enter`、`Shift+Enter`、Emacs 設定有効時の `Ctrl+J`・`Ctrl+M` も同様とする。[input_ownership_ime_preedit_and_commit_do_not_activate_results](../../rust/src/app/tests/ux_contracts.rs)
 - ポップアップや IME で使った確定キーを押し続けても結果を実行しない。キーを離してから再度押すと、通常の操作に戻る。変換途中で検索欄からフォーカスが外れたら未確定の文字を破棄し、変換前の検索語に戻す。別の編集や別タブの検索語は上書きしない。[フォーカス喪失と再編集の試験](../../rust/src/app/tests/ux_contracts.rs) `input_ownership_ime_focus_loss_resumes_shortcuts_without_a_commit`、`input_ownership_abandoned_preedit_never_replaces_another_query`。

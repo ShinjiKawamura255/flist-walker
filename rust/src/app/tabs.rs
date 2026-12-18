@@ -907,6 +907,7 @@ impl FlistWalkerApp {
             };
             tab.result_state.results_compacted = false;
             if install_results_now {
+                tab.query_state.sort_failed = false;
                 let evicted_selected_path = tab.result_state.evicted_selected_path.take();
                 if tab.result_state.committed.results.is_empty() {
                     tab.result_state.committed.current_row = None;

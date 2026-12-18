@@ -682,8 +682,14 @@ fn input_ownership_ime_preedit_and_commit_do_not_activate_results() {
         );
         assert_eq!(rx.try_recv().unwrap().paths, vec![pin.clone()]);
         assert!(rx.try_recv().is_err());
-        // Repeating a press that started on Results retains ordinary action behavior.
+        // A new press can execute a PIN, but holding that press must not repeat it.
         gui.frame(&mut app, vec![key_event(key, mods)], mods);
+        assert!(rx.try_recv().is_err());
+        gui.frame(
+            &mut app,
+            vec![release_key(key, mods), key_event(key, mods)],
+            mods,
+        );
         assert_eq!(rx.try_recv().unwrap().paths, vec![pin]);
     }
 }
@@ -843,6 +849,19 @@ fn input_ownership_ime_focus_loss_resumes_shortcuts_without_a_commit() {
     gui.frame(&mut app, vec![key_event(Key::ArrowDown, M::NONE)], M::NONE);
     assert_eq!(app.shell.runtime.current_row, Some(1));
     gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+    // Canceling preedit dispatched a new search for the restored query.
+    assert!(app.shell.search.in_progress());
+    assert!(rx.try_recv().is_err());
+    settle_query(&mut app, &[root.join("item1.txt"), second.clone()]);
+    gui.idle(&mut app);
+    gui.frame(
+        &mut app,
+        vec![
+            release_key(Key::Enter, M::NONE),
+            key_event(Key::Enter, M::NONE),
+        ],
+        M::NONE,
+    );
     assert_eq!(rx.try_recv().unwrap().paths, vec![second]);
     assert!(rx.try_recv().is_err());
 }
@@ -1062,6 +1081,268 @@ fn input_ownership_ime_tab_switch_keeps_text_on_the_source_tab() {
         assert_eq!(app.shell.runtime.query_state.query, "other!");
         app.switch_to_tab_index(0);
         assert_eq!(app.shell.runtime.query_state.query, expected);
+    }
+}
+
+fn settle_query(app: &mut FlistWalkerApp, paths: &[PathBuf]) {
+    let response = SearchResponse {
+        request_id: app.shell.search.pending_request_id().unwrap(),
+        results: paths.iter().cloned().map(|p| (p, 0.0)).collect(),
+        total_match_count: paths.len(),
+        sort_mode: app.shell.runtime.result_sort_mode,
+        sort_scope: app.shell.runtime.result_sort_scope,
+        error: None,
+    };
+    assert!(crate::app::result_reducer::apply_active_search_response(
+        app, response
+    ));
+}
+
+#[test]
+fn input_ownership_edit_cannot_accept_the_previous_row() {
+    use egui::{Event, Key, Modifiers as M};
+    for (accept, mods, edit) in [
+        (Key::Enter, M::NONE, Event::Text("beta".into())),
+        (Key::Enter, M::SHIFT, Event::Paste("beta".into())),
+        (Key::J, M::CTRL, Event::Text("beta".into())),
+        (Key::M, M::CTRL, Event::Text("beta".into())),
+    ] {
+        let scope = test_settings_scope("edit-before-accept");
+        let root = test_root("edit-before-accept");
+        let mut app = scope.app(root.clone(), 50, String::new());
+        let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+        prepare(&mut app, &paths);
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        let press = || vec![key_event(accept, mods), release_key(accept, mods)];
+        let mut events = press();
+        events.insert(0, edit);
+        gui.frame(&mut app, events, mods);
+        assert_eq!(app.shell.runtime.query_state.query, "beta");
+        assert!(
+            rx.try_recv().is_err(),
+            "edit activated old row with {accept:?}"
+        );
+        assert!(app.shell.search.in_progress());
+        gui.frame(&mut app, press(), mods);
+        assert!(
+            rx.try_recv().is_err(),
+            "old row still visible during search"
+        );
+        settle_query(&mut app, &paths[1..]);
+        gui.frame(&mut app, press(), mods);
+        assert!(rx.try_recv().is_err(), "new row was not yet painted");
+        gui.frame(&mut app, press(), mods);
+        assert_eq!(rx.try_recv().unwrap().paths, paths[1..]);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn input_ownership_emacs_edit_before_accept_cannot_run_old_query() {
+    use egui::{Key, Modifiers as M};
+    for key in [
+        Key::U,
+        #[cfg(target_os = "macos")]
+        Key::W,
+    ] {
+        let scope = test_settings_scope("kill-before-enter");
+        let root = test_root("kill-before-enter");
+        let mut app = scope.app(root.clone(), 50, "alpha".into());
+        prepare(&mut app, &[root.join("alpha")]);
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        app.shell.runtime.ctrl_w_deletes_word_in_query = false;
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        gui.frame(&mut app, vec![key_event(Key::E, M::CTRL)], M::CTRL);
+        gui.frame(
+            &mut app,
+            vec![key_event(key, M::CTRL), key_event(Key::Enter, M::NONE)],
+            M::NONE,
+        );
+        assert_eq!(app.shell.runtime.query_state.query, "");
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn input_ownership_clear_stale_error_restores_enter() {
+    use egui::{Key, Modifiers as M};
+    let scope = test_settings_scope("clear-search-error");
+    let root = test_root("clear-search-error");
+    let mut app = scope.app(root.clone(), 50, "[".into());
+    let paths = [root.join("alpha")];
+    prepare(&mut app, &paths);
+    app.shell.runtime.query_state.search_error = Some(("[".into(), "Invalid regex".into()));
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    gui.frame(&mut app, vec![key_event(Key::Escape, M::NONE)], M::NONE);
+    gui.idle(&mut app);
+    assert!(app.shell.runtime.query_state.query.is_empty());
+    gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+    assert_eq!(rx.try_recv().unwrap().paths, paths);
+}
+
+#[test]
+fn input_ownership_metadata_wait_and_disconnect_block_old_row() {
+    use egui::{Key, Modifiers as M};
+    let scope = test_settings_scope("sort-before-enter");
+    let root = test_root("sort-before-enter");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let paths = [root.join("alpha")];
+    prepare(&mut app, &paths);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    let (request, requests) = mpsc::channel();
+    let (response, responses) = mpsc::channel();
+    app.shell.worker_bus.sort.tx = request;
+    app.shell.worker_bus.sort.rx = responses;
+    app.shell.runtime.result_sort_mode = ResultSortMode::SizeDesc;
+    app.shell.runtime.result_sort_scope = ResultSortScope::AllMatches;
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    app.set_result_sort_scope(ResultSortScope::ShownResults);
+    let id = requests.try_recv().unwrap().request_id;
+    assert!(app.shell.worker_bus.sort.in_progress);
+    assert_eq!(app.shell.worker_bus.sort.pending_total_match_count, None);
+    let press = || {
+        vec![
+            key_event(Key::Enter, M::NONE),
+            release_key(Key::Enter, M::NONE),
+        ]
+    };
+    gui.frame(&mut app, press(), M::NONE);
+    assert!(rx.try_recv().is_err(), "accepted pending row");
+    drop(response);
+    app.poll_sort_response();
+    assert!(!app.shell.worker_bus.sort.in_progress);
+    assert_eq!(app.sort_request_tab(id), None);
+    gui.frame(&mut app, press(), M::NONE);
+    assert!(rx.try_recv().is_err(), "accepted failed row");
+    app.set_result_sort_mode(ResultSortMode::Score);
+    gui.idle(&mut app);
+    gui.frame(&mut app, press(), M::NONE);
+    assert_eq!(rx.try_recv().unwrap().paths, paths);
+}
+
+#[test]
+fn input_ownership_sort_disconnect_is_scoped_to_waiting_tabs() {
+    let scope = test_settings_scope("background-sort-error");
+    let root = test_root("background-sort-error");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    prepare(&mut app, &[root.join("alpha")]);
+    let (request, requests) = mpsc::channel();
+    let (response, responses) = mpsc::channel();
+    app.shell.worker_bus.sort.tx = request;
+    app.shell.worker_bus.sort.rx = responses;
+    app.shell.runtime.result_sort_scope = ResultSortScope::ShownResults;
+    app.set_result_sort_mode(ResultSortMode::SizeDesc);
+    let id = requests.try_recv().unwrap().request_id;
+    app.create_new_tab();
+    assert!(app.shell.tabs.get(0).unwrap().result_state.sort_in_progress);
+    drop(response);
+    app.poll_sort_response();
+    let background = app.shell.tabs.get(0).unwrap();
+    assert!(!background.result_state.sort_in_progress);
+    assert!(background.query_state.sort_failed);
+    assert!(!app.shell.runtime.query_state.sort_failed);
+    assert_eq!(app.sort_request_tab(id), None);
+
+    // An empty-query refresh can install Score rows while the tab stays hidden.
+    let owner = background.id;
+    let tab = app.shell.tabs.get_mut(0).unwrap();
+    tab.result_state.result_sort_mode = ResultSortMode::Score;
+    tab.index_state.pending_index_request_id = Some(77);
+    tab.index_state.index_in_progress = true;
+    app.shell.indexing.request_tabs.insert(77, owner);
+    app.shell
+        .indexing
+        .latest_request_ids
+        .lock()
+        .unwrap()
+        .insert(owner, 77);
+    let (events, rx) = mpsc::channel();
+    app.shell.indexing.rx = rx;
+    let path = root.join("new");
+    events
+        .send(IndexResponse::ReplaceAll {
+            request_id: 77,
+            entries: vec![IndexEntry {
+                path: path.clone(),
+                kind: EntryKind::file(),
+                kind_known: true,
+            }],
+        })
+        .unwrap();
+    events
+        .send(IndexResponse::Finished {
+            request_id: 77,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+    super::tab_background_responses::poll_background_index_until(
+        &mut app,
+        "replacement after sort failure",
+        |app| {
+            let tab = app.shell.tabs.get(0).unwrap();
+            tab.index_state.pending_index_request_id.is_none()
+                && tab.index_state.pending_index_finish.is_none()
+        },
+    );
+    app.switch_to_tab_index(0);
+    assert!(!app.shell.runtime.query_state.sort_failed);
+    let (tx, actions) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    gui.frame(
+        &mut app,
+        vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(actions.try_recv().unwrap().paths, [path]);
+}
+
+#[test]
+fn input_ownership_held_accept_requires_a_new_press() {
+    use egui::{Key, Modifiers as M};
+    for (key, mods) in [
+        (Key::Enter, M::NONE),
+        (Key::Enter, M::SHIFT),
+        (Key::J, M::CTRL),
+        (Key::M, M::CTRL),
+    ] {
+        let scope = test_settings_scope("repeat-accept");
+        let root = test_root("repeat-accept");
+        let mut app = scope.app(root.clone(), 50, String::new());
+        prepare(&mut app, &[root.join("alpha")]);
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.frame(&mut app, vec![key_event(key, mods)], mods);
+        assert_eq!(rx.try_recv().unwrap().open_parent_for_files, mods.shift);
+        gui.frame(&mut app, vec![key_event(key, mods)], mods);
+        assert!(rx.try_recv().is_err(), "repeat activated {key:?}");
+        gui.frame(
+            &mut app,
+            vec![release_key(key, mods), key_event(key, mods)],
+            mods,
+        );
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 }
 

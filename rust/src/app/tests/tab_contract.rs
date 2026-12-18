@@ -7,6 +7,7 @@ use crate::app::tab_state::{
 fn query_payload_swap_preserves_every_tab_field_and_allocation_but_keeps_global_state() {
     fn query_payload(label: &str) -> TabQueryState {
         TabQueryState {
+            sort_failed: true,
             search_error: Some((format!("{label}["), format!("{label}エラー"))),
             query: format!("{label}検索🙂"),
             query_history: VecDeque::from([format!("{label}一"), format!("{label}二")]),
@@ -182,6 +183,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
     index_state.search_resume_pending = true;
     index_state.search_rerun_pending = false;
     let query_state = TabQueryState {
+        sort_failed: false,
         search_error: None,
         query: "tab-contract".to_string(),
         query_history: VecDeque::from(vec!["first".to_string(), "second".to_string()]),

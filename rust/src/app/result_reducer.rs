@@ -84,6 +84,7 @@ pub(super) fn apply_results_with_selection_policy(
             .flatten()
     });
     let previous_row = app.shell.runtime.current_row;
+    app.shell.runtime.query_state.sort_failed = false;
     app.shell.runtime.replace_results(results);
     let total_match_count = app
         .shell
@@ -149,6 +150,7 @@ pub(super) fn apply_background_search_response(
         response.sort_scope,
         response.error,
     );
+    tab.query_state.sort_failed = false;
     tab.query_state.search_error = update.search_error;
     let response_failed = update.failed;
     if tab.filelist_notice_search_id.take() != Some(response.request_id) || response_failed {
@@ -354,6 +356,18 @@ pub(super) fn invalidate_result_sort(app: &mut FlistWalkerApp, keep_scroll_posit
     }
 }
 
+pub(super) const SORT_UNAVAILABLE: &str = "Sort worker is unavailable";
+
+pub(super) fn fail_active_sort(app: &mut FlistWalkerApp) {
+    if let Some(id) = app.shell.worker_bus.sort.pending_request_id {
+        app.take_sort_request_tab(id);
+        app.shell.worker_bus.sort.clear_request();
+        app.shell.runtime.query_state.sort_failed = true;
+        app.set_notice(SORT_UNAVAILABLE);
+        app.refresh_status_line();
+    }
+}
+
 fn request_sort_metadata(
     app: &mut FlistWalkerApp,
     mode: ResultSortMode,
@@ -383,8 +397,7 @@ fn request_sort_metadata(
         })
         .is_err()
     {
-        app.shell.worker_bus.sort.clear_request();
-        app.set_notice("Sort worker is unavailable");
+        fail_active_sort(app);
         return false;
     }
     true
@@ -415,7 +428,8 @@ pub(super) fn request_background_sort_metadata(
         .is_err()
     {
         if let Some(tab) = app.shell.tabs.get_mut(index) {
-            tab.notice = "Sort worker is unavailable".into();
+            tab.query_state.sort_failed = true;
+            tab.notice = SORT_UNAVAILABLE.into();
         }
         return false;
     }
@@ -698,6 +712,7 @@ pub(super) fn apply_background_sort_response(
     let pending_total_match_count = tab.result_state.pending_sorted_total_match_count.take();
     tab.result_state.clear_sort_request_state();
     if response.mode == tab.result_state.result_sort_mode {
+        tab.query_state.sort_failed = false;
         let previous_path = selected_tab_path(tab)
             .cloned()
             .or_else(|| tab.result_state.evicted_selected_path.clone());
