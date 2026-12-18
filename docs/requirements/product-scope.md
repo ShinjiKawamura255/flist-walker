@@ -27,6 +27,9 @@
 - UC-003: 利用者が検索結果のフォルダを選択し、OS のファイルマネージャで開く。
 - UC-004: 利用者が GUI で候補を確認しながら、複数選択して一括アクションを実行する。
 - UC-005: 利用者が起動時に新しい release を検知し、承認後にダウンロードと再起動で更新を適用する。
+- UC-006: 別のアプリで作業する間も、起動中の GUI に選択タブの一覧更新を任せる。許可と期限などの条件が揃えば、画面に戻る前に一覧が更新され、手動更新なしで追加分を検索できる。[FR-048](functional.md)・[SP-026](../spec/gui-behavior.md)・[GSM-006](../GUI-TESTPLAN.md#scheduled-filelist-updates)。
+- UC-007: 長いファイルを別のタブと見比べ、索引更新後も続きを読める。同じ対象に変更がなければ既読ページとスクロール位置を保ち、実変更や削除は再確認で反映する。[FR-045](functional.md)・[SP-025](../spec/gui-behavior.md)・[GSM-012](../GUI-TESTPLAN.md#reading-across-tab-switches)。
+- UC-008: 作成した一覧をそのまま検索に使う。完了通知の件数は保存したパスに一致し、作成後の再検索が成功しても確認できる。完了した走査の再利用条件と、後から追加した項目を含める操作は[SP-001](../spec/indexing-performance.md)に従う。[FR-010](functional.md)・[GSM-006](../GUI-TESTPLAN.md#creating-and-using-a-list)。
 
 ## Acceptance Criteria
 - AC-001: FileList 優先モード有効時、`FileList.txt` 系ファイルが存在すれば walker を使わず、列挙対象のみが候補になる。

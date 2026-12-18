@@ -13,6 +13,22 @@ Use this checklist before selecting runner commands. The VM table below remains 
 
 The `Typical Targets` in each VM detail are human guidance, not an exhaustive path allowlist. `scripts/validation-rules.json` owns mechanical routing, shared paths may select multiple VMs, and this checklist adds intent-dependent validation that filenames alone cannot infer.
 
+### Product use cases
+
+For user-visible work, select [use cases](../requirements/product-scope.md#use-cases) from the request before reading test expectations. Identify who relies on the result, at what point, and what must remain true. Before closing, add cases affected by the actual diff and consumers of shared state. Keep the selected VMs and their required checks.
+
+| Change or shared state | Check the outcome through | Existing entry points |
+| --- | --- | --- |
+| Query, selection, path or action routing | UC-001–004 as affected. Record actual targets after changing the query, order or PIN set. Keep single-row actions distinct from batch actions. | GSM-002/003/004/005, recording executor |
+| Application update or restart | UC-005. Check the installed version and restart using the applicable isolated updater tests. | VM-005 |
+| Scheduled scan, permissions, timing or hidden-window event processing | UC-006. Observe the selected list before returning to the app. External list change notices and application updates have separate triggers. | [GSM-006](../GUI-TESTPLAN.md#scheduled-filelist-updates), TC-238/239 |
+| Tab ownership, index completion or preview revalidation | UC-007. Compare the unchanged and replaced file after returning. | [GSM-012](../GUI-TESTPLAN.md#reading-across-tab-switches), GSM-003/007 |
+| Creation, source reuse, feedback or result refresh | UC-008. Compare saved rows, notice and subsequent search. Include UC-006 if enabling scheduled updates. | [GSM-006](../GUI-TESTPLAN.md#creating-and-using-a-list), TC-052 |
+
+Select subflows by changed behavior. A tooltip edit calls for checking its message and reachability. A deadline change calls for observing a scan without intervening user input. For each affected outcome, vary a relevant assumption such as operation order, an interruption or an external change. Where no case fits, describe the missing journey and update the owning requirement and test when agreed. Flag a conflict with the user's goal even when the existing tests pass.
+
+Use the existing PR acceptance and evidence sections for the observed result, test or procedure, source, environment and gaps. Keep all required outcomes visible even if the findings list is short. Apply [release selection and reuse](release-validation.md) as usual. No additional product run is required for documentation alone.
+
 ### Docs-only or SDD/TDD Document Updates
 - Apply: VM-001.
 - Follow [the documentation rules](../INDEX.md#what-to-update). Check existing references, changed contract-to-test links, and full FR/NFR/CON → SP → DES → TC paths for critical contracts in the [contract map](../requirements/traceability.md).
