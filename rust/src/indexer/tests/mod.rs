@@ -2690,6 +2690,85 @@ fn build_index_overrides_subtree_with_newer_nested_filelist_regression() {
 }
 
 #[test]
+fn tc_161_nested_filelists_replace_folders_before_kind_filtering() {
+    let temp = TempDir::new("nested-kind");
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("Team");
+    let grand = child.join("Sub");
+    for dir in [
+        child.join("draft"),
+        grand.join("old"),
+        grand.join("approved"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let file = grand.join("report.txt");
+    fs::write(&file, "").unwrap();
+    let parent_list = root.join("FileList.txt");
+    let child_list = child.join("filelist.txt");
+    let grand_list = grand.join("FileList.txt");
+    for (list, text, seconds) in [
+        (&parent_list, "Team\nTeam/draft\nTeam/filelist.txt\n", 10),
+        (&child_list, "Sub/old\nSub/FileList.txt\n", 20),
+        (&grand_list, "approved\nreport.txt\n", 30),
+    ] {
+        fs::write(list, text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(list)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds))
+            .unwrap();
+    }
+    let approved = grand.join("approved");
+    for (kinds, expected) in [
+        ((true, true), vec![approved.clone(), file.clone()]),
+        ((true, false), vec![file]),
+        ((false, true), vec![approved]),
+    ] {
+        let (entries, total) = filelist_reader::read_hierarchy(
+            &parent_list,
+            &root,
+            kinds,
+            MaxDepth::unlimited(),
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(entries, expected, "kinds={kinds:?}");
+        assert_eq!(total, expected.len());
+    }
+    // A depth-excluded reference cannot replace a visible subtree.
+    let folders = |depth| {
+        build_entries_from_filelist_hierarchy_with_max_depth(
+            &parent_list,
+            &root,
+            false,
+            true,
+            depth,
+            || false,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        folders(MaxDepth::limited(1).unwrap()),
+        std::slice::from_ref(&child)
+    );
+    assert!(folders(MaxDepth::limited(2).unwrap()).is_empty());
+    // A stale child list is neither a result nor an override.
+    fs::File::options()
+        .write(true)
+        .open(&parent_list)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_040))
+        .unwrap();
+    assert_eq!(
+        folders(MaxDepth::unlimited()),
+        [child.clone(), child.join("draft")]
+    );
+}
+
+#[test]
 fn build_index_ignores_older_nested_filelist() {
     let root = test_root("nested-filelist-older");
     let child = root.join("child");
@@ -3021,7 +3100,7 @@ fn tc_161_same_directory_list_is_never_a_subtree_override() {
                 &root,
                 Some(time),
                 &mut entries,
-                (true, true),
+                &filelist_reader::FileListSelection::new((true, true)),
                 MaxDepth::unlimited(),
                 &|| false,
             )

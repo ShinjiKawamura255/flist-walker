@@ -327,19 +327,13 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 app.persist_ui_state_now();
             }
             let (files_changed, dirs_changed) = if app.use_filelist_requires_locked_filters() {
-                let mut forced_changed = false;
-                if !app.shell.runtime.include_files || !app.shell.runtime.include_dirs {
-                    app.shell.runtime.include_files = true;
-                    app.shell.runtime.include_dirs = true;
-                    forced_changed = true;
-                }
                 ui.add_enabled_ui(false, |ui| {
                     centered_checkbox(ui, &mut app.shell.runtime.include_files, "Files");
                 });
                 ui.add_enabled_ui(false, |ui| {
                     centered_checkbox(ui, &mut app.shell.runtime.include_dirs, "Folders");
                 });
-                (forced_changed, forced_changed)
+                (false, false)
             } else {
                 (
                     centered_checkbox(ui, &mut app.shell.runtime.include_files, "Files").changed(),

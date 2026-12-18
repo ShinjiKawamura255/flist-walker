@@ -1,4 +1,4 @@
-use super::filelist_reader::parse_filelist_collect_with_max_depth;
+use super::filelist_reader::FileListSelection;
 use super::filelist_writer::filelist_modified_time;
 use super::MaxDepth;
 use anyhow::Result;
@@ -193,7 +193,7 @@ pub(super) fn apply_nested_filelist_overrides<C>(
     root: &Path,
     root_modified: Option<SystemTime>,
     entries: &mut Vec<PathBuf>,
-    entry_types: (bool, bool),
+    selection: &FileListSelection,
     max_depth: MaxDepth,
     should_cancel: &C,
 ) -> Result<bool>
@@ -201,7 +201,6 @@ where
     C: Fn() -> bool,
 {
     type PendingFileList = (Reverse<usize>, u64, PathBuf);
-    let (include_files, include_dirs) = entry_types;
 
     let mut changed = false;
     let mut active_filelist_modified: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
@@ -212,7 +211,7 @@ where
         std::collections::BinaryHeap::new();
     let mut pending_seq = 0u64;
     enqueue_nested_filelists_from_entries(
-        entries,
+        selection.discovery_paths(entries),
         root_filelist,
         root,
         &mut discovered,
@@ -239,16 +238,17 @@ where
             if !is_filelist_newer(child_modified, active_modified) {
                 continue;
             }
-            let child_entries = parse_filelist_collect_with_max_depth(
+            let mut child_entries = Vec::new();
+            let child_selection = FileListSelection::stream_hierarchy_level(
                 &child_filelist,
                 root,
-                include_files,
-                include_dirs,
+                selection.kinds,
                 max_depth,
                 should_cancel,
+                |row| row.collect_into(&mut child_entries),
             )?;
             enqueue_nested_filelists_from_entries(
-                &child_entries,
+                child_selection.discovery_paths(&child_entries),
                 &child_filelist,
                 root,
                 &mut discovered,
@@ -381,7 +381,7 @@ mod alignment_tests {
             root,
             None,
             &mut entries,
-            (true, true),
+            &FileListSelection::new((true, true)),
             MaxDepth::unlimited(),
             &|| {
                 calls.set(calls.get() + 1);
@@ -478,7 +478,7 @@ mod alignment_tests {
             &root,
             Some(SystemTime::now() + Duration::from_secs(60)),
             &mut entries,
-            (true, true),
+            &FileListSelection::new((true, true)),
             MaxDepth::unlimited(),
             &|| false,
         )
@@ -509,7 +509,7 @@ mod alignment_tests {
             &root,
             Some(UNIX_EPOCH),
             &mut entries,
-            (true, true),
+            &FileListSelection::new((true, true)),
             MaxDepth::unlimited(),
             &|| ORDERED_INDEX_BUILD_VISITS.with(|visits| visits.get()) >= 64,
         );
@@ -545,7 +545,7 @@ mod alignment_tests {
             &root,
             Some(UNIX_EPOCH),
             &mut entries,
-            (true, true),
+            &FileListSelection::new((true, true)),
             MaxDepth::unlimited(),
             &|| REPLACEMENT_MUTATION_VISITS.with(|visits| visits.get()) >= 64,
         );
@@ -580,7 +580,7 @@ mod alignment_tests {
             &root,
             Some(UNIX_EPOCH),
             &mut entries,
-            (true, true),
+            &FileListSelection::new((true, true)),
             MaxDepth::unlimited(),
             &|| false,
         )

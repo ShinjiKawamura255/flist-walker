@@ -819,6 +819,7 @@ impl FlistWalkerApp {
         let active = self.shell.tabs.active_tab_index();
         if let Some(tab) = self.shell.tabs.get_mut(active) {
             tab.require_filelist = required;
+            tab.preset_filelist_kind = use_filelist && (include_files != include_dirs);
             tab.preset_ignore = Some(preset.ignore_enabled);
         }
         self.shell

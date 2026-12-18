@@ -286,14 +286,15 @@ pub(super) fn read_hierarchy<C: Fn() -> bool>(
 ) -> Result<(Vec<PathBuf>, usize)> {
     let root_modified = filelist_modified_time(filelist_path);
     let mut entries = Vec::new();
+    let mut selection = FileListSelection::hierarchy(kinds);
     if let Some(total) = read_stream(
         filelist_path,
         root,
-        kinds,
+        &mut selection,
         max_depth,
         batch_query,
         &should_cancel,
-        |path, _is_dir| entries.push(path),
+        |row| row.collect_into(&mut entries),
     )? {
         return Ok((entries, total));
     }
@@ -302,7 +303,7 @@ pub(super) fn read_hierarchy<C: Fn() -> bool>(
         root,
         root_modified,
         &mut entries,
-        kinds,
+        &selection,
         max_depth,
         &should_cancel,
     )?;
@@ -344,15 +345,12 @@ pub fn apply_filelist_hierarchy_overrides_with_max_depth<C>(
 where
     C: Fn() -> bool,
 {
-    let root_modified = filelist_modified_time(filelist_path);
-    apply_nested_filelist_overrides(
+    FileListSelection::new((include_files, include_dirs)).apply(
         filelist_path,
         root,
-        root_modified,
         entries,
-        (include_files, include_dirs),
         max_depth,
-        &should_cancel,
+        should_cancel,
     )
 }
 
@@ -695,7 +693,7 @@ pub fn parse_filelist_stream_with_max_depth<F, C>(
     include_dirs: bool,
     max_depth: MaxDepth,
     should_cancel: C,
-    on_entry: F,
+    mut on_entry: F,
 ) -> Result<()>
 where
     F: FnMut(PathBuf, Option<bool>),
@@ -704,11 +702,15 @@ where
     read_stream(
         filelist_path,
         root,
-        (include_files, include_dirs),
+        &mut FileListSelection::new((include_files, include_dirs)),
         max_depth,
         None,
         should_cancel,
-        on_entry,
+        |row| {
+            if let FileListRow::Entry(path, kind) = row {
+                on_entry(path, kind);
+            }
+        },
     )
     .map(|_| ())
 }
@@ -735,22 +737,116 @@ fn required_subsequence(query: &str) -> Option<String> {
         .max_by_key(String::len)
 }
 
-struct EntrySelection {
-    kinds: (bool, bool),
-    required: Option<String>,
+pub(crate) enum FileListRow {
+    Entry(PathBuf, Option<bool>),
+    // Notify streaming consumers as soon as a hidden child list is found
+    // so they can retain the current batch for the eventual replacement.
+    NestedReference,
 }
 
-impl EntrySelection {
+impl FileListRow {
+    pub(crate) fn is_nested_candidate(&self, filelist: &Path, root: &Path) -> bool {
+        match self {
+            Self::NestedReference => true,
+            Self::Entry(path, kind) => {
+                *kind != Some(true)
+                    && path != filelist
+                    && path.parent() != Some(root)
+                    && path.starts_with(root)
+                    && FileListSelection::is_list(path)
+            }
+        }
+    }
+
+    pub(super) fn collect_into(self, entries: &mut Vec<PathBuf>) {
+        if let Self::Entry(path, _) = self {
+            entries.push(path);
+        }
+    }
+}
+
+pub(crate) struct FileListSelection {
+    pub(super) kinds: (bool, bool),
+    required: Option<String>,
+    folder_references: Option<Vec<PathBuf>>,
+}
+
+impl FileListSelection {
+    pub(crate) fn stream_hierarchy_level(
+        filelist_path: &Path,
+        root: &Path,
+        kinds: (bool, bool),
+        max_depth: MaxDepth,
+        should_cancel: impl Fn() -> bool,
+        on_entry: impl FnMut(FileListRow),
+    ) -> Result<Self> {
+        let mut selection = Self::hierarchy(kinds);
+        read_stream(
+            filelist_path,
+            root,
+            &mut selection,
+            max_depth,
+            None,
+            should_cancel,
+            on_entry,
+        )?;
+        Ok(selection)
+    }
+
+    pub(crate) fn apply(
+        &self,
+        filelist_path: &Path,
+        root: &Path,
+        entries: &mut Vec<PathBuf>,
+        max_depth: MaxDepth,
+        should_cancel: impl Fn() -> bool,
+    ) -> Result<bool> {
+        apply_nested_filelist_overrides(
+            filelist_path,
+            root,
+            filelist_modified_time(filelist_path),
+            entries,
+            self,
+            max_depth,
+            &should_cancel,
+        )
+    }
+
+    pub(super) fn new(kinds: (bool, bool)) -> Self {
+        Self {
+            kinds,
+            required: None,
+            folder_references: None,
+        }
+    }
+
+    fn hierarchy(kinds: (bool, bool)) -> Self {
+        // Folder results cannot carry the links to child lists. Keep only
+        // those links separately, without rereading the list or probing other paths.
+        Self {
+            folder_references: (kinds == (false, true)).then(Vec::new),
+            ..Self::new(kinds)
+        }
+    }
+
+    pub(super) fn discovery_paths<'a>(&'a self, entries: &'a [PathBuf]) -> &'a [PathBuf] {
+        self.folder_references.as_deref().unwrap_or(entries)
+    }
+
+    fn is_list(path: &Path) -> bool {
+        matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("FileList.txt" | "filelist.txt")
+        )
+    }
+
     fn possible(&self, path: &Path, root: &Path) -> bool {
         let Some(required) = &self.required else {
             return true;
         };
         // A child list can replace a whole subtree, even if its own name
         // doesn't match. External paths retain their full resolution rules.
-        if matches!(
-            path.file_name().and_then(|s| s.to_str()),
-            Some("FileList.txt" | "filelist.txt")
-        ) {
+        if Self::is_list(path) {
             return true;
         }
         let Ok(relative) = path.strip_prefix(root) else {
@@ -767,28 +863,45 @@ impl EntrySelection {
 
     fn live_kind(&self, path: &Path) -> Option<bool> {
         let meta = path.metadata().ok()?;
-        ((self.kinds.0 && meta.is_file()) || (self.kinds.1 && meta.is_dir())).then(|| meta.is_dir())
+        let file = self.kinds.0 || (self.folder_references.is_some() && Self::is_list(path));
+        ((file && meta.is_file()) || (self.kinds.1 && meta.is_dir())).then(|| meta.is_dir())
+    }
+
+    fn emit_typed(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        root: &Path,
+        on_entry: &mut impl FnMut(FileListRow),
+    ) {
+        if !is_dir {
+            if let Some(references) = &mut self.folder_references {
+                if path.parent() != Some(root) && path.starts_with(root) {
+                    references.push(path);
+                    on_entry(FileListRow::NestedReference);
+                }
+                return;
+            }
+        }
+        on_entry(FileListRow::Entry(path, Some(is_dir)));
     }
 }
 
 fn read_stream(
     filelist_path: &Path,
     root: &Path,
-    (include_files, include_dirs): (bool, bool),
+    selection: &mut FileListSelection,
     max_depth: MaxDepth,
     batch_query: Option<&str>,
     should_cancel: impl Fn() -> bool,
-    mut on_entry: impl FnMut(PathBuf, Option<bool>),
+    mut on_entry: impl FnMut(FileListRow),
 ) -> Result<Option<usize>> {
     use super::filelist_cache::{lookup, Lookup};
-    let both = include_files && include_dirs;
-    let selection = EntrySelection {
-        kinds: (include_files, include_dirs),
-        required: if both {
-            None
-        } else {
-            batch_query.and_then(required_subsequence)
-        },
+    let both = selection.kinds == (true, true);
+    selection.required = if both {
+        None
+    } else {
+        batch_query.and_then(required_subsequence)
     };
     if (both || selection.required.is_some()) && max_depth.is_unlimited() {
         let projection = if both {
@@ -803,10 +916,10 @@ fn read_stream(
                         anyhow::bail!("superseded");
                     }
                     if both {
-                        on_entry(path, None);
+                        on_entry(FileListRow::Entry(path, None));
                     } else if selection.possible(&path, root) {
                         if let Some(is_dir) = selection.live_kind(&path) {
-                            on_entry(path, Some(is_dir));
+                            selection.emit_typed(path, is_dir, root, &mut on_entry);
                         }
                     }
                 }
@@ -818,7 +931,7 @@ fn read_stream(
                     reader,
                     filelist_path,
                     root,
-                    &selection,
+                    selection,
                     max_depth,
                     should_cancel,
                     on_entry,
@@ -833,7 +946,7 @@ fn read_stream(
         reader,
         filelist_path,
         root,
-        &selection,
+        selection,
         max_depth,
         should_cancel,
         on_entry,
@@ -850,10 +963,10 @@ fn stream_text(
     mut reader: impl BufRead,
     filelist_path: &Path,
     root: &Path,
-    selection: &EntrySelection,
+    selection: &mut FileListSelection,
     max_depth: MaxDepth,
     should_cancel: impl Fn() -> bool,
-    mut on_entry: impl FnMut(PathBuf, Option<bool>),
+    mut on_entry: impl FnMut(FileListRow),
 ) -> Result<()> {
     let mut raw = Vec::new();
     let mut seen = HashSet::new();
@@ -900,7 +1013,7 @@ fn stream_text(
             // in the initial stream.
             if let Some(path) = candidates.into_iter().next() {
                 if seen.insert(path.clone()) {
-                    on_entry(path, None);
+                    on_entry(FileListRow::Entry(path, None));
                 }
             }
             continue;
@@ -911,7 +1024,7 @@ fn stream_text(
                 continue;
             };
             if seen.insert(candidate.clone()) {
-                on_entry(candidate, Some(is_dir));
+                selection.emit_typed(candidate, is_dir, root, &mut on_entry);
             }
             break;
         }
@@ -931,13 +1044,10 @@ pub(super) fn probe_text(
         preflight(file, filelist_path, cancel)?,
         filelist_path,
         root,
-        &EntrySelection {
-            kinds: (true, true),
-            required: None,
-        },
+        &mut FileListSelection::new((true, true)),
         MaxDepth::unlimited(),
         cancel,
-        |path, _| paths.push(path),
+        |row| row.collect_into(&mut paths),
     )?;
     Ok(paths)
 }

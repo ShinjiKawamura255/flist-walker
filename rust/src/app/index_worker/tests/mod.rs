@@ -615,6 +615,146 @@ fn filelist_stream_uses_larger_batches() {
 }
 
 #[test]
+fn filelist_stream_folder_preset_applies_nested_override_without_emitting_lists() {
+    let root = test_root("filelist-folder-preset");
+    let child = root.join("child");
+    let old = child.join("old");
+    let new = child.join("new");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    let list = root.join("FileList.txt");
+    std::fs::write(&list, "child/old\nchild/filelist.txt\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&list)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+    std::fs::write(child.join("filelist.txt"), "new\n").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let req = IndexRequest {
+        request_id: 23,
+        tab_id: 5,
+        root: root.clone(),
+        use_filelist: true,
+        include_files: false,
+        include_dirs: true,
+        max_depth: crate::indexer::MaxDepth::unlimited(),
+        follow_links: false,
+        complete_walker_snapshot: false,
+    };
+    stream_filelist_index(
+        &tx,
+        &req,
+        &root,
+        list,
+        &AtomicBool::new(false),
+        &Mutex::new(HashMap::from([(req.tab_id, req.request_id)])),
+    )
+    .unwrap();
+    let mut paths = Vec::new();
+    for response in rx.try_iter() {
+        let entries = match response {
+            IndexResponse::ReplaceAll { entries, .. } => {
+                assert_eq!(paths, std::slice::from_ref(&old));
+                assert!(entries
+                    .iter()
+                    .all(|row| row.kind_known && row.kind == EntryKind::dir()));
+                paths.clear();
+                entries
+            }
+            IndexResponse::Batch { entries, .. } => entries,
+            IndexResponse::Started { .. } => continue,
+            _ => panic!("unexpected FileList response"),
+        };
+        paths.extend(entries.into_iter().map(|entry| entry.path));
+    }
+    assert_eq!(paths, [new]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn filelist_stream_late_folder_override_uses_reloaded_parent_references() {
+    struct RewriteBeforeReload {
+        parent: PathBuf,
+        tx: Sender<IndexResponse>,
+    }
+    impl IndexResponseSink for RewriteBeforeReload {
+        fn send(&self, response: IndexResponse) -> Result<(), ()> {
+            self.tx.send(response).map_err(|_| ())
+        }
+        fn observe_nested_input(&self, reused: bool) {
+            assert!(!reused);
+            std::fs::write(&self.parent, "A/old\nB/old\nB/FileList.txt\n").unwrap();
+        }
+    }
+
+    let root = test_root("late-folder-reference");
+    let mut initial = String::new();
+    for i in 0..FILELIST_BATCH_SIZE {
+        let name = format!("early-{i}");
+        std::fs::create_dir_all(root.join(&name)).unwrap();
+        initial.push_str(&name);
+        initial.push('\n');
+    }
+    for team in ["A", "B"] {
+        let dir = root.join(team);
+        std::fs::create_dir_all(dir.join("old")).unwrap();
+        std::fs::create_dir(dir.join("new")).unwrap();
+        let list = dir.join("FileList.txt");
+        std::fs::write(&list, "new\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&list)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+    }
+    let parent = root.join("FileList.txt");
+    initial.push_str("A/old\nA/FileList.txt\n");
+    std::fs::write(&parent, initial).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let req = IndexRequest {
+        request_id: 24,
+        tab_id: 5,
+        root: root.clone(),
+        use_filelist: true,
+        include_files: false,
+        include_dirs: true,
+        max_depth: crate::indexer::MaxDepth::unlimited(),
+        follow_links: false,
+        complete_walker_snapshot: false,
+    };
+    stream_filelist_index(
+        &RewriteBeforeReload {
+            parent: parent.clone(),
+            tx,
+        },
+        &req,
+        &root,
+        parent,
+        &AtomicBool::new(false),
+        &Mutex::new(HashMap::from([(req.tab_id, req.request_id)])),
+    )
+    .unwrap();
+    let replacement = rx
+        .try_iter()
+        .find_map(|response| match response {
+            IndexResponse::ReplaceAll { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .expect("replace with the second parent and its own child");
+    assert_eq!(
+        replacement
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect::<Vec<_>>(),
+        [root.join("A/old"), root.join("B/new")]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn filelist_stream_applies_nested_override_after_initial_batches() {
     let root = test_root("filelist-nested-replace");
     let _ = std::fs::remove_dir_all(&root);
@@ -674,6 +814,9 @@ fn filelist_stream_applies_nested_override_after_initial_batches() {
     assert!(replacement_batches
         .iter()
         .all(|entries| entries.len() <= FILELIST_BATCH_SIZE));
+    assert!(replacement_batches
+        .iter()
+        .all(|batch| batch.iter().all(|entry| !entry.kind_known)));
     let replaced_paths = replacement_batches
         .into_iter()
         .flat_map(|entries| entries.iter().map(|entry| entry.path.clone()))
