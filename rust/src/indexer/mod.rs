@@ -13,6 +13,7 @@ mod filelist_hierarchy;
 mod filelist_reader;
 mod filelist_writer;
 mod walker;
+pub(crate) use walker::complete_filelist_walk;
 
 use crate::entry::Entry;
 use anyhow::Result;

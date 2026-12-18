@@ -125,6 +125,8 @@
 - MUST: interactive CLI の alternate screen、cursor、status/help、検索結果描画は標準エラー出力だけを使用し、terminal 復旧後に選択結果を標準出力へ出力するか、exec mode の外部 command へ渡す。外部 command は terminal guard 解放前に起動してはならない。
 - MUST: interactive CLI は更新確認を入力ループ外で非同期実行し、新しい version を検知した場合に `Update available: v<version> — Run <running-command> --update after exiting` を英語で表示する。Windows の公開 TUI では `<running-command>` は `fw` とする。この通知は更新を開始せず、更新確認失敗も検索、入力、終了を妨げてはならない。
 - MUST: インタラクティブ CLI は query 入力、上下移動、`Enter` による選択結果の標準出力、`Esc` / `Ctrl-C` による終了を提供する。
+- 入力変更から対応する検索結果が届くまでは、旧行を確定・実行・PIN できない。結果表示後に再操作する。既存 PIN の出力は可能。画面には Enter の出力対象となる PIN 総数と、現在の結果に含まれない数を示す。スクロールで画面外にあるだけの行は非表示数に含めない（[TC-162](../../rust/src/cli_tui/tests.rs) の `tc_162_paste_requires_matching_results_before_row_actions` と `tc_162_enter_hint_counts_filtered_pins_not_scrolled_rows`）。
+- F6 の存在確認中も、受理した終了取消を出力やルート変更より優先する。存在確認だけを止める内部処理と区別し、終了処理は応答の確定を待つ（[TC-166](../../rust/src/cli_tui/tests.rs) の `tc_166_discovery_cancel_supersedes_selection_until_settlement`）。
 - MUST: `Esc` / `Ctrl-C` は worker cancellation を要求し、terminal 復旧後に選択結果を出力せず exit 130 とする。batch CLI の Ctrl-C も FileList/walker の cancellable index path を停止して exit 130 とする。
 - MUST: `Tab` は現在行の pin を切り替え、pin がある場合の `Enter` は現在の filter 結果に含まれない pin も pin 順で出力する。選択可能な結果も pin もない `Enter` は終了してはならない。
 - MUST: query editor は挿入 cursor、左右移動、Home/End、Backspace/Delete、paste を扱い、上下/PageUp/PageDown と key repeat で結果を移動できる。terminal resize 後は表示可能行数から viewport を再計算する。

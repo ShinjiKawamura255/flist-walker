@@ -31,6 +31,8 @@ pub(super) struct TuiState {
     pub(super) status: String,
     pub(super) update_notice: Option<String>,
     pub(super) dirty: bool,
+    // Incremental batches for the same input do not invalidate a displayed row.
+    pub(super) awaiting_input_results: bool,
     pub(super) last_query_change: Option<Instant>,
     pub(super) indexed: bool,
     pub(super) root_filelist_known: bool,
@@ -50,6 +52,7 @@ pub(super) struct TuiState {
     pub(super) active_index_request: Option<(u64, PathBuf)>,
     pub(super) index_truncated_limit: Option<usize>,
     pub(super) pinned: Vec<PathBuf>,
+    pub(super) hidden_pins: usize,
     pub(super) emacs_keybindings_enabled: bool,
     pub(super) tab_pin_moves_to_next_row: bool,
     pub(super) kill_buffer: String,
@@ -229,7 +232,7 @@ impl TuiState {
         root: PathBuf,
     ) {
         self.root = root.clone();
-        self.pinned.clear();
+        self.clear_pins();
         self.clear_preview();
         self.cancel_active_search();
         self.sort_mode = SearchSortMode::Score;
@@ -261,6 +264,7 @@ impl TuiState {
             status: "Indexing...".to_string(),
             update_notice: None,
             dirty: true,
+            awaiting_input_results: false,
             last_query_change: Some(Instant::now()),
             indexed: false,
             root_filelist_known: false,
@@ -287,6 +291,7 @@ impl TuiState {
             active_index_request: None,
             index_truncated_limit: None,
             pinned: Vec::new(),
+            hidden_pins: 0,
             emacs_keybindings_enabled: true,
             tab_pin_moves_to_next_row: false,
             kill_buffer: String::new(),
@@ -325,6 +330,11 @@ impl TuiState {
         }
     }
 
+    pub(super) fn clear_pins(&mut self) {
+        self.pinned.clear();
+        self.hidden_pins = 0;
+    }
+
     pub(super) fn set_results(
         &mut self,
         results: Arc<super::protocol::SearchRows>,
@@ -334,6 +344,14 @@ impl TuiState {
             .current_path()
             .and_then(|path| results.position(path))
             .unwrap_or(0);
+        self.awaiting_input_results = error.is_some();
+        // Toggling a visible row cannot change the hidden count. Recount
+        // only on result replacement, using the worker-built path index.
+        self.hidden_pins = self
+            .pinned
+            .iter()
+            .filter(|path| results.position(path).is_none())
+            .count();
         self.results = results;
         self.ensure_selection_visible();
         self.status = error.unwrap_or_else(|| {
@@ -404,6 +422,7 @@ impl TuiState {
         self.index_discovery_invalidated = false;
         self.entries.clear();
         self.results = Arc::default();
+        self.hidden_pins = self.pinned.len();
         self.selected = 0;
         self.offset = 0;
         self.clear_preview();
@@ -457,6 +476,12 @@ impl TuiState {
 
     pub(super) fn mark_query_changed(&mut self) {
         self.sort_mode = SearchSortMode::Score;
+        self.invalidate_input_results();
+    }
+
+    pub(super) fn invalidate_input_results(&mut self) {
+        self.cancel_active_search();
+        self.awaiting_input_results = true;
         self.last_query_change = Some(Instant::now());
     }
 

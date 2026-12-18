@@ -157,7 +157,7 @@ pub(super) fn handle_options_key(state: &mut TuiState, key: KeyEvent) -> KeyActi
             state.runtime_options = overlay.draft;
             if changed {
                 state.sort_mode = SearchSortMode::Score;
-                state.cancel_active_search();
+                state.invalidate_input_results();
                 state.source_changed_on_apply = source_changed;
             }
             if reindex {
@@ -202,7 +202,7 @@ pub(super) fn handle_sort_key(state: &mut TuiState, key: KeyEvent) -> KeyAction 
             if let Some(picker) = state.sort_picker.take() {
                 state.sort_mode = SORT_MODES[picker.selected];
                 state.status = format!("Sorting by {}...", state.sort_mode.label());
-                state.last_query_change = Some(Instant::now());
+                state.invalidate_input_results();
             }
         }
         (KeyCode::Up, _) => {
@@ -666,7 +666,7 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
         (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
             state.query.clear();
             state.query_cursor = 0;
-            state.pinned.clear();
+            state.clear_pins();
             state.status = "Query and pins cleared".to_string();
             state.mark_query_changed();
         }
@@ -702,6 +702,9 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
             } else {
                 return KeyAction::Select;
             }
+        }
+        (KeyCode::Tab, _) | (KeyCode::BackTab, _) if state.awaiting_input_results => {
+            state.status = "Waiting for current results before pinning".into();
         }
         (KeyCode::Tab, _) | (KeyCode::BackTab, _) => toggle_pin_current(state),
         _ if apply_emacs_query_editing(state, original_key) => {}

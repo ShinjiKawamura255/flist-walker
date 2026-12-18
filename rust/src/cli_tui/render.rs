@@ -303,7 +303,19 @@ pub(super) fn render_at<W: Rows>(
         )?;
     } else {
         let start = state.offset.min(state.results.len());
-        terminal_output.heading(0, 0, &clip_to_width("FlistWalker CLI", list_width as usize))?;
+        let title = if state.pinned.is_empty() {
+            "FlistWalker CLI".to_owned()
+        } else {
+            let total = state.pinned.len();
+            let hidden = state.hidden_pins;
+            let full = format!("Enter: {total} pins ({hidden} hidden)");
+            if full.len() <= list_width as usize {
+                full
+            } else {
+                format!("Enter {total} / {hidden} hidden")
+            }
+        };
+        terminal_output.heading(0, 0, &clip_to_width(&title, list_width as usize))?;
         if height > 1 {
             terminal_output.text(1, &query_line_for_width(state, list_width as usize))?;
         }
