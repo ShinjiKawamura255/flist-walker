@@ -428,6 +428,40 @@ mod tests {
     }
 
     #[test]
+    fn anchored_fuzzy_term_requires_one_matching_field() {
+        let root = PathBuf::from("/tmp/root");
+        let compiled = CompiledQuery::compile(
+            "^archive",
+            QueryOptions {
+                use_regex: false,
+                ignore_case: true,
+            },
+        )
+        .unwrap();
+        for (relative, expected) in [
+            ("src/archive/analysis.txt", false),
+            ("archive/list.txt", true),
+            ("src/archive/archive.txt", true),
+        ] {
+            let path = root.join(relative);
+            let candidate = compiled.prepare_candidate(&path, Some(&root), true);
+            assert_eq!(
+                compiled
+                    .evaluate(&candidate, EvidenceLevel::RankOnly)
+                    .is_some(),
+                expected,
+                "{relative}"
+            );
+            assert_eq!(
+                compiled
+                    .evaluate(&candidate, EvidenceLevel::WithSpans)
+                    .is_some_and(|m| !m.spans.is_empty()),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn tc_175_field_terms_filter_name_path_dir_and_extension_independently() {
         let root = PathBuf::from("/tmp/root");
         let path = root.join("src/config/archive.tar.gz");

@@ -861,20 +861,12 @@ fn matches_exact_term(term: &ExactTermMatcher, candidate: MatchText<'_>) -> bool
 }
 
 fn matches_include_literal(pattern: &LiteralPattern, name: &str, full: &str) -> bool {
-    if pattern.anchored_start
-        && !matches!(pattern.first_char, Some(ch) if name.starts_with(ch) || full.starts_with(ch))
-    {
-        return false;
-    }
-    if pattern.anchored_end
-        && !matches!(pattern.last_char, Some(ch) if name.ends_with(ch) || full.ends_with(ch))
-    {
-        return false;
-    }
-    name.contains(&pattern.core)
-        || is_subsequence(&pattern.core_chars, name)
-        || full.contains(&pattern.core)
-        || is_subsequence(&pattern.core_chars, full)
+    let matches = |text: &str| {
+        (!pattern.anchored_start || pattern.first_char.is_some_and(|ch| text.starts_with(ch)))
+            && (!pattern.anchored_end || pattern.last_char.is_some_and(|ch| text.ends_with(ch)))
+            && (text.contains(&pattern.core) || is_subsequence(&pattern.core_chars, text))
+    };
+    matches(name) || (name != full && matches(full))
 }
 
 fn matches_include_matcher(matcher: &ScopedIncludeMatcher, candidate: MatchText<'_>) -> bool {

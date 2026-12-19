@@ -166,7 +166,7 @@ pub struct Args {
         conflicts_with_all = [
             "root", "use_default_root", "saved_root", "named_root", "entry_type", "max_depth", "follow_links", "regex",
             "case_sensitive", "source", "ignore_file", "no_ignore", "sort", "create_filelist",
-            "list_saved_roots"
+            "list_saved_roots", "query"
         ]
     )]
     pub(super) preset: Option<String>,
@@ -522,9 +522,6 @@ pub fn validate_args(args: &Args) -> std::result::Result<(), String> {
         }
     }
     validate_catalog_args(args)?;
-    if args.preset.is_some() && !args.query.is_empty() {
-        return Err("--preset cannot be combined with an explicit QUERY".to_string());
-    }
     Ok(())
 }
 
@@ -666,6 +663,20 @@ mod tests {
     use super::{
         normalize_update_args, Args, CliColorMode, CliEntryType, CliIndexSource, CliSortMode,
     };
+
+    #[test]
+    fn preset_rejects_even_explicit_empty_query() {
+        let base = ["fw", "--cli", "--preset", "DATA"];
+        assert!(Args::try_parse_from(base).is_ok());
+        for query in ["", " ", "archive"] {
+            assert_eq!(
+                Args::try_parse_from(base.into_iter().chain([query]))
+                    .unwrap_err()
+                    .kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+    }
 
     #[test]
     fn tc_169_cli_alias_flag_is_inert_for_update_commands() {

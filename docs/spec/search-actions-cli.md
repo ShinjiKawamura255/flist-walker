@@ -4,6 +4,7 @@
 
 - 正規表現が無効のとき、ひらがな・カタカナの濁音・半濁音は合成済み文字と結合濁点・半濁点を使う表記を同一視する。元のパスを保持し、強調には結合文字も含める。正規表現と半角カナの扱いは変えない。[TC-155](../../rust/src/ui_model/highlight.rs)
 ### Requirements
+- フィールド未指定のあいまい検索では、各語の `^`・`$` と部分列の条件を、ファイル名か相対パスのどちらか一方で合わせて満たすこと。`^archive` は `src/archive/analysis.txt` に一致しない。
 - MUST: 通常語はファジー検索（AND 条件）で評価する。
 - SHOULD: 通常語の各トークンは、subsequence 一致だけの候補よりもリテラル一致する候補を高く順位付けする。
 - MUST: `'` は完全一致条件として評価する。
@@ -192,6 +193,7 @@
 
 ### Requirements
 - MUST: catalog 管理は positional subcommand を予約せず、`--list-named-roots`、`--add-named-root NAME=PATH`、`--remove-named-root NAME`、`--list-presets`、`--save-preset NAME`、`--remove-preset NAME`、`--preset NAME` の明示 long option で提供する。
+- `--preset` で検索語を省略すると保存済みの検索語を使う。空文字列も明示した引数なので併用時は終了コード 2 とする。
 - MUST: `--preset` は batch/TUI で利用でき、preset が所有する root/query/type/source/regex/case/ignore/sort/max-depth/follow-links の明示指定とは競合する。limit、color、output framing、明示 action は invocation が所有する。
 - MUST: preset は pure search state だけを保持し、exec/open/reveal/update/FileList mutation を保存しない。
 - プリセットが保存する除外条件は有効・無効だけで、独自ファイルの場所は保持しない。`--save-preset` と `--ignore-file` の併用は書込み前に拒否する。TUI は独自ファイルの除外が有効な間だけ F7 → N で保存できない理由を示す。既存の検索とプリセットは変えない。[CLI試験](../../rust/tests/cli_contract.rs) `tc_174_save_preset_rejects_custom_ignore_before_writing_catalog`、[TUI試験](../../rust/src/cli_tui/presets.rs) `tc_174_tui_custom_ignore_blocks_only_saving_with_ignore_enabled`。
