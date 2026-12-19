@@ -139,13 +139,13 @@ fn read_editable_settings_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Never round-trip unowned fields through floating-point JSON numbers.
+type ConfigFields = std::collections::BTreeMap<String, Box<serde_json::value::RawValue>>;
+
 pub fn read_editable_settings(path: &Path) -> Result<EditableSettingsSnapshot> {
     let bytes = read_editable_settings_bytes(path)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("invalid JSON in {}", path.display()))?;
-    if !value.is_object() {
-        bail!("runtime config must be a JSON object");
-    }
+    serde_json::from_slice::<ConfigFields>(&bytes)
+        .context("runtime config must be a JSON object")?;
     let config: RuntimeConfig = serde_json::from_slice(&bytes)
         .with_context(|| format!("invalid runtime config in {}", path.display()))?;
     Ok(EditableSettingsSnapshot {
@@ -178,48 +178,48 @@ fn save_editable_settings_with_writer(
     if latest != baseline.original_bytes {
         bail!("runtime config changed outside the settings dialog");
     }
-    let mut value: serde_json::Value = serde_json::from_slice(&latest)?;
-    let object = value
-        .as_object_mut()
-        .context("runtime config must be a JSON object")?;
+    let mut object: ConfigFields = serde_json::from_slice(&latest)?;
     object.insert(
         "restore_tabs_enabled".into(),
-        serde_json::json!(draft.restore_tabs_enabled),
+        serde_json::value::to_raw_value(&draft.restore_tabs_enabled)?,
     );
     object.insert(
         "restore_queries_enabled".into(),
-        serde_json::json!(draft.restore_queries_enabled),
+        serde_json::value::to_raw_value(&draft.restore_queries_enabled)?,
     );
-    object.insert("theme".into(), serde_json::json!(draft.theme));
+    object.insert(
+        "theme".into(),
+        serde_json::value::to_raw_value(&draft.theme)?,
+    );
     object.insert(
         "history_persist_disabled".into(),
-        serde_json::json!(draft.history_persist_disabled),
+        serde_json::value::to_raw_value(&draft.history_persist_disabled)?,
     );
     object.insert(
         "emacs_keybindings_enabled".into(),
-        serde_json::json!(draft.emacs_keybindings_enabled),
+        serde_json::value::to_raw_value(&draft.emacs_keybindings_enabled)?,
     );
     object.insert(
         "ctrl_w_deletes_word_in_query".into(),
-        serde_json::json!(draft.ctrl_w_deletes_word_in_query),
+        serde_json::value::to_raw_value(&draft.ctrl_w_deletes_word_in_query)?,
     );
     object.insert(
         "tab_pin_moves_to_next_row".into(),
-        serde_json::json!(draft.tab_pin_moves_to_next_row),
+        serde_json::value::to_raw_value(&draft.tab_pin_moves_to_next_row)?,
     );
     object.insert(
         "modifier_click_pins_enabled".into(),
-        serde_json::json!(draft.modifier_click_pins_enabled),
+        serde_json::value::to_raw_value(&draft.modifier_click_pins_enabled)?,
     );
     object.insert(
         "walker_max_entries".into(),
-        serde_json::json!(draft.walker_max_entries),
+        serde_json::value::to_raw_value(&draft.walker_max_entries)?,
     );
     object.insert(
         "filelist_auto_check_enabled".into(),
-        serde_json::json!(draft.filelist_auto_check_enabled),
+        serde_json::value::to_raw_value(&draft.filelist_auto_check_enabled)?,
     );
-    let bytes = serde_json::to_vec_pretty(&value)?;
+    let bytes = serde_json::to_vec_pretty(&object)?;
     if bytes.len() > GUI_EDITABLE_SETTINGS_MAX_BYTES {
         bail!("saved settings JSON exceeds the 64 KiB editor limit");
     }
@@ -529,17 +529,25 @@ impl RuntimeConfig {
     }
 }
 
+// Only a missing directory entry allows initialization. A dangling link
+// belongs to the user just as much as a readable config does.
+fn config_entry_exists(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn ensure_runtime_config_file_at(path: &Path, config: &RuntimeConfig) -> Result<()> {
-    if path
-        .try_exists()
+    if config_entry_exists(path)
         .with_context(|| format!("failed to inspect runtime config at {}", path.display()))?
     {
         return Ok(());
     }
     let _lock = acquire_sidecar_lock(path, Duration::from_secs(5))
         .with_context(|| format!("failed to lock runtime config at {}", path.display()))?;
-    if path
-        .try_exists()
+    if config_entry_exists(path)
         .with_context(|| format!("failed to recheck runtime config at {}", path.display()))?
     {
         return Ok(());
@@ -626,7 +634,7 @@ where
     R: FnMut(&Path, &Path) -> std::io::Result<()>,
     W: FnMut(&Path, &[u8]) -> std::io::Result<()>,
 {
-    if current_path.exists() || !legacy_path.exists() {
+    if config_entry_exists(current_path).unwrap_or(true) || !legacy_path.exists() {
         return false;
     }
     if let Some(parent) = current_path.parent() {
@@ -642,7 +650,7 @@ where
     match rename(legacy_path, current_path) {
         Ok(_) => true,
         Err(rename_err) => {
-            if current_path.exists() {
+            if config_entry_exists(current_path).unwrap_or(true) {
                 return false;
             }
             let bytes = match fs::read(legacy_path) {
@@ -658,7 +666,7 @@ where
                     return false;
                 }
             };
-            if current_path.exists() {
+            if config_entry_exists(current_path).unwrap_or(true) {
                 return false;
             }
             match promote(current_path, &bytes) {
@@ -750,7 +758,7 @@ fn load_migrate_or_seed_runtime_config_locked(current_path: &Path) -> RuntimeCon
 
 fn seed_runtime_config_locked(current_path: &Path) -> RuntimeConfig {
     let (config, seed) = RuntimeConfig::seed_from_current_env();
-    if !current_path.exists() {
+    if !config_entry_exists(current_path).unwrap_or(true) {
         if let Err(err) = save_seeded_runtime_config_to_path(current_path, &seed) {
             warn!(
                 "failed to create runtime config at {}: {}",
@@ -771,7 +779,7 @@ fn try_load_or_migrate_runtime_config_locked(
     current_path: &Path,
     legacy_paths: &[PathBuf],
 ) -> Option<RuntimeConfig> {
-    if current_path.exists() {
+    if config_entry_exists(current_path).unwrap_or(true) {
         return None;
     }
     for legacy_path in legacy_paths {
@@ -842,6 +850,10 @@ fn env_string_with_presence(name: &str) -> (bool, Option<String>) {
 }
 
 fn set_env_value(name: &str, value: String) {
+    if value.contains('\0') {
+        warn!("Skipping runtime setting containing NUL during environment export");
+        return;
+    }
     env::set_var(name, value);
 }
 
@@ -962,12 +974,10 @@ fn normalize_runtime_config_file(path: &Path, text: &str, config: &RuntimeConfig
 }
 
 fn normalize_runtime_config_file_locked(path: &Path, text: &str, config: &RuntimeConfig) {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Ok(mut value) = serde_json::from_str::<ConfigFields>(text) else {
         return;
     };
-    let Some(root) = value.as_object_mut() else {
-        return;
-    };
+    let root = &mut value;
 
     let mut changed = root.remove("walker_threads").is_some();
     changed |= insert_missing_runtime_config_value(
@@ -1016,13 +1026,19 @@ fn normalize_runtime_config_file_locked(path: &Path, text: &str, config: &Runtim
         "filelist_auto_check_enabled",
         serde_json::json!(config.filelist_auto_check_enabled),
     );
-    if let Some(developer) = root
-        .get_mut("developer")
-        .and_then(|value| value.as_object_mut())
+    if let Some(mut developer) = root
+        .get("developer")
+        .and_then(|v| serde_json::from_str::<ConfigFields>(v.get()).ok())
     {
-        changed |= developer.remove("walker_backend").is_some();
-        if developer.is_empty() {
-            root.remove("developer");
+        if developer.remove("walker_backend").is_some() {
+            changed = true;
+            if developer.is_empty() {
+                root.remove("developer");
+            } else if let Ok(raw) = serde_json::value::to_raw_value(&developer) {
+                root.insert("developer".into(), raw);
+            } else {
+                return;
+            }
         }
     }
 
@@ -1035,7 +1051,20 @@ fn normalize_runtime_config_file_locked(path: &Path, text: &str, config: &Runtim
         if fs::read_to_string(path).ok().as_deref() != Some(text) {
             return;
         }
-        if let Err(err) = write_text_atomic(path, &cleaned) {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if !metadata.is_file() {
+            return;
+        }
+        if let Err(err) = write_bytes_atomic_with_metadata(
+            path,
+            cleaned.as_bytes(),
+            AtomicWriteMetadata {
+                permissions: Some(metadata.permissions()),
+                ..Default::default()
+            },
+        ) {
             warn!(
                 "failed to normalize runtime config at {}: {}",
                 path.display(),
@@ -1046,14 +1075,17 @@ fn normalize_runtime_config_file_locked(path: &Path, text: &str, config: &Runtim
 }
 
 fn insert_missing_runtime_config_value(
-    root: &mut serde_json::Map<String, serde_json::Value>,
+    root: &mut ConfigFields,
     key: &str,
     value: serde_json::Value,
 ) -> bool {
     if root.contains_key(key) {
         return false;
     }
-    root.insert(key.to_string(), value);
+    root.insert(
+        key.to_string(),
+        serde_json::value::to_raw_value(&value).expect("valid JSON setting"),
+    );
     true
 }
 

@@ -209,3 +209,97 @@ fn cli_copy_waits_for_gui_writer_and_reads_its_committed_config() {
         r#"{"walker_max_entries":84}"#
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn config_permissions_survive_inheritance_and_completion() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [0o400, 0o600] {
+        for inherit in [false, true] {
+            let f = Fixture::new("permissions");
+            let path = if inherit { f.gui() } else { f.cli() };
+            fs::write(&path, r#"{"walker_max_entries":42}"#).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(load_cli_config_locked(&f.cli()).walker_max_entries, 42);
+            assert_eq!(
+                fs::metadata(f.cli()).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn config_links_are_never_replaced_on_startup() {
+    for kind in ["regular", "missing", "cycle"] {
+        let f = Fixture::new("link");
+        let target = if kind == "cycle" {
+            f.cli()
+        } else {
+            f.0.join("linked")
+        };
+        fs::write(f.gui(), r#"{"walker_max_entries":42}"#).unwrap();
+        let bytes = r#"{"walker_max_entries":71}"#;
+        if kind == "regular" {
+            fs::write(&target, bytes).unwrap();
+        }
+        std::os::unix::fs::symlink(&target, f.cli()).unwrap();
+        let loaded = load_cli_config_locked(&f.cli());
+        assert_eq!(fs::read_link(f.cli()).unwrap(), target);
+        if kind == "regular" {
+            assert_eq!(loaded.walker_max_entries, 71);
+            assert_eq!(fs::read_to_string(&target).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn config_rejects_nul_before_export() {
+    let name = "FLISTWALKER_TEST_CONFIG_NUL";
+    let before = env::var_os(name);
+    set_env_value(name, "a\0b".into());
+    assert_eq!(env::var_os(name), before);
+}
+
+#[test]
+fn config_unknown_integer_keeps_precision() {
+    let f = Fixture::new("precision");
+    fs::write(f.gui(), r#"{"custom":{"id":18446744073709551619}}"#).unwrap();
+    load_cli_config_locked(&f.cli());
+    for path in [f.cli(), f.gui()] {
+        assert!(fs::read_to_string(&path)
+            .unwrap()
+            .contains("18446744073709551619"));
+        let snapshot = read_editable_settings(&path).unwrap();
+        save_editable_settings(&path, &snapshot, &snapshot.values).unwrap();
+        assert!(fs::read_to_string(path)
+            .unwrap()
+            .contains("18446744073709551619"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_gui_source_never_falls_back_to_legacy_or_seed() {
+    let f = Fixture::new("missing-source");
+    std::os::unix::fs::symlink(f.0.join("missing"), f.gui()).unwrap();
+    let old = f.0.join("old");
+    for present in [false, true] {
+        if present {
+            fs::write(&old, "{}").unwrap();
+        }
+        assert!(copy_first_config_locked(&f.cli(), &[f.gui(), old.clone()]).is_err());
+        assert!(!f.cli().exists());
+    }
+}
+
+#[test]
+fn config_editor_preserves_out_of_range_unknown_integer() {
+    let f = Fixture::new("big-id");
+    let id = "9".repeat(310);
+    fs::write(f.gui(), format!(r#"{{"id":{id}}}"#)).unwrap();
+    let snapshot = read_editable_settings(&f.gui()).unwrap();
+    save_editable_settings(&f.gui(), &snapshot, &snapshot.values).unwrap();
+    assert!(fs::read_to_string(f.gui()).unwrap().contains(&id));
+}
