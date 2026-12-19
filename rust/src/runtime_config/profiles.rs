@@ -17,7 +17,7 @@ fn load_cli_config_locked(path: &Path) -> RuntimeConfig {
     if let Some(config) = load_runtime_config_from_path_locked(path) {
         return config;
     }
-    if path.exists() {
+    if config_entry_exists(path).unwrap_or(true) {
         return seed_runtime_config_locked(path);
     }
     match inherit_gui_config_locked(path) {
@@ -59,31 +59,48 @@ pub(crate) fn cli_update_opt_out() -> bool {
     };
     let mut paths = vec![base.join(CLI_RUNTIME_CONFIG_FILE_NAME)];
     paths.extend(gui_sources(runtime_config_file_path_in(&base)));
-    matches!(first_config(&paths), Ok(Some((_, config))) if config.disable_self_update)
+    matches!(first_config(&paths), Ok(Some((_, _, config))) if config.disable_self_update)
 }
 
-fn first_config(sources: &[PathBuf]) -> Result<Option<(String, RuntimeConfig)>> {
+fn first_config(sources: &[PathBuf]) -> Result<Option<(&Path, String, RuntimeConfig)>> {
     for source in sources {
         let text = match fs::read_to_string(source) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && !config_entry_exists(source)? =>
+            {
+                continue
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to read {}", source.display()))
             }
         };
         let config: RuntimeConfig = serde_json::from_str(&text)
             .with_context(|| format!("invalid runtime config at {}", source.display()))?;
-        return Ok(Some((text, config)));
+        return Ok(Some((source.as_path(), text, config)));
     }
     Ok(None)
 }
 
 fn copy_first_config_locked(path: &Path, sources: &[PathBuf]) -> Result<Option<RuntimeConfig>> {
-    let Some((text, config)) = first_config(sources)? else {
+    let Some((source, text, config)) = first_config(sources)? else {
         return Ok(None);
     };
     // Copy raw JSON so unknown keys and developer settings survive.
-    write_text_atomic(path, &text).context("failed to copy GUI settings to CLI config")?;
+    let permissions = fs::metadata(source)?.permissions();
+    if config_entry_exists(path)? {
+        bail!("CLI settings appeared during initialization");
+    }
+    write_bytes_atomic_with_metadata(
+        path,
+        text.as_bytes(),
+        AtomicWriteMetadata {
+            permissions: Some(permissions),
+            ..Default::default()
+        },
+    )
+    .context("failed to copy GUI settings to CLI config")?;
     normalize_runtime_config_file_locked(path, &text, &config);
     Ok(Some(config))
 }

@@ -219,6 +219,7 @@
 - 役割補足: CLI/TUI の filter/sort/root transition は GUI と同じ ignore setting を shared query input として渡し、adapter 固有の別解釈を作らない。
 
 - DES-017 Runtime Config Bootstrap
+- 補完と GUI 編集は JSON の各値を未変換で保持し、所有する項目だけを書き換える。初期化の不在判定にはリンク自体の情報を使い、通常ファイルの置換と複製にはアクセス許可を渡す。
 - `runtime_config/profiles.rs` が CLI/TUI の `.flistwalker_cli_config.json` と一回限りの GUI 設定複製を所有する。GUI の既存 path/API は `.flistwalker_config.json` を維持し、main の CLI dispatch と dedicated `fw` は `initialize_cli_runtime_config` を使う。共通 loader は selected path の lock 後に再確認する。CLI 初回は CLI→GUI の順で sidecar lock を取り、GUI current / legacy の最初の存在 file を raw JSON のまま atomic copy して CLI 側だけを正規化する。未知キーを保持し、source の移動・正規化は行わない。read/parse/copy/lock 失敗は警告と書込なしの env/default fallback にする。UI state/history/catalog の path は変更しない。
 - 保存 worker は容量72のcommand channelと未保存autosave最大64件の共通creditを用い、queueとretry pendingの合計を制限する。patchは受理順で適用し、配列の縮小を含むmerge順序を保持する。受付失敗ではhistory baselineを進めない。共有statusはaccepted/persisted generation、last error、起動時保護を保持し、GUI sessionは結果queueを増やさずpollする。
 - 既存JSONとmerge後JSONをUiStateへ型検証してから副作用を実行する。startup readerの失敗は保存先ごとのprocess内保護として登録し、修復後も再起動までfallback由来のautosave/settingsを拒否する。正常起動後の一時的な保存失敗はpendingを保持して再試行する。footerは保存失敗をnoticeより優先して表示し、正常な保存状況は既存noticeに併記する。
