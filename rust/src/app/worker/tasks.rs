@@ -733,7 +733,8 @@ pub(in crate::app) fn spawn_filelist_worker(
             tab_id: u64,
             root: PathBuf,
             plan: FileListWritePlan,
-            warnings: Vec<crate::indexer::auto::Warning>,
+            warnings: crate::indexer::auto::Warnings,
+            observed: Option<FileListInput>,
         }
 
         let mut prepared_write: Option<PreparedFileListWrite> = None;
@@ -752,10 +753,12 @@ pub(in crate::app) fn spawn_filelist_worker(
             }
             trace_worker_started("filelist", req.request_id);
             if req.cancel.load(Ordering::Relaxed) {
-                if matches!(req.phase, FileListRequestPhase::Write)
-                    && prepared_write.as_ref().is_some_and(|prepared| {
-                        Some(prepared.request_id) == req.prepared_request_id
-                    })
+                if matches!(
+                    req.phase,
+                    FileListRequestPhase::Write | FileListRequestPhase::WriteFull
+                ) && prepared_write
+                    .as_ref()
+                    .is_some_and(|prepared| Some(prepared.request_id) == req.prepared_request_id)
                 {
                     prepared_write = None;
                 }
@@ -848,7 +851,14 @@ pub(in crate::app) fn spawn_filelist_worker(
                                 .targets()
                                 .iter()
                                 .any(|target| target.kind == FileListWriteTargetKind::Ancestor);
+                            let observed = (existing_path.is_some()
+                                && req
+                                    .walked_root
+                                    .as_ref()
+                                    .is_some_and(|w| !w.warnings.is_empty()))
+                            .then_some(entries);
                             prepared_write = Some(PreparedFileListWrite {
+                                observed,
                                 request_id: req.request_id,
                                 tab_id: req.tab_id,
                                 root: req.root.clone(),
@@ -876,7 +886,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                         },
                     }
                 }
-                FileListRequestPhase::Write => {
+                FileListRequestPhase::Write | FileListRequestPhase::WriteFull => {
                     let prepared_matches = prepared_write.as_ref().is_some_and(|prepared| {
                         Some(prepared.request_id) == req.prepared_request_id
                             && prepared.tab_id == req.tab_id
@@ -901,11 +911,30 @@ pub(in crate::app) fn spawn_filelist_worker(
                     } else {
                         prepared.plan.into_root_only()
                     };
-                    let plan = if req.managed {
-                        match crate::indexer::auto::managed_plan_cancellable(
-                            plan,
-                            &cancellation_requested,
-                        ) {
+                    let full = req.phase == FileListRequestPhase::WriteFull;
+                    let plan = {
+                        let prepare = || -> anyhow::Result<_> {
+                            let mut plan = plan;
+                            if full && !prepared.warnings.is_empty() {
+                                let observed = prepared
+                                    .observed
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow::anyhow!("Missing preflight rows"))?;
+                                plan.use_observed_rows(
+                                    observed.paths(&req.root, &cancellation_requested),
+                                    &cancellation_requested,
+                                )?;
+                            }
+                            if req.managed {
+                                crate::indexer::auto::managed_plan_cancellable(
+                                    plan,
+                                    &cancellation_requested,
+                                )
+                            } else {
+                                Ok(plan)
+                            }
+                        };
+                        match prepare() {
                             Ok(plan) => plan,
                             Err(_) if cancellation_requested() => {
                                 if tx_res.send(canceled_response()).is_err() {
@@ -927,9 +956,8 @@ pub(in crate::app) fn spawn_filelist_worker(
                                 continue;
                             }
                         }
-                    } else {
-                        plan
                     };
+                    drop(prepared.observed);
                     let path = plan.root_target().to_path_buf();
                     let (report, cache_skip) =
                         execute_filelist_write_plan_with_cache(&plan, &cancellation_requested);
@@ -954,6 +982,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                                             profile,
                                             &path,
                                             prepared.warnings,
+                                            full,
                                         )?;
                                     }
                                     if req.managed && !cancellation_requested() {
@@ -1790,6 +1819,73 @@ mod filelist_worker_tests {
 
         stop_worker(&shutdown, tx, handle);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tc_165_full_rebuild_omits_old_entries_and_rechecks_the_prepared_target() {
+        for (full, edited) in [(false, false), (true, false), (true, true)] {
+            let root = test_root("full-rebuild");
+            std::fs::create_dir_all(&root).unwrap();
+            let list = root.join("FileList.txt");
+            std::fs::write(&list, "blocked/secret\n").unwrap();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (tx, rx, handle) = spawn_filelist_worker(shutdown.clone());
+            let mut pre = request(
+                1,
+                9,
+                root.clone(),
+                FileListRequestPhase::Preflight,
+                Some(vec![root.join("visible")]),
+                None,
+                false,
+            );
+            pre.walked_root
+                .as_mut()
+                .unwrap()
+                .warnings
+                .push(crate::indexer::auto::Warning {
+                    path: "blocked".into(),
+                    reason: "denied".into(),
+                });
+            tx.send(pre).unwrap();
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                FileListResponse::PreflightFinished {
+                    existing_path: Some(_),
+                    ..
+                }
+            ));
+            if edited {
+                std::fs::write(&list, "other\n").unwrap();
+            }
+            let mut write = request(
+                2,
+                9,
+                root.clone(),
+                if full {
+                    FileListRequestPhase::WriteFull
+                } else {
+                    FileListRequestPhase::Write
+                },
+                None,
+                Some(1),
+                false,
+            );
+            write.profile = Some(root.join("settings"));
+            tx.send(write).unwrap();
+            let response = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            stop_worker(&shutdown, tx, handle);
+            let text = std::fs::read_to_string(list).unwrap().replace('\\', "/");
+            if edited {
+                assert!(matches!(response, FileListResponse::Failed { .. }));
+                assert_eq!(text, "other\n");
+            } else {
+                assert!(matches!(response, FileListResponse::Finished { .. }));
+                assert!(text.contains("visible"));
+                assert_eq!(text.contains("blocked/secret"), !full);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

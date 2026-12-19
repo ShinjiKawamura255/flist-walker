@@ -134,6 +134,7 @@ impl ActiveFilterContinuation {
                     app.shell.runtime.result_sort_scope,
                 ))
             && (self.ready_entries.is_none()
+                || !app.kind_resolution_needed_for_filters()
                 || self.kind_revision == app.shell.indexing.build.resolved_kind_updates.len())
             && match &self.source {
                 Some(source) => Arc::ptr_eq(source, &app.shell.runtime.all_entries),
@@ -468,7 +469,9 @@ impl FlistWalkerApp {
                 self.shell.indexing.build.active_filter = Some(pending);
                 return;
             }
-            if pending.kind_revision != self.shell.indexing.build.resolved_kind_updates.len() {
+            if self.kind_resolution_needed_for_filters()
+                && pending.kind_revision != self.shell.indexing.build.resolved_kind_updates.len()
+            {
                 if !self.shell.indexing.build.pending_kind_paths.is_empty()
                     || !self.shell.indexing.build.in_flight_kind_paths.is_empty()
                 {

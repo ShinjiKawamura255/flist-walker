@@ -2,6 +2,7 @@ use super::super::{FileListInput, FileListRequest, FileListRequestPhase};
 use super::commands::{FileListCommand, FileListUiCommand, FileListWorkerCommand};
 use crate::app::state::{
     FileListManager, FileListRequestContext, FileListResponseContext, FileListResponseScope,
+    PartialOverwrite,
 };
 use crate::path_utils::path_key;
 use std::path::{Path, PathBuf};
@@ -15,12 +16,21 @@ impl FileListManager {
         prepared_request_id: u64,
         propagate_to_ancestors: bool,
     ) -> Vec<FileListCommand> {
+        let full = self
+            .workflow
+            .partial_overwrite
+            .take()
+            .is_some_and(|choice| choice.request_id == prepared_request_id && choice.full);
         self.start_request_commands_for_phase(
             tab_id,
             root,
             None,
             Some(prepared_request_id),
-            FileListRequestPhase::Write,
+            if full {
+                FileListRequestPhase::WriteFull
+            } else {
+                FileListRequestPhase::Write
+            },
             propagate_to_ancestors,
         )
     }
@@ -56,14 +66,26 @@ impl FileListManager {
         let (entries, walked_root) = snapshot
             .map(|(entries, root)| (Some(entries), root))
             .unwrap_or_default();
+        if phase == FileListRequestPhase::Preflight {
+            self.workflow.partial_overwrite = walked_root
+                .as_ref()
+                .filter(|w| !w.warnings.is_empty())
+                .map(|w| PartialOverwrite {
+                    request_id,
+                    warning_count: w.warnings.len(),
+                    full: false,
+                });
+        }
         let req = FileListRequest {
             #[cfg(test)]
             profile: None,
             walked_root,
             request_id,
             tab_id,
-            managed: phase == FileListRequestPhase::Write
-                && self.shared.take_creation(tab_id, &root),
+            managed: matches!(
+                phase,
+                FileListRequestPhase::Write | FileListRequestPhase::WriteFull
+            ) && self.shared.take_creation(tab_id, &root),
             root,
             entries,
             prepared_request_id,

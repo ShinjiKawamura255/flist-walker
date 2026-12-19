@@ -1,15 +1,27 @@
 use super::super::{FileListDialogKind, FlistWalkerApp};
 use eframe::egui;
 
-fn filelist_dialog_button_count(kind: FileListDialogKind) -> usize {
-    match kind {
-        FileListDialogKind::Overwrite => 2,
-        FileListDialogKind::Ancestor => 3,
-        FileListDialogKind::UseWalker => 2,
-    }
-}
-
 impl FlistWalkerApp {
+    fn filelist_dialog_button_count(&self, kind: FileListDialogKind) -> usize {
+        let state = &self.shell.features.filelist.workflow;
+        match kind {
+            FileListDialogKind::Overwrite
+                if state
+                    .pending_confirmation
+                    .as_ref()
+                    .zip(state.partial_overwrite.as_ref())
+                    .is_some_and(|(pending, choice)| {
+                        pending.prepared_request_id == choice.request_id
+                    }) =>
+            {
+                3
+            }
+            FileListDialogKind::Overwrite => 2,
+            FileListDialogKind::Ancestor => 3,
+            FileListDialogKind::UseWalker => 2,
+        }
+    }
+
     pub(in crate::app) fn handle_previous_update_failure_shortcuts(
         &mut self,
         ctx: &egui::Context,
@@ -186,7 +198,7 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn sync_filelist_dialog_selection(&mut self, kind: FileListDialogKind) {
-        let button_count = filelist_dialog_button_count(kind);
+        let button_count = self.filelist_dialog_button_count(kind);
         if self.shell.features.filelist.workflow.active_dialog != Some(kind) {
             self.shell.features.filelist.workflow.active_dialog = Some(kind);
             self.shell.features.filelist.workflow.active_dialog_button = 0;
@@ -206,6 +218,18 @@ impl FlistWalkerApp {
             self.shell.features.filelist.workflow.active_dialog_button,
         ) {
             (Some(FileListDialogKind::Overwrite), 0) => self.confirm_pending_filelist_overwrite(),
+            (Some(FileListDialogKind::Overwrite), 2) => {
+                if let Some(choice) = self
+                    .shell
+                    .features
+                    .filelist
+                    .workflow
+                    .partial_overwrite
+                    .as_mut()
+                {
+                    choice.full = !choice.full;
+                }
+            }
             (Some(FileListDialogKind::Overwrite), _) => self.cancel_pending_filelist_overwrite(),
             (Some(FileListDialogKind::Ancestor), 0) => {
                 self.confirm_pending_filelist_ancestor_propagation()
@@ -237,7 +261,7 @@ impl FlistWalkerApp {
         let Some(kind) = self.shell.features.filelist.workflow.active_dialog else {
             return;
         };
-        let count = filelist_dialog_button_count(kind) as isize;
+        let count = self.filelist_dialog_button_count(kind) as isize;
         let current = self.shell.features.filelist.workflow.active_dialog_button as isize;
         self.shell.features.filelist.workflow.active_dialog_button =
             (current + delta).rem_euclid(count) as usize;

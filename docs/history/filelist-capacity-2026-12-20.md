@@ -44,3 +44,32 @@ FLIST_BENCH_ROWS=5000000 FLIST_BENCH_MIB=512 FLIST_BENCH_RSS=1 \
   cargo test --release --locked --lib --config 'profile.release.package.flist-walker.codegen-units=32' \
   perf_filelist_capacity -- --ignored --nocapture
 ```
+
+## 警告件数の上限
+
+**10 万件かつ換算 32 MiB** とする。10 万件で旧行と種類キャッシュを保存し、警告を全件復元できた。試験の警告は 1 件 316 バイト換算、10 万件で約 30.1 MiB になる。同じ件数でも長いパスや異なる理由が重なる場合に転送・復元の負荷が膨らむため、理由の重複を除く前のサイズも制限する。[計算方法と停止条件](../spec/indexing-performance.md) を参照。
+
+| 警告件数 | 部分更新の時間 / ピーク RSS | 部分再作成の時間 / ピーク RSS | 警告復元の遅い方 | 警告記録 | 詳細表示 p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 126.6 ms / 15.6 MiB | 44.9 ms / 14.4 MiB | 0.48 ms | 0.19 MiB | 7.584µs |
+| 1 万 | 136.2 ms / 43.2 MiB | 75.3 ms / 35.4 MiB | 3.50 ms | 1.93 MiB | 7.209µs |
+| 10 万 | 616.3 ms / 423.5 MiB | 404.7 ms / 276.7 MiB | 34.19 ms | 19.26 MiB | 6.917µs |
+
+macOS 27.2.1 arm64、Rust 1.98.1 の release ビルド（対象パッケージの codegen-units は 32）。各条件を別プロセスで 1 回実行。200 バイトの相対パスを持つ兄弟フォルダーごとにアクセス拒否を 1 件模擬した。各フォルダーと配下の旧行 1 件を残し、ルートで 1 件削除・1 件追加。10 万件の条件で保存するのは 200,001 行。上の 500 万行試験とは別の負荷で、共有先の通信や OS が拒否を返すまでの時間は含まない。
+
+- 時間は模擬列挙・統合・一覧とキャッシュの保存・端末の警告記録まで。ピーク RSS は準備と保存後の全行照合・再読込を含むテストプロセス全体。警告の復元時間は別計測。
+- 詳細表示は同一理由のグループを開き、360 × 340 ポイントの egui で 100 フレームを計測。表示行のレイアウトと描画命令生成までを含み、ネイティブ描画とクリップボードへの転送は含まない。
+
+再現手順（macOS、`rust/` で実行）
+
+```sh
+cargo test --release --locked --lib --config 'profile.release.package.flist-walker.codegen-units=32' --no-run
+# 上の出力で src/lib.rs に対応する実行ファイルを指定する
+bin='target/release/deps/flist_walker-<hash>'
+for n in 1000 10000 100000; do
+  for stage in update rebuild; do
+    FW_WARNING_COUNT=$n FW_WARNING_STAGE=$stage /usr/bin/time -l "$bin" perf_filelist_warning_volume --ignored --nocapture
+  done
+done
+"$bin" perf_warning_frames --ignored --nocapture
+```

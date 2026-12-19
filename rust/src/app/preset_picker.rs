@@ -814,6 +814,7 @@ impl FlistWalkerApp {
             || self.shell.runtime.use_filelist != use_filelist
             || self.shell.runtime.include_files != include_files
             || self.shell.runtime.include_dirs != include_dirs
+            || (use_filelist && include_files != include_dirs && !self.active_preset_owns_kind())
             || self.shell.runtime.max_depth != preset.max_depth
             || self.shell.runtime.follow_links != preset.follow_links;
         let sort_mode = runtime_sort_mode(preset.sort);

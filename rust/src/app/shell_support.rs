@@ -494,9 +494,46 @@ impl FlistWalkerApp {
         matches!(source, IndexSource::Walker | IndexSource::FileList(_))
     }
 
-    pub(super) fn use_filelist_requires_locked_filters(&self) -> bool {
+    pub(super) fn active_preset_owns_kind(&self) -> bool {
+        self.shell
+            .tabs
+            .get(self.shell.tabs.active_tab_index())
+            .is_some_and(|tab| tab.preset_filelist_kind)
+    }
+
+    pub(super) fn filelist_source_selected(&self) -> bool {
         self.shell.runtime.use_filelist
             && !matches!(self.shell.indexing.build.index.source, IndexSource::Walker)
+    }
+
+    pub(super) fn uses_filelist_snapshot(&self) -> bool {
+        if self.cached_filelist_filters_available()
+            || (self.collecting_filelist_only() && self.shell.runtime.cached_filelist_filters)
+        {
+            return true;
+        }
+        matches!(
+            self.shell.indexing.build.index.source,
+            IndexSource::FileList(_)
+        ) && !self
+            .shell
+            .indexing
+            .build
+            .entry_kind_cache
+            .hints
+            .has_resolved
+    }
+
+    pub(super) fn cached_filelist_filters_available(&self) -> bool {
+        let indexing = &self.shell.indexing;
+        self.shell.runtime.use_filelist
+            && !indexing.in_progress
+            && indexing.pending_finish.is_none()
+            && self.shell.runtime.cached_filelist_filters
+    }
+
+    pub(super) fn use_filelist_requires_locked_filters(&self) -> bool {
+        self.filelist_source_selected() && !self.cached_filelist_filters_available()
     }
 
     pub(super) fn compiled_ignore_terms(
@@ -527,6 +564,12 @@ impl FlistWalkerApp {
             )
         }) {
             return false;
+        }
+        if self.uses_filelist_snapshot() {
+            return entry.matches_filelist_filter(
+                self.shell.runtime.include_files,
+                self.shell.runtime.include_dirs,
+            );
         }
         let kind = self.find_entry_kind(entry.path()).or(entry.kind);
         match kind {

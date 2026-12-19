@@ -240,10 +240,6 @@ impl FlistWalkerApp {
                 root: pending.root,
                 index_request_id: None,
             });
-        if !self.shell.runtime.include_files || !self.shell.runtime.include_dirs {
-            self.shell.runtime.include_files = true;
-            self.shell.runtime.include_dirs = true;
-        }
         self.request_create_filelist_walker_refresh();
         if self
             .shell

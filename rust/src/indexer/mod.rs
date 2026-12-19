@@ -106,7 +106,11 @@ pub(crate) fn kind_code(kind: Option<EntryKind>) -> u8 {
     match kind.map(|k| k.display) {
         Some(EntryDisplayKind::File) => 1,
         Some(EntryDisplayKind::Dir) => 2,
-        Some(EntryDisplayKind::Link) => 3,
+        Some(EntryDisplayKind::Link) => match kind.and_then(EntryKind::snapshot_is_dir) {
+            Some(false) => 4,
+            Some(true) => 5,
+            None => 3,
+        },
         _ => 0,
     }
 }

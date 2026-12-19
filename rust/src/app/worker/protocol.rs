@@ -49,6 +49,7 @@ impl From<IndexEntry> for Entry {
     }
 }
 
+#[derive(Clone)]
 pub(in crate::app) struct IndexRequest {
     pub(in crate::app) request_id: u64,
     pub(in crate::app) tab_id: u64,
@@ -229,6 +230,7 @@ pub(in crate::app) struct FileListRequest {
 pub(in crate::app) enum FileListRequestPhase {
     Preflight,
     Write,
+    WriteFull,
     Discard,
 }
 

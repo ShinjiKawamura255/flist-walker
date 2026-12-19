@@ -804,16 +804,17 @@ impl StatefulHarness {
                     ancestor_confirmation_needed: false,
                 }
             }
-            (FileListRequestPhase::Write, TerminalOutcome::Finished) => {
-                FileListResponse::Finished {
-                    warning: String::new(),
-                    cache_skip: None,
-                    request_id: request.request_id,
-                    path: request.root.join("FileList.txt"),
-                    root: request.root,
-                    count: 1,
-                }
-            }
+            (
+                FileListRequestPhase::Write | FileListRequestPhase::WriteFull,
+                TerminalOutcome::Finished,
+            ) => FileListResponse::Finished {
+                warning: String::new(),
+                cache_skip: None,
+                request_id: request.request_id,
+                path: request.root.join("FileList.txt"),
+                root: request.root,
+                count: 1,
+            },
             (_, TerminalOutcome::Failed) => FileListResponse::Failed {
                 request_id: request.request_id,
                 root: request.root,

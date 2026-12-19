@@ -89,6 +89,9 @@ impl fmt::Debug for IndexMailboxPublishError {
 pub(super) struct IndexResponseMailbox {
     // Frozen with the request identity, including while its tab is inactive.
     pub(super) require_filelist: bool,
+    // Manual narrowing is applied to the complete FileList after discovery.
+    // Walker fallback and explicitly typed presets keep their live scope.
+    pub(super) snapshot_filter: bool,
     data_capacity: usize,
     state: Mutex<MailboxState>,
     #[cfg(test)]
@@ -109,6 +112,7 @@ impl IndexResponseMailbox {
     pub(super) fn with_data_capacity(data_capacity: usize) -> Self {
         Self {
             require_filelist: false,
+            snapshot_filter: false,
             data_capacity: data_capacity.max(1),
             state: Mutex::new(MailboxState::default()),
             #[cfg(test)]

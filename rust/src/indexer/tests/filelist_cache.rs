@@ -1418,3 +1418,87 @@ fn tc_165_partial_rebuild_normalizes_legacy_rows_once_in_first_seen_order() {
             .replace('/', std::path::MAIN_SEPARATOR_STR)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn tc_237_cached_link_target_survives_publication_and_partial_rebuild() {
+    use crate::entry::EntryKind;
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new("link-kind-cache");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(root.join("plain"), []).unwrap();
+    fs::create_dir(root.join("folder")).unwrap();
+    fs::create_dir(root.join("hidden")).unwrap();
+    let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
+    for (name, target) in [
+        ("to-file", "../plain"),
+        ("to-dir", "../folder"),
+        ("broken", "../missing"),
+    ] {
+        let path = root.join("hidden").join(name);
+        symlink(target, &path).unwrap();
+        snapshot.push(path, Some(EntryKind::link_unknown()));
+    }
+    for n in 0..12000 {
+        snapshot.push(
+            root.join(format!("ordinary_entry_{n:06}.txt")),
+            Some(EntryKind::file()),
+        );
+    }
+    let publish = |snapshot: &WalkSnapshot| {
+        let plan = plan_snapshot(
+            &root,
+            snapshot,
+            FileListWriteOptions {
+                allow_root_overwrite: true,
+                propagate_to_ancestors: false,
+            },
+            &|| false,
+        )
+        .unwrap();
+        let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+        assert_eq!(report.status, FileListWriteStatus::Completed);
+        assert_eq!(skip, None);
+    };
+    cache::with_test_dir(&root.join("local"), || publish(&snapshot));
+    fs::remove_file(root.join("plain")).unwrap();
+    fs::remove_dir(root.join("folder")).unwrap();
+    for client in ["peer", "peer2"] {
+        if client == "peer2" {
+            snapshot.retain(|p| !p.starts_with(root.join("hidden")));
+            snapshot
+                .walked
+                .as_mut()
+                .unwrap()
+                .warnings
+                .push(auto::Warning {
+                    path: "hidden".into(),
+                    reason: "denied".into(),
+                });
+            cache::with_test_dir(&root.join("local"), || publish(&snapshot));
+        }
+        cache::with_test_dir(&root.join(client), || {
+            let codes = cache::preserved_kinds(&list, &|| false).unwrap();
+            let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+            let links = hit
+                .rows(&root)
+                .zip(codes)
+                .filter_map(|((p, k), code)| {
+                    let k = k?;
+                    if !k.is_link() {
+                        return None;
+                    }
+                    assert_eq!(
+                        k.is_dir, None,
+                        "a snapshot must not authorize a live action"
+                    );
+                    Some((p.file_name().unwrap().to_string_lossy().into_owned(), code))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(links["to-file"], 4);
+            assert_eq!(links["to-dir"], 5);
+            assert_eq!(links["broken"], 3);
+        });
+    }
+}

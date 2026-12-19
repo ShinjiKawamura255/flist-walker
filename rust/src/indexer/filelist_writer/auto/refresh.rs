@@ -2,7 +2,7 @@
 //! the lease and appends new entries, in breadth-first discovery order.
 use super::*;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -29,6 +29,7 @@ pub(in crate::indexer) struct Budget {
     // Publish the cause and the stop signal together. A sibling observing
     // the stop must never replace the original failure with its cancellation.
     failure: OnceLock<anyhow::Error>,
+    warning_bytes: AtomicUsize,
     count: AtomicUsize,
     bytes: AtomicUsize,
 }
@@ -91,9 +92,7 @@ fn recoverable(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound)
 }
 
-fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
-    use crate::walker_runtime::{classify_walker_entry, inventory_policy};
-    let mut out = Listing::default();
+fn read(root: &Path, dir: &str, budget: &Budget, full: bool) -> Result<Listing> {
     // root is canonical. A queued path can have been redirected through
     // any ancestor while siblings were read. Reject changes around opening.
     let path = dir
@@ -109,8 +108,29 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
         path.canonicalize()? == path,
         "Directory redirected during enumeration"
     );
+    read_entries(root, dir, budget, full, entries)
+}
+
+fn read_entries(
+    root: &Path,
+    dir: &str,
+    budget: &Budget,
+    full: bool,
+    entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+) -> Result<Listing> {
+    use crate::walker_runtime::{classify_walker_entry, inventory_policy};
+    let mut out = Listing::default();
     for child in entries {
-        let entry = child?;
+        let entry = match child {
+            Ok(entry) => entry,
+            Err(error) if !dir.is_empty() && recoverable(&error) => {
+                // A failed iterator does not invalidate the entries already seen.
+                // The unknown remainder is scoped to this directory.
+                out.warnings.push(directory_warning(dir, &error)?);
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let ty = match entry.file_type() {
             Ok(ty) => ty,
             Err(e) if recoverable(&e) => {
@@ -130,7 +150,15 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
                     warning.valid() && out.warnings.len() < MAX_WARNINGS,
                     "Too many or invalid scan warnings"
                 );
+                let cost = warning.weight();
+                ensure!(
+                    budget.warning_bytes.fetch_add(cost, Relaxed) + cost <= MAX_WARNING_BYTES,
+                    WARNING_LIMIT
+                );
                 out.warnings.push(warning);
+                if full {
+                    continue;
+                }
                 out.push(dir, name, false, budget)?;
                 *out.kinds.last_mut().context("Missing entry")? = 255;
                 continue;
@@ -156,7 +184,10 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
             let index = out.kinds.len();
             out.push(dir, name, descend, budget)?;
             if let Some(code) = out.kinds.get_mut(index) {
-                *code = crate::indexer::kind_code(kind.map(|(k, _)| k));
+                *code = match kind {
+                    Some((k, _)) if k.is_link() => super::super::link_snapshot_code(&entry.path()),
+                    other => crate::indexer::kind_code(other.map(|(k, _)| k)),
+                };
             }
         }
     }
@@ -168,6 +199,8 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
 struct Merge<'a> {
     text: &'a str,
     folders: HashMap<&'a str, Vec<(Range<u32>, u32)>>,
+    // Only interrupted listings need exceptions to subtree retention.
+    observed_children: HashMap<String, HashSet<String>>,
     previous: usize,
     changes: Changes,
 }
@@ -203,6 +236,7 @@ impl<'a> Merge<'a> {
         Ok(Self {
             text,
             folders,
+            observed_children: HashMap::new(),
             previous,
             changes: Changes {
                 kinds: vec![0; previous],
@@ -228,14 +262,23 @@ impl<'a> Merge<'a> {
         dir: &str,
         names: &str,
         kinds: &[u8],
+        keep_unseen: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<()> {
         let mut current = HashMap::new();
+        let mut observed = HashSet::new();
         for (i, name) in names.lines().enumerate() {
             if i % 1024 == 0 {
                 ensure!(!stop(), "Canceled");
             }
             ensure!(current.insert(name, kinds[i]).is_none(), "Ambiguous paths");
+            if keep_unseen {
+                observed.insert(name.to_owned());
+            }
+        }
+        if keep_unseen {
+            self.observed_children
+                .insert(dir.trim_end_matches('/').to_owned(), observed);
         }
         if let Some(rows) = self.folders.remove(dir) {
             for (i, (row, index)) in rows.into_iter().enumerate() {
@@ -250,6 +293,8 @@ impl<'a> Merge<'a> {
                     .unwrap();
                 if let Some(code) = current.remove(name) {
                     self.changes.kinds[index as usize] = code;
+                } else if keep_unseen {
+                    self.changes.kinds[index as usize] = 255;
                 } else {
                     self.remove(row)?;
                 }
@@ -271,20 +316,29 @@ impl<'a> Merge<'a> {
         Ok(())
     }
 
-    fn finish(mut self, original: &str, stop: &dyn Fn() -> bool) -> Result<Changes> {
-        let protected: std::collections::HashSet<_> = self
-            .changes
-            .warnings
+    fn finish(mut self, original: &str, stop: &dyn Fn() -> bool, full: bool) -> Result<Changes> {
+        let warnings = std::mem::take(&mut self.changes.warnings);
+        let protected: HashSet<_> = warnings
             .iter()
-            .map(|w| w.path.clone())
+            .filter(|_| !full)
+            .map(|w| w.path.as_str())
             .collect();
         for (dir, rows) in std::mem::take(&mut self.folders) {
             ensure!(!stop(), "Canceled");
-            if !protected.is_empty()
+            // The closest warning owns the decision. A child's own failure
+            // overrides its presence in an interrupted parent's listing.
+            let keep = !protected.is_empty()
                 && dir
-                    .match_indices('/')
-                    .any(|(n, _)| protected.contains(&dir[..n]))
-            {
+                    .rmatch_indices('/')
+                    .find(|(n, _)| protected.contains(&dir[..*n]))
+                    .is_some_and(|(n, _)| {
+                        let child = dir[n + 1..].split('/').next().unwrap_or_default();
+                        !self
+                            .observed_children
+                            .get(&dir[..n])
+                            .is_some_and(|seen| seen.contains(child))
+                    });
+            if keep {
                 for (_, index) in rows {
                     self.changes.kinds[index as usize] = 255;
                 }
@@ -294,6 +348,7 @@ impl<'a> Merge<'a> {
                 self.remove(row)?;
             }
         }
+        self.changes.warnings = warnings;
         let changes = &mut self.changes;
         // Surviving rows stay in original order. Newly discovered rows follow.
         let mut index = 0;
@@ -353,23 +408,38 @@ impl<'a> Merge<'a> {
     }
 }
 
+#[cfg(test)]
 pub(in crate::indexer) fn scan(
     root: &Path,
     body: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Changes> {
-    enumerate_at(root, body, stop, |dir, budget| {
-        read(root, dir, budget).or_else(|error| {
+    scan_mode(root, body, stop, false)
+}
+
+fn directory_warning(dir: &str, error: &dyn std::fmt::Display) -> Result<Warning> {
+    let warning = Warning {
+        path: dir.trim_end_matches('/').to_owned(),
+        reason: error.to_string(),
+    };
+    ensure!(warning.valid(), "Cannot safely retain {dir}");
+    Ok(warning)
+}
+
+pub(in crate::indexer) fn scan_mode(
+    root: &Path,
+    body: &str,
+    stop: &dyn Fn() -> bool,
+    full: bool,
+) -> Result<Changes> {
+    enumerate_at(root, body, stop, full, |dir, budget| {
+        read(root, dir, budget, full).or_else(|error| {
             if !dir.is_empty()
                 && error
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(recoverable)
             {
-                let warning = Warning {
-                    path: dir.trim_end_matches('/').to_owned(),
-                    reason: error.to_string(),
-                };
-                ensure!(warning.valid(), "Cannot safely retain {dir}");
+                let warning = directory_warning(dir, &error)?;
                 return Ok(Listing {
                     warnings: vec![warning],
                     ..Default::default()
@@ -387,13 +457,14 @@ pub(in crate::indexer) fn enumerate(
     stop: &dyn Fn() -> bool,
     list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
 ) -> Result<Changes> {
-    enumerate_at(Path::new("."), body, stop, list)
+    enumerate_at(Path::new("."), body, stop, false, list)
 }
 
 fn enumerate_at(
     root: &Path,
     body: &str,
     stop: &dyn Fn() -> bool,
+    full: bool,
     list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
 ) -> Result<Changes> {
     ensure!(
@@ -413,6 +484,7 @@ fn enumerate_at(
         .build()?;
     let mut budget = Budget::default();
     let mut queue = VecDeque::from([String::new()]);
+    let mut warning_bytes = 0;
     let (mut limit, mut prior) = (2, None);
     while !queue.is_empty() {
         ensure!(!stop(), "Canceled");
@@ -473,17 +545,19 @@ fn enumerate_at(
                 .any(|w| w.path == dir.trim_end_matches('/'));
             ensure!(
                 merge.changes.warnings.len() + listing.warnings.len() <= MAX_WARNINGS,
-                "Too many scan errors. FileList unchanged"
+                WARNING_LIMIT
             );
+            warning_bytes += listing.warnings.iter().map(Warning::weight).sum::<usize>();
+            ensure!(warning_bytes <= MAX_WARNING_BYTES, WARNING_LIMIT);
             merge.changes.warnings.extend(listing.warnings);
-            if failed {
+            if failed && listing.names.is_empty() && listing.children.is_empty() {
                 continue;
             }
-            merge.accept(dir, &listing.names, &listing.kinds, stop)?;
+            merge.accept(dir, &listing.names, &listing.kinds, failed && !full, stop)?;
             queue.extend(listing.children);
         }
     }
-    merge.finish(body, stop)
+    merge.finish(body, stop, full)
 }
 
 #[cfg(all(test, unix))]
@@ -497,10 +571,10 @@ fn tc_241_replaced_ancestor_cannot_expose_external_tree() -> Result<()> {
     fs::create_dir_all(base.join("external/b"))?;
     fs::write(base.join("external/b/unrelated"), [])?;
     let budget = Budget::default();
-    let queued = read(&root, "a/", &budget)?.children;
+    let queued = read(&root, "a/", &budget, false)?.children;
     fs::rename(root.join("a"), root.join("old"))?;
     std::os::unix::fs::symlink(base.join("external"), root.join("a"))?;
-    assert!(read(&root, &queued[0], &budget).is_err());
+    assert!(read(&root, &queued[0], &budget, false).is_err());
     Ok(())
 }
 
@@ -511,7 +585,7 @@ fn tc_241_legacy_paths_are_scoped_before_partial_merge() -> Result<()> {
     let full = root.join("private/absolute");
     let original = format!("{}\n./private/relative\nprivate2/deleted\n", full.display());
     let partial = |body: &str| {
-        enumerate_at(&root, body, &|| false, |dir, budget| {
+        enumerate_at(&root, body, &|| false, false, |dir, budget| {
             let mut listing = Listing::default();
             if dir.is_empty() {
                 listing.push(dir, "private", true, budget)?;
@@ -561,7 +635,7 @@ fn tc_241_retained_rows_count_towards_the_update_limit() -> Result<()> {
     // Model a full scan budget with one additional row to retain.
     merge.changes.kinds.resize(filelist_cache::MAX_ROWS + 1, 1);
     assert!(
-        matches!(merge.finish(old, &|| false), Err(e) if e.to_string().contains("update limit"))
+        matches!(merge.finish(old, &|| false,false), Err(e) if e.to_string().contains("update limit"))
     );
     Ok(())
 }
@@ -576,6 +650,130 @@ fn tc_241_scan_limits_are_inclusive_and_independent() -> Result<()> {
         listing.push("", "x", false, &budget)?;
         assert!(listing.push("", "y", false, &budget).is_err());
         assert_eq!(listing.names, "x\n");
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_241_many_unreadable_siblings_keep_every_old_subtree_and_reopen() -> Result<()> {
+    let tmp = crate::indexer::tests::TempDir::new("many-partial");
+    let base = tmp.path().canonicalize()?;
+    let list = base.join("FileList.txt");
+    fs::write(&list, "old\n")?;
+    let pc = base.join("pc");
+    let n = 10_000;
+    let mut body = String::from("obsolete\n");
+    let mut warnings = Vec::new();
+    for i in 0..n {
+        let path = format!("project_{i:05}_{}", "x".repeat(90));
+        body.push_str(&format!("{path}/keep.txt\n"));
+        warnings.push(Warning {
+            path,
+            reason: "Permission denied".into(),
+        });
+    }
+    let partial = refresh::enumerate(&body, &|| false, |dir, budget| {
+        let mut listing = refresh::Listing::default();
+        if dir.is_empty() {
+            listing.push(dir, "new", false, budget)?;
+            listing.warnings.clone_from(&warnings);
+        }
+        Ok(listing)
+    })?;
+    assert_eq!(partial.retained.len(), n);
+    assert_eq!(partial.removed.len(), 1);
+    assert_eq!(partial.body.lines().last(), Some("new"));
+    save_warnings(&pc, &list, Warnings::collect(warnings)?, false)?;
+    let reopened = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    assert_eq!(reopened.warnings.len(), n);
+    assert!(!reopened.due());
+    Ok(())
+}
+
+#[test]
+fn tc_241_full_update_omits_only_unobserved_rows_and_keeps_the_warning() -> Result<()> {
+    let old = "blocked\nblocked/secret\nvisible\n";
+    let scan = |full| {
+        enumerate_at(Path::new("."), old, &|| false, full, |dir, budget| {
+            let mut listing = Listing::default();
+            if dir.is_empty() {
+                listing.push(dir, "visible", false, budget)?;
+                listing.push(dir, "blocked", true, budget)?;
+            } else {
+                listing.warnings.push(Warning {
+                    path: "blocked".into(),
+                    reason: "denied".into(),
+                });
+            }
+            Ok(listing)
+        })
+    };
+    let partial = scan(false)?;
+    assert_eq!(partial.retained.len(), 1);
+    assert!(partial.removed.is_empty());
+    let full = scan(true)?;
+    assert!(full.retained.is_empty());
+    assert_eq!(full.body, "blocked\nvisible\n");
+    assert_eq!(full.warnings.len(), 1);
+
+    let tmp = crate::indexer::tests::TempDir::new("full-update");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    let pc = root.join("profile");
+    fs::write(&list, old)?;
+    let expected = run(&list, &pc, Action::Review, &|| false)?.info;
+    let outcome = run_with(
+        &list,
+        &pc,
+        Action::FullUpdate { expected },
+        &|| false,
+        |_, _, _| Ok(full),
+    )?;
+    assert!(outcome.info.full_scan && !outcome.info.approved);
+    assert_eq!(outcome.info.warnings.path(0), "blocked");
+    assert_eq!(fs::read_to_string(&list)?, "blocked\nvisible\n");
+    assert!(!root.join(CHECK).exists());
+    Ok(())
+}
+
+#[test]
+fn tc_241_interrupted_directory_preserves_observed_rows_and_descends() -> Result<()> {
+    let temp = crate::indexer::tests::TempDir::new("mid-enumeration");
+    let root = temp.path().canonicalize()?;
+    fs::create_dir_all(root.join("a/sub/blocked"))?;
+    fs::write(root.join("a/sub/child"), [])?;
+    fs::write(root.join("a/visible"), [])?;
+    fs::write(root.join("a/new"), [])?;
+    for full in [false, true] {
+        let changes = enumerate_at(
+            &root,
+            "a\na/visible\na/unseen\na/unseen/file\na/sub\na/sub/child\na/sub/gone\na/sub/gone/file\na/sub/blocked\na/sub/blocked/keep\n",
+            &|| false,
+            full,
+            |dir, budget| {
+                if dir == "a/" {
+                    let failure = std::io::Error::from(ErrorKind::PermissionDenied);
+                    let entries =
+                        fs::read_dir(root.join(dir))?.chain(std::iter::once(Err(failure)));
+                    read_entries(&root, dir, budget, full, entries)
+                } else if dir=="a/sub/blocked/"{
+                    read_entries(&root,dir,budget,full,std::iter::once(Err(ErrorKind::PermissionDenied.into())))
+                } else {
+                    read(&root, dir, budget, full)
+                }
+            },
+        )?;
+        let rows: std::collections::HashSet<_> = changes.body.lines().collect();
+        for path in ["a", "a/visible", "a/new", "a/sub", "a/sub/child"] {
+            assert!(rows.contains(path), "{full} {path} {rows:?}");
+        }
+        assert_eq!(rows.contains("a/unseen"), !full);
+        assert_eq!(rows.contains("a/unseen/file"), !full);
+        assert!(!rows.contains("a/sub/gone"));
+        assert!(!rows.contains("a/sub/gone/file"));
+        assert!(rows.contains("a/sub/blocked"));
+        assert_eq!(rows.contains("a/sub/blocked/keep"), !full);
+        assert_eq!(changes.retained.len(), 3 * usize::from(!full));
     }
     Ok(())
 }

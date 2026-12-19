@@ -215,7 +215,7 @@ impl FlistWalkerApp {
             self.set_notice("Create File List is unavailable without an active tab");
             return;
         };
-        if self.use_filelist_requires_locked_filters() {
+        if self.filelist_source_selected() {
             self.shell
                 .features
                 .filelist

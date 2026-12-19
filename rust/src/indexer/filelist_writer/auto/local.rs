@@ -8,8 +8,6 @@ pub(crate) struct Warning {
     pub reason: String,
 }
 
-pub(crate) const MAX_WARNINGS: usize = 64;
-
 impl Warning {
     pub(crate) fn valid(&self) -> bool {
         !self.path.is_empty()
@@ -23,18 +21,17 @@ impl Warning {
     }
 }
 
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+fn read<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<Option<T>> {
     let Some(meta) = regular(path)? else {
         return Ok(None);
     };
-    const LIMIT: u64 = 1024 * 1024;
-    ensure!(meta.len() <= LIMIT, "Oversized local FileList setting");
+    ensure!(meta.len() <= limit, "Oversized local FileList setting");
     let mut bytes = Vec::new();
     fs::File::open(path)?
-        .take(LIMIT + 1)
+        .take(limit + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() as u64 <= LIMIT,
+        bytes.len() as u64 <= limit,
         "Oversized local FileList setting"
     );
     Ok(Some(serde_json::from_slice(&bytes)?))
@@ -47,7 +44,8 @@ fn write(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 }
 
 pub(super) fn hours(permit: &Path, p: &Policy, root: &Path) -> Result<u64> {
-    let hours = read(&permit.with_extension("hours"))?.unwrap_or_else(|| p.hours(root));
+    let hours =
+        read(&permit.with_extension("hours"), 1024 * 1024)?.unwrap_or_else(|| p.hours(root));
     ensure!((1..=8760).contains(&hours), "Invalid local interval");
     Ok(hours)
 }
@@ -62,40 +60,97 @@ struct Receipt {
     digest: Option<String>,
     at: SystemTime,
     warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<(String, String)>,
+    #[serde(default)]
+    full: bool,
 }
 
-pub(crate) fn save_warnings(profile: &Path, list: &Path, warnings: Vec<Warning>) -> Result<()> {
+pub(crate) fn save_warnings(
+    profile: &Path,
+    list: &Path,
+    warnings: Warnings,
+    full: bool,
+) -> Result<()> {
     let root = list.parent().context("Missing root")?;
     let mut prefix = Vec::new();
     let file = fs::File::open(list)?;
     let modified = file.metadata()?.modified()?;
     file.take(4100).read_to_end(&mut prefix)?;
     let digest = Policy::parse(&prefix).digest;
+    // Keep small receipts compatible. Path validation excludes newlines.
+    let mut legacy = Vec::new();
+    let mut groups = Vec::new();
+    if warnings.len() <= 64 {
+        legacy.extend(warnings.rows().map(|(path, reason)| Warning {
+            path: path.into(),
+            reason: reason.into(),
+        }));
+    } else {
+        for i in 0..warnings.group_count() {
+            let (reason, range) = warnings.group(i);
+            let mut paths = String::new();
+            for n in range {
+                paths.push_str(warnings.path(n));
+                paths.push('\n');
+            }
+            groups.push((reason.to_owned(), paths));
+        }
+    }
     write(
         &permit_path(profile, root).with_extension("partial"),
         &Receipt {
             modified,
             digest,
             at: SystemTime::now(),
-            warnings,
+            warnings: legacy,
+            groups,
+            full,
         },
     )
 }
 
 pub(super) fn restore(permit: &Path, info: &mut Info) -> Result<()> {
-    let Some(r) = read::<Receipt>(&permit.with_extension("partial"))? else {
+    let Some(r) = read::<Receipt>(
+        &permit.with_extension("partial"),
+        (MAX_WARNING_BYTES + 4096) as u64,
+    )?
+    else {
         return Ok(());
     };
     ensure!(
-        r.warnings.len() <= MAX_WARNINGS && r.warnings.iter().all(Warning::valid),
-        "Invalid partial FileList receipt"
+        r.warnings.is_empty() || r.groups.is_empty(),
+        "Ambiguous warning receipt"
     );
+    let mut rows = r.warnings;
+    let mut remaining = MAX_WARNING_BYTES;
+    for (reason, paths) in r.groups {
+        ensure!(
+            reason.len() <= 512 && paths.ends_with('\n'),
+            "Invalid warning group"
+        );
+        for path in paths.split_terminator('\n') {
+            ensure!(
+                rows.len() < MAX_WARNINGS && path.len() <= 4096,
+                WARNING_LIMIT
+            );
+            remaining = remaining
+                .checked_sub(path.len() + reason.len() + 64)
+                .context(WARNING_LIMIT)?;
+            rows.push(Warning {
+                path: path.to_owned(),
+                reason: reason.clone(),
+            });
+        }
+    }
+    let warnings = Warnings::collect(rows)?;
     if Some(r.modified) == info.modified
         && r.digest == info.digest
         && info.checked.is_none_or(|t| t < r.at)
     {
         info.partial_at = Some(r.at);
-        info.warnings = r.warnings;
+        info.warnings = warnings;
+        info.full_scan = r.full;
     }
     Ok(())
 }

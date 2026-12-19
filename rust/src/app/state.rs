@@ -122,6 +122,7 @@ pub(super) struct PendingActiveIndexFinish {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PendingIndexRefreshMode {
     Normal,
+    EnableFileList,
     PreserveSort,
     CreateFileListWalker,
 }
@@ -160,8 +161,15 @@ pub(super) struct TabDragState {
     pub(super) dragging: bool,
 }
 
+pub(super) struct PartialOverwrite {
+    pub(super) request_id: u64,
+    pub(super) warning_count: usize,
+    pub(super) full: bool,
+}
+
 pub(super) struct FileListWorkflowState {
     pub(super) next_request_id: u64,
+    pub(super) partial_overwrite: Option<PartialOverwrite>,
     pub(super) pending_request_id: Option<u64>,
     pub(super) pending_request_tab_id: Option<u64>,
     pub(super) pending_root: Option<PathBuf>,
@@ -180,6 +188,7 @@ pub(super) struct FileListWorkflowState {
 impl Default for FileListWorkflowState {
     fn default() -> Self {
         Self {
+            partial_overwrite: None,
             next_request_id: 1,
             pending_request_id: None,
             pending_request_tab_id: None,
@@ -344,6 +353,10 @@ impl AppRuntimeState {
     ) {
         self.committed.all_entries = all_entries;
         self.committed.entries = visible_entries;
+    }
+
+    pub(super) fn set_cached_filelist_filters(&mut self, available: bool) {
+        self.committed.cached_filelist_filters = available;
     }
 
     pub(super) fn replace_all_entries(&mut self, all_entries: Arc<Vec<Entry>>) {

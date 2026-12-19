@@ -48,7 +48,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
     let mut overwrite = false;
     let mut cancel_overwrite = false;
     let current_tab_id = app.current_tab_id().unwrap_or_default();
-    if let Some(existing_path) = app
+    if let Some((existing_path, prepared_id)) = app
         .shell
         .features
         .filelist
@@ -56,7 +56,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
         .pending_confirmation
         .as_ref()
         .filter(|pending| pending.tab_id == current_tab_id)
-        .map(|pending| pending.existing_path.clone())
+        .map(|pending| (pending.existing_path.clone(), pending.prepared_request_id))
     {
         app.sync_filelist_dialog_selection(FileListDialogKind::Overwrite);
         egui::Window::new("Overwrite FileList?")
@@ -69,6 +69,24 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                     normalize_path_for_display(&existing_path)
                 ));
                 app.shared_creation_toggle(ui);
+                let mut confirm = "Overwrite";
+                if let Some(choice) = app.shell.features.filelist.workflow.partial_overwrite
+                    .as_mut().filter(|choice| choice.request_id == prepared_id)
+                {
+                    let count = choice.warning_count;
+                    ui.label(format!("{count} scan warnings. Partial update keeps unverified old entries."));
+                    let toggle = crate::app::render_panels::aligned_checkbox(
+                        ui, &mut choice.full, "Full update (omit unverified entries)",
+                    );
+                    if app.shell.features.filelist.workflow.active_dialog_button == 2 {
+                        ui.painter().rect_stroke(toggle.rect.expand(2.), 3.,
+                            ui.visuals().selection.stroke, egui::StrokeKind::Outside);
+                    }
+                    if choice.full {
+                        ui.label("All users of this FileList will lose unverified entries. Files on disk are untouched.");
+                        confirm = "Confirm full update";
+                    }
+                }
                 super::right_actions(ui, |ui| {
                     if app
                         .dialog_button(
@@ -83,7 +101,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                     if app
                         .dialog_button(
                             ui,
-                            "Overwrite",
+                            confirm,
                             app.shell.features.filelist.workflow.active_dialog_button == 0,
                         )
                         .clicked()

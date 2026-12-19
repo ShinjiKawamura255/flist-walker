@@ -37,8 +37,8 @@ impl FlistWalkerApp {
         let finalization_tab_id = finalization.tab_id;
         let filter_policy = if self.current_tab_id() == Some(finalization_tab_id) {
             (
-                self.shell.runtime.include_files,
-                self.shell.runtime.include_dirs,
+                self.collecting_filelist_only() || self.shell.runtime.include_files,
+                self.collecting_filelist_only() || self.shell.runtime.include_dirs,
                 self.shell.runtime.ignore_case,
                 self.shell.ui.ignore_list_enabled,
             )
@@ -120,6 +120,31 @@ impl FlistWalkerApp {
         finalization.advance(2_048, Duration::from_millis(1));
         if !finalization.is_complete() {
             return Some(false);
+        }
+        if matches!(finalization.source, IndexSource::FileList(_))
+            && !finalization.hints.filterable
+            && !finalization.hints.has_resolved
+            && (!finalization.include_files || !finalization.include_dirs)
+        {
+            let active = self.shell.tabs.active_tab_index();
+            if let Some((index, tab)) = self
+                .shell
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .find(|(_, t)| t.id == finalization_tab_id)
+            {
+                if !tab.preset_filelist_kind && tab.use_filelist {
+                    tab.include_files = true;
+                    tab.include_dirs = true;
+                    if index == active {
+                        self.shell.runtime.include_files = true;
+                        self.shell.runtime.include_dirs = true;
+                    }
+                    // Rebuild using the normal, budgeted filter-policy restart.
+                    return Some(false);
+                }
+            }
         }
         if finalization.scratch_reclaimed {
             return Some(true);
@@ -805,6 +830,9 @@ impl FlistWalkerApp {
             &mut tab.index_state.build.entry_kind_cache.hints,
             &mut finalization.hints,
         );
+        tab.result_state.committed.cached_filelist_filters =
+            matches!(tab.index_state.build.index.source, IndexSource::FileList(_))
+                && tab.index_state.build.entry_kind_cache.hints.can_filter();
         tab.result_state.committed.all_entries =
             Arc::new(std::mem::take(&mut finalization.completed_entries));
         tab.index_state
@@ -1001,6 +1029,12 @@ impl FlistWalkerApp {
             IndexResponse::Started { request_id, source } => {
                 if tab.index_state.pending_index_request_id != Some(request_id) {
                     return effect;
+                }
+                if tab.index_state.build.enabling_filelist
+                    && matches!(source, IndexSource::FileList(_))
+                {
+                    tab.include_files = true;
+                    tab.include_dirs = true;
                 }
                 tab.index_state.build.index.source = source.clone();
                 indexing

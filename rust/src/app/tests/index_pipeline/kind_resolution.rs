@@ -875,3 +875,147 @@ fn poll_kind_response_does_not_clone_arc_shared_entries_regression() {
     drop(worker_entries);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tc_237_cached_filters_coalesce_and_search_the_last_snapshot() {
+    let scope = test_settings_scope("saved-filter");
+    let root = test_root("saved-filter");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.runtime.use_filelist = true;
+    app.shell.ui.ignore_list_enabled = false;
+    app.shell.runtime.query_state.query = "needle".into();
+    let mut entries = Vec::new();
+    for i in 0..100_000 {
+        let code = (i % 6) as u8;
+        let path = root.join(format!("needle-{code}-{i}"));
+        let kind = EntryKind::filelist_hint(code);
+        if let Some(k) = kind {
+            app.shell
+                .indexing
+                .build
+                .entry_kind_cache
+                .hints
+                .observe(&path, i, k);
+        }
+        entries.push(crate::entry::Entry::new(path, kind));
+    }
+    let all = Arc::new(entries);
+    app.shell
+        .runtime
+        .install_entry_snapshots(all.clone(), all.clone());
+    app.shell
+        .runtime
+        .set_cached_filelist_filters(app.shell.indexing.build.entry_kind_cache.hints.can_filter());
+    assert!(app.cached_filelist_filters_available());
+    let epoch = app.shell.indexing.next_request_id;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let toggle = |app: &mut FlistWalkerApp, files, dirs| {
+        app.shell.runtime.include_files = files;
+        app.shell.runtime.include_dirs = dirs;
+        app.maybe_reindex_from_filter_toggles(false, true, true, false);
+    };
+    toggle(&mut app, true, false);
+    app.poll_active_entry_filter();
+    assert!(app.active_entry_filter_pending());
+    for (files, dirs, n) in [
+        (false, true, 33_333),
+        (true, false, 33_333),
+        (true, true, 100_000),
+    ] {
+        let start = Instant::now();
+        toggle(&mut app, files, dirs);
+        let mut longest = start.elapsed();
+        while app.active_entry_filter_pending() {
+            assert!(Instant::now() < deadline);
+            let at = Instant::now();
+            app.poll_active_entry_filter();
+            longest = longest.max(at.elapsed());
+            thread::yield_now();
+        }
+        let prepared = start.elapsed();
+        while app.shell.search.in_progress() {
+            assert!(Instant::now() < deadline);
+            app.poll_search_response();
+            thread::yield_now();
+        }
+        eprintln!("100k snapshot files={files} dirs={dirs} prepared={prepared:?} longest_poll={longest:?} results={:?}",start.elapsed());
+        assert_eq!(app.shell.indexing.next_request_id, epoch);
+        assert!(Arc::ptr_eq(&all, &app.shell.runtime.all_entries));
+        assert_eq!(app.shell.runtime.total_match_count, n);
+        assert!(app.shell.indexing.build.pending_kind_paths.is_empty());
+        assert!(app
+            .shell
+            .runtime
+            .entries
+            .iter()
+            .all(|entry| entry.matches_filelist_filter(files, dirs)));
+    }
+}
+
+#[test]
+fn tc_237_creation_scan_cannot_refilter_saved_links() {
+    let scope = test_settings_scope("kind-create-cancel");
+    let root = test_root("kind-create-cancel");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    let (tx, rx) = bounded_request_channel(2);
+    app.shell.indexing.tx = tx;
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.runtime.use_filelist = true;
+    app.shell.runtime.include_files = false;
+    app.shell.runtime.include_dirs = true;
+    let path = root.join("link");
+    let all = Arc::new(vec![crate::entry::Entry::new(
+        path.clone(),
+        EntryKind::filelist_hint(5),
+    )]);
+    app.shell
+        .runtime
+        .install_entry_snapshots(all.clone(), all.clone());
+    app.shell.runtime.set_cached_filelist_filters(true);
+    app.create_filelist();
+    app.confirm_pending_filelist_use_walker();
+    let req = rx.try_recv().unwrap();
+    assert!(req.include_files && req.include_dirs && req.complete_walker_snapshot);
+    app.queue_index_batch(
+        req.request_id,
+        vec![
+            IndexEntry {
+                path: root.join("file"),
+                kind: EntryKind::file(),
+                kind_known: true,
+            },
+            IndexEntry {
+                path: path.clone(),
+                kind: EntryKind::link_unknown(),
+                kind_known: false,
+            },
+        ],
+    );
+    assert!(app.drain_queued_index_entries(req.request_id, 2));
+    let (tx, rx) = mpsc::channel();
+    app.shell.worker_bus.kind.rx = rx;
+    tx.send(KindResolveResponse {
+        tab_id: app.current_tab_id().unwrap(),
+        epoch: app.shell.indexing.kind_resolution_epoch,
+        path: path.clone(),
+        kind: Some(EntryKind::link(false)),
+    })
+    .unwrap();
+    app.poll_kind_response();
+    assert_eq!(app.find_entry_kind(&path), Some(EntryKind::link(false)));
+    assert!(!app.active_entry_filter_pending());
+    assert_eq!(*app.shell.runtime.entries, *all);
+    assert!(app.shell.indexing.build.pending_kind_paths.is_empty());
+    assert!(app
+        .shell
+        .indexing
+        .build
+        .incremental_filtered_entries
+        .is_empty());
+    app.cancel_create_filelist();
+    assert!(app.cached_filelist_filters_available());
+    assert_eq!(*app.shell.runtime.entries, *all);
+}

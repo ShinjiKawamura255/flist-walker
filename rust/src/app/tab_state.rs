@@ -116,6 +116,7 @@ pub(super) struct TabBuildPayload {
     pub(super) incremental_filter_identity: Option<super::active_filter::IncrementalFilterIdentity>,
     pub(super) live_results_only: bool,
     pub(super) creation_only: bool,
+    pub(super) enabling_filelist: bool,
     pub(super) entry_kind_cache: EntryKindCacheState,
 }
 
@@ -136,6 +137,7 @@ impl Default for TabBuildPayload {
             incremental_filter_identity: None,
             live_results_only: false,
             creation_only: false,
+            enabling_filelist: false,
             entry_kind_cache: EntryKindCacheState::default(),
         }
     }
@@ -191,6 +193,9 @@ impl TabBuildPayload {
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct TabCommittedPayload {
     pub(super) freshness: Option<super::freshness::SnapshotFreshness>,
+    // Owned by the same generation as all_entries, independent of build
+    // scratch and the optional path-to-row map used for rendering.
+    pub(super) cached_filelist_filters: bool,
     pub(super) all_entries: Arc<Vec<Entry>>,
     pub(super) entries: Arc<Vec<Entry>>,
     pub(super) base_results: Vec<(PathBuf, f64)>,
@@ -211,6 +216,7 @@ impl Default for TabCommittedPayload {
     fn default() -> Self {
         Self {
             freshness: None,
+            cached_filelist_filters: false,
             all_entries: Arc::new(Vec::new()),
             entries: Arc::new(Vec::new()),
             base_results: Vec::new(),
@@ -790,6 +796,7 @@ impl AppTabState {
             result_state: TabResultState {
                 committed: TabCommittedPayload {
                     freshness: shell.shell.runtime.freshness.clone(),
+                    cached_filelist_filters: shell.shell.runtime.cached_filelist_filters,
                     all_entries: Arc::clone(&shell.shell.runtime.all_entries),
                     entries: Arc::clone(&shell.shell.runtime.entries),
                     results: base_results.clone(),

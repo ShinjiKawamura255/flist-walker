@@ -344,11 +344,11 @@ impl PendingBackgroundIndexFinalize {
                         paths.push(entry.path.clone(), entry.kind);
                     }
                 }
-                if matches!(self.source, IndexSource::FileList(_))
-                    && entry.kind.is_some_and(|k| k.needs_resolution())
-                {
-                    self.hints
-                        .insert(entry.path(), self.completed_entries.len());
+                if matches!(self.source, IndexSource::FileList(_)) {
+                    if let Some(kind) = entry.kind {
+                        self.hints
+                            .observe(entry.path(), self.completed_entries.len(), kind);
+                    }
                 }
                 self.completed_entries.push(entry);
             } else {
@@ -392,7 +392,12 @@ impl PendingBackgroundIndexFinalize {
                     },
                 )
             });
-            if !ignored && entry.is_visible_for_flags(self.include_files, self.include_dirs) {
+            let visible = if matches!(self.source, IndexSource::FileList(_)) {
+                entry.matches_filelist_filter(self.include_files, self.include_dirs)
+            } else {
+                entry.is_visible_for_flags(self.include_files, self.include_dirs)
+            };
+            if !ignored && visible {
                 if let Some(paths) = self.filelist_paths.as_mut() {
                     paths.push(entry.path.clone(), entry.kind);
                 }

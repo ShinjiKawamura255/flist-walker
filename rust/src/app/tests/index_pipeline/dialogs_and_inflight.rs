@@ -687,6 +687,17 @@ fn use_filelist_with_walker_source_keeps_type_filters_editable() {
     assert!(req.include_dirs);
     assert!(!app.shell.runtime.include_files);
     assert!(app.shell.runtime.include_dirs);
+    // Only reset the scope if discovery actually selects a list.
+    let (responses, replies) = mpsc::channel();
+    app.shell.indexing.rx = replies;
+    responses
+        .send(IndexResponse::Started {
+            request_id: req.request_id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        })
+        .unwrap();
+    app.poll_index_response();
+    assert!(app.shell.runtime.include_files && app.shell.runtime.include_dirs);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1669,4 +1680,60 @@ fn tc_152_restored_active_tab_dispatches_in_same_terminal_poll_regression() {
     assert_eq!(canceled_tab.index_state.pending_index_request_id, None);
     assert!(!canceled_tab.index_state.index_in_progress);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tc_165_keyboard_full_choice_needs_separate_confirmation() {
+    let root = test_root("keyboard-full-overwrite");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let (tx, rx) = mpsc::channel::<FileListRequest>();
+    app.shell.worker_bus.filelist.tx = tx;
+    app.shell.features.filelist.workflow.pending_confirmation = Some(PendingFileListConfirmation {
+        tab_id: app.current_tab_id().unwrap(),
+        root: root.clone(),
+        prepared_request_id: 42,
+        existing_path: root.join("FileList.txt"),
+        ancestor_confirmation_needed: false,
+    });
+    app.shell.features.filelist.workflow.partial_overwrite =
+        Some(crate::app::state::PartialOverwrite {
+            request_id: 42,
+            warning_count: 10,
+            full: false,
+        });
+    let press = |app: &mut FlistWalkerApp, key| {
+        run_shortcuts_frame(
+            app,
+            false,
+            vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+    };
+    press(&mut app, egui::Key::ArrowLeft);
+    assert_eq!(app.shell.features.filelist.workflow.active_dialog_button, 2);
+    press(&mut app, egui::Key::Space);
+    assert!(
+        app.shell
+            .features
+            .filelist
+            .workflow
+            .partial_overwrite
+            .as_ref()
+            .unwrap()
+            .full
+    );
+    assert!(rx.try_recv().is_err());
+    press(&mut app, egui::Key::Tab);
+    press(&mut app, egui::Key::Enter);
+    assert_eq!(
+        rx.try_recv().unwrap().phase,
+        FileListRequestPhase::WriteFull
+    );
+    fs::remove_dir_all(root).unwrap();
 }

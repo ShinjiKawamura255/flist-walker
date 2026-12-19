@@ -575,13 +575,14 @@ impl IndexCoordinator {
     }
 
     pub(super) fn allocate_request_id(&mut self, tab_id: Option<u64>) -> u64 {
-        self.allocate_index_request(tab_id, false)
+        self.allocate_index_request(tab_id, false, false)
     }
 
     pub(super) fn allocate_index_request(
         &mut self,
         tab_id: Option<u64>,
         require_filelist: bool,
+        snapshot_filter: bool,
     ) -> u64 {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
@@ -598,6 +599,7 @@ impl IndexCoordinator {
         if let Ok(mut mailboxes) = self.response_mailboxes.lock() {
             let mut mailbox = IndexResponseMailbox::new();
             mailbox.require_filelist = require_filelist;
+            mailbox.snapshot_filter = snapshot_filter;
             let mailbox = Arc::new(mailbox);
             #[cfg(test)]
             if self.perf_observe_requests {
@@ -937,7 +939,8 @@ impl IndexCoordinator {
 impl FlistWalkerApp {
     /// kind 未確定 entry の遅延解決が必要な filter 状態かを返す。
     pub(super) fn kind_resolution_needed_for_filters(&self) -> bool {
-        !self.shell.runtime.include_files || !self.shell.runtime.include_dirs
+        (!self.shell.runtime.include_files || !self.shell.runtime.include_dirs)
+            && !self.uses_filelist_snapshot()
     }
 
     /// kind 解決キューと epoch を初期化し直す。
@@ -1240,7 +1243,7 @@ impl FlistWalkerApp {
             !self.shell.indexing.build.pending_kind_paths.is_empty()
                 || !self.shell.indexing.build.in_flight_kind_paths.is_empty();
 
-        if resolved_any && (!self.shell.runtime.include_files || !self.shell.runtime.include_dirs) {
+        if resolved_any && self.kind_resolution_needed_for_filters() {
             self.request_kind_entry_refilter();
         }
         if resolved_current_row && self.shell.ui.show_preview {

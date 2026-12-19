@@ -172,6 +172,14 @@ impl<'a> IndexResponseApplicationOwner<'a> {
         match response {
             IndexResponse::Started { source, .. } => {
                 if !self.app.collecting_filelist_only() {
+                    // Keep a Walker's scope until discovery actually finds a list.
+                    if self.app.shell.indexing.build.enabling_filelist
+                        && matches!(source, crate::indexer::IndexSource::FileList(_))
+                    {
+                        self.app.shell.runtime.include_files = true;
+                        self.app.shell.runtime.include_dirs = true;
+                        self.app.mark_ui_state_dirty();
+                    }
                     self.app.shell.indexing.build.index.source = source;
                 }
                 self.app.refresh_status_line();

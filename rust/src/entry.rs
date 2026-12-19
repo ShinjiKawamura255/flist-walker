@@ -13,11 +13,14 @@ pub struct EntryKind {
     pub display: EntryDisplayKind,
     /// None for a display-only FileList hint, unresolved link, or non-file target.
     pub is_dir: Option<bool>,
+    /// Snapshot-only LINK target. Never treat this as a live resolution.
+    pub cached_link_is_dir: Option<bool>,
 }
 
 impl EntryKind {
     pub const fn file() -> Self {
         Self {
+            cached_link_is_dir: None,
             display: EntryDisplayKind::File,
             is_dir: Some(false),
         }
@@ -25,6 +28,7 @@ impl EntryKind {
 
     pub const fn dir() -> Self {
         Self {
+            cached_link_is_dir: None,
             display: EntryDisplayKind::Dir,
             is_dir: Some(true),
         }
@@ -32,6 +36,7 @@ impl EntryKind {
 
     pub const fn link(is_dir: bool) -> Self {
         Self {
+            cached_link_is_dir: None,
             display: EntryDisplayKind::Link,
             is_dir: Some(is_dir),
         }
@@ -39,6 +44,7 @@ impl EntryKind {
 
     pub const fn link_unknown() -> Self {
         Self {
+            cached_link_is_dir: None,
             display: EntryDisplayKind::Link,
             is_dir: None,
         }
@@ -46,8 +52,36 @@ impl EntryKind {
 
     pub const fn other() -> Self {
         Self {
+            cached_link_is_dir: None,
             display: EntryDisplayKind::Other,
             is_dir: None,
+        }
+    }
+
+    pub(crate) fn filelist_hint(code: u8) -> Option<Self> {
+        let display = match code {
+            1 => EntryDisplayKind::File,
+            2 => EntryDisplayKind::Dir,
+            3..=5 => EntryDisplayKind::Link,
+            _ => return None,
+        };
+        Some(Self {
+            display,
+            is_dir: None,
+            cached_link_is_dir: match code {
+                4 => Some(false),
+                5 => Some(true),
+                _ => None,
+            },
+        })
+    }
+
+    pub(crate) fn snapshot_is_dir(self) -> Option<bool> {
+        match self.display {
+            EntryDisplayKind::File => Some(false),
+            EntryDisplayKind::Dir => Some(true),
+            EntryDisplayKind::Link => self.cached_link_is_dir.or(self.is_dir),
+            EntryDisplayKind::Other => None,
         }
     }
 
@@ -101,6 +135,14 @@ impl Entry {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn matches_filelist_filter(&self, files: bool, dirs: bool) -> bool {
+        match self.kind.and_then(EntryKind::snapshot_is_dir) {
+            Some(true) => dirs,
+            Some(false) => files,
+            None => files && dirs,
+        }
     }
 
     pub fn is_visible_for_flags(&self, include_files: bool, include_dirs: bool) -> bool {

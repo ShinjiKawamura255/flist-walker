@@ -858,13 +858,9 @@ fn stream_walker_index(
         ));
     }
     if let Some(mut walked) = walked.filter(|_| reusable || req.complete_walker_snapshot) {
+        let mut warnings = Vec::with_capacity(failures.len());
         for failure in failures {
-            let relative = failure
-                .path
-                .strip_prefix(root)
-                .ok()
-                .and_then(Path::to_str)
-                .unwrap_or_default();
+            let relative = failure.relative_path.to_str().unwrap_or_default();
             let warning = crate::indexer::auto::Warning {
                 path: relative.replace(std::path::MAIN_SEPARATOR, "/"),
                 reason: failure.reason,
@@ -872,12 +868,14 @@ fn stream_walker_index(
             if !failure.recoverable || !warning.valid() {
                 return Err(format!(
                     "Walker scan incomplete at {}: {}. No FileList was changed.",
-                    failure.path.display(),
+                    root.join(&failure.relative_path).display(),
                     warning.reason
                 ));
             }
-            walked.warnings.push(warning);
+            warnings.push(warning);
         }
+        walked.warnings =
+            crate::indexer::auto::Warnings::collect(warnings).map_err(|e| e.to_string())?;
         tx_res
             .record_walked_root(walked, reusable.then_some(req.follow_links))
             .map_err(|_| "Cannot record Walker root")?;
@@ -932,6 +930,7 @@ fn build_index_request(
     sink: &impl IndexResponseSink,
     req: &IndexRequest,
     require_filelist: bool,
+    snapshot_filter: bool,
     shutdown: &AtomicBool,
     latest_request_ids: &Mutex<HashMap<u64, u64>>,
     resolve_root: &dyn Fn(&Path) -> PathBuf,
@@ -964,16 +963,26 @@ fn build_index_request(
     if req.use_filelist || require_filelist {
         match find_filelist_in_first_level_cancellable(&root, || !request_is_current()) {
             Err(_) => Err("superseded".into()),
-            Ok(Some(filelist)) => stream_filelist_index(
-                &root_projection::RootProjectionSink::new(sink, &root, &req.root),
-                req,
-                &root,
-                filelist,
-                shutdown,
-                latest_request_ids,
-            ),
+            Ok(Some(filelist)) => {
+                // Keep all rows available for subsequent in-memory toggles.
+                let both;
+                let selected=if snapshot_filter && (!req.include_files || !req.include_dirs){
+                    both=IndexRequest{include_files:true,include_dirs:true,..req.clone()};
+                    &both
+                }else{req};
+                stream_filelist_index(
+                    &root_projection::RootProjectionSink::new(sink, &root, &req.root),
+                    selected,
+                    &root,
+                    filelist,
+                    shutdown,
+                    latest_request_ids,
+                )
+            }
             Ok(None) if !request_is_current() => Err("superseded".into()),
-            Ok(None) if require_filelist => Err("FileList was required but none was found in the root. Restore it and use Refresh Index.".into()),
+            Ok(None) if require_filelist => Err(
+                "FileList was required but none was found in the root. Restore it and use Refresh Index.".into()
+            ),
             Ok(None) => stream_walker_index(sink, req, &root, shutdown, latest_request_ids),
         }
     } else {
@@ -1254,6 +1263,7 @@ fn spawn_index_workers_with_pool(
                         &tx_res_worker,
                         &req,
                         tx_res_worker.mailbox.require_filelist,
+                        tx_res_worker.mailbox.snapshot_filter,
                         shutdown_worker.as_ref(),
                         latest_request_ids_worker.as_ref(),
                         resolve_root_worker.as_ref(),
