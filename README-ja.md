@@ -265,7 +265,7 @@ fw --remove-named-root work
 
 `--preset NAME` は検索用文字列ではなく従来どおり名前で指定します。`--save-preset NAME` で同名presetを再保存しても、検索用文字列とunknown metadataを保持します。検索用文字列のない既存catalogも読み込めます。ただし旧CLIで上書きすると、このmetadataが失われることがあります。
 
-query が1 termだけの場合も、query 引数全体を引用してください。Bash/Zshで `!` を含むqueryを直接渡す場合は、ダブルクォートではなくシングルクォートを使用します。`--preset` は値を preset から復元するため、明示 query や root、対象種別、source、regex、case、ignore、sort、`--max-depth`、`--follow-links` の指定とは併用できません。`--limit`、出力形式、明示 action など invocation 固有の option は適用時にも指定できます。
+query が1 termだけの場合も、query 引数全体を引用してください。Bash/Zshで `!` を含むqueryを直接渡す場合は、ダブルクォートではなくシングルクォートを使用します。`--preset` は値を preset から復元するため、明示した query（空文字列 `""` を含む）や root、対象種別、source、regex、case、ignore、sort、`--max-depth`、`--follow-links` の指定とは併用できません。`--limit`、出力形式、明示 action など invocation 固有の option は適用時にも指定できます。
 
 例:
 

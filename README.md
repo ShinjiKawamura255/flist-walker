@@ -282,7 +282,7 @@ fw --remove-named-root work
 
 `--preset NAME` still looks up the preset name, not its search text. Re-saving an existing preset with `--save-preset NAME` preserves its search text and unknown metadata. Existing catalogs without search text remain valid; older CLI versions may discard this metadata when overwriting a preset.
 
-Quote the complete query argument even when it contains only one term. When passing a query containing `!` directly from Bash/Zsh, use single quotes rather than double quotes. `--preset` cannot be combined with an explicit query or with root, entry-type, source, regex, case, ignore, sort, `--max-depth`, or `--follow-links` selectors because those values come from the preset. Invocation-specific options such as `--limit`, output framing, and explicit actions remain available when applying it.
+Quote the complete query argument even when it contains only one term. When passing a query containing `!` directly from Bash/Zsh, use single quotes rather than double quotes. `--preset` cannot be combined with an explicit query (even `""`) or with root, entry-type, source, regex, case, ignore, sort, `--max-depth`, or `--follow-links` selectors because those values come from the preset. Invocation-specific options such as `--limit`, output framing, and explicit actions remain available when applying it.
 
 Examples:
 
