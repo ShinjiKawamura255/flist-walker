@@ -28,6 +28,72 @@ pub(in crate::app) struct TabBarRenderProbe {
     pub viewport: egui::Rect,
 }
 
+// egui may deliver the entire gesture before a widget observes drag_started.
+// Bind one primary gesture to the visible title and keep the actual release
+// position, even when a later hover lands elsewhere in the same frame.
+#[derive(Default)]
+struct TabPointer {
+    press: Option<egui::Pos2>,
+    position: Option<egui::Pos2>,
+    down: bool,
+}
+
+impl TabPointer {
+    fn read(ui: &egui::Ui) -> Self {
+        if !ui.is_enabled()
+            || egui::Popup::is_any_open(ui.ctx())
+            || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        {
+            return Self::default();
+        }
+        ui.input(|i| {
+            if !i.focused {
+                return Self::default();
+            }
+            let mut pointer = Self::default();
+            for e in &i.events {
+                match e {
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pos,
+                        pressed: true,
+                        ..
+                    } if pointer.press.is_none() && pointer.position.is_none() => {
+                        pointer.press = Some(*pos)
+                    }
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pos,
+                        pressed: false,
+                        ..
+                    } if pointer.position.is_none() => pointer.position = Some(*pos),
+                    egui::Event::PointerButton { .. } | egui::Event::WindowFocused(false) => {
+                        return Self::default()
+                    }
+                    _ => {}
+                }
+            }
+            pointer.down = i.pointer.primary_down();
+            if pointer.down {
+                pointer.position = i.pointer.interact_pos();
+            }
+            pointer
+        })
+    }
+
+    fn title_press(&self, title: &egui::Response) -> Option<egui::Pos2> {
+        self.press.filter(|&pos| {
+            title.enabled()
+                && title.interact_rect.contains(pos)
+                && if self.down {
+                    title.is_pointer_button_down_on()
+                } else {
+                    title.ctx.layer_id_at(pos) == Some(title.layer_id)
+                }
+        })
+    }
+}
+
 pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         #[cfg(test)]
@@ -39,7 +105,25 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         let mut switch_to: Option<usize> = None;
         let mut close_tab: Option<usize> = None;
         let mut reorder_tab: Option<(usize, usize)> = None;
-        let mut drag_state = app.shell.ui.tab_drag_state;
+        // A tab shortcut can mutate indices now or when queued edits commit.
+        // Never apply this frame's pointer sequence to the replacement tab.
+        let pointer = if app
+            .shell
+            .ui
+            .activation
+            .as_ref()
+            .is_some_and(|frame| frame.blocked)
+        {
+            TabPointer::default()
+        } else {
+            TabPointer::read(ui)
+        };
+        let mut drag_state = app
+            .shell
+            .ui
+            .tab_drag_state
+            .take()
+            .filter(|_| pointer.press.is_none());
         let control_size = ui.spacing().interact_size.y;
         // Reserve the taller sibling before laying out the title. A horizontal
         // row that grows when × is added would leave the earlier title higher.
@@ -68,10 +152,10 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                             let mut tab_rects: Vec<egui::Rect> =
                                 Vec::with_capacity(app.shell.tabs.len());
                             for i in 0..app.shell.tabs.len() {
-                                let is_drag_source =
-                                    drag_state.is_some_and(|state| state.source_index == i);
-                                let is_drop_target =
-                                    drag_state.is_some_and(|state| state.hover_index == i);
+                                let is_drag_source = drag_state
+                                    .is_some_and(|state| state.dragging && state.source_index == i);
+                                let is_drop_target = drag_state
+                                    .is_some_and(|state| state.dragging && state.hover_index == i);
                                 let is_active = app.shell.tabs.active_tab_index() == i;
                                 let protected =
                                     app.shell.tabs.get(i).is_some_and(|tab| tab.protected);
@@ -194,14 +278,13 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                                             .on_hover_text("Close tab")
                                         };
 
-                                        if title_response.drag_started() {
+                                        if let Some(press_pos) =
+                                            pointer.title_press(&title_response)
+                                        {
                                             drag_state = Some(TabDragState {
                                                 source_index: i,
                                                 hover_index: i,
-                                                press_pos: ui
-                                                    .ctx()
-                                                    .pointer_interact_pos()
-                                                    .unwrap_or(title_response.rect.center()),
+                                                press_pos,
                                                 dragging: false,
                                             });
                                         }
@@ -276,18 +359,12 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                                 );
                             }
                             if let Some(mut state) = drag_state {
-                                let pointer_pos = ui
-                                    .ctx()
-                                    .pointer_interact_pos()
-                                    .or_else(|| ui.input(|i| i.pointer.latest_pos()));
-                                let primary_down = ui.ctx().input(|i| i.pointer.primary_down());
-
                                 if let Some((from_index, to_index)) = update_tab_drag_state(
                                     app,
                                     &mut state,
                                     &tab_rects,
-                                    pointer_pos,
-                                    primary_down,
+                                    pointer.position,
+                                    pointer.down,
                                 ) {
                                     reorder_tab = Some((from_index, to_index));
                                 }
@@ -705,25 +782,24 @@ pub(super) fn update_tab_drag_state(
     pointer_pos: Option<egui::Pos2>,
     primary_down: bool,
 ) -> Option<(usize, usize)> {
-    if primary_down {
-        if let Some(pointer_pos) = pointer_pos {
-            if !state.dragging
-                && pointer_pos.distance(state.press_pos) >= FlistWalkerApp::TAB_DRAG_START_DISTANCE
-            {
-                state.dragging = true;
-            }
-            if state.dragging {
-                if let Some(target) = tab_drop_index(tab_rects, pointer_pos) {
-                    state.hover_index = target;
-                }
+    if let Some(pointer_pos) = pointer_pos {
+        if !state.dragging
+            && pointer_pos.distance(state.press_pos) >= FlistWalkerApp::TAB_DRAG_START_DISTANCE
+        {
+            state.dragging = true;
+        }
+        if state.dragging {
+            if let Some(target) = tab_drop_index(tab_rects, pointer_pos) {
+                state.hover_index = target;
             }
         }
+    }
+    if primary_down {
         app.shell.ui.tab_drag_state = Some(*state);
         return None;
     }
 
     app.shell.ui.tab_drag_state = None;
-    state
-        .dragging
+    (pointer_pos.is_some() && state.dragging && state.source_index != state.hover_index)
         .then_some((state.source_index, state.hover_index))
 }

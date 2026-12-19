@@ -1257,3 +1257,100 @@ fn tab_menu_commands_follow_tab_identity_across_reorder_and_close() {
         Some(TabAccentColor::Amber)
     );
 }
+
+#[test]
+fn tab_drag_uses_title_press_and_release_even_without_intermediate_motion_frame() {
+    swift_tab_drag(false, None);
+}
+
+#[test]
+fn tab_drag_handles_a_whole_gesture_in_one_frame() {
+    swift_tab_drag(true, None);
+}
+
+#[test]
+fn tab_drag_rejects_focus_loss_and_mixed_buttons() {
+    swift_tab_drag(false, Some(egui::Event::WindowFocused(false)));
+    swift_tab_drag(
+        true,
+        Some(egui::Event::PointerButton {
+            pos: egui::pos2(10., 10.),
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }),
+    );
+}
+
+fn swift_tab_drag(single_frame: bool, interruption: Option<egui::Event>) {
+    let scope = test_settings_scope("swift-tab-drag");
+    let mut app = scope.app(
+        test_root("swift-tab-drag").join("Reports"),
+        30,
+        String::new(),
+    );
+    app.create_new_tab();
+    app.set_tab_accent(0, Some(TabAccentColor::Olive));
+    let owner = app.shell.tabs.get(0).unwrap().id;
+    app.set_tab_protected(owner, true);
+    let active = app.shell.tabs.get(1).unwrap().id;
+    let ctx = egui::Context::default();
+    let frame = |app: &mut FlistWalkerApp, events| {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                render_tabs::render_tab_bar(app, ui);
+            },
+        );
+        app.dispatch_render_commands(&ctx);
+        output
+    };
+    frame(&mut app, vec![]);
+    let out = frame(&mut app, vec![]);
+    let start = painted_text(&out, "Reports")
+        .0
+        .visual_bounding_rect()
+        .center();
+    let end = ctx
+        .data(|d| d.get_temp::<render_tabs::TabBarRenderProbe>(egui::Id::new("tab-bar-probe")))
+        .unwrap()
+        .last_tab
+        .unwrap()
+        .center();
+    let event = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut events = vec![egui::Event::PointerMoved(start), event(start, true)];
+    if !single_frame {
+        frame(&mut app, std::mem::take(&mut events));
+    }
+    let expected = usize::from(interruption.is_none());
+    events.extend(interruption);
+    events.extend([
+        egui::Event::PointerMoved(end),
+        event(end, false),
+        egui::Event::PointerMoved(start),
+    ]);
+    frame(&mut app, events);
+    assert_eq!(app.shell.tabs.get(expected).unwrap().id, owner);
+    assert!(app.shell.tabs.get(expected).unwrap().protected);
+    assert_eq!(
+        app.shell.tabs.get(expected).unwrap().tab_accent,
+        Some(TabAccentColor::Olive)
+    );
+    assert_eq!(
+        app.shell
+            .tabs
+            .get(app.shell.tabs.active_tab_index())
+            .unwrap()
+            .id,
+        active
+    );
+    assert!(app.shell.ui.tab_drag_state.is_none());
+}
