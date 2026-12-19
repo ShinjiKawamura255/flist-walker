@@ -405,11 +405,12 @@ pub(super) fn render_filelist_failure<W: Rows>(
         Some(PendingFileListIntent::SwitchRoot(path)) => {
             format!("Enter: switch root to {}", tui_path_label(path))
         }
-        Some(PendingFileListIntent::SelectOutput) if !state.pinned.is_empty() => {
-            format!("Enter: accept {} pinned paths", state.pinned.len())
+        Some(PendingFileListIntent::SelectOutput(output)) if output.pinned => {
+            format!("Enter: accept {} pinned paths", output.paths.len())
         }
-        Some(PendingFileListIntent::SelectOutput) => state
-            .current_path()
+        Some(PendingFileListIntent::SelectOutput(output)) => output
+            .paths
+            .first()
             .map(|path| format!("Enter: accept {}", tui_path_label(path)))
             .unwrap_or_else(|| "No selection".into()),
         _ => "Enter: return to search".into(),

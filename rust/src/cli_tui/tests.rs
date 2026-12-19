@@ -15,6 +15,17 @@ use std::sync::Mutex;
 use std::thread;
 use unicode_width::UnicodeWidthChar;
 
+fn pending_selection(state: &TuiState) -> PendingFileListIntent {
+    let paths = selected_paths(state);
+    assert!(!paths.is_empty());
+    PendingFileListIntent::SelectOutput(OutputSelection {
+        paths,
+        query: state.query.clone(),
+        root: state.root.clone(),
+        pinned: !state.pinned.is_empty(),
+    })
+}
+
 fn test_rows(rows: Vec<(PathBuf, f64)>) -> Arc<SearchRows> {
     let total = rows.len();
     SearchRows::build(rows, vec![], total, || false).unwrap()
@@ -215,7 +226,7 @@ fn tc_006_interactive_enter_returns_selected_path() {
             &mut state,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         ),
-        KeyAction::Select
+        KeyAction::Select(_)
     ));
     assert_eq!(selected_paths(&state), vec![PathBuf::from("selected.txt")]);
 }
@@ -288,7 +299,7 @@ fn tc_162_tui_emacs_navigation_pin_and_select_follow_runtime_toggle() {
             &mut enabled,
             KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
         ),
-        KeyAction::Select
+        KeyAction::Select(_)
     ));
 
     let mut disabled = TuiState::new("");
@@ -567,7 +578,7 @@ fn tc_162_f5_restores_only_the_same_path_until_the_user_moves() {
         assert_eq!(state.current_path().unwrap(), Path::new(expected), "{case}");
         assert!(matches!(
             press(&mut state, KeyCode::Enter),
-            KeyAction::Select
+            KeyAction::Select(_)
         ));
         state.set_results(rows(&["a", "b", "c"]), None);
         assert_eq!(state.current_path().unwrap(), Path::new(expected), "{case}");
@@ -998,6 +1009,7 @@ fn tc_162_index_failure_keeps_tui_recoverable() {
 fn tc_162_walker_failure_emits_index_failed_without_finished() {
     let missing_root = TestTempDir::new("walker-failure").path.join("missing");
     let request = IndexRequest {
+        filelist_root: Default::default(),
         request_id: 7,
         root: missing_root,
         include_files: true,
@@ -1024,6 +1036,7 @@ fn tc_162_stale_filelist_discovery_emits_no_response_and_latest_request_proceeds
     let temp = TestTempDir::new("stale-filelist-discovery");
     fs::write(temp.path.join("neighbor.txt"), "neighbor").expect("write fixture");
     let request = |request_id| IndexRequest {
+        filelist_root: Default::default(),
         request_id,
         root: temp.path.clone(),
         include_files: true,
@@ -1061,6 +1074,7 @@ fn tc_162_initial_filelist_discovery_is_consumed_without_rescan_regression() {
     let discovered = temp.path.join("startup-discovered.txt");
     fs::write(&discovered, "listed.txt\n").expect("write injected FileList");
     let request = IndexRequest {
+        filelist_root: Default::default(),
         request_id: 72,
         root: temp.path.clone(),
         include_files: true,
@@ -1129,6 +1143,7 @@ fn tc_162_explicit_walker_performs_zero_filelist_discovery_regression() {
     fs::write(temp.path.join("walked.txt"), "walked").expect("write walker fixture");
     fs::write(temp.path.join("FileList.txt"), "walked.txt\n").expect("write ignored FileList");
     let request = IndexRequest {
+        filelist_root: Default::default(),
         request_id: 73,
         root: temp.path.clone(),
         include_files: true,
@@ -1174,6 +1189,7 @@ fn tc_162_tui_walker_uses_runtime_adaptive_limits_and_reports_cap_before_finish(
         fs::write(temp.path.join(name), name).expect("write walker fixture");
     }
     let request = IndexRequest {
+        filelist_root: Default::default(),
         request_id: 8,
         root: temp.path.clone(),
         include_files: true,
@@ -1241,6 +1257,7 @@ fn tc_180_tui_index_request_applies_max_depth() {
     fs::write(child.join("visible.txt"), "visible").expect("write visible");
     fs::write(grandchild.join("hidden.txt"), "hidden").expect("write hidden");
     let request = IndexRequest {
+        filelist_root: Default::default(),
         request_id: 180,
         root: temp.path.clone(),
         include_files: true,
@@ -3410,8 +3427,9 @@ fn tc_166_filelist_uses_fresh_walker_snapshot_not_partial_tui_entries() {
         .push(vec![temp.path.join("visible.txt").into()]);
     let request = state.next_filelist_request(false, true);
 
-    let entries = build_filelist_snapshot(&request.root, request.follow_links, &|| false)
-        .expect("fresh walker snapshot");
+    let entries =
+        build_filelist_snapshot(&request.root, request.follow_links, |_| Ok(()), &|| false)
+            .expect("fresh walker snapshot");
     assert!(entries.iter().any(|entry| entry.ends_with("visible.txt")));
     assert!(entries.iter().any(|entry| entry.ends_with("nested")));
     assert!(entries.iter().any(|entry| entry.ends_with("inside.txt")));
@@ -3445,8 +3463,10 @@ fn tc_166_filelist_fresh_walk_cancellation_is_a_clean_report() {
     fs::write(temp.path.join("candidate.txt"), "candidate").expect("write candidate");
     let cancelled = AtomicBool::new(true);
 
-    let report = build_filelist_snapshot(&temp.path, false, &|| cancelled.load(Ordering::Acquire))
-        .expect_err("cancelled walk must not reach planning");
+    let report = build_filelist_snapshot(&temp.path, false, |_| Ok(()), &|| {
+        cancelled.load(Ordering::Acquire)
+    })
+    .expect_err("cancelled walk must not reach planning");
 
     assert_eq!(report.status, FileListWriteStatus::Canceled);
     assert_eq!(report.exit_code(), 130);
@@ -3483,10 +3503,11 @@ fn tc_166_filelist_requires_completed_index_and_intent_priority_is_sticky() {
         ),
         KeyAction::Cancel
     ));
-    state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+    state.pinned = vec!["chosen".into()];
+    state.record_filelist_intent(pending_selection(&state));
     assert_eq!(
         state.pending_filelist_intent,
-        Some(PendingFileListIntent::SelectOutput)
+        Some(pending_selection(&state))
     );
     state.record_filelist_intent(PendingFileListIntent::SwitchRoot(PathBuf::from("first")));
     assert_eq!(
@@ -3504,7 +3525,7 @@ fn tc_166_filelist_requires_completed_index_and_intent_priority_is_sticky() {
         Some(PendingFileListIntent::CancelExit)
     );
     state.record_filelist_intent(PendingFileListIntent::SwitchRoot(PathBuf::from("ignored")));
-    state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+    state.record_filelist_intent(pending_selection(&state));
     assert_eq!(
         state.pending_filelist_intent,
         Some(PendingFileListIntent::CancelExit)
@@ -3542,6 +3563,7 @@ fn tc_166_walker_f6_lazy_discovery_confirms_before_snapshot_regression() {
         FileListDiscoverySettlement::Completed(discovered)
     };
     settle_filelist_discovery_for_test(&mut state, request_id, &root, settlement);
+    state.apply_index_discovery(false);
     assert!(state.root_filelist_exists);
     assert!(matches!(
         state.filelist_confirmation,
@@ -3693,9 +3715,9 @@ fn tc_166_select_output_intent_never_leaks_past_discovery_regression() {
                 &mut state,
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
             ),
-            KeyAction::Select
+            KeyAction::Select(_)
         ));
-        state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+        state.record_filelist_intent(pending_selection(&state));
 
         let settlement = match outcome {
             "success" => FileListDiscoverySettlement::Completed(None),
@@ -3843,9 +3865,10 @@ fn tc_166_failed_write_preserves_explicit_retry_and_never_replays_implicitly() {
     let (tx, rx) = latest_request();
     let mut state = TuiState::new("draft");
     let root = PathBuf::from("next");
+    state.pinned = vec!["chosen".into()];
     for intent in [
         PendingFileListIntent::SwitchRoot(root.clone()),
-        PendingFileListIntent::SelectOutput,
+        pending_selection(&state),
     ] {
         state.pinned = vec![PathBuf::from("chosen")];
         state.pending_filelist_intent = Some(intent.clone());
@@ -3882,7 +3905,7 @@ fn tc_166_failed_write_preserves_explicit_retry_and_never_replays_implicitly() {
             PendingFileListIntent::SwitchRoot(_) => {
                 assert!(matches!(action, KeyAction::SwitchRoot(path) if path == root))
             }
-            _ => assert!(matches!(action, KeyAction::Select)),
+            _ => assert!(matches!(action, KeyAction::Select(_))),
         }
         assert!(state.pending_filelist_intent.is_none());
     }
@@ -3961,7 +3984,8 @@ fn tc_166_filelist_failure_does_not_resume_select_or_root_but_cancel_exits_one()
 
     let actions = TuiActionFreshness::new();
     let mut state = TuiState::new("");
-    state.pending_filelist_intent = Some(PendingFileListIntent::SelectOutput);
+    state.pinned = vec!["chosen".into()];
+    state.pending_filelist_intent = Some(pending_selection(&state));
     assert!(settle_filelist(
         &mut state,
         FileListSettlement::Failed("rollback failed".to_string()),
@@ -4065,7 +4089,8 @@ fn tc_166_filelist_missing_or_panicked_worker_never_resumes_success_intents() {
     let freshness = TuiIndexFreshness::new();
     let actions = TuiActionFreshness::new();
     let mut state = TuiState::new("");
-    state.pending_filelist_intent = Some(PendingFileListIntent::SelectOutput);
+    state.pinned = vec!["chosen".into()];
+    state.pending_filelist_intent = Some(pending_selection(&state));
     assert!(settle_filelist(
         &mut state,
         FileListSettlement::Failed("FileList worker disconnected".to_string()),
@@ -4184,12 +4209,13 @@ fn follow_links_tui_search_and_fresh_filelist_keep_link_options() {
     let filelist_request = state.next_filelist_request(false, false);
     assert!(filelist_request.follow_links);
     let entries =
-        build_filelist_snapshot(&root, filelist_request.follow_links, &|| false).expect("snapshot");
+        build_filelist_snapshot(&root, filelist_request.follow_links, |_| Ok(()), &|| false)
+            .expect("snapshot");
     assert!(entries
         .iter()
         .any(|path| path.ends_with("alias/linked.txt")));
     let default_entries =
-        build_filelist_snapshot(&root, false, &|| false).expect("default snapshot");
+        build_filelist_snapshot(&root, false, |_| Ok(()), &|| false).expect("default snapshot");
     assert!(!default_entries
         .iter()
         .any(|path| path.ends_with("linked.txt")));
@@ -4203,8 +4229,11 @@ fn tc_166_discovery_cancel_supersedes_selection_until_settlement() {
         let discovery = state.open_filelist_if_ready().unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         if select_first {
-            assert!(matches!(handle_key(&mut state, enter), KeyAction::Select));
-            state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+            assert!(matches!(
+                handle_key(&mut state, enter),
+                KeyAction::Select(_)
+            ));
+            state.record_filelist_intent(pending_selection(&state));
         }
         let cancel = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(matches!(route_key(&mut state, cancel), KeyAction::Continue));
@@ -4213,8 +4242,8 @@ fn tc_166_discovery_cancel_supersedes_selection_until_settlement() {
             Some(PendingFileListIntent::CancelExit)
         );
         assert!(discovery.cancel.load(Ordering::Acquire));
-        if matches!(handle_key(&mut state, enter), KeyAction::Select) {
-            state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+        if matches!(handle_key(&mut state, enter), KeyAction::Select(_)) {
+            state.record_filelist_intent(pending_selection(&state));
         }
         assert!(matches!(
             settle_filelist_discovery_for_test(
@@ -4251,7 +4280,7 @@ fn tc_162_paste_requires_matching_results_before_row_actions() {
         }
         assert!(state.pinned.is_empty());
         state.pinned.push(a.clone());
-        assert!(matches!(route_key(state, enter), KeyAction::Select));
+        assert!(matches!(route_key(state, enter), KeyAction::Select(_)));
         assert_eq!(selected_paths(state), vec![a.clone()]);
         assert!(matches!(route_key(state, open), KeyAction::Continue));
         state.pinned.clear();
@@ -4280,7 +4309,7 @@ fn tc_162_paste_requires_matching_results_before_row_actions() {
         test_rows(vec![(b.clone(), 1.0)]),
         None,
     );
-    assert!(matches!(route_key(&mut state, enter), KeyAction::Select));
+    assert!(matches!(route_key(&mut state, enter), KeyAction::Select(_)));
     assert_eq!(selected_paths(&state), vec![b]);
     for key in [open, reveal] {
         assert!(matches!(
@@ -4309,7 +4338,7 @@ fn tc_162_paste_requires_matching_results_before_row_actions() {
 fn tc_166_missing_walk_root_cannot_produce_empty_filelist() {
     let temp = TestTempDir::new("missing-walk");
     let root = temp.path.join("gone");
-    let error = build_filelist_snapshot(&root, false, &|| false).unwrap_err();
+    let error = build_filelist_snapshot(&root, false, |_| Ok(()), &|| false).unwrap_err();
     assert_eq!(error.status, FileListWriteStatus::Failed);
     assert!(error.committed.is_empty());
     assert!(!root.exists());
@@ -4402,7 +4431,7 @@ fn tc_162_no_row_space_blocks_selection_navigation_and_actions_until_redrawn() {
             &mut state,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         ),
-        KeyAction::Select
+        KeyAction::Select(_)
     ));
 }
 
@@ -4520,4 +4549,306 @@ fn tc_172_tui_extension_worker_compiles_once_and_only_collects_needed_kinds() {
             assert!(rows.row_directories.is_empty());
         }
     }
+}
+
+#[test]
+fn tc_165_creation_snapshot_rejects_replaced_root_before_planning_and_commit() {
+    use crate::indexer::{complete_filelist_walk, plan_snapshot};
+    for tui in [false, true] {
+        for overwrite in [false, true] {
+            for after_plan in [false, true] {
+                let tmp = TestTempDir::new("creation-swapped");
+                let base = tmp.path.canonicalize().unwrap();
+                let root = base.join("live");
+                let retired = base.join("retired");
+                fs::create_dir(&root).unwrap();
+                fs::write(root.join("only-A"), "a").unwrap();
+                let list = root.join("FileList.txt");
+                let parent = base.join("FileList.txt");
+                fs::write(&parent, "other\n").unwrap();
+                if overwrite {
+                    fs::write(&list, "old-A\n").unwrap();
+                }
+                let entries = if tui {
+                    build_filelist_snapshot(&root, false, |_| Ok(()), &|| false).unwrap()
+                } else {
+                    complete_filelist_walk(&root, false, |_| Ok(()), || false).unwrap()
+                };
+                let swap = || {
+                    fs::rename(&root, &retired).unwrap();
+                    fs::create_dir(&root).unwrap();
+                    fs::write(root.join("only-B"), "b").unwrap();
+                    if overwrite {
+                        fs::write(&list, "only-B\n").unwrap();
+                    }
+                };
+                if !after_plan {
+                    swap();
+                }
+                let plan = plan_snapshot(
+                    &root,
+                    &entries,
+                    FileListWriteOptions {
+                        allow_root_overwrite: overwrite,
+                        propagate_to_ancestors: true,
+                    },
+                    &|| false,
+                );
+                let report = if after_plan {
+                    let plan = plan.unwrap();
+                    swap();
+                    execute_filelist_write_plan(&plan, &|| false)
+                } else {
+                    *plan.expect_err("a snapshot from A must not authorize B")
+                };
+                assert_eq!(report.status, FileListWriteStatus::Failed);
+                assert!(report.committed.is_empty());
+                assert_eq!(fs::read(&parent).unwrap(), b"other\n");
+                if overwrite {
+                    assert_eq!(fs::read(&list).unwrap(), b"only-B\n");
+                    assert_eq!(fs::read(retired.join("FileList.txt")).unwrap(), b"old-A\n");
+                } else {
+                    assert!(!list.exists());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tc_166_waiting_filelist_output_stays_with_confirmed_row_and_pins() {
+    for discovery in [false, true] {
+        for pinned in [false, true] {
+            let mut state = TuiState::new("original");
+            state.root = "root".into();
+            let request = if discovery {
+                Some(state.open_filelist_if_ready().unwrap())
+            } else {
+                state.next_filelist_request(false, false);
+                None
+            };
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            let progress = state.status.clone();
+            assert!(
+                matches!(route_key(&mut state, enter), KeyAction::Continue),
+                "empty"
+            );
+            assert_eq!(state.status, progress);
+            assert!(!state
+                .active_filelist
+                .as_ref()
+                .unwrap()
+                .cancel
+                .load(Ordering::Acquire));
+            assert!(state.pending_filelist_intent.is_none());
+            state.results = test_rows(vec![("aaa".into(), 1.), ("bbb".into(), 0.)]);
+            if pinned {
+                state.pinned = vec!["hidden".into(), "aaa".into()];
+            }
+            let expected = selected_paths(&state);
+            let KeyAction::Select(output) = route_key(&mut state, enter) else {
+                panic!("selection expected")
+            };
+            state.record_filelist_intent(PendingFileListIntent::SelectOutput(output));
+            handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            assert_eq!(state.current_path().unwrap(), Path::new("bbb"));
+            state.pinned.clear();
+            state.query = "later".into();
+            let exit = if let Some(req) = request {
+                settle_filelist_discovery_for_test(
+                    &mut state,
+                    req.request_id,
+                    &req.root,
+                    FileListDiscoverySettlement::Canceled,
+                )
+            } else {
+                let (tx, _rx) = latest_request();
+                settle_filelist(
+                    &mut state,
+                    FileListSettlement::Completed,
+                    &tx,
+                    &TuiIndexFreshness::new(),
+                    &TuiActionFreshness::new(),
+                )
+            };
+            assert!(
+                matches!(exit,Some(TuiExit::Selected{paths,query,root}) if paths==expected && query=="original" && root==Path::new("root"))
+            );
+        }
+    }
+}
+#[test]
+fn tc_166_write_wait_never_substitutes_later_selection() {
+    let mut state = TuiState::new("query");
+    state.next_filelist_request(false, false);
+    state.results = test_rows(vec![("aaa".into(), 1.), ("bbb".into(), 0.)]);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    let KeyAction::Select(output) = route_key(&mut state, enter) else {
+        panic!("selection expected")
+    };
+    state.record_filelist_intent(PendingFileListIntent::SelectOutput(output));
+    handle_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let (tx, _rx) = latest_request();
+    let exit = settle_filelist(
+        &mut state,
+        FileListSettlement::Canceled,
+        &tx,
+        &TuiIndexFreshness::new(),
+        &TuiActionFreshness::new(),
+    );
+    assert!(matches!(exit,Some(TuiExit::Selected{paths,..}) if paths==vec![PathBuf::from("aaa")]));
+}
+
+#[test]
+fn tc_166_failure_retry_and_second_enter_keep_first_selection() {
+    let mut state = TuiState::new("query");
+    state.next_filelist_request(false, false);
+    state.results = test_rows(vec![("aaa".into(), 1.), ("bbb".into(), 0.)]);
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for _ in 0..2 {
+        let KeyAction::Select(output) = route_key(&mut state, enter) else {
+            panic!("selection expected")
+        };
+        state.record_filelist_intent(PendingFileListIntent::SelectOutput(output));
+        state.move_selection(1);
+    }
+    let (tx, _rx) = latest_request();
+    state.active_filelist = None;
+    assert!(settle_filelist(
+        &mut state,
+        FileListSettlement::Failed("failure".into()),
+        &tx,
+        &TuiIndexFreshness::new(),
+        &TuiActionFreshness::new()
+    )
+    .is_none());
+    assert!(
+        matches!(route_key(&mut state,enter),KeyAction::Select(output) if output.paths == vec![PathBuf::from("aaa")])
+    );
+    assert!(state.pending_filelist_intent.is_none());
+}
+
+#[test]
+fn tc_165_confirmation_cannot_authorize_a_replaced_directory() {
+    for source in [TuiSource::Auto, TuiSource::FileList, TuiSource::Walker] {
+        for link in [false, true] {
+            if link && !cfg!(unix) {
+                continue;
+            }
+            let tmp = TestTempDir::new("confirm-swap");
+            let base = tmp.path.canonicalize().unwrap();
+            let root = base.join("live");
+            let other = base.join("other");
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&other).unwrap();
+            fs::write(base.join("FileList.txt"), "keep\n").unwrap();
+            fs::write(root.join("FileList.txt"), "old-A\n").unwrap();
+            fs::write(other.join("FileList.txt"), "old-B\n").unwrap();
+            fs::write(other.join("only-B"), "b").unwrap();
+            let mut state = TuiState::new("");
+            state.root = root.clone();
+            state.runtime_options.source = source;
+            let request = state.next_index_request(root.clone());
+            process_index_request(request, &|| false, |response| {
+                if let WorkerResponse::IndexedFinished {
+                    has_root_filelist, ..
+                } = response
+                {
+                    state.apply_index_discovery(has_root_filelist);
+                }
+            });
+            if source == TuiSource::Walker {
+                let worker =
+                    spawn_filelist_discovery_worker(state.open_filelist_if_ready().unwrap())
+                        .unwrap();
+                let result = worker.result.recv().unwrap();
+                worker.join();
+                let FileListWorkerResult::DiscoveryFinished {
+                    request_id,
+                    discovered,
+                    canceled: false,
+                    ..
+                } = result
+                else {
+                    panic!()
+                };
+                settle_filelist_discovery_for_test(
+                    &mut state,
+                    request_id,
+                    &root,
+                    FileListDiscoverySettlement::Completed(discovered),
+                );
+            } else {
+                assert!(state.open_filelist_if_ready().is_none());
+            }
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert!(matches!(handle_key(&mut state, enter), KeyAction::Continue));
+            fs::rename(&root, base.join("retired")).unwrap();
+            if link {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&other, &root).unwrap();
+            } else {
+                fs::rename(&other, &root).unwrap();
+            }
+            assert!(matches!(
+                handle_key(&mut state, enter),
+                KeyAction::StartFileList {
+                    allow_root_overwrite: true,
+                    ..
+                }
+            ));
+            let worker = spawn_filelist_worker(state.next_filelist_request(true, true)).unwrap();
+            let response = worker.result.recv().unwrap();
+            worker.join();
+            let FileListWorkerResult::Finished { report, .. } = response else {
+                panic!()
+            };
+            assert_eq!(report.status, FileListWriteStatus::Failed, "{report:?}");
+            assert!(report.committed.is_empty());
+            assert_eq!(fs::read(root.join("FileList.txt")).unwrap(), b"old-B\n");
+            assert_eq!(fs::read(base.join("FileList.txt")).unwrap(), b"keep\n");
+        }
+    }
+}
+
+#[test]
+fn tc_165_walker_f6_rejects_an_intervening_root_before_confirmation() {
+    let tmp = TestTempDir::new("walker-aba");
+    let base = tmp.path.canonicalize().unwrap();
+    let root = base.join("live");
+    let retired = base.join("retired");
+    let other = base.join("other");
+    fs::create_dir(&root).unwrap();
+    fs::write(base.join("FileList.txt"), "parent\n").unwrap();
+    fs::write(root.join("FileList.txt"), "old-A\n").unwrap();
+    let mut state = TuiState::new("");
+    state.root = root.clone();
+    state.runtime_options.source = TuiSource::Walker;
+    let request = state.next_index_request(root.clone());
+    process_index_request(request, &|| false, |_| {});
+    fs::rename(&root, &retired).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("FileList.txt"), "old-B\n").unwrap();
+    let worker = spawn_filelist_discovery_worker(state.open_filelist_if_ready().unwrap()).unwrap();
+    let result = worker.result.recv().unwrap();
+    worker.join();
+    fs::rename(&root, &other).unwrap();
+    fs::rename(&retired, &root).unwrap();
+    let FileListWorkerResult::Failed {
+        request_id, error, ..
+    } = result
+    else {
+        panic!("F6 accepted the intervening directory")
+    };
+    settle_filelist_discovery_for_test(
+        &mut state,
+        request_id,
+        &root,
+        FileListDiscoverySettlement::Failed(error),
+    );
+    assert!(state.filelist_confirmation.is_none());
+    assert!(!state.root_filelist_known);
+    assert_eq!(fs::read(root.join("FileList.txt")).unwrap(), b"old-A\n");
+    assert_eq!(fs::read(other.join("FileList.txt")).unwrap(), b"old-B\n");
+    assert_eq!(fs::read(base.join("FileList.txt")).unwrap(), b"parent\n");
 }

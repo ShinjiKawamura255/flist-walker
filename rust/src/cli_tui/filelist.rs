@@ -1,4 +1,3 @@
-use super::input::selected_paths;
 use super::protocol::LatestSender;
 use super::protocol::{
     FileListWorkerResult, IndexRequest, TuiActionFreshness, TuiExit, TuiFileListDiscoveryRequest,
@@ -27,10 +26,18 @@ pub(super) fn spawn_filelist_discovery_worker(
             let request_id = request.request_id;
             let root = request.root.clone();
             let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let changed = || FileListWorkerResult::Failed {
+                    request_id, root:root.clone(),
+                    error:"FileList root changed or could not be verified. Refresh the index and retry.".into(),
+                };
+                if !request.cancel.load(Ordering::Acquire) && !request.filelist_root.observe(&root){
+                    return changed();
+                }
                 match crate::indexer::find_filelist_in_first_level_cancellable(
                     &request.root,
                     || request.cancel.load(Ordering::Acquire),
                 ) {
+                    Ok(_) if !request.filelist_root.observe(&root) => changed(),
                     Ok(discovered) => FileListWorkerResult::DiscoveryFinished {
                         request_id,
                         root: root.clone(),
@@ -76,6 +83,10 @@ pub(super) fn spawn_filelist_worker(request: TuiFileListRequest) -> Result<Activ
                 let entries = match build_filelist_snapshot(
                     &request.root,
                     request.follow_links,
+                    |walked|{
+                        anyhow::ensure!(request.confirmed_root.as_ref()==Some(walked),"FileList root changed or could not be verified. Refresh the index and retry.");
+                        Ok(())
+                    },
                     &should_cancel,
                 ) {
                     Ok(entries) => entries,
@@ -128,12 +139,13 @@ pub(super) fn spawn_filelist_worker(request: TuiFileListRequest) -> Result<Activ
 pub(super) fn build_filelist_snapshot<C>(
     root: &Path,
     follow_links: bool,
+    on_start: impl FnOnce(&crate::indexer::WalkedRoot) -> anyhow::Result<()>,
     should_cancel: &C,
 ) -> std::result::Result<crate::indexer::WalkSnapshot, Box<FileListWriteReport>>
 where
     C: Fn() -> bool,
 {
-    let entries = match complete_filelist_walk(root, follow_links, should_cancel) {
+    let entries = match complete_filelist_walk(root, follow_links, on_start, should_cancel) {
         Ok(entries) => entries,
         Err(error) if is_index_build_cancelled(&error) => {
             return Err(Box::new(canceled_filelist_report(root)));
@@ -214,13 +226,7 @@ pub(super) fn settle_filelist_discovery(
     state.filelist_confirmation = None;
     let intent = state.pending_filelist_intent.take();
     match intent {
-        Some(PendingFileListIntent::SelectOutput) => {
-            return Some(TuiExit::Selected {
-                paths: selected_paths(state),
-                query: state.query.clone(),
-                root: state.root.clone(),
-            });
-        }
+        Some(PendingFileListIntent::SelectOutput(output)) => return Some(output.into_exit()),
         Some(PendingFileListIntent::SwitchRoot(root)) => {
             state.prepare_root_switch(action_freshness, root);
             if state
@@ -240,6 +246,8 @@ pub(super) fn settle_filelist_discovery(
         }
         None => {}
     }
+    // An older index completion must not replace this explicit check.
+    state.index_discovery_invalidated = true;
     match settlement {
         FileListDiscoverySettlement::Completed(discovered) => {
             state.root_filelist_known = true;
@@ -251,6 +259,8 @@ pub(super) fn settle_filelist_discovery(
             state.dirty = true;
         }
         FileListDiscoverySettlement::Failed(error) => {
+            state.root_filelist_known = false;
+            state.root_filelist_exists = false;
             state.status = format!("FileList check failed: {error}");
             state.dirty = true;
         }
@@ -339,13 +349,8 @@ pub(super) fn settle_filelist(
             state.dirty = true;
             match intent {
                 Some(PendingFileListIntent::CancelExit) => return Some(TuiExit::Cancelled),
-                Some(PendingFileListIntent::SelectOutput) => {
-                    return Some(TuiExit::Selected {
-                        paths: selected_paths(state),
-                        query: state.query.clone(),
-
-                        root: state.root.clone(),
-                    });
+                Some(PendingFileListIntent::SelectOutput(output)) => {
+                    return Some(output.into_exit())
                 }
                 Some(PendingFileListIntent::SwitchRoot(root)) => {
                     state.prepare_root_switch(action_freshness, root);

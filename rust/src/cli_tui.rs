@@ -111,8 +111,15 @@ pub(crate) fn run_cli_tui_with_ignore_source(
     custom_ignore_file: bool,
 ) -> Result<CliTuiOutcome> {
     let initial_source = TuiRuntimeOptions::from_startup(options).source;
+    let initial_filelist_root = Arc::new(protocol::FileListRoot::default());
+    if initial_source == TuiSource::FileList {
+        initial_filelist_root.observe(root);
+    }
     let initial_filelist_discovery =
         initial_filelist_discovery_with(root, initial_source, find_filelist_in_first_level)?;
+    if initial_source == TuiSource::FileList {
+        initial_filelist_root.observe(root);
+    }
     if !interactive_terminal_supported(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         anyhow::bail!("--interactive requires terminal stdin and stderr");
     }
@@ -145,6 +152,7 @@ pub(crate) fn run_cli_tui_with_ignore_source(
                 action_tx: workers.action_tx(),
                 rx: workers.response_rx(),
                 root: root.clone(),
+                initial_filelist_root,
                 initial_filelist_discovery,
                 saved_roots,
                 options,
@@ -212,6 +220,7 @@ fn run_event_loop<W: Write>(
         action_tx,
         rx,
         root,
+        initial_filelist_root,
         initial_filelist_discovery,
         saved_roots,
         options,
@@ -237,6 +246,8 @@ fn run_event_loop<W: Write>(
     state.history_entries = history_entries;
     let update_rx = spawn_tui_update_check();
     let mut initial_request = state.next_index_request(state.root.clone());
+    state.filelist_root = Arc::clone(&initial_filelist_root);
+    initial_request.filelist_root = initial_filelist_root;
     initial_request.filelist_discovery = initial_filelist_discovery;
     index_freshness.activate(initial_request.request_id);
     if index_tx.send(initial_request).is_err() {
@@ -444,28 +455,22 @@ fn run_event_loop<W: Write>(
                             cancellation.store(true, Ordering::Release);
                             return Ok(TuiExit::Cancelled);
                         }
-                        KeyAction::Select => {
+                        KeyAction::Select(output) => {
                             if state.pending_preset.is_some() {
-                                state.preset_exit_pending = Some(TuiExit::Selected {
-                                    paths: selected_paths(&state),
-                                    query: state.query.clone(),
-                                    root: state.root.clone(),
-                                });
+                                state.preset_exit_pending = Some(output.into_exit());
                                 state.status =
                                     "Waiting for preset operation before output...".into();
                                 state.dirty = true;
                                 continue;
                             }
                             if state.active_filelist.is_some() {
-                                state.record_filelist_intent(PendingFileListIntent::SelectOutput);
+                                state.record_filelist_intent(PendingFileListIntent::SelectOutput(
+                                    output,
+                                ));
                                 continue;
                             }
                             cancellation.store(true, Ordering::Release);
-                            return Ok(TuiExit::Selected {
-                                paths: selected_paths(&state),
-                                query: state.query.clone(),
-                                root: state.root.clone(),
-                            });
+                            return Ok(output.into_exit());
                         }
                         KeyAction::HistoryApplied => {
                             if let Err(error) =
@@ -756,9 +761,9 @@ fn route_key(state: &mut TuiState, key: crossterm::event::KeyEvent) -> KeyAction
             state.record_filelist_intent(PendingFileListIntent::CancelExit);
             KeyAction::Continue
         }
-        action @ (KeyAction::Select | KeyAction::DispatchAction(_))
+        action @ (KeyAction::Select(_) | KeyAction::DispatchAction(_))
             if (state.awaiting_input_results || state.refresh_target.is_some())
-                && (state.pinned.is_empty() || !matches!(action, KeyAction::Select)) =>
+                && !matches!(&action, KeyAction::Select(output) if output.pinned) =>
         {
             if state.last_query_change.is_some() || state.active_search_request_id.is_some() {
                 state.status = "Waiting for current results. Confirm again when ready.".into();

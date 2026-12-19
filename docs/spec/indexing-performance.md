@@ -52,6 +52,7 @@
 - MUST: Create File List のキャンセル要求後、root 直下の最終置換と祖先 FileList 追記は開始前なら実行してはならない。
 - Windows ではフォルダーの読み取り専用属性だけで作成を拒否しない。属性と権限は変更せず、実際の書き込みに失敗したら報告する。読み取り専用の FileList 本体は引き続き上書きしない（TC-165）。
 - MUST: GUI で手動作成するとき、選択したルートがディレクトリリンク（Windows のジャンクションを含む）なら、解決した実体を保存先とする。本文と祖先からの参照には選択したルートを使う。リンク先が変わった場合、解決できない場合、または FileList 自体がリンクの場合は置換しない（TC-165）。
+- MUST: CLI・TUI の手動作成でも走査開始前に解決したルートとディレクトリの識別情報を記録する。TUI は一覧の存在確認時のルートと走査開始時のルートも照合する。計画作成時と書込み前に同じ実体か検証し、確認できない場合は新規作成・上書き・祖先反映を中止する。上書き同意があっても別のルートへは保存しない（TC-165）。
 - MUST: 本文生成中に作成されたルートの FileList も上書き同意なしでは置換しない。初回作成を含め、確定直前に優先されるルートの FileList を再確認する。確定・復旧のための一時ファイル準備中に対象の変更を検出した場合、そのファイルを上書きせず失敗を報告する（TC-165）。
 - MUST: 上記の祖先 FileList 追記後は、親 FileList の mtime を更新前の値へ戻す。
 - MUST: 祖先 FileList の参照重複判定と追記も同じ UTF-8/optional-BOM/NUL/行上限契約を使わなければならない。先頭 BOM は最初の参照文字列に含めず、拒否対象の親 FileList は書き換えず、既存どおりその時点で祖先追記だけを終了する。
@@ -67,6 +68,7 @@
 - MUST: replacement の直前ごとに cancellation を確認する。write/read error は failure とし、partial failure/cancel では committed target の全てを rollback するよう試行する。success は exit 0、commit 前 cancel または rollback 完了済み clean cancel は exit 130、write/read/rollback error は cancel 起因でも exit 1 とする。committed/failed/rolled-back/rollback-failed display path は stderr にのみ報告し、stdout は空にする。
 - MUST: 複数 target の commit 順は root に近い祖先から上位祖先へ進め、root target を最後の commit point とする。各 target は同一 directory の一時ファイルへ新 bytes と必要 metadata（既存 permissions、祖先では既存 mtime を含む）を適用して同期してから atomic replace する。replace 後の directory sync failure は current target を変更済みとして transaction report と rollback 対象へ含め、durability error 自体は失わない。root commit 前の hard abort では root の旧状態または不在を維持し、先行した祖先には既存論理行を失わない append-only の子参照だけを許容する。再実行は既存参照を重複させず root commit まで収束しなければならない。root commit 後は全祖先更新済みの完了状態とする。
 - SHOULD: 相対パスはルート起点で絶対化する。
+- MUST: ルート直下で見つけた一覧自体がシンボリックリンクでも、GUI・CLI・TUI とも相対行と深さの基準は検索ルートとする。下位一覧の扱いとルート外へのアクション制限は維持する（TC-001）。
 - SHOULD: 重複を除去する。
 - SHOULD: include_files/include_dirs が両方有効な場合、通常の FILE/DIR は即時確定し、LINK の表示は先行できる一方でリンク先の FILE/DIR 判定は遅延解決して初期読み込みを優先する。
 - MUST: include_files/include_dirs が両方有効な FileList ストリーム解析では、パス区切りのプラットフォーム差異は字句変換だけで吸収し、候補選択のための per-line filesystem existence probe を追加してはならない。

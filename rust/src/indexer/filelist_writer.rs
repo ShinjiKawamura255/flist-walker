@@ -188,6 +188,16 @@ pub(crate) struct WalkedRoot {
 }
 
 impl WalkedRoot {
+    // Unlike the GUI, standalone writers receive an already selected directory.
+    // Check the final component before resolving any parent aliases.
+    pub(crate) fn standalone(root: &Path) -> Result<Self> {
+        let identity = filelist_directory_identity(root)?;
+        Ok(Self {
+            path: root.canonicalize()?,
+            identity,
+        })
+    }
+
     pub(crate) fn capture(resolved: &Path) -> Result<Self> {
         Ok(Self {
             path: resolved.to_owned(),
@@ -765,7 +775,25 @@ pub(crate) fn plan_snapshot(
     options: FileListWriteOptions,
     should_cancel: &impl Fn() -> bool,
 ) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
-    plan_filelist_write_cancellable_inner(root, entries.rows(), options, None, None, should_cancel)
+    if should_cancel() {
+        return Err(Box::new(FileListWriteReport::canceled(
+            root.join("FileList.txt"),
+        )));
+    }
+    validate_filelist_directory(root).map_err(|error| {
+        Box::new(FileListWriteReport::preflight_failed(
+            root.join("FileList.txt"),
+            root.to_owned(),
+            error,
+        ))
+    })?;
+    plan_walked_rows(
+        root,
+        entries.rows(),
+        options,
+        entries.walked.as_ref(),
+        should_cancel,
+    )
 }
 #[cfg(test)]
 pub(crate) fn plan_walked_filelist<'a>(

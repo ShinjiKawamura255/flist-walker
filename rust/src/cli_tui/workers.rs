@@ -464,6 +464,7 @@ pub(super) fn process_index_request_with_config<C, S>(
             return;
         }
     }
+    request.filelist_root.observe(&request.root);
     let discovered_filelist = match request.source {
         TuiSource::Walker => None,
         TuiSource::Auto | TuiSource::FileList => match request.filelist_discovery {
@@ -476,6 +477,9 @@ pub(super) fn process_index_request_with_config<C, S>(
             }
         },
     };
+    if request.source != TuiSource::Walker && !should_cancel() {
+        request.filelist_root.observe(&request.root);
+    }
     let has_filelist = discovered_filelist.is_some();
     let use_filelist = match request.source {
         TuiSource::Auto => has_filelist,

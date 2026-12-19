@@ -257,6 +257,7 @@ In CLI mode:
 A preset with source `FileList` requires a list directly under the root. Clearing `FileList required` selects Walker. Checking it again selects Auto. File-only or folder-only presets keep that restriction in the current tab, even when a FileList is loaded. Turning list use on manually includes both kinds. Preset ignore settings apply to the current tab. Changing the checkbox manually clears that override and updates the shared default. Other tab overrides remain in effect. After a restart, reapply the preset for a required list or a tab-specific override. Restored tabs use the usual list preference and shared ignore default.
 
 Named roots assign a stable name to a search root. Presets save a named root or root snapshot together with the query, entry type, source, regex, case-sensitivity, ignore, sort, and maximum-depth settings. They never save an action or external command. In the GUI, use `Presets...` or press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS), type to fuzzy-filter preset names or their optional search text, use `Up` / `Down`, and press `Enter` to apply the selected preset to the current tab or `Esc` to close without changing the current search. Applying a preset changes only the active tab; its depth remains in effect until changed from the `Depth: All` / `Depth: ≤ N` control or by another preset. Other tabs are unchanged, new tabs start at `All`, and the state is restored with the tab session. The depth control is on the second main-panel row after `Folders` and before `Preview`. Use `Add` to open a draft initialized from the current tab's pure-search state. The optional `Search text` field in Add/Edit lets a preset named `写真` also match `syashin`. Name matches rank before search-text-only matches; duplicate search text is allowed, and no automatic romanization is performed. This field does not change the saved query or the displayed name. Press `F2` or use `Edit` to edit the selected preset, and use the `Delete` button to remove it after confirmation. `Ctrl+Enter` (`Cmd+Enter` on macOS) or `Save` updates only the catalog and does not apply the preset. Use `Manage named roots...` in the picker heading or `Manage...` in the preset editor to list, add, rename/repath, or delete named roots. Renames update preset references; deletes leave each preset's saved path snapshot available as its fallback. `Esc` / `Cancel` discards a draft or deletion confirmation. The GUI picker never opens or executes a search result; the main panel exposes only the launcher button while preset selection and management remain in the modal.
+If a named root disappears or points elsewhere while you save a preset, the save stops. Reload the catalog and check the mapping before trying again.
 
 Quote the entire `NAME=PATH` argument. Spaces at the end of the path are part of the directory name. Check existing registrations before creating a FileList. Saving a preset with an invalid regular expression leaves the previous preset intact.
 
@@ -325,6 +326,7 @@ The TUI reads the same runtime shortcut settings as the GUI. With `emacs_keybind
 The TUI Walker uses the same adaptive traversal limits and `walker_max_entries` cap as the GUI. When the cap is reached, the status line reports the applied limit. FileList creation still builds a complete fresh Walker snapshot and is not truncated by the display-index cap.
 
 With pins, the heading shows how many paths Enter will return and how many are absent from the current results. After editing the query, confirm the current row again when the new results appear. Ctrl+C cancels queued output even during the F6 existence check.
+During an F6 check or write, Enter keeps the pinned paths or current row you confirmed until the operation settles. Moving the cursor afterward does not change the output. Enter with no row and no pins leaves the session open.
 
 When the limit returns two of nine matches, the status shows `2 of 9 result(s)`. If shortened paths look identical, the list shows the differing section and the end of each path. Output keeps the full path.
 
@@ -341,6 +343,8 @@ If no result row fits, enlarge the terminal to at least five columns and five li
 ## Behavior
 
 - If `FileList.txt` or `filelist.txt` exists at the repository root, it is loaded first.
+- Relative rows in a top-level list start at the search root even if the list is a symbolic link. To target a file beside the link destination, use its path from the search root or its absolute path.
+- If the writer detects a root directory change during confirmation or creation, it stops. Check the destination and refresh the index before trying again.
 - Nested `FileList.txt` / `filelist.txt` entries under the root FileList are expanded as needed.
 - Use exactly `FileList.txt` or `filelist.txt` for a child list. Other capitalization can work at the root but prevents expansion from a parent list.
 - If no list exists, the app falls back to recursive walker-based scanning.

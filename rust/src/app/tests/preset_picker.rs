@@ -1489,6 +1489,7 @@ fn saving_a_preset_draft_queues_an_atomic_replace_without_applying_it() {
         CatalogRequestKind::ReplacePreset {
             original_name,
             preset,
+            ..
         } => {
             assert_eq!(original_name, "Rust");
             assert_eq!(preset.name, "Rust source");
@@ -1559,7 +1560,7 @@ fn saving_a_new_preset_draft_queues_an_atomic_add_without_applying_it() {
 
     let request = rx.try_recv().expect("catalog add request");
     match request.kind {
-        CatalogRequestKind::AddPreset { preset } => {
+        CatalogRequestKind::AddPreset { preset, .. } => {
             assert_eq!(preset.name, "Current search");
             assert_eq!(preset.search_text, "current");
             assert_eq!(preset.query, "current query");
@@ -2661,8 +2662,56 @@ fn named_root_and_preset_editors_preserve_path_whitespace() {
     editor.name = "find".into();
     editor.root_path = path.display().to_string();
     app.request_save_preset_edit();
-    let CatalogRequestKind::AddPreset { preset } = rx.try_recv().unwrap().kind else {
+    let CatalogRequestKind::AddPreset { preset, .. } = rx.try_recv().unwrap().kind else {
         panic!()
     };
     assert_eq!(preset.root_path, path);
+}
+
+#[test]
+fn tc_174_gui_save_binds_named_root_independently_of_fallback() {
+    use crate::app::worker::protocol::CatalogRequestKind;
+    let root = test_root("preset-mapping");
+    fs::create_dir_all(&root).unwrap();
+    for edit in [false, true] {
+        let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+        let named = root.join("registered");
+        app.shell
+            .features
+            .presets
+            .catalog
+            .add_named_root("Work", named.clone())
+            .unwrap();
+        app.shell.features.presets.picker.open = true;
+        app.start_add_preset();
+        let editor = &mut app.shell.features.presets.picker.editor;
+        editor.name = "save".into();
+        editor.root_name = Some("work".into());
+        if edit {
+            editor.original_name = "previous".into();
+        }
+        let (tx, rx) = mpsc::channel();
+        app.shell.worker_bus.catalog.tx = tx;
+        app.request_save_preset_edit();
+        let (preset, observed) = match rx.try_recv().unwrap().kind {
+            CatalogRequestKind::AddPreset {
+                preset,
+                observed_root,
+            } if !edit => (preset, observed_root),
+            CatalogRequestKind::ReplacePreset {
+                preset,
+                observed_root,
+                ..
+            } if edit => (preset, observed_root),
+            _ => panic!("missing preset request"),
+        };
+        assert_eq!(observed, Some(named));
+        assert_eq!(preset.root_path, root);
+        let catalog = &mut app.shell.features.presets.catalog;
+        catalog.remove_named_root("work").unwrap();
+        assert!(catalog
+            .check_preset_root(&preset, observed.as_deref())
+            .is_err());
+    }
+    fs::remove_dir_all(root).unwrap();
 }

@@ -168,7 +168,15 @@ fn run_catalog_management_inner(args: &Args) -> Result<()> {
         return Ok(());
     }
     if let Some(name) = args.save_preset.as_deref() {
-        let root = resolve_cli_root(args).map_err(anyhow::Error::msg)?;
+        let observed_root = args
+            .named_root
+            .as_deref()
+            .map(named_root_path)
+            .transpose()?;
+        let root = match &observed_root {
+            Some(path) => resolve_root(path)?,
+            None => resolve_cli_root(args).map_err(anyhow::Error::msg)?,
+        };
         let mut preset = SearchPreset {
             name: name.to_string(),
             search_text: String::new(),
@@ -186,6 +194,7 @@ fn run_catalog_management_inner(args: &Args) -> Result<()> {
             extra: BTreeMap::new(),
         };
         update_search_catalog(&path, |catalog| {
+            catalog.check_preset_root(&preset, observed_root.as_deref())?;
             // CLI saves search state, not GUI picker metadata. Read the latest
             // value under the catalog lock, including when the name is padded.
             let name = crate::search_catalog::validate_catalog_name(name)?;
@@ -818,6 +827,13 @@ fn format_cli_action_report(report: &AuthorizedActionReport) -> String {
     }
 }
 
+fn named_root_path(name: &str) -> Result<PathBuf> {
+    load_search_catalog()?
+        .named_root(name)
+        .map(|root| root.path.clone())
+        .ok_or_else(|| anyhow::anyhow!("named root is not configured: {name}"))
+}
+
 fn resolve_cli_root(args: &Args) -> std::result::Result<PathBuf, String> {
     if args.use_default_root {
         let roots = load_persisted_roots_and_history();
@@ -836,11 +852,9 @@ fn resolve_cli_root(args: &Args) -> std::result::Result<PathBuf, String> {
         return resolve_root(root).map_err(|error| error.to_string());
     }
     if let Some(name) = args.named_root.as_deref() {
-        let catalog = load_search_catalog().map_err(|error| error.to_string())?;
-        let root = catalog
-            .named_root(name)
-            .ok_or_else(|| format!("named root is not configured: {name}"))?;
-        return resolve_root(&root.path).map_err(|error| error.to_string());
+        return named_root_path(name)
+            .and_then(|path| resolve_root(&path))
+            .map_err(|error| error.to_string());
     }
     resolve_root(args.root.as_deref().unwrap_or(Path::new("."))).map_err(|error| error.to_string())
 }
@@ -852,12 +866,17 @@ enum CliFileListOutcome {
 }
 
 fn run_cli_filelist(root: &Path, args: &Args, cancelled: &AtomicBool) -> CliFileListOutcome {
-    if args.progress {
-        eprintln!("Indexing {} for FileList creation...", root.display());
-    }
-    let entries = match complete_filelist_walk(root, args.follow_links, || {
-        cancelled.load(Ordering::Relaxed)
-    }) {
+    let entries = match complete_filelist_walk(
+        root,
+        args.follow_links,
+        |_| {
+            if args.progress {
+                eprintln!("Indexing {} for FileList creation...", root.display());
+            }
+            Ok(())
+        },
+        || cancelled.load(Ordering::Relaxed),
+    ) {
         Ok(entries) => entries,
         Err(error) if is_index_build_cancelled(&error) => {
             return CliFileListOutcome::CanceledBeforePlan

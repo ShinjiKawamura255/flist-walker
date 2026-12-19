@@ -219,6 +219,24 @@ impl SearchCatalog {
         Ok(())
     }
 
+    /// Compare the named mapping seen by the caller with the locked catalog.
+    /// The editable fallback path is independent of this mapping.
+    pub(crate) fn check_preset_root(
+        &self,
+        preset: &SearchPreset,
+        expected: Option<&Path>,
+    ) -> Result<()> {
+        if let Some(name) = preset.root_name.as_deref() {
+            let current = self.named_root(name).map(|root| root.path.as_path());
+            if current.is_none() || current != expected {
+                return Err(anyhow!(
+                    "Named root '{name}' changed or was removed. Reload the catalog and retry."
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn save_preset(&mut self, mut preset: SearchPreset) -> Result<()> {
         preset.name = validate_catalog_name(&preset.name)?;
         validate_preset_query(&preset)?;
@@ -444,6 +462,45 @@ fn validate_catalog(catalog: &SearchCatalog) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn tc_174_locked_preset_save_checks_the_original_named_mapping_not_the_fallback() {
+        let dir = test_root("stale-mapping");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("catalog.json");
+        let a = dir.join("A");
+        let b = dir.join("B");
+        let mut saved = preset("draft", &dir.join("fallback"));
+        saved.root_name = Some("Repo".into());
+        let original = update_search_catalog(&file, |catalog| {
+            catalog.add_named_root("repo", a.clone())?;
+            catalog.check_preset_root(&saved, Some(&a))?;
+            catalog.add_preset(saved.clone())
+        })
+        .unwrap();
+        let expected = &original.named_root("Repo").unwrap().path;
+        update_search_catalog(&file, |catalog| catalog.remove_named_root("repo")).unwrap();
+        for replaced in [false, true] {
+            if replaced {
+                update_search_catalog(&file, |catalog| catalog.add_named_root("repo", b.clone()))
+                    .unwrap();
+            }
+            let before = fs::read(&file).unwrap();
+            let error = update_search_catalog(&file, |catalog| {
+                catalog.check_preset_root(&saved, Some(expected))?;
+                catalog.save_preset(saved.clone())
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("changed or was removed"));
+            assert_eq!(fs::read(&file).unwrap(), before);
+        }
+        let current = load_search_catalog_from_path(&file).unwrap();
+        assert_eq!(
+            current.resolve_preset_root(current.preset("draft").unwrap()),
+            dir.join("fallback")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn test_root(name: &str) -> PathBuf {
         let nonce = SystemTime::now()

@@ -458,12 +458,21 @@ impl FlistWalkerApp {
             extra: editor.extra.clone(),
         };
         let original_name = editor.original_name.clone();
+        let observed_root = preset
+            .root_name
+            .as_deref()
+            .and_then(|name| self.shell.features.presets.catalog.named_root(name))
+            .map(|root| root.path.clone());
         let kind = if original_name.is_empty() {
-            super::CatalogRequestKind::AddPreset { preset }
+            super::CatalogRequestKind::AddPreset {
+                preset,
+                observed_root,
+            }
         } else {
             super::CatalogRequestKind::ReplacePreset {
                 original_name,
                 preset,
+                observed_root,
             }
         };
         let request_id = self.shell.worker_bus.catalog.begin_request();
