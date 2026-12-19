@@ -3176,45 +3176,43 @@ fn preview_checkbox_reopens_current_row_and_discards_hidden_response() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn input_ownership_preview_path_copy_preserves_body_selection_and_focus() {
-    use super::support::{copied, key_event};
-    use egui::{Event, Key, Modifiers as M};
+fn preview_copy_frame(
+    ctx: &egui::Context,
+    app: &mut FlistWalkerApp,
+    events: Vec<egui::Event>,
+    modifiers: egui::Modifiers,
+) -> egui::FullOutput {
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280., 900.),
+            )),
+            modifiers,
+            events,
+            ..Default::default()
+        },
+        |ui| app.run_ui_frame(ui),
+    )
+}
 
-    let settings = test_settings_scope("preview-copy");
-    let (mut app, root) = comparison_preview_fixture(&settings);
-    let ctx = egui::Context::default();
-    let frame = |app: &mut FlistWalkerApp, events: Vec<Event>, modifiers: M| {
-        ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1280., 900.),
-                )),
-                modifiers,
-                events,
-                ..Default::default()
-            },
-            |ui| app.run_ui_frame(ui),
-        )
-    };
-    let primary = M {
-        command: true,
-        ..gui_shortcut_modifiers(false)
-    };
-    let shifted = M {
-        shift: true,
-        ..primary
-    };
+fn select_preview_text(ctx: &egui::Context, app: &mut FlistWalkerApp, header: bool) {
+    use egui::{Event, Modifiers as M};
     for _ in 0..2 {
-        frame(&mut app, vec![], M::NONE);
+        preview_copy_frame(ctx, app, vec![], M::NONE);
     }
-    let out = frame(&mut app, vec![], M::NONE);
+    let out = preview_copy_frame(ctx, app, vec![], M::NONE);
     let line = |n: usize| {
         out.shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == format!("b-line-{n}") => {
+                egui::Shape::Text(t)
+                    if if header {
+                        t.galley.text().starts_with("File: ")
+                    } else {
+                        t.galley.text() == format!("b-line-{n}")
+                    } =>
+                {
                     Some(t.visual_bounding_rect())
                 }
                 _ => None,
@@ -3235,8 +3233,30 @@ fn input_ownership_preview_path_copy_preserves_body_selection_and_focus() {
         Event::PointerMoved(up),
         hit(up, false),
     ] {
-        frame(&mut app, vec![event], M::NONE);
+        preview_copy_frame(ctx, app, vec![event], M::NONE);
     }
+}
+
+#[test]
+fn input_ownership_preview_path_copy_preserves_body_selection_and_focus() {
+    use super::support::{copied, key_event};
+    use egui::{Event, Key, Modifiers as M};
+
+    let settings = test_settings_scope("preview-copy");
+    let (mut app, root) = comparison_preview_fixture(&settings);
+    let ctx = egui::Context::default();
+    let frame = |app: &mut FlistWalkerApp, events, modifiers| {
+        preview_copy_frame(&ctx, app, events, modifiers)
+    };
+    let primary = M {
+        command: true,
+        ..gui_shortcut_modifiers(false)
+    };
+    let shifted = M {
+        shift: true,
+        ..primary
+    };
+    select_preview_text(&ctx, &mut app, false);
     let body = copied(frame(&mut app, vec![Event::Copy], primary));
     assert_eq!(body.len(), 1);
     assert!(body[0].contains("b-line-3"));
@@ -3359,6 +3379,62 @@ fn activation_failed_preview_reload_does_not_forward_accept_to_pins() {
         preview_key_frame(&mut app, &ctx, Key::Enter, M::NONE, false);
         assert_eq!(rx.try_recv().unwrap().paths, vec![pin]);
         assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn tc_219_preview_copy_never_borrows_selection_from_another_document() {
+    use super::support::copied;
+    use egui::{Event, Modifiers as M};
+    for (new_tab, header) in [(true, true), (true, false), (false, false), (false, true)] {
+        let settings = test_settings_scope("preview-copy-owner");
+        let (mut app, root) = comparison_preview_fixture(&settings);
+        let ctx = egui::Context::default();
+        select_preview_text(&ctx, &mut app, header);
+        let copied_before = copied(preview_copy_frame(
+            &ctx,
+            &mut app,
+            vec![Event::Copy],
+            M {
+                command: true,
+                ..gui_shortcut_modifiers(false)
+            },
+        ));
+        assert!(!copied_before.is_empty(), "header={header}");
+        if new_tab {
+            app.set_entry_kind(&root.join("a.txt"), EntryKind::file());
+            app.create_new_tab();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.paged_preview_for_current().is_none()
+                || app.shell.worker_bus.preview.in_progress
+            {
+                app.poll_runtime_events();
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+        } else {
+            fs::copy(root.join("a.txt"), root.join("b.txt")).unwrap();
+            app.reload_paged_preview();
+            settle_preview(&mut app);
+        }
+        for _ in 0..3 {
+            preview_copy_frame(&ctx, &mut app, vec![], M::NONE);
+        }
+        assert_eq!(
+            app.paged_preview_for_current().unwrap().line(2),
+            Some("a-line-3")
+        );
+        let output = copied(preview_copy_frame(
+            &ctx,
+            &mut app,
+            vec![Event::Copy],
+            M {
+                command: true,
+                ..gui_shortcut_modifiers(false)
+            },
+        ));
+        assert!(output.is_empty(), "tab={new_tab} copied={output:?}");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -89,6 +89,23 @@ pub(super) fn enqueue_history_delta(
     Ok(())
 }
 
+fn confirm_selection(state: &mut TuiState) -> KeyAction {
+    let paths = selected_paths(state);
+    if paths.is_empty() {
+        if state.active_filelist.is_none() {
+            state.status = "No selection".into();
+            state.dirty = true;
+        }
+        return KeyAction::Continue;
+    }
+    KeyAction::Select(super::protocol::OutputSelection {
+        paths,
+        query: state.query.clone(),
+        root: state.root.clone(),
+        pinned: !state.pinned.is_empty(),
+    })
+}
+
 pub(super) fn selected_paths(state: &TuiState) -> Vec<PathBuf> {
     if !state.pinned.is_empty() {
         return state.pinned.clone();
@@ -346,7 +363,7 @@ pub(super) fn handle_active_filelist_key(state: &mut TuiState, key: KeyEvent) ->
             state.dirty = true;
             KeyAction::Continue
         }
-        (KeyCode::Enter, _) => KeyAction::Select,
+        (KeyCode::Enter, _) => confirm_selection(state),
         (KeyCode::Up, _) => {
             state.move_selection(-1);
             state.dirty = true;
@@ -514,11 +531,7 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
                 state.filelist_failure = None;
                 return match state.pending_filelist_intent.take() {
                     Some(PendingFileListIntent::SwitchRoot(path)) => KeyAction::SwitchRoot(path),
-                    Some(PendingFileListIntent::SelectOutput)
-                        if !state.pinned.is_empty() || state.current_path().is_some() =>
-                    {
-                        KeyAction::Select
-                    }
+                    Some(PendingFileListIntent::SelectOutput(output)) => KeyAction::Select(output),
                     _ => KeyAction::Continue,
                 };
             }
@@ -721,13 +734,7 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
         (KeyCode::Enter, KeyModifiers::SHIFT) => {
             return KeyAction::DispatchAction(AuthorizedActionMode::Reveal);
         }
-        (KeyCode::Enter, _) => {
-            if selected_paths(state).is_empty() {
-                state.status = "No selection".to_string();
-            } else {
-                return KeyAction::Select;
-            }
-        }
+        (KeyCode::Enter, _) => return confirm_selection(state),
         (KeyCode::Tab, _) | (KeyCode::BackTab, _) if state.refresh_target.is_some() => {
             // Leave the refresh or failure diagnostic visible.
         }

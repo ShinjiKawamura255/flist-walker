@@ -157,6 +157,7 @@
 - MUST: TUI index worker は選択 root の metadata error、missing、non-directory を `IndexFailed` として返し、空 index の正常完了へ変換してはならない。Walker source は GUI index worker と同じ adaptive traversal と runtime config の adaptive initial/max limit を使い、`walker_max_entries` 件で候補投入を停止して request identity 付き truncation 応答を terminal finish より先に返さなければならない。最新 request の cap notice は検索結果更新後も次の index 開始まで status に保持する。増分候補は immutable batch として共有し、入力ループ上の batch 追加で既存 path 全件を copy-on-write 複製してはならない。
 - MUST: TUI event loop は index/search/preview/action ごとに未処理要求を最新1件に集約し、共有応答待ち行列は64件までとする。満杯時は producer だけが待ち、終了時は受信側を先に閉じる。worker 応答を iteration ごとの固定件数まで反映して key polling を継続し、backlog が残る場合だけ待機時間を 0 にして次 iteration へ進む。
 - MUST: FileList active 中は Enter（一覧を表示できるときのみ）/Esc/Ctrl-C/root switch を pending intent として記録して cancel を要求し、transaction settlement 前に output、root switch、terminal return を行ってはならない。intent priority は sticky `CancelExit` > latest `SwitchRoot(path)` > `SelectOutput` とする。generic 250ms detach path は FileList worker に適用してはならない。FileList 作成用 snapshot は表示中 TUI index や `walker_max_entries` cap を再利用せず、walker-only/all-kinds の完全な fresh snapshot とする。
+- MUST: F6 の存在確認・作成中は最初に受理した Enter の対象、検索語、ルートを保持する。PIN を優先し、対象がなければ出力予約も作成の取消も行わない。カーソル移動や再度の Enter で対象を差し替えない。作成失敗画面の再確認も同じ対象を示し、明示的な再確認まで出力しない（TC-166）。
 - MUST: FileList worker は panic-contained transaction report を返す。panic/channel disconnect/missing terminal response は join 後 failed settlement として合成し、selection/root intent を success として再開してはならない。rollback/report failure は recovery path を表示し、selection/root intent を TUI 内で明示 retry/exit まで保持する。失敗後の F6 は書き込み開始前の索引情報を再利用せず、対象の存在を再確認する。失敗画面は復旧失敗のパスを優先し、上下キーで詳細と保留操作を確認できる。新たな Enter 入力で表示中の保留操作だけを再試行し（Repeat 通知は無視）、Esc は保留を破棄して検索に戻る。書き込みは自動再試行しない。`CancelExit` または失敗画面の Ctrl+C は terminal を復旧して exit 1 とする。
 
 ### Preconditions / Postconditions
@@ -234,6 +235,7 @@
 ### Edge / Error
 - malformed/newer catalog、lock timeout、write failure は既存 catalog を上書きせず明示失敗する。
 - named root 削除後も preset は保存済み absolute snapshot で解決可能とする。
+- MUST: CLI・GUI で名前付きルートを参照するプリセットの保存時は、ロック内で最新の登録先と保存要求の登録先を照合する。削除・変更時は新規保存も上書きもせず再確認を促す。代替パスは照合対象から独立させる（TC-174）。
 
 ## SP-020 Field-scoped query terms
 

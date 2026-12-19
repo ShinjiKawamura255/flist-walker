@@ -2,6 +2,7 @@
 
 ## Architecture overview
 - DES-001 Index Source Resolver
+- 一覧の発見後に検索ルートの表記を正規化し、その下に発見時の一覧名を結合する。最終要素を解決して相対行の基準を移動しない。CLI・TUI の手動作成は `WalkSnapshot` に走査前の `WalkedRoot` を保持し、GUI と同じ `plan_walked_rows` で保存先を再検証する。TUI では索引要求ごとに識別情報を保持し、一覧の存在確認と F6 の作成開始時に同じルートを参照する。
 - `auto/inspection.rs` の確認結果にルートの解決先を記録し、更新 worker が操作対象を解決して一致を確認する。権限ファイルのキーと以後の I/O に同じ解決先を使う。
 - `TabBuildPayload.creation_only` で作成専用の Walker 入力を識別する。検索には公開せず、完了時に要求・タブ・ルートが一致する場合だけパスと走査した実体の識別情報を保存前検査へ渡す。回収待ちでは元の要求が入力を保持する。通常検索とは別に、保存用の走査では列挙エラーを失敗として扱う。
 - 書き込み用ガードは、子プロセスが同じファイル記述を保持していても所有期間を延ばさないよう、処理終了時にロックを明示解除する（[TC-238](../../rust/src/indexer/filelist_writer/auto/lease.rs)）。
@@ -63,6 +64,7 @@
 - 実装: `rust/src/app/coordinator.rs`, `rust/src/app/input/actions.rs`, `rust/src/app/response_flow.rs`, `rust/src/app/state.rs`, `rust/src/app/tabs.rs`, `rust/src/app/shell_support.rs`, `rust/src/app/worker/bus.rs`, `rust/src/app/worker/protocol.rs`, `rust/src/app/worker/tasks.rs`, `rust/src/actions.rs`
 
 - DES-005 CLI Adapter
+- TUI は確定時のパス列・PIN の有無・検索語・ルートを `OutputSelection` にまとめて保留する。存在確認・作成の完了、失敗時の案内と再確認は同じ値を使う。
 - TUI は入力変更時に進行中の検索を無効化し、該当する要求の正常応答まで現在行に依存する操作を保留せず棄却する。F6 の存在確認・作成中は `route_key` で終了取消を記録し、確定とルート変更がこれを上書きしない。
 - TUI producerは公開前にretirement workerへArc guardを登録する。retirementは保持4件＋queue4件に制限し、満杯時はproducerだけがcancel-aware待機する。indexはrequest単位のbatch owner、search/catalogは共有snapshotを持ち、UIで最後のPathBuf配列ownerを解放しない。
 - TUI の検索 worker は上限適用前の一致数を返却行と同じ `SearchRows` に持たせる。表示時は画面内で省略されたパスだけを比較し、共通部分を飛ばした文字数を強調位置へ反映する。表示が重なる行をパス順に並べ、隣接パスの共通部分から分岐位置を求める。末尾を残せる表示幅の範囲で、複数の分岐を元の順に表示する。元の結果の順序・パス・件数は変更しない。

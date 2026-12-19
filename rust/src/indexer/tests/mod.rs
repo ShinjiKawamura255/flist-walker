@@ -3162,3 +3162,49 @@ fn tc_180_nested_filters_do_not_retarget_entries() {
     let rows = build_index_with_max_depth(&root, true, true, false, MaxDepth::unlimited()).unwrap();
     assert!(!contains_path(&rows, &root.join("src")));
 }
+
+#[cfg(unix)]
+#[test]
+fn tc_001_discovered_symlink_keeps_the_selected_root_as_list_base() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new("linked-manifest");
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("root");
+    let alias = base.join("alias");
+    let sub = root.join("store");
+    fs::create_dir_all(&sub).unwrap();
+    symlink(&root, &alias).unwrap();
+    fs::write(root.join("same"), "root").unwrap();
+    for store in [&sub, &base] {
+        fs::write(store.join("same"), "different").unwrap();
+        let target = store.join("manifest.txt");
+        fs::write(&target, "same\n").unwrap();
+        for name in ["FileList.txt", "filelist.txt"] {
+            let list = root.join(name);
+            symlink(&target, &list).unwrap();
+            for selected in [&root, &alias] {
+                for depth in [MaxDepth::unlimited(), MaxDepth::limited(1).unwrap()] {
+                    let result =
+                        build_index_with_metadata_from_discovery_cancellable_and_max_depth(
+                            selected,
+                            true,
+                            Some(selected.join(name)),
+                            true,
+                            false,
+                            depth,
+                            || false,
+                        )
+                        .unwrap();
+                    assert_eq!(result.entries.len(), 1);
+                    assert!(
+                        contains_path(&result.entries, &root.join("same")),
+                        "{:?}",
+                        result.entries
+                    );
+                    assert_eq!(result.source, IndexSource::FileList(list.clone()));
+                }
+            }
+            fs::remove_file(list).unwrap();
+        }
+    }
+}

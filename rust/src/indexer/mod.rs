@@ -32,12 +32,24 @@ use crate::entry::{EntryDisplayKind, EntryKind};
 // Walker order is also the tie-break order in the persisted list.
 #[derive(Default, Debug)]
 pub(crate) struct WalkSnapshot {
+    // Standalone creation walks own this identity. GUI index payloads
+    // carry their WalkedRoot separately on the generating index.
+    walked: Option<WalkedRoot>,
     pub(crate) paths: Vec<PathBuf>,
     kinds: Vec<u8>,
 }
 impl WalkSnapshot {
+    #[cfg(test)]
+    pub(crate) fn for_root(resolved: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            walked: Some(WalkedRoot::capture(resolved)?),
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn with_capacity(n: usize) -> Self {
         Self {
+            walked: None,
             paths: Vec::with_capacity(n),
             kinds: Vec::with_capacity(n),
         }
@@ -77,6 +89,7 @@ impl std::ops::Deref for WalkSnapshot {
 impl From<Vec<PathBuf>> for WalkSnapshot {
     fn from(paths: Vec<PathBuf>) -> Self {
         Self {
+            walked: None,
             paths,
             kinds: Vec::new(),
         }
@@ -369,18 +382,20 @@ pub(crate) fn build_from_discovery(
         .canonicalize()
         .unwrap_or_else(|_| requested_root.to_path_buf());
     let discovered_filelist = discovered_filelist.map(|filelist| {
-        // Regression guard: discovery runs before root canonicalization so it can
-        // be canceled once. Keep its result on the same canonical path basis as
-        // root; mixed Windows verbatim/non-verbatim paths break nested overrides.
-        match filelist.canonicalize() {
-            Ok(canonical) => canonical,
-            Err(_) => {
-                if let Ok(relative) = filelist.strip_prefix(requested_root) {
-                    root.join(relative)
-                } else {
-                    filelist
-                }
-            }
+        // Rebase the discovery result just as the GUI does. Canonicalizing
+        // the final component would move relative rows to a symlink's target
+        // directory and turn a root list into a nested override.
+        if let Ok(relative) = filelist.strip_prefix(requested_root) {
+            root.join(relative)
+        } else if let (Some(parent), Some(name)) = (filelist.parent(), filelist.file_name()) {
+            // A caller may already have resolved the root (Windows verbatim
+            // prefix, or another spelling of the same directory).
+            parent
+                .canonicalize()
+                .map(|dir| dir.join(name))
+                .unwrap_or(filelist)
+        } else {
+            filelist
         }
     });
     let mut filelist_total = None;

@@ -500,11 +500,19 @@ pub(super) fn render_results_and_preview(app: &mut FlistWalkerApp, ui: &mut egui
                                 .max_height(preview_height)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    preview_action = render_paged_preview(
-                                        ui,
-                                        document,
-                                        &mut app.paged_preview_view,
-                                    );
+                                    // ScrollArea salts separate offsets, but selectable labels
+                                    // (including the header) inherit the parent UI's identity.
+                                    let view = &mut app.paged_preview_view;
+                                    preview_action = ui
+                                        .push_id(
+                                            (
+                                                "preview-document",
+                                                view.tab_id,
+                                                view.display_generation,
+                                            ),
+                                            |ui| render_paged_preview(ui, document, view),
+                                        )
+                                        .inner;
                                 });
                         } else {
                             if app.initial_preview_reload_visible()

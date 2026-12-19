@@ -272,10 +272,12 @@ pub(in crate::app) enum CatalogRequestKind {
     },
     AddPreset {
         preset: SearchPreset,
+        observed_root: Option<PathBuf>,
     },
     ReplacePreset {
         original_name: String,
         preset: SearchPreset,
+        observed_root: Option<PathBuf>,
     },
     RemovePreset {
         name: String,

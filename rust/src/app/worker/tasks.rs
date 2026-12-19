@@ -528,15 +528,22 @@ pub(in crate::app) fn spawn_catalog_worker(
                                 catalog.remove_named_root(&name)
                             })
                         }),
-                    CatalogRequestKind::AddPreset { preset } => search_catalog_file_path()
-                        .and_then(|path| {
-                            update_search_catalog(&path, |catalog| catalog.add_preset(preset))
-                        }),
+                    CatalogRequestKind::AddPreset {
+                        preset,
+                        observed_root,
+                    } => search_catalog_file_path().and_then(|path| {
+                        update_search_catalog(&path, |catalog| {
+                            catalog.check_preset_root(&preset, observed_root.as_deref())?;
+                            catalog.add_preset(preset)
+                        })
+                    }),
                     CatalogRequestKind::ReplacePreset {
                         original_name,
                         preset,
+                        observed_root,
                     } => search_catalog_file_path().and_then(|path| {
                         update_search_catalog(&path, |catalog| {
+                            catalog.check_preset_root(&preset, observed_root.as_deref())?;
                             catalog.replace_preset(&original_name, preset)
                         })
                     }),

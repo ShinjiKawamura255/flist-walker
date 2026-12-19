@@ -272,6 +272,7 @@
 - MUST: 色分けは初期ONとし、プレビュー内の切替は全タブ共通の当該GUIセッションにだけ適用する。OFFでも本文、行番号、コピー結果を変えない。色だけを状態の唯一の手掛かりにしない。
 - MUST: Windows/Linux の `Ctrl+Shift+L` と macOS の `Cmd+Shift+L` は検索欄とpreview操作欄を切り替える。preview操作欄では `Left` / `Right` で `Color`・`Load more`・`Reload preview` を循環選択し、`Enter` / `Space`（Emacs shortcut有効時は `Ctrl+J` / `Ctrl+M` も）で選択した操作を実行する。`PageUp` / `PageDown` はpreview本文だけをスクロールする。`Esc`（Emacs有効時は `Ctrl+G` も）またはprimary `L` はqueryとPINを消さず検索欄へ戻り、通常画面のprimary `L` の検索欄focus toggleは維持する。
 - プレビュー操作欄にフォーカスがあるときも `Ctrl+Shift+C`（macOS は `Cmd+Shift+C`）はパスだけをコピーし、本文の選択とフォーカスを維持する。Shift なしの通常コピーは選択した本文をコピーする。[input_ownership_preview_path_copy_preserves_body_selection_and_focus](../../rust/src/app/tests/paged_preview.rs)
+- MUST: 見出しと本文の選択範囲はタブと表示中の文書に属する。他のタブや再読込後の文書を選択せずに通常コピーしても、前の選択範囲からコピー要求を発行しない（TC-219）。
 - MUST: focus切替とpreview操作自体はquery・現在行・PINを変えない。`Tab` / `Shift+Tab` は従来のPIN固定/解除と設定済みの次行移動を維持し、preview controlへのfocus traversalに使わない。選択controlを枠で識別できるようにし、切替・操作方法をhelpとpreview内の表示・tooltipに載せる。
 - MUST: pointerとkeyboardは同じ操作の利用可能条件とapplication-owned commandを使う。`Color` は非プレーンのsyntax文書だけで有効とし、`Load more` は読込中・終端・表示上限・恒久的page errorで無効、`Reload preview` は読込中に無効とする。新しいfocus移動には表示中の確定済みテキスト文書を必要とするが、明示reload中の同じtab/pathでは操作focusを維持する。preview非表示や文書なし、modal・履歴検索・IME変換中から背後のpreviewへ操作を漏らさず、押し続けた実行・切替キーのrepeatを新規操作として受け付けない。
 - MUST: TUIは20行/64 KiBの先頭表示と既存操作を維持し、GUIの追加ボタンを設けない。フォルダは従来の直接の子4096件と24行の表示上限を維持する。

@@ -1950,7 +1950,7 @@ fn tc_241_staged_managed_overwrite_filters_and_cancels_before_commit() -> Result
     let list = root.join("FileList.txt");
     let prior = Policy::default().render(&root, true, b"", b"prior.txt\n")?;
     fs::write(&list, &prior)?;
-    let mut entries = crate::indexer::WalkSnapshot::default();
+    let mut entries = crate::indexer::WalkSnapshot::for_root(&root).unwrap();
     entries.push(list.clone(), Some(EntryKind::file()));
     entries.push(root.join(GUARD), Some(EntryKind::file()));
     for n in 0..14000 {
@@ -2032,7 +2032,7 @@ fn tc_241_staged_management_case_alias_keeps_other_kind_rows() -> Result<()> {
     let root = tmp.path().canonicalize()?;
     let list = root.join("FileList.txt");
     fs::write(&list, Policy::default().render(&root, true, b"", b"old\n")?)?;
-    let mut entries = crate::indexer::WalkSnapshot::default();
+    let mut entries = crate::indexer::WalkSnapshot::for_root(&root).unwrap();
     let upper = GUARD.to_ascii_uppercase();
     fs::write(root.join(&upper), [])?;
     let aliases = root.join(GUARD).exists();

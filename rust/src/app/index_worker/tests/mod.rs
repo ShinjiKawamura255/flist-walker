@@ -2724,7 +2724,7 @@ fn tc_237_nested_cache_hints_survive_replacement() {
     let child = root.join("child");
     with_test_filelist_cache(&root.join("private"), || {
         for dir in [&root, &child] {
-            let mut entries = WalkSnapshot::default();
+            let mut entries = WalkSnapshot::for_root(dir).unwrap();
             if dir == &root {
                 entries.push(child.join("FileList.txt"), Some(EntryKind::file()));
             }

@@ -292,6 +292,11 @@
 
 ### 入力順と保存対象の境界
 
+- TC-165・166 — [一覧作成と確定](../../rust/src/cli_tui/tests.rs) の `tc_165_walker_f6_rejects_an_intervening_root_before_confirmation`、`tc_165_confirmation_cannot_authorize_a_replaced_directory`、`tc_165_creation_snapshot_rejects_replaced_root_before_planning_and_commit`、`tc_166_waiting_filelist_output_stays_with_confirmed_row_and_pins`、`tc_166_failure_retry_and_second_enter_keep_first_selection` でルート入替・待機中の移動・再確認を照合する。
+- TC-001 — [一覧の発見](../../rust/src/indexer/tests/mod.rs) の `tc_001_discovered_symlink_keeps_the_selected_root_as_list_base` でリンク先と検索ルートに同名ファイルを置き、深さ制限の有無を比較する。
+- TC-174 — [カタログ](../../rust/src/search_catalog.rs) の `tc_174_locked_preset_save_checks_the_original_named_mapping_not_the_fallback` と [GUI 保存](../../rust/src/app/tests/preset_picker.rs) の `tc_174_gui_save_binds_named_root_independently_of_fallback` で参照先の変更時に書き込まないことを確認する。
+- TC-219 — [見出しと本文のコピー](../../rust/src/app/tests/paged_preview.rs) の `tc_219_preview_copy_never_borrows_selection_from_another_document` でタブ切替と本文更新を比較する。
+
 - TC-010・050・219 — [行選択](../../rust/src/app/tests/ux_contracts.rs) の `activation_pin_key_after_click_never_pins_previous_row`、`activation_edit_then_pin_does_not_capture_the_pre_edit_row` と[プレビュー](../../rust/src/app/tests/paged_preview.rs)の `activation_failed_preview_reload_does_not_forward_accept_to_pins` で、変更前の行の固定と再読込失敗時の誤実行を防ぐ。
 - TC-010・050 — [GUI 操作](../../rust/src/app/tests/ux_contracts.rs) の `activation_routes_share_readiness_and_never_replay_rejections` と `activation_key_and_pointer_dispatch_at_most_once` で確定経路ごとの対象、送信数、拒否後の再生を、`activation_filter_refresh_blocks_previous_catalog` と `focused_launch_space_requires_release_before_next_activation` で再索引とキー反復を、`activation_deferred_filter_survives_earlier_index_publication` と `activation_refresh_never_authorizes_an_interrupted_search_or_sort` で先行要求の完了や途中の再読込を、`history_and_help_own_same_frame_paste` で履歴とヘルプの入力先を確認する。
 - TC-111 — [設定](../../rust/src/runtime_config/profiles/tests.rs) の `config_permissions_survive_inheritance_and_completion`、`config_links_are_never_replaced_on_startup`（Unix）、`config_rejects_nul_before_export`、`config_unknown_integer_keeps_precision` で権限・リンク・環境転記と数値の保存を確認する。

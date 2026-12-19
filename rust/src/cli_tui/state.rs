@@ -38,6 +38,7 @@ pub(super) struct TuiState {
     pub(super) last_query_change: Option<Instant>,
     pub(super) indexed: bool,
     pub(super) root_filelist_known: bool,
+    pub(super) filelist_root: Arc<super::protocol::FileListRoot>,
     pub(super) root_filelist_exists: bool,
     pub(super) index_discovery_invalidated: bool,
     pub(super) entries: CandidateBatches,
@@ -186,7 +187,7 @@ impl Drop for ActiveFileListWorker {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PendingFileListIntent {
-    SelectOutput,
+    SelectOutput(super::protocol::OutputSelection),
     SwitchRoot(PathBuf),
     CancelExit,
 }
@@ -277,6 +278,7 @@ impl TuiState {
             last_query_change: Some(Instant::now()),
             indexed: false,
             root_filelist_known: false,
+            filelist_root: Default::default(),
             root_filelist_exists: false,
             index_discovery_invalidated: false,
             entries: CandidateBatches::default(),
@@ -459,7 +461,9 @@ impl TuiState {
         self.cancel_active_search();
         self.status = "Indexing...".to_string();
         self.dirty = true;
+        self.filelist_root = Default::default();
         IndexRequest {
+            filelist_root: Arc::clone(&self.filelist_root),
             request_id,
             root,
             include_files: self.runtime_options.include_files,
@@ -581,6 +585,7 @@ impl TuiState {
             self.status = "Checking FileList...".to_string();
             self.dirty = true;
             Some(TuiFileListDiscoveryRequest {
+                filelist_root: Arc::clone(&self.filelist_root),
                 request_id,
                 root: self.root.clone(),
                 cancel,
@@ -605,6 +610,7 @@ impl TuiState {
         self.status = "Creating FileList...".to_string();
         self.dirty = true;
         TuiFileListRequest {
+            confirmed_root: self.filelist_root.confirmed(),
             request_id,
             follow_links: self.follow_links,
 
@@ -638,7 +644,7 @@ impl TuiState {
             (Some(PendingFileListIntent::CancelExit), _) => false,
             (_, PendingFileListIntent::CancelExit) => true,
             (_, PendingFileListIntent::SwitchRoot(_)) => true,
-            (None, PendingFileListIntent::SelectOutput) => true,
+            (None, PendingFileListIntent::SelectOutput(_)) => true,
             _ => false,
         };
         if replace {

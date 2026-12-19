@@ -346,8 +346,35 @@ pub(super) enum FileListDiscoveryOwnership {
     Completed(Option<PathBuf>),
 }
 
+// A new cell per index generation. Only workers (or pre-terminal
+// discovery) populate it. Never wait for filesystem work on the input thread.
+#[derive(Debug, Default)]
+pub(super) struct FileListRoot {
+    first: std::sync::OnceLock<crate::indexer::WalkedRoot>,
+    invalid: AtomicBool,
+}
+
+impl FileListRoot {
+    // Observe every discovery, even if indexing already captured a directory.
+    // A failed observation disables writes for this generation, never reads.
+    pub(super) fn observe(&self, root: &Path) -> bool {
+        let consistent = crate::indexer::WalkedRoot::standalone(root)
+            .is_ok_and(|current| self.first.get_or_init(|| current.clone()) == &current);
+        if !consistent {
+            self.invalid.store(true, Ordering::Release);
+        }
+        !self.invalid.load(Ordering::Acquire)
+    }
+
+    pub(super) fn confirmed(&self) -> Option<crate::indexer::WalkedRoot> {
+        let first = self.first.get()?;
+        (!self.invalid.load(Ordering::Acquire)).then(|| first.clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct IndexRequest {
+    pub(super) filelist_root: Arc<FileListRoot>,
     pub(super) request_id: u64,
     pub(super) root: PathBuf,
     pub(super) include_files: bool,
@@ -391,6 +418,7 @@ pub(super) struct TuiActionRequest {
 }
 
 pub(super) struct TuiFileListRequest {
+    pub(super) confirmed_root: Option<crate::indexer::WalkedRoot>,
     pub(super) request_id: u64,
     pub(super) follow_links: bool,
     pub(super) root: PathBuf,
@@ -400,6 +428,7 @@ pub(super) struct TuiFileListRequest {
 }
 
 pub(super) struct TuiFileListDiscoveryRequest {
+    pub(super) filelist_root: Arc<FileListRoot>,
     pub(super) request_id: u64,
     pub(super) root: PathBuf,
     pub(super) cancel: Arc<AtomicBool>,
@@ -460,6 +489,7 @@ pub(super) struct EventLoopContext<'a> {
     pub(super) action_tx: &'a LatestSender<TuiActionRequest>,
     pub(super) rx: &'a mpsc::Receiver<WorkerResponse>,
     pub(super) root: PathBuf,
+    pub(super) initial_filelist_root: Arc<FileListRoot>,
     pub(super) initial_filelist_discovery: FileListDiscoveryOwnership,
     pub(super) saved_roots: Vec<PathBuf>,
     pub(super) options: &'a CliTuiOptions,
@@ -480,12 +510,32 @@ pub(super) enum TuiExit {
     },
 }
 
+// Capture the entire output at confirmation, before another input or
+// worker result can change the row, PINs or the query recorded in history.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OutputSelection {
+    pub(super) paths: Vec<PathBuf>,
+    pub(super) query: String,
+    pub(super) root: PathBuf,
+    pub(super) pinned: bool,
+}
+
+impl OutputSelection {
+    pub(super) fn into_exit(self) -> TuiExit {
+        TuiExit::Selected {
+            paths: self.paths,
+            query: self.query,
+            root: self.root,
+        }
+    }
+}
+
 pub(super) enum KeyAction {
     OpenPresets,
     PresetOperation(super::presets::PresetOperation),
     Continue,
     Cancel,
-    Select,
+    Select(OutputSelection),
     HistoryApplied,
     HistoryOpened(Option<String>),
     DispatchAction(AuthorizedActionMode),

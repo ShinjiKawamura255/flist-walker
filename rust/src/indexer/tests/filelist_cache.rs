@@ -1024,7 +1024,7 @@ fn tc_237_staged_kinds_keep_first_occurrence_and_projected_row_alignment() {
     let tmp = TempDir::new("packed-hints");
     let root = tmp.path().canonicalize().unwrap();
     let list = root.join("FileList.txt");
-    let mut snapshot = WalkSnapshot::default();
+    let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
     let kinds = [
         EntryKind::file(),
         EntryKind::dir(),

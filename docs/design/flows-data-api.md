@@ -45,6 +45,8 @@ See the [contract map](../requirements/traceability.md) for the requirements and
 - `execute_authorized_action(request, backend) -> ActionReport`
 
 ## DES-020 Named-root and preset catalog
+
+保存要求には編集用の代替パスとは別に、名前の参照先を保持する。CLI と GUI の更新処理は、ロック下で再読込した登録を `check_preset_root` で照合してから変更する。
 - `.flistwalker_search_catalog.json` は legacy `.flistwalker_roots.txt` と分離した version 1 document とし、named roots、pure search presets、unknown fields を保持する。
 - mutation は sidecar lock 内で同一の raw bytes を復元元と parse 元として read/validate/mutate/atomic-write する。replace 後の durability error では同じ lock 内で旧 bytes または未存在へ復元を試み、復元失敗時は元 error と復元 error、および再読込が必要な変更不確実性を報告する。newer/malformed document は read-only failure とし、同時 writer の lost update と downgrade 時の legacy data loss を防ぐ。
 - `SearchPreset.search_text` はpicker専用metadataの文字列で、Serde defaultは空、空fieldは省略する。GUI editor stateとAdd/Replace要求で往復し、表示名・pure-search runtime transitionへ混ぜない。pickerは名前scoreがあれば優先group、なければsearch text scoreを使い、score同値はcatalog indexで安定化する。CLI再保存は最新catalogの同名entryからsearch textとunknown metadataをlock内で引き継ぐ。
@@ -89,6 +91,8 @@ See the [contract map](../requirements/traceability.md) for the requirements and
 - DES-025 の設定描画は render_panels/widgets の共通choice部品を使用し、galleyの最初の行のink中心へ記号を配置する。描画領域と論理行領域の双方を確保し、折返しと空白ラベルを扱う。themeは成功後の次描画でclient/native両方へ反映する。history registry writerは起動時policyを固定せず、enqueue側でfilter済みのdeltaを順序どおり処理する。
 
 ## DES-026 段階的プレビューの所有権と色分け
+
+見出しと本文の仮想行を囲む UI ID にタブ ID と表示世代を含める。別文書に選択を引き継がず、同じ文書への追加読み込みでは識別子を維持する。
 - `PreviewHeader` は本文を必要としない共通整形を所有する。初回本文失敗後に既存preview workerが `symlink_metadata`、リンク対象のmetadata、`read_link` のみをcancel確認間で取得し、共通情報を既存 `PreviewResponse.preview` に載せる。前面・背景の同じrequest/tab/path照合後だけ理由と一緒に反映し、初回失敗の文字列をcacheしない。追加失敗では旧文書の本文・情報を維持する。リンクの対象情報が取得不能でもリンク情報は残し、link自体のsize/日時で代用しない。on-demandの本文判定・skipを維持する。workerは未解決リンクのdirectory対象を既存のdirectory previewへ渡し、readerはbody open前にregular fileを確認してFIFO/device等を開かない。
 - `ui_model::paged_preview` は確定済み本文、行範囲、固定復号方式、raw offset、最大4 KiBの先読みbuffer、最初の64 KiB試料のUTF-8境界を確定する最大3 byteの先読み、行途中状態、取得可能なファイルID・size・mtimeを文書として所有する。追加ページは旧文書を複製したworker内の暫定文書へ構築し、復号・binary・identity確認後だけ新しい `Arc` を公開する。失敗ページの本文とcursorは採用しない。
 - `PreviewWorkerBus` は全タブ共通で実行中1件と最新待機1件を所有し、より新しいrequest IDをatomic freshnessとしてworkerへ伝える。UI dispatchは待機要求を置き換え、前の待機要求のroutingを解放する。terminal受信後に次の待機要求を送る。応答channel切断または送信失敗ではinflight・最新待機・routing・busyを終端し、既存の確定本文を残して利用不能を表示する。UI threadはファイルI/Oを行わない。

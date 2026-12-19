@@ -89,15 +89,22 @@ where
 pub(crate) fn complete_filelist_walk(
     root: &Path,
     follow_links: bool,
+    on_start: impl FnOnce(&super::WalkedRoot) -> anyhow::Result<()>,
     should_cancel: impl Fn() -> bool,
 ) -> anyhow::Result<super::WalkSnapshot> {
     if should_cancel() {
         return Err(super::IndexBuildCancelled.into());
     }
-    let mut paths = super::WalkSnapshot::default();
+    let walked = super::WalkedRoot::standalone(root)?;
+    on_start(&walked)?;
+    let resolved = walked.path.clone();
+    let mut paths = super::WalkSnapshot {
+        walked: Some(walked),
+        ..Default::default()
+    };
     let mut dirs = Vec::new();
     let errors = visit(
-        &root.canonicalize()?,
+        &resolved,
         WalkOptions {
             max_depth: MaxDepth::unlimited(),
             follow_links,

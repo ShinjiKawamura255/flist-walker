@@ -240,6 +240,7 @@ CLI では:
 Source が `FileList` のプリセットはルート直下の一覧を必須とします。GUI で `FileList required` を外すと Walker、再びオンにすると一覧優先の Auto になります。一覧を使う場合も、プリセットで指定したファイル限定・フォルダー限定をそのタブで維持します。手動で一覧利用をオンにすると両方が対象になります。プリセットの Ignore 設定は適用したタブだけで有効です。手動で切り替えると、そのタブの上書きを解除して共通の既定値を更新します。他のタブの上書きは維持します。再起動後は通常の一覧優先と共通の既定値に戻るため、必須指定や個別設定が必要なら再適用してください。
 
 名前付き root は検索 root に安定した名前を付けます。preset は名前付き root または root の snapshot と、query、対象種別、source、regex、case、ignore、sort、最大深さ、リンク追跡の設定を保存します。action や外部 command は保存しません。GUI では `Presets...` button または `Ctrl+Shift+P`（macOS は `Cmd+Shift+P`）で同じpickerを開き、preset 名または任意の検索用文字列を fuzzy filter して `Up` / `Down` で選択し、`Enter` で現在 tab へ適用するか `Esc` で現在の検索状態を変えず閉じます。preset 適用で変わるのは active tab だけで、深さは2行目の `Depth: All` / `Depth: ≤ N` control または別 preset で変更するまで維持されます。他 tab へは波及せず、新規 tab は `All` で始まり、session 復元でも tab ごとに保持されます。depth control は `Folders` の後、`Preview` の前です。`Add`は現在tabのpure-search stateから新規draftを作ります。追加・編集画面の任意欄 `Search text` に `syashin` を登録すると、表示名が「写真」のままでも `syashin` で見つけられます。名前の一致を検索用文字列だけの一致より優先し、同じ検索用文字列の重複登録を許可します。自動ローマ字変換は行わず、保存 query や表示名も変更しません。選択中に `F2` または `Edit` を使うと draft editor が開き、名前、root/query/type/source/regex/case/ignore/sort/max depth/follow links を編集でき、`Delete`から確認付きで削除できます。`Ctrl+Enter`（macOS は `Cmd+Enter`）または `Save` は catalog だけを更新し、現在 tab へ適用しません。picker 見出しの `Manage named roots...` または preset editor の `Manage...` から名前付き root の一覧、追加、名称・path編集、削除を行えます。名称変更は参照中presetも追従し、削除後は各presetの保存済みpath snapshotを利用します。`Esc` / `Cancel` は未保存 draft または削除確認を破棄します。GUI picker は検索結果を開く／実行せず、メインpanelにはlauncher buttonだけを置いてpresetの選択・管理をmodal内に保ちます。
+名前付きルートがプリセットの保存中に削除されたり別のパスへ変更されたりすると、保存を中止します。登録を読み直し、対象を確認してから保存してください。
 
 `名前=パス` 全体を引用符で囲んでください。パス末尾の空白もディレクトリ名の一部です。登録済みのパスは FileList 作成前に確認してください。正規表現に誤りがある場合は保存を中止し、元の preset を残します。
 
@@ -304,6 +305,7 @@ fw --interactive --root ..
 `--max-depth` は起動時または preset の深さとして TUI session 中固定され、F2 options overlay からは変更しません。
 
 PIN があると、画面上部に Enter で渡す合計と、現在の結果にない件数（hidden）が表示されます。入力を変更したら、新しい結果を確認してから現在行を確定してください。F6 の存在確認中も Ctrl+C が出力予約より優先されます。
+F6 の存在確認中や作成中に Enter を押すと、その時点の PIN または現在行が処理終了まで保持されます。後でカーソルを動かしても出力対象は変わりません。候補も PIN もなければ Enter では終了しません。
 
 上限で9件中2件だけを返す場合は `2 of 9 result(s)` と表示します。長いパスが同じ省略表示になるときは、違いがある箇所と末尾を表示します。出力には省略前のパスを使います。
 
@@ -316,6 +318,8 @@ PIN があると、画面上部に Enter で渡す合計と、現在の結果に
 ## 挙動
 
 - `FileList.txt` または `filelist.txt` がルート直下にある場合はそれを優先して読み込みます。
+- ルート直下の一覧がシンボリックリンクでも、相対パスの起点は検索ルートです。リンク先と同じ場所の項目を指定するには、検索ルートからのパスか絶対パスを使います。
+- 一覧の作成確認中や走査中にルートの入れ替えを検出した場合は保存を中止します。保存先を確認し、索引を更新してから作成し直してください。
 - ルート直下の `FileList.txt` / `filelist.txt` に含まれる配下の `FileList.txt` / `filelist.txt` も必要に応じて展開します。
 - 子の一覧名は `FileList.txt` または `filelist.txt` にしてください。`FILELIST.TXT` などはルート直下で使えても、親一覧からは展開されません。
 - リストがない場合は walker で再帰走査します。
