@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthChar;
 
 fn test_rows(rows: Vec<(PathBuf, f64)>) -> Arc<SearchRows> {
     let total = rows.len();
-    SearchRows::build(rows, total, || false).unwrap()
+    SearchRows::build(rows, vec![], total, || false).unwrap()
 }
 
 fn settle_filelist_discovery_for_test(
@@ -454,7 +454,7 @@ fn tc_162_walker_kind_survives_tui_search_projection() {
 fn tc_162_tui_row_lookup_is_cancellable_and_preserves_first_duplicate() {
     let rows = vec![(PathBuf::from("repeated"), 0.0); 513];
     let polls = std::cell::Cell::new(0);
-    assert!(SearchRows::build(rows.clone(), rows.len(), || {
+    assert!(SearchRows::build(rows.clone(), vec![], rows.len(), || {
         polls.set(polls.get() + 1);
         polls.get() == 2
     })
@@ -777,7 +777,7 @@ fn tc_162_limit_shows_total_from_the_same_worker_response() {
             .map(|i| root.join(format!("row-{i}")).into())
             .collect(),
     );
-    let workers = TuiWorkerSet::start().unwrap();
+    let workers = TuiWorkerSet::start(false).unwrap();
     for (query, expected) in [("", "2 of 9"), ("row", "2 of 9"), ("row-1", "1 result(s)")] {
         state.query = query.into();
         workers
@@ -2399,6 +2399,7 @@ fn canceled_tui_candidate_projection_is_stopped_and_not_cached() {
         &mut prefix_cache,
         &mut snapshot_cache,
         &cancellation,
+        None,
     );
 
     assert!(result.is_none());
@@ -4108,7 +4109,7 @@ fn alignment_real_tui_workers_guard_index_and_result_payloads_before_publication
     let root = std::env::temp_dir().join(format!("flist-tui-guard-{nonce}"));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("sample.txt"), "sample").unwrap();
-    let workers = TuiWorkerSet::start().unwrap();
+    let workers = TuiWorkerSet::start(false).unwrap();
     let mut state = TuiState::new("");
     state.root = root.clone();
     state.runtime_options.source = TuiSource::Walker;
@@ -4458,5 +4459,65 @@ fn tc_162_no_space_fullwidth_label() {
             ),
             width == 5
         );
+    }
+}
+
+#[test]
+fn tc_172_tui_extension_coloring_respects_ranked_folder_kind() {
+    force_tui_color_output(true);
+    for directory in [true, false] {
+        let mut state = TuiState::new("ext:^(rs)?$");
+        state.runtime_options.regex = true;
+        let rows = SearchRows::build(
+            vec![("foo.rs".into(), 1.0)],
+            vec![Some(directory)],
+            1,
+            || false,
+        )
+        .unwrap();
+        state.set_results(rows, None);
+        let mut bytes = Vec::new();
+        render_at(&mut bytes, &mut state, true, 90, 20).unwrap();
+        let frame = String::from_utf8(bytes).unwrap();
+        assert_eq!(frame.contains("foo.rs"), directory);
+        assert_eq!(frame.contains("foo.\x1b[38;"), !directory);
+    }
+}
+
+#[test]
+fn tc_172_tui_extension_worker_compiles_once_and_only_collects_needed_kinds() {
+    for (query, color, collect) in [
+        ("ext:^(rs)?$", true, true),
+        ("ext:^(rs)?$", false, false),
+        ("!ext:txt", true, false),
+        ("ext:rs", true, false),
+    ] {
+        let temp = TestTempDir::new("worker-extension");
+        fs::create_dir(temp.path.join("folder.rs")).unwrap();
+        let mut state = TuiState::new(query);
+        state.root = temp.path.clone();
+        state.runtime_options.regex = true;
+        state.runtime_options.source = TuiSource::Walker;
+        let request = state.next_index_request(temp.path.clone());
+        process_index_request(request, &|| false, |response| {
+            apply_worker_response(&mut state, response).unwrap()
+        });
+        let request = state.next_search_request(temp.path.clone(), 5);
+        crate::query::reset_compile_counts();
+        let (rows, error) = workers::search_rows(
+            &request,
+            &mut SearchPrefixCache::default(),
+            &mut TuiSearchSnapshotCache::default(),
+            color,
+            &|| false,
+        )
+        .unwrap();
+        assert!(error.is_none());
+        assert_eq!(crate::query::query_compile_count(), 1);
+        if collect {
+            assert_eq!(rows.row_directories, [Some(true)]);
+        } else {
+            assert!(rows.row_directories.is_empty());
+        }
     }
 }

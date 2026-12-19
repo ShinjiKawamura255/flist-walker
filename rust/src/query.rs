@@ -89,6 +89,12 @@ pub fn parse_include_alternative(candidate: &str) -> Option<(bool, String)> {
 }
 
 pub fn parse_query(query: &str) -> QuerySpec {
+    parse_terms(query, false)
+}
+
+// Preserve the public token buckets. Compilation needs the original exclusion
+// alternatives and the effective number of nonempty OR branches.
+fn parse_terms(query: &str, for_compile: bool) -> QuerySpec {
     let mut include_terms = Vec::new();
     let mut exact_terms = Vec::new();
     let mut exclude_terms = Vec::new();
@@ -100,9 +106,13 @@ pub fn parse_query(query: &str) -> QuerySpec {
         }
         if let Some(stripped) = token.strip_prefix('!') {
             if let Some(term) = parse_field_term(stripped, token, &mut invalid_terms) {
-                exclude_terms.push(QueryTerm {
-                    field: term.field,
-                    value: normalize_quoted_term(&term.value),
+                exclude_terms.push(if for_compile {
+                    term
+                } else {
+                    QueryTerm {
+                        field: term.field,
+                        value: normalize_quoted_term(&term.value),
+                    }
                 });
             }
             continue;
@@ -110,12 +120,14 @@ pub fn parse_query(query: &str) -> QuerySpec {
         let Some(term) = parse_field_term(token, token, &mut invalid_terms) else {
             continue;
         };
-        if term.value.contains('|') {
-            include_terms.push(term);
-            continue;
-        }
-        if term.value.starts_with('\'') || term.value.starts_with("^'") {
-            let normalized = normalize_quoted_term(&term.value);
+        let candidate = if for_compile {
+            term.value.trim_matches('|')
+        } else {
+            term.value.as_str()
+        };
+        if !candidate.contains('|') && (candidate.starts_with('\'') || candidate.starts_with("^'"))
+        {
+            let normalized = normalize_quoted_term(candidate);
             if !normalized.is_empty() {
                 exact_terms.push(QueryTerm {
                     field: term.field,
@@ -355,6 +367,68 @@ mod tests {
             true,
             true,
         ));
+    }
+
+    #[test]
+    fn empty_or_branches_preserve_exact_counts() {
+        let root = PathBuf::from("/tmp/root");
+        for q in ["'abc| 'abc|", "name:|'abc name:'abc||", "'abc 'abc|"] {
+            assert!(
+                !has_visible_match(&root.join("abc.txt"), &root, q, true, true),
+                "{q}"
+            );
+            assert!(has_visible_match(
+                &root.join("abc.abc"),
+                &root,
+                q,
+                true,
+                true
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_query_retains_legacy_exclusion_projection() {
+        assert_eq!(parse_query("!name:'abc").exclude_terms[0].value, "abc");
+        assert_eq!(parse_query("'abc|").include_terms[0].value, "'abc|");
+    }
+    #[test]
+    fn exclusion_and_positive_exact_markers_are_complements() {
+        for q in ["name:^''abc", "name:^''abc|^''def"] {
+            for name in ["abc.txt", "'abc.txt", "def.txt", "'def.txt"] {
+                let matches = |text: &str| {
+                    let query = CompiledQuery::compile(
+                        text,
+                        QueryOptions {
+                            use_regex: false,
+                            ignore_case: false,
+                        },
+                    )
+                    .unwrap();
+                    let c = query.prepare_candidate(std::path::Path::new(name), None, false);
+                    query.evaluate(&c, EvidenceLevel::RankOnly).is_some()
+                };
+                assert_ne!(matches(q), matches(&format!("!{q}")), "{q} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn literal_apostrophe_after_exact_marker() {
+        let root = PathBuf::from("/tmp/root");
+        for q in ["''abc", "''abc|", "name:^''abc"] {
+            assert!(
+                !has_visible_match(&root.join("abc.txt"), &root, q, true, true),
+                "{q}"
+            );
+            assert!(has_visible_match(
+                &root.join("'abc.txt"),
+                &root,
+                q,
+                true,
+                true
+            ));
+        }
     }
 
     #[test]

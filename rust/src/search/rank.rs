@@ -62,17 +62,17 @@ pub(super) fn scored_indices_to_paths(
     entries: &[Entry],
     scored: &[IndexedScore],
     limit: usize,
+    mut row_directories: Option<&mut Vec<Option<bool>>>,
 ) -> Vec<(PathBuf, f64)> {
-    if limit == 0 || scored.is_empty() {
-        return Vec::new();
-    }
     scored
         .iter()
         .take(limit)
         .filter_map(|item| {
-            entries
-                .get(item.index)
-                .map(|entry| (entry.path.clone(), item.score))
+            let entry = entries.get(item.index)?;
+            if let Some(directories) = row_directories.as_mut() {
+                directories.push(entry.kind.and_then(|k| k.is_dir));
+            }
+            Some((entry.path.clone(), item.score))
         })
         .collect()
 }

@@ -2674,6 +2674,17 @@ fn tc_174_invalid_regex_does_not_replace_saved_preset() {
     ])
     .status
     .success());
+    for empty in ["name:", "dir:", "path:", "ext:"] {
+        let invalid = run(&[
+            "--root",
+            root.to_str().unwrap(),
+            "--save-preset",
+            "ok",
+            empty,
+        ]);
+        assert!(!invalid.status.success(), "{empty}");
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("requires a value"));
+    }
     let rejected = run(&[
         "--root",
         root.to_str().unwrap(),
@@ -2794,5 +2805,35 @@ fn tc_165_nonstandard_child_name_reports_expansion_limit() {
             "{out:?}"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn tc_172_folder_extension_does_not_highlight_empty_match() {
+    let root = test_root("color-folder");
+    fs::create_dir_all(root.join("foo.rs")).unwrap();
+    for kind in ["folder", "all"] {
+        let out = cli_command("color-extension")
+            .args([
+                "--cli",
+                "--root",
+                root.to_str().unwrap(),
+                "--source",
+                "walker",
+                "--color",
+                "always",
+                "--type",
+                kind,
+                "--regex",
+                "ext:^(rs)?$",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, b"foo.rs\n");
     }
 }

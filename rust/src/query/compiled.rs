@@ -1,5 +1,5 @@
 use super::{
-    include_alternatives, parse_include_alternative, parse_query, split_anchor,
+    include_alternatives, parse_include_alternative, parse_terms, split_anchor,
     token_uses_regex_syntax, QueryField, QueryTerm,
 };
 use crate::path_utils::{display_path_with_mode, normalize_windows_path};
@@ -303,7 +303,7 @@ impl CompiledQuery {
         let fold_kana_enabled =
             !options.use_regex && query.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'));
         let query = fold_kana(query, fold_kana_enabled);
-        let spec = parse_query(&query);
+        let spec = parse_terms(&query, true);
         if !spec.invalid_terms.is_empty() {
             return Err(format!(
                 "field query requires a value: {}",
@@ -407,6 +407,13 @@ impl CompiledQuery {
             EvidenceLevel::WithSpans => collect_spans(self, candidate),
         };
         Some(QueryEvaluation { score, spans })
+    }
+
+    pub(crate) fn extension_can_match_empty(&self) -> bool {
+        self.include_terms.iter().any(|term| {
+            term.field == QueryField::Ext
+                && matches!(&term.matcher,IncludeMatcher::Regex(re) if re.is_match(""))
+        })
     }
 
     pub fn prepare_candidate(
@@ -728,8 +735,15 @@ fn compile_exact_term_matchers(terms: &[QueryTerm], ignore_case: bool) -> Vec<Ex
     counts
         .into_iter()
         .map(|(term, count)| {
-            let set =
-                compile_alternative_set(&literal_field_value(term.field, &term.value), ignore_case);
+            // parse_query already removed the exact marker. A second quote is literal.
+            let set = AlternativeSet {
+                alternatives: compile_literal_pattern(
+                    &literal_field_value(term.field, &term.value),
+                    ignore_case,
+                )
+                .into_iter()
+                .collect(),
+            };
             let unanchored = set
                 .alternatives
                 .first()

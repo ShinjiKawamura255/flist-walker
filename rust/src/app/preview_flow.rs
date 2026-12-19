@@ -1,4 +1,4 @@
-use super::{match_positions_for_path_with_compiled, EntryKind, FlistWalkerApp, HighlightCacheKey};
+use super::{match_positions_with_kind, EntryKind, FlistWalkerApp, HighlightCacheKey};
 use crate::app::PreviewRequest;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,7 @@ impl FlistWalkerApp {
         }
 
         let key = HighlightCacheKey {
+            is_dir: self.find_entry_kind(path).and_then(|k| k.is_dir),
             path: path.to_path_buf(),
             prefer_relative,
             use_regex: self.shell.runtime.use_regex,
@@ -88,11 +89,12 @@ impl FlistWalkerApp {
             .highlight
             .compiled()
             .map(|compiled| {
-                Self::compact_highlight_positions(match_positions_for_path_with_compiled(
+                Self::compact_highlight_positions(match_positions_with_kind(
                     path,
                     &self.shell.runtime.root,
                     &compiled,
                     prefer_relative,
+                    key.is_dir,
                 ))
             })
             .unwrap_or_default();

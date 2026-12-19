@@ -113,16 +113,14 @@ pub struct SearchCatalog {
 
 // Validate only the incoming change. Legacy entries must remain loadable for repair.
 fn validate_preset_query(preset: &SearchPreset) -> Result<()> {
-    if preset.regex {
-        crate::query::CompiledQuery::compile(
-            preset.query.trim(),
-            crate::query::QueryOptions {
-                use_regex: true,
-                ignore_case: preset.ignore_case,
-            },
-        )
-        .map_err(anyhow::Error::msg)?;
-    }
+    crate::query::CompiledQuery::compile(
+        preset.query.trim(),
+        crate::query::QueryOptions {
+            use_regex: preset.regex,
+            ignore_case: preset.ignore_case,
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
     Ok(())
 }
 

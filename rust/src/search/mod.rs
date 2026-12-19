@@ -152,6 +152,7 @@ pub fn rank_search_results(
         sort_mode,
         sort_scope,
         &never_cancel,
+        None,
     ) {
         SearchRunOutcome::Completed(result_set, error) => (result_set, error),
         SearchRunOutcome::Canceled => unreachable!("non-cancellable search was canceled"),
@@ -182,6 +183,7 @@ pub fn rank_search_results_uncached(
         sort_mode,
         sort_scope,
         &never_cancel,
+        None,
     ) {
         SearchRunOutcome::Completed(result_set, error) => (result_set, error),
         SearchRunOutcome::Canceled => unreachable!("non-cancellable search was canceled"),
@@ -214,11 +216,12 @@ pub(crate) fn rank_search_results_cancellable(
         sort_mode,
         sort_scope,
         cancellation,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rank_search_results_cancellable_with_cache(
+pub(crate) fn rank_search_results_cancellable_with_cache(
     entries: &Arc<Vec<Entry>>,
     query: &str,
     root: &Path,
@@ -230,6 +233,7 @@ fn rank_search_results_cancellable_with_cache(
     sort_mode: SearchSortMode,
     sort_scope: SearchSortScope,
     cancellation: &(dyn Fn() -> bool + Sync),
+    row_directories: Option<&mut Vec<Option<bool>>>,
 ) -> SearchRunOutcome {
     if cancellation() {
         return SearchRunOutcome::Canceled;
@@ -251,7 +255,7 @@ fn rank_search_results_cancellable_with_cache(
             .as_ref()
             .map_or(entries.len(), |candidates| candidates.len())
     };
-    let scored_matches = if query_trimmed.is_empty() {
+    let (scored_matches, extension_matches_empty) = if query_trimmed.is_empty() {
         let mut scored = Vec::with_capacity(entries.len());
         for (index, _) in entries.iter().enumerate() {
             if index.is_multiple_of(CANCELLATION_CHECK_INTERVAL) && cancellation() {
@@ -263,7 +267,7 @@ fn rank_search_results_cancellable_with_cache(
                 ordinal: index,
             });
         }
-        SearchScoredMatches { scored }
+        (SearchScoredMatches { scored }, false)
     } else {
         match try_collect_entry_matches_cancellable(
             query,
@@ -335,7 +339,12 @@ fn rank_search_results_cancellable_with_cache(
         }
         _ => top_ranked_scores(scored_matches.scored, limit),
     };
-    let results = scored_indices_to_paths(entries, &ranked, limit);
+    let results = scored_indices_to_paths(
+        entries,
+        &ranked,
+        limit,
+        row_directories.filter(|_| extension_matches_empty),
+    );
     if cancellation() {
         return SearchRunOutcome::Canceled;
     }
@@ -536,7 +545,7 @@ fn try_collect_entry_matches_cancellable(
     prefer_relative: bool,
     candidate_indices: Option<&[usize]>,
     cancellation: &(dyn Fn() -> bool + Sync),
-) -> Result<Option<SearchScoredMatches>, String> {
+) -> Result<Option<(SearchScoredMatches, bool)>, String> {
     try_collect_entry_matches_with_mode_cancellable(
         query,
         entries,
@@ -580,10 +589,10 @@ fn try_collect_entry_matches_with_mode_cancellable(
     entries: &[Entry],
     options: SearchCollectOptions<'_>,
     cancellation: &(dyn Fn() -> bool + Sync),
-) -> Result<Option<SearchScoredMatches>, String> {
+) -> Result<Option<(SearchScoredMatches, bool)>, String> {
     let query = query.trim();
     if query.is_empty() {
-        return Ok(Some(SearchScoredMatches::default()));
+        return Ok(Some((SearchScoredMatches::default(), false)));
     }
 
     let compiled = compile_query(query, options.use_regex, options.ignore_case)?;
@@ -611,7 +620,13 @@ fn try_collect_entry_matches_with_mode_cancellable(
             cancellation,
         ),
         SearchExecutionMode::Auto => unreachable!(),
-    })
+    }
+    .map(|scores| {
+        (
+            scores,
+            options.use_regex && compiled.extension_can_match_empty(),
+        )
+    }))
 }
 
 #[derive(Clone, Copy)]

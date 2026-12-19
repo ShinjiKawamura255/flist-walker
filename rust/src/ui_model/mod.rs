@@ -11,6 +11,7 @@ pub use paged_preview::{PagedTextPreview, PreviewPageError, PreviewPageState};
 pub use syntax_preview::{SyntaxHighlight, SyntaxLanguage, SyntaxSpan, SyntaxTokenKind};
 
 pub use display::{display_path, display_path_with_mode, normalize_path_for_display};
+pub(crate) use highlight::match_positions_with_kind;
 pub use highlight::{
     has_visible_match, match_positions_for_path, match_positions_for_path_with_compiled,
 };
