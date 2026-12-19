@@ -309,7 +309,20 @@ impl PagedTextPreview {
             && sample_window[..sample_boundary].iter().all(u8::is_ascii);
         // Early EUC-JP lines may also be legal Shift-JIS. Use the remaining
         // bounded sample to disambiguate before committing a legacy decoder.
-        if (ascii_head || encoding == PreviewEncoding::ShiftJis) && sample_boundary < sample_cap {
+        // A valid UTF-8 prefix with non-ASCII text and an unfinished final
+        // scalar is evidence of a truncated write, even if all bytes also
+        // decode as Shift-JIS. Keep UTF-8 and fail only the affected page.
+        let truncated_utf8 = ascii_head
+            && sample_boundary < sample_cap
+            && metadata.len() == sample_cap as u64
+            && std::str::from_utf8(&sample_window[sample_boundary..]).is_err_and(|e| {
+                e.error_len().is_none()
+                    && !sample_window[sample_boundary..sample_boundary + e.valid_up_to()].is_ascii()
+            });
+        if (ascii_head || encoding == PreviewEncoding::ShiftJis)
+            && sample_boundary < sample_cap
+            && !truncated_utf8
+        {
             // ASCII is shared by UTF-8 and the legacy codecs. A bounded probe may
             // identify text on the next page without accepting late NULs or
             // treating an isolated invalid byte as Windows-1252.
@@ -1495,6 +1508,26 @@ mod tests {
             assert_eq!(more.body(), format!("{prefix}café\n"));
             assert_eq!(first.encoding(), PreviewEncoding::Windows1252);
             assert_eq!(more.encoding(), first.encoding());
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn incomplete_utf8_after_ascii_page_does_not_switch_to_legacy() {
+        for lines in [99, 100] {
+            let input = [
+                "ok\n".repeat(lines).as_bytes(),
+                "東京\n".as_bytes(),
+                b"\xe3\x81",
+            ]
+            .concat();
+            let path = fixture("incomplete-after-page", &input);
+            let first = PagedTextPreview::initial(&path, &|| false).unwrap();
+            assert_eq!(first.encoding(), PreviewEncoding::Utf8);
+            assert!(matches!(
+                first.read_more(&path, &|| false),
+                Err(PreviewPageError::DecodeFailed)
+            ));
             fs::remove_file(path).unwrap();
         }
     }
