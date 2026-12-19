@@ -33,7 +33,7 @@ use crate::search_catalog::{
     load_search_catalog, search_catalog_file_path, update_search_catalog, PresetEntryType,
     PresetSortMode, PresetSource, SearchPreset,
 };
-use crate::ui_model::{display_path_with_mode, match_positions_for_path_with_compiled};
+use crate::ui_model::{display_path_with_mode, match_positions_with_kind};
 
 use super::args::{
     parse_exec_template, validate_list_saved_roots_args, Args, CliAction, CliColorMode,
@@ -552,7 +552,16 @@ fn run_cli_with_backend(
             root,
             args.absolute,
             args.print0,
-            color_query.as_ref(),
+            color_query.as_ref().map(|q| {
+                (
+                    q,
+                    if include_files != include_dirs {
+                        Some(include_dirs)
+                    } else {
+                        None
+                    },
+                )
+            }),
             cancelled.as_ref(),
         )?;
         if cancelled.load(Ordering::Relaxed) {
@@ -603,7 +612,7 @@ fn write_cli_paths(
     root: &Path,
     absolute: bool,
     print0: bool,
-    color_query: Option<&CompiledQuery>,
+    color_query: Option<(&CompiledQuery, Option<bool>)>,
     cancelled: &AtomicBool,
 ) -> Result<()> {
     let stdout = io::stdout();
@@ -613,10 +622,19 @@ fn write_cli_paths(
             return Ok(());
         }
         let positions = color_query
-            .map(|query| {
+            .map(|(query, is_dir)| {
                 // Ranking always matches the relative display. Absolute output
                 // only adds a prefix and must not re-evaluate anchored patterns.
-                let positions = match_positions_for_path_with_compiled(path, root, query, true);
+                let positions = match_positions_with_kind(
+                    path,
+                    root,
+                    query,
+                    true,
+                    is_dir.or_else(|| {
+                        (query.extension_can_match_empty() && path.extension().is_some())
+                            .then(|| path.is_dir())
+                    }),
+                );
                 if !absolute || positions.is_empty() {
                     return positions;
                 }

@@ -14,7 +14,8 @@ use crate::indexer::{
 use crate::query::{CompiledIgnoreTerms, QueryScope};
 use crate::runtime_config::{current_runtime_config, RuntimeConfig};
 use crate::search::{
-    rank_search_results_cancellable, SearchPrefixCache, SearchRunOutcome, SearchSortScope,
+    rank_search_results_cancellable_with_cache, SearchPrefixCache, SearchRunOutcome,
+    SearchSortScope,
 };
 use crate::ui_model::build_preview_text_with_kind_cancellable;
 #[cfg(not(test))]
@@ -90,7 +91,7 @@ pub(super) struct TuiWorkerSet {
 }
 
 impl TuiWorkerSet {
-    pub(super) fn start() -> Result<Self> {
+    pub(super) fn start(color_enabled: bool) -> Result<Self> {
         let cancellation = Arc::new(AtomicBool::new(false));
         let retirement =
             RetirementWorker::start().context("failed to start CLI retirement worker")?;
@@ -118,18 +119,12 @@ impl TuiWorkerSet {
                         search_cancelled.load(Ordering::Relaxed)
                             || request.cancel.load(Ordering::Acquire)
                     };
-                    let Some((result_set, error)) = search_with_stats_cancellable(
+                    let Some((results, error)) = search_rows(
                         &request,
                         &mut prefix_cache,
                         &mut snapshot_cache,
+                        color_enabled,
                         &cancellation_requested,
-                    ) else {
-                        continue;
-                    };
-                    let Some(results) = super::protocol::SearchRows::build(
-                        result_set.results,
-                        result_set.total_match_count,
-                        cancellation_requested,
                     ) else {
                         continue;
                     };
@@ -750,7 +745,7 @@ pub(super) fn search_with_stats(
     prefix_cache: &mut SearchPrefixCache,
     snapshot_cache: &mut TuiSearchSnapshotCache,
 ) -> (crate::search::SearchResultSet, Option<String>) {
-    search_with_stats_cancellable(request, prefix_cache, snapshot_cache, &|| false)
+    search_with_stats_cancellable(request, prefix_cache, snapshot_cache, &|| false, None)
         .expect("non-cancellable TUI search was canceled")
 }
 
@@ -759,9 +754,10 @@ pub(super) fn search_with_stats_cancellable(
     prefix_cache: &mut SearchPrefixCache,
     snapshot_cache: &mut TuiSearchSnapshotCache,
     cancellation: &(dyn Fn() -> bool + Sync),
+    row_directories: Option<&mut Vec<Option<bool>>>,
 ) -> Option<(crate::search::SearchResultSet, Option<String>)> {
     let entries = snapshot_cache.entries_for(request, cancellation)?;
-    match rank_search_results_cancellable(
+    match rank_search_results_cancellable_with_cache(
         &entries,
         &request.query,
         &request.root,
@@ -769,12 +765,50 @@ pub(super) fn search_with_stats_cancellable(
         request.options.regex,
         request.options.ignore_case,
         true,
-        prefix_cache,
+        Some(prefix_cache),
         request.options.sort_mode,
         SearchSortScope::AllMatches,
         cancellation,
+        row_directories,
     ) {
         SearchRunOutcome::Completed(result_set, error) => Some((result_set, error)),
         SearchRunOutcome::Canceled => None,
     }
+}
+
+pub(super) fn search_rows(
+    request: &SearchRequest,
+    prefix_cache: &mut SearchPrefixCache,
+    snapshot_cache: &mut TuiSearchSnapshotCache,
+    color_enabled: bool,
+    cancellation_requested: &(dyn Fn() -> bool + Sync),
+) -> Option<(Arc<super::protocol::SearchRows>, Option<String>)> {
+    let mut row_directories = Vec::new();
+    let (result_set, error) = search_with_stats_cancellable(
+        request,
+        prefix_cache,
+        snapshot_cache,
+        cancellation_requested,
+        color_enabled.then_some(&mut row_directories),
+    )?;
+    // FileList rows can lack a kind. Resolve only returned dotted
+    // rows for extension queries, never during terminal rendering.
+    for ((path, _), kind) in result_set.results.iter().zip(&mut row_directories) {
+        if cancellation_requested() {
+            break;
+        }
+        if kind.is_none() && path.extension().is_some() {
+            *kind = Some(path.is_dir());
+        }
+    }
+    if cancellation_requested() {
+        return None;
+    }
+    let results = super::protocol::SearchRows::build(
+        result_set.results,
+        row_directories,
+        result_set.total_match_count,
+        cancellation_requested,
+    )?;
+    Some((results, error))
 }

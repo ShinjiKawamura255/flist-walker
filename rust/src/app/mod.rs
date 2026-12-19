@@ -4,7 +4,7 @@ use crate::indexer::IndexBuildResult;
 use crate::indexer::IndexSource;
 use crate::path_utils::normalize_windows_path_buf;
 use crate::ui_model::{
-    display_path_with_mode, match_positions_for_path_with_compiled, normalize_path_for_display,
+    display_path_with_mode, match_positions_with_kind, normalize_path_for_display,
 };
 use crate::updater::{
     forced_update_check_failure_message, self_update_disabled, should_skip_update_prompt,

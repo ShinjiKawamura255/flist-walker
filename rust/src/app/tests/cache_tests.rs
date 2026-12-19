@@ -1262,3 +1262,20 @@ fn input_ownership_metadata_sort_copy_requires_painted_selection_or_pins() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn tc_155_highlight_cache_tracks_directory_resolution() {
+    let root = PathBuf::from("/tmp/dot-folder");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, "ext:^(rs)?$".into());
+    app.shell.runtime.use_regex = true;
+    let path = root.join("foo.rs");
+    app.set_entry_kind(&path, EntryKind::file());
+    assert_eq!(
+        app.highlight_positions_for_path_cached(&path, true).len(),
+        2
+    );
+    app.set_entry_kind(&path, EntryKind::dir());
+    assert!(app
+        .highlight_positions_for_path_cached(&path, true)
+        .is_empty());
+}

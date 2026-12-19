@@ -29,7 +29,17 @@ pub fn match_positions_for_path_with_compiled(
     compiled: &CompiledQuery,
     prefer_relative: bool,
 ) -> HashSet<usize> {
-    let prepared = compiled.prepare_candidate(path, Some(root), prefer_relative);
+    match_positions_with_kind(path, root, compiled, prefer_relative, None)
+}
+
+pub(crate) fn match_positions_with_kind(
+    path: &Path,
+    root: &Path,
+    compiled: &CompiledQuery,
+    prefer_relative: bool,
+    is_dir: Option<bool>,
+) -> HashSet<usize> {
+    let prepared = compiled.prepare_candidate_with_kind(path, Some(root), prefer_relative, is_dir);
     compiled
         .positive_projection_spans(&prepared)
         .into_iter()

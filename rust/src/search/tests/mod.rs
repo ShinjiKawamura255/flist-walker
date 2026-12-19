@@ -321,7 +321,7 @@ fn tc_155_warm_prefix_ties_keep_original_order_across_limit() {
         SearchExecutionMode::Sequential,
         SearchExecutionMode::Parallel,
     ] {
-        let matches = try_collect_entry_matches_with_mode_cancellable(
+        let (matches, _) = try_collect_entry_matches_with_mode_cancellable(
             "abcd",
             &entries,
             SearchCollectOptions {

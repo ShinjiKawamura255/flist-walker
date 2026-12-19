@@ -362,11 +362,17 @@ pub(super) fn render_at<W: Rows>(
             };
             let positions = compiled
                 .map(|query| {
-                    crate::ui_model::match_positions_for_path_with_compiled(
+                    crate::ui_model::match_positions_with_kind(
                         path,
                         &state.root,
                         query,
                         true,
+                        state
+                            .results
+                            .row_directories
+                            .get(start + row)
+                            .copied()
+                            .flatten(),
                     )
                 })
                 .unwrap_or_default();

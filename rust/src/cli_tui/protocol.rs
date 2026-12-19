@@ -159,6 +159,7 @@ pub(super) struct SearchRequest {
 // Keep the lookup and rows under the same producer-owned retirement guard.
 #[derive(Default)]
 pub(super) struct SearchRows {
+    pub(super) row_directories: Vec<Option<bool>>,
     rows: Vec<(PathBuf, f64)>,
     pub(super) total_match_count: usize,
     positions: std::collections::HashMap<PathBuf, usize>,
@@ -169,6 +170,7 @@ impl SearchRows {
 
     pub(super) fn build(
         rows: Vec<(PathBuf, f64)>,
+        row_directories: Vec<Option<bool>>,
         total_match_count: usize,
         canceled: impl Fn() -> bool,
     ) -> Option<Arc<Self>> {
@@ -183,6 +185,7 @@ impl SearchRows {
             }
         }
         Some(Arc::new(Self {
+            row_directories,
             rows,
             total_match_count,
             positions,

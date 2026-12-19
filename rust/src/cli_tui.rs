@@ -132,7 +132,7 @@ pub(crate) fn run_cli_tui_with_ignore_source(
 
     let guard = TerminalGuard::start(CrosstermOps, io::stderr())?;
     let root = root.to_path_buf();
-    let workers = TuiWorkerSet::start()?;
+    let workers = TuiWorkerSet::start(options.color_enabled)?;
     let result = run_terminal_operation(guard, |terminal_output| {
         run_event_loop(
             terminal_output,

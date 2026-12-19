@@ -74,6 +74,7 @@ impl TabAccentPalette {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) struct HighlightCacheKey {
+    pub(super) is_dir: Option<bool>,
     pub(super) path: PathBuf,
     pub(super) prefer_relative: bool,
     pub(super) use_regex: bool,
