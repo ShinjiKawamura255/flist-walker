@@ -720,6 +720,69 @@ fn tc_237_generated_names_round_trip_in_text_and_cache() {
 }
 
 #[test]
+fn tc_237_depth_limited_batch_counts_candidates_before_query_with_cached_kinds() {
+    use crate::entry::EntryKind;
+    let tmp = TempDir::new("depth-progress");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut text = String::from("needle.txt\nchild\n");
+    for i in 0..12000 {
+        text.push_str(&format!(
+            "child{}needle_{i:05}_inventory_record.csv\n",
+            std::path::MAIN_SEPARATOR
+        ));
+    }
+    fs::write(&list, &text).unwrap();
+    cache::with_test_dir(&root.join("private"), || {
+        let batch = || {
+            build_from_discovery(
+                &root,
+                true,
+                Some(list.clone()),
+                (true, true),
+                WalkOptions {
+                    max_depth: MaxDepth::limited(1).unwrap(),
+                    ..Default::default()
+                },
+                Some("needle"),
+                || false,
+            )
+            .unwrap()
+        };
+        let (plain, total) = batch();
+        assert_eq!(total, 2);
+        let mut kinds = vec![kind_code(Some(EntryKind::file())); 12002];
+        kinds[1] = kind_code(Some(EntryKind::dir()));
+        cache::publish_inner(&list, text.as_bytes(), &|| false, None, None, &kinds).unwrap();
+        cache::CACHE_BYTES.set(0);
+        let (cached, count) = batch();
+        assert!(cache::CACHE_BYTES.get() > 0);
+        assert_eq!(count, total);
+        assert!(cached
+            .entries
+            .iter()
+            .map(|e| &e.path)
+            .eq(plain.entries.iter().map(|e| &e.path)));
+        // Batch discovery collects paths. The streaming reader also exposes kind hints.
+        let mut hints = Vec::new();
+        filelist_reader::FileListSelection::stream_hierarchy_level(
+            &list,
+            &root,
+            (true, true),
+            MaxDepth::limited(1).unwrap(),
+            || false,
+            |row| {
+                if let filelist_reader::FileListRow::Entry(_, hint) = row {
+                    hints.push(hint.unwrap().display);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(hints, [EntryKind::file().display, EntryKind::dir().display]);
+    });
+}
+
+#[test]
 fn tc_237_typed_batch_prunes_before_kind_checks_and_revalidates_live_types() {
     let temp = TempDir::new("typed-batch");
     let root = temp.path().canonicalize().unwrap();
