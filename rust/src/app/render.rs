@@ -769,6 +769,14 @@ impl FlistWalkerApp {
         }
     }
 
+    pub(super) fn update_choice_visible(&self) -> bool {
+        let state = &self.shell.features.update.state;
+        state.prompt.as_ref().is_some_and(|p| !p.install_started)
+            && state.previous_update_failure.is_none()
+            && state.install_failure.is_none()
+            && state.check_failure.is_none()
+    }
+
     pub(super) fn run_ui_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.capture_window_geometry(&ctx);
@@ -793,7 +801,26 @@ impl FlistWalkerApp {
         let update_install_failure_visible =
             self.shell.features.update.state.install_failure.is_some();
         render_dialogs::render_previous_update_failure_dialog(self, &ctx);
-        if !previous_update_failure_visible {
+        let choosing_update = self.update_choice_visible();
+        if choosing_update {
+            render_dialogs::render_update_dialog(self, &ctx);
+            // The first frame still uses the previous modal layer for hit
+            // testing. Don't let focused controls behind the prompt act.
+            ui.disable();
+            ctx.input_mut(|i| {
+                i.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Ime(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Copy
+                    )
+                })
+            });
+        } else if !previous_update_failure_visible {
             render_dialogs::render_settings_dialog(self, &ctx);
             render_dialogs::render_update_check_failure_dialog(self, &ctx);
             render_dialogs::render_update_install_failure_dialog(self, &ctx);
@@ -811,12 +838,14 @@ impl FlistWalkerApp {
         }
         render_panels::render_top_panel(self, ui);
         render_panels::render_status_panel(self, ui);
-        if !previous_update_failure_visible && !update_install_failure_visible {
+        if !choosing_update && !previous_update_failure_visible && !update_install_failure_visible {
             render_dialogs::render_filelist_dialogs(self, &ctx);
-            render_dialogs::render_update_dialog(self, &ctx);
+            if !update_check_failure_visible {
+                render_dialogs::render_update_dialog(self, &ctx);
+            }
         }
         self.render_central_panel(ui);
-        if !previous_update_failure_visible && !update_install_failure_visible {
+        if !choosing_update && !previous_update_failure_visible && !update_install_failure_visible {
             render_dialogs::render_manage_root_list_dialog(self, &ctx);
         }
         self.dispatch_render_commands(&ctx);

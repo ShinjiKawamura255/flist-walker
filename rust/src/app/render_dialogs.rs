@@ -4,6 +4,8 @@ pub(super) mod preset_picker;
 pub(in crate::app) mod root_list;
 pub(super) mod settings;
 pub(super) mod update;
+#[cfg(test)]
+pub(super) use update::RECOVERY_GUIDANCE;
 
 use crate::app::FlistWalkerApp;
 use eframe::egui;

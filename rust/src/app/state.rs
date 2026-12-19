@@ -603,6 +603,7 @@ pub(super) struct PresetPickerState {
     pub(super) open: bool,
     pub(super) restore_query_focus: bool,
     pub(super) query: String,
+    pub(super) filter_composing: bool,
     pub(super) matched_catalog_indices: Vec<usize>,
     pub(super) selected_match: Option<usize>,
     pub(super) focus_requested: bool,

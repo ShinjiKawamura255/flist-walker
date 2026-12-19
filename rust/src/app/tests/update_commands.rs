@@ -2,7 +2,7 @@ use super::*;
 use crate::app::update::{UpdateAppCommand, UpdateCommand, UpdateWorkerCommand};
 use crate::updater::AutoUpdateAssets;
 
-fn test_update_candidate(target_version: &str) -> UpdateCandidate {
+pub(super) fn test_update_candidate(target_version: &str) -> UpdateCandidate {
     UpdateCandidate {
         current_version: "0.13.0".to_string(),
         target_version: target_version.to_string(),

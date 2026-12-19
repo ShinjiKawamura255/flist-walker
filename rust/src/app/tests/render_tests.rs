@@ -1991,7 +1991,7 @@ fn tc_200_gui_surface_snapshot_exposes_install_failure_recovery() {
                     "Automatic update could not be completed.",
                     "Your current installation was not changed.",
                     "Manual recovery",
-                    "Download the same binary variant and SHA256SUMS from the release page, verify the binary hash, then replace the executable manually.",
+                    "Do not replace the executable if signature, manifest or checksum verification failed. Retry later. For other failures, verify the signed SHA256SUMS and the matching binary variant before manual replacement.",
                     "Release: v0.16.2",
                     "Open release page: https://example.invalid/release",
                     "Details",

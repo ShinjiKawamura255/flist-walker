@@ -2051,3 +2051,358 @@ fn input_ownership_close_shortcut_is_not_lost_to_cycle() {
     );
     assert_eq!(app.shell.tabs.len(), 1);
 }
+
+#[test]
+fn input_ownership_extra_modifiers_never_launch_pins() {
+    use egui::{Key, Modifiers as M};
+    for (key, modifiers) in [
+        (Key::Enter, M::ALT),
+        (Key::Enter, M::ALT | M::SHIFT),
+        (Key::J, M::CTRL | M::SHIFT),
+        (Key::M, M::CTRL | M::ALT),
+        (Key::J, M::MAC_CMD | M::CTRL | M::COMMAND),
+    ] {
+        let scope = test_settings_scope("modified-accept");
+        let root = test_root("modified-accept");
+        let mut app = scope.app(root.clone(), 50, String::new());
+        let paths = [
+            root.join("alpha.txt"),
+            root.join("beta.txt"),
+            root.join("gamma.txt"),
+        ];
+        prepare(&mut app, &paths);
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        app.shell.runtime.pinned_paths.insert(paths[1].clone());
+        app.shell.runtime.pinned_paths.insert(paths[2].clone());
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.idle(&mut app);
+        gui.frame(
+            &mut app,
+            vec![key_event(key, modifiers), release_key(key, modifiers)],
+            modifiers,
+        );
+
+        assert!(rx.try_recv().is_err(), "{key:?} {modifiers:?}");
+    }
+}
+
+#[test]
+fn input_ownership_update_prompt_blocks_result_keys() {
+    use egui::{Key, Modifiers as M};
+    for failure in [false, true] {
+        for key in [Key::Escape, Key::Enter] {
+            let scope = test_settings_scope("prompt-guard");
+            let root = test_root("prompt-guard");
+            let mut app = scope.app(root.clone(), 50, "preserved".into());
+            let paths = [root.join("alpha"), root.join("beta")];
+            prepare(&mut app, &paths);
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            for path in &paths {
+                app.shell.runtime.pinned_paths.insert(path.clone());
+            }
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            if failure {
+                app.shell.features.update.state.check_failure =
+                    Some(crate::app::state::UpdateCheckFailureState {
+                        error: "not reachable".into(),
+                        suppress_future_errors: false,
+                    });
+            } else {
+                app.shell.features.update.state.prompt = Some(UpdatePromptState {
+                    candidate: UpdateCandidate {
+                        current_version: "1".into(),
+                        target_version: "2".into(),
+                        release_url: "https://example.invalid/".into(),
+                        support: UpdateSupport::ManualOnly {
+                            message: "manual test".into(),
+                        },
+                        auto_assets: None,
+                    },
+                    skip_until_next_version: false,
+                    install_started: false,
+                });
+            }
+            gui.idle(&mut app);
+            let view = gui.idle(&mut app);
+            assert!(maybe_text_rect(&view, |s| s
+                == if failure {
+                    "Update Check Failed"
+                } else {
+                    "Update Available"
+                })
+            .is_some());
+            gui.frame(
+                &mut app,
+                vec![key_event(key, M::NONE), release_key(key, M::NONE)],
+                M::NONE,
+            );
+
+            assert!(rx.try_recv().is_err());
+            assert_eq!(app.shell.runtime.query_state.query, "preserved");
+            assert_eq!(app.shell.runtime.pinned_paths.len(), 2);
+            assert_eq!(
+                app.shell.features.update.state.prompt.is_some(),
+                !failure && key == Key::Enter
+            );
+        }
+    }
+}
+
+#[test]
+fn input_ownership_mixed_tab_commands_follow_event_order() {
+    use egui::{Event, Key, Modifiers as M};
+    let primary = gui_shortcut_modifiers(false) | M::COMMAND;
+    for seq in [
+        "TC", "CT", "TNX", "TCR", "T2", "2T", "T3X", "3TX", "XTX2X", "XT3X", "XCX", "TTX", "TXTX",
+    ] {
+        let mut expected = None;
+        for split in [true, false] {
+            let scope = test_settings_scope("mixed-tabs");
+            let root = test_root("mixed-tabs");
+            let mut app = scope.app(root.clone(), 50, "aa".into());
+            let paths = [root.join("aaa.txt"), root.join("bbb.txt")];
+            prepare(&mut app, &paths);
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            for c in ["bb", "cc"] {
+                app.create_new_tab();
+                app.shell.runtime.query_state.query = c.into();
+                prepare(&mut app, &paths);
+            }
+            app.switch_to_tab_index(0);
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            gui.idle(&mut app);
+            gui.ctx
+                .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            app.shell.runtime.ctrl_w_deletes_word_in_query = false;
+            let mut events = vec![];
+            for c in seq.chars() {
+                let chord = match c {
+                    'T' => Some((Key::Tab, M::CTRL)),
+                    'C' => Some((Key::W, primary)),
+                    'N' => Some((Key::T, primary)),
+                    'R' => Some((Key::T, primary | M::SHIFT)),
+                    '2' => Some((Key::Num2, primary)),
+                    '3' => Some((Key::Num3, primary)),
+                    _ => None,
+                };
+                if let Some((k, m)) = chord {
+                    events.push(key_event(k, m));
+                    events.push(release_key(k, m));
+                } else {
+                    events.push(Event::Text(c.to_string()));
+                }
+                if split {
+                    gui.frame(&mut app, std::mem::take(&mut events), M::NONE);
+                }
+            }
+            gui.frame(&mut app, events, M::NONE);
+            gui.idle(&mut app);
+            gui.idle(&mut app);
+            let dest = app.shell.tabs.active_tab_index();
+            let queries = (0..app.shell.tabs.len())
+                .map(|i| {
+                    app.switch_to_tab_index(i);
+                    app.shell.runtime.query_state.query.clone()
+                })
+                .collect::<Vec<_>>();
+
+            assert!(rx.try_recv().is_err());
+            if split {
+                expected = Some((dest, queries));
+            } else {
+                assert_eq!(Some((dest, queries)), expected, "{seq}");
+            }
+        }
+    }
+}
+#[test]
+fn input_ownership_picker_commits_filter_before_accept() {
+    use super::preset_picker::preset;
+    use egui::{Event, ImeEvent, Key, Modifiers as M};
+    for (seq, want) in [
+        ("PE", "ext:b"),
+        ("CE", "ext:b"),
+        ("IYE", "ext:c"),
+        ("IEFY", "ext:c"),
+        ("IEFZ", "ext:a"),
+    ] {
+        let scope = test_settings_scope("picker-accept");
+        let root = test_root("picker-accept");
+        let mut app = scope.app(root.clone(), 50, "before".into());
+        prepare(&mut app, &[root.join("a.txt"), root.join("b.txt")]);
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        for (name, query) in [
+            ("Alpha", "ext:a"),
+            ("Beta", "ext:b"),
+            ("蚊", "ext:c"),
+            ("かに", "ext:d"),
+        ] {
+            app.shell
+                .features
+                .presets
+                .catalog
+                .save_preset(preset(name, &root, query))
+                .unwrap();
+        }
+        app.shell.features.presets.picker.open = true;
+        app.shell.features.presets.picker.focus_requested = true;
+        app.refresh_preset_picker_matches();
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(egui::Id::new(FlistWalkerApp::PRESET_PICKER_QUERY_ID)));
+        gui.idle(&mut app);
+        let mut events = vec![];
+        for c in seq.chars() {
+            match c {
+                'P' => events.push(Event::Paste("Beta".into())),
+                'I' => events.push(Event::Ime(ImeEvent::Preedit {
+                    text: "か".into(),
+                    active_range_chars: None,
+                })),
+                'Z' => events.push(Event::Ime(ImeEvent::Preedit {
+                    text: String::new(),
+                    active_range_chars: None,
+                })),
+                'Y' => events.push(Event::Ime(ImeEvent::Commit("蚊".into()))),
+                'C' => events.push(Event::Text("Beta".into())),
+                'E' => events.extend([
+                    key_event(Key::Enter, M::NONE),
+                    release_key(Key::Enter, M::NONE),
+                ]),
+                _ => (),
+            }
+            if matches!(c, 'I' | 'F') {
+                gui.frame(&mut app, std::mem::take(&mut events), M::NONE);
+            }
+        }
+        gui.frame(&mut app, events, M::NONE);
+        gui.idle(&mut app);
+        gui.idle(&mut app);
+
+        if seq.starts_with('I') {
+            assert!(app.shell.features.presets.picker.open);
+            assert_eq!(app.shell.runtime.query_state.query, "before");
+            assert_eq!(
+                app.shell.features.presets.picker.query,
+                if seq.ends_with('Z') { "" } else { "蚊" }
+            );
+            gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+        }
+        assert_eq!(app.shell.runtime.query_state.query, want, "{seq}");
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn update_recovery_warns_against_replacing_unverified_binary() {
+    let scope = test_settings_scope("signature-warning");
+    let mut app = scope.app(test_root("signature-warning"), 50, String::new());
+    app.shell.features.update.state.install_failure =
+        Some(crate::app::state::UpdateInstallFailureState {
+            candidate: None,
+            error: "Signature verification failed".into(),
+        });
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    let frame = gui.idle(&mut app);
+    assert!(maybe_text_rect(&frame, |s| s.contains("Do not replace the executable")).is_some());
+}
+
+fn show_update_choice(app: &mut FlistWalkerApp) {
+    app.shell.features.update.state.prompt = Some(UpdatePromptState {
+        candidate: super::update_commands::test_update_candidate("2.0.0"),
+        install_started: false,
+        skip_until_next_version: false,
+    });
+}
+
+#[test]
+fn input_ownership_focused_launch_button_rejects_modified_enter() {
+    check_focused_launch(false, false);
+    check_focused_launch(false, true);
+}
+
+#[test]
+fn input_ownership_update_choice_owns_first_frame() {
+    check_focused_launch(true, false);
+}
+
+fn check_focused_launch(prompt: bool, select_current_tab: bool) {
+    use egui::{Event, Key, Modifiers as M};
+    let scope = test_settings_scope("focused-launch");
+    let root = test_root("focused-launch");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let paths = [root.join("alpha"), root.join("beta")];
+    prepare(&mut app, &paths);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    app.shell.runtime.pinned_paths.insert(paths[0].clone());
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    let view = gui.idle(&mut app);
+    let pos = text_rect(&view, |s| s == "Open selected (1)").center();
+    gui.frame(&mut app, vec![Event::PointerMoved(pos)], M::NONE);
+    let button = gui
+        .ctx
+        .interaction_snapshot(|i| *i.hovered.iter().next().unwrap());
+    assert!(gui.ctx.read_response(button).unwrap().rect.contains(pos));
+    gui.ctx.memory_mut(|m| m.request_focus(button));
+    if prompt {
+        show_update_choice(&mut app);
+    }
+    let mods = if prompt { M::NONE } else { M::ALT };
+    let mut keys = vec![];
+    if select_current_tab {
+        keys.push(key_event(Key::Num1, gui_shortcut_modifiers(false)));
+    }
+    keys.extend([key_event(Key::Enter, mods), release_key(Key::Enter, mods)]);
+    gui.frame(&mut app, keys, mods);
+    assert!(rx.try_recv().is_err(), "focused button launched");
+    if prompt {
+        assert!(
+            !app.shell
+                .features
+                .update
+                .state
+                .prompt
+                .as_ref()
+                .unwrap()
+                .install_started
+        );
+    }
+}
+
+#[test]
+fn input_ownership_update_cancel_requires_release() {
+    use egui::{Key, Modifiers as M};
+    for (key, mods) in [(Key::Escape, M::NONE), (Key::G, M::CTRL)] {
+        let scope = test_settings_scope("update-cancel");
+        let mut app = scope.app(test_root("update-cancel"), 50, "keep".into());
+        app.shell.runtime.emacs_keybindings_enabled = true;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        show_update_choice(&mut app);
+        gui.idle(&mut app);
+        gui.frame(&mut app, vec![key_event(key, mods)], mods);
+        assert!(app.shell.features.update.state.prompt.is_none());
+        gui.frame(&mut app, vec![key_event(key, mods)], mods);
+        assert_eq!(app.shell.runtime.query_state.query, "keep");
+        gui.frame(
+            &mut app,
+            vec![release_key(key, mods), key_event(key, mods)],
+            mods,
+        );
+        assert_eq!(app.shell.runtime.query_state.query, "");
+    }
+}

@@ -5,7 +5,7 @@ use crate::search_catalog::{
 };
 use std::collections::BTreeMap;
 
-fn preset(name: &str, root: &Path, query: &str) -> SearchPreset {
+pub(super) fn preset(name: &str, root: &Path, query: &str) -> SearchPreset {
     SearchPreset {
         name: name.to_string(),
         search_text: String::new(),

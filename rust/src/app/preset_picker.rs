@@ -34,6 +34,7 @@ impl FlistWalkerApp {
         picker.open = true;
         picker.restore_query_focus = restore_query_focus;
         picker.query.clear();
+        picker.filter_composing = false;
         picker.error.clear();
         picker.editor = Default::default();
         picker.named_roots = Default::default();
@@ -54,6 +55,7 @@ impl FlistWalkerApp {
         picker.open = false;
         picker.restore_query_focus = false;
         picker.query.clear();
+        picker.filter_composing = false;
         picker.matched_catalog_indices.clear();
         picker.selected_match = None;
         picker.focus_requested = false;

@@ -37,70 +37,82 @@ pub(super) fn render_prompt(app: &mut FlistWalkerApp, ctx: &egui::Context) {
         let mut confirm = false;
         let mut later = false;
         let mut skip_until_next_version = prompt.skip_until_next_version;
-        egui::Window::new("Update Available")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "FlistWalker {} is available. Current version is {}.",
-                    prompt.candidate.target_version, prompt.candidate.current_version
-                ));
-                match &prompt.candidate.support {
-                    UpdateSupport::Auto => {
-                        ui.label(
-                            "Download the new release, replace the current binary, and restart?",
-                        );
-                        ui.label(
+        let cancel = !prompt.install_started && app.consume_gui_cancel(ctx);
+        let contents = |ui: &mut egui::Ui| {
+            ui.label(format!(
+                "FlistWalker {} is available. Current version is {}.",
+                prompt.candidate.target_version, prompt.candidate.current_version
+            ));
+            match &prompt.candidate.support {
+                UpdateSupport::Auto => {
+                    ui.label("Download the new release, replace the current binary, and restart?");
+                    ui.label(
                             "If no window returns after the updater finishes, reopen FlistWalker once and check for recovery warnings.",
                         );
-                        if prompt.install_started {
-                            ui.label("Downloading update... please wait.");
+                    if prompt.install_started {
+                        ui.label("Downloading update... please wait.");
+                    }
+                    ui.checkbox(
+                        &mut skip_until_next_version,
+                        "Don't show again until the next version",
+                    );
+                    super::right_actions(ui, |ui| {
+                        if ui
+                            .add_enabled(!prompt.install_started, action_button("Later"))
+                            .clicked()
+                        {
+                            later = true;
                         }
-                        ui.checkbox(
-                            &mut skip_until_next_version,
-                            "Don't show again until the next version",
-                        );
-                        super::right_actions(ui, |ui| {
-                            if ui
-                                .add_enabled(!prompt.install_started, action_button("Later"))
-                                .clicked()
-                            {
-                                later = true;
-                            }
-                            if ui
-                                .add_enabled(
-                                    !prompt.install_started,
-                                    action_button("Download and Restart"),
-                                )
-                                .clicked()
-                            {
-                                confirm = true;
-                            }
-                        });
-                    }
-                    UpdateSupport::ManualOnly { message } => {
-                        ui.label(normalize_text_for_display(message));
-                        ui.label(format!("Release: {}", prompt.candidate.release_url));
-                        ui.checkbox(
-                            &mut skip_until_next_version,
-                            "Don't show again until the next version",
-                        );
-                        super::right_actions(ui, |ui| {
-                            if ui.add(action_button("Later")).clicked() {
-                                later = true;
-                            }
-                        });
-                    }
+                        if ui
+                            .add_enabled(
+                                !prompt.install_started,
+                                action_button("Download and Restart"),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                    });
                 }
+                UpdateSupport::ManualOnly { message } => {
+                    ui.label(normalize_text_for_display(message));
+                    ui.label(format!("Release: {}", prompt.candidate.release_url));
+                    ui.checkbox(
+                        &mut skip_until_next_version,
+                        "Don't show again until the next version",
+                    );
+                    super::right_actions(ui, |ui| {
+                        if ui.add(action_button("Later")).clicked() {
+                            later = true;
+                        }
+                    });
+                }
+            }
+        };
+        if prompt.install_started {
+            egui::Window::new("Update Available")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, contents);
+        } else {
+            egui::Modal::new(egui::Id::new("update-available-modal")).show(ctx, |ui| {
+                ui.heading("Update Available");
+                let mut contents = contents;
+                contents(ui);
             });
+        }
 
         app.shell
             .features
             .update
             .set_prompt_skip_until_next_version(skip_until_next_version);
 
-        if let Some(command) = prompt_command(confirm, later, skip_until_next_version) {
+        if let Some(command) = prompt_command(
+            confirm && !cancel,
+            later || cancel,
+            skip_until_next_version && !cancel,
+        ) {
             app.queue_render_command(crate::app::render::RenderCommand::UpdateDialog(command));
         }
     }
@@ -155,6 +167,8 @@ pub(super) fn render_check_failure(app: &mut FlistWalkerApp, ctx: &egui::Context
     }
 }
 
+pub(in crate::app) const RECOVERY_GUIDANCE: &str = "Do not replace the executable if signature, manifest or checksum verification failed. Retry later. For other failures, verify the signed SHA256SUMS and the matching binary variant before manual replacement.";
+
 pub(super) fn render_install_failure(app: &mut FlistWalkerApp, ctx: &egui::Context) {
     let Some(failure) = app
         .shell
@@ -175,9 +189,7 @@ pub(super) fn render_install_failure(app: &mut FlistWalkerApp, ctx: &egui::Conte
         ui.add_space(6.0);
         ui.separator();
         ui.label("Manual recovery");
-        ui.label(
-            "Download the same binary variant and SHA256SUMS from the release page, verify the binary hash, then replace the executable manually.",
-        );
+        ui.label(RECOVERY_GUIDANCE);
         if let Some(candidate) = &failure.candidate {
             ui.label(format!("Release: v{}", candidate.target_version));
             ui.hyperlink_to("Open release page", &candidate.release_url);
@@ -192,8 +204,8 @@ pub(super) fn render_install_failure(app: &mut FlistWalkerApp, ctx: &egui::Conte
                     egui::Label::new(
                         egui::RichText::new(normalize_text_for_display(&failure.error)).monospace(),
                     )
-                        .wrap()
-                        .selectable(true),
+                    .wrap()
+                    .selectable(true),
                 );
             });
         ui.add_space(6.0);
