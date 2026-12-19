@@ -767,6 +767,7 @@ fn tc_168_persistence_enqueue_does_not_wait_for_a_held_lock() {
     let base = temp_dir("frame-latency");
     let path = base.join("ui-state.json");
     fs::create_dir_all(&base).expect("create base");
+    let published = WriteGate::after_write(path.clone());
     let lock = acquire_sidecar_lock(&path, Duration::from_millis(10)).expect("hold lock");
     let writer =
         AsyncHistoryPersistence::new_with_lock_timeout(path.clone(), false, Duration::from_secs(1));
@@ -776,16 +777,20 @@ fn tc_168_persistence_enqueue_does_not_wait_for_a_held_lock() {
         UiStatePatch::from_json(json!({"frame": "fast"})),
         Vec::new(),
     );
-    assert!(started.elapsed() < Duration::from_millis(200));
+    let enqueue_time = started.elapsed();
     drop(lock);
-    writer
-        .flush(Duration::from_secs(1))
-        .expect("flush after lock release");
-
-    writer
-        .shutdown(Duration::from_secs(1))
-        .expect("shutdown writer");
-    let _ = fs::remove_dir_all(&base);
+    // Measure the Flush reply separately from the first real write. Observe
+    // the first result (including errors) before the worker can retry.
+    let first = published
+        .entered_within_deadline()
+        .then(|| writer.sender.state.lock().unwrap().status.clone());
+    published.release();
+    let flush = writer.flush(Duration::from_secs(1));
+    let shutdown = writer.shutdown(Duration::from_secs(1));
+    assert_lock_release_results(enqueue_time, first, flush, shutdown);
+    let written: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written["frame"], "fast");
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
@@ -793,6 +798,7 @@ fn tc_168_detached_ui_state_writer_flushes_outside_frame_waiting_for_lock_releas
     let base = temp_dir("detached-flush");
     let path = base.join("ui-state.json");
     fs::create_dir_all(&base).expect("create base");
+    let published = WriteGate::after_write(path.clone());
     let lock = acquire_sidecar_lock(&path, Duration::from_millis(10)).expect("hold lock");
 
     let started = Instant::now();
@@ -803,14 +809,36 @@ fn tc_168_detached_ui_state_writer_flushes_outside_frame_waiting_for_lock_releas
         false,
     )
     .expect("admit patch");
-    assert!(started.elapsed() < Duration::from_millis(200));
+    let enqueue_time = started.elapsed();
     drop(lock);
-    flush_ui_state_persistence(&path, Duration::from_secs(1)).expect("flush patch");
-
+    let first = published
+        .entered_within_deadline()
+        .then(|| ui_state_persistence_status(&path));
+    published.release();
+    let flush = flush_ui_state_persistence(&path, Duration::from_secs(1));
+    let shutdown = finish_ui_state_persistence_for_test(&path, Duration::from_secs(1));
+    assert_lock_release_results(enqueue_time, first, flush, shutdown);
     let written: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("read state")).expect("parse state");
     assert_eq!(written["frame"], "enqueued");
-    let _ = fs::remove_dir_all(&base);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+// Keep the first result even if a later retry succeeds. Assert only after
+// releasing the gate and requesting bounded termination on both paths.
+fn assert_lock_release_results(
+    enqueue_time: Duration,
+    first: Option<UiStatePersistenceStatus>,
+    flush: Result<(), String>,
+    shutdown: Result<(), String>,
+) {
+    assert!(enqueue_time < Duration::from_millis(200));
+    let status = first.expect("writer never published its first result");
+    assert_eq!(status.accepted_generation, 1);
+    assert_eq!(status.last_error, None);
+    assert_eq!(status.persisted_generation, 1);
+    flush.expect("flush after lock release");
+    shutdown.expect("join writer");
 }
 
 #[test]
@@ -1782,17 +1810,18 @@ impl WriteGate {
         assert!(gates.insert(path.clone(), Arc::downgrade(&inner)).is_none());
         Self { path, inner }
     }
-    pub(crate) fn wait_entered(&self) {
+    fn entered_within_deadline(&self) -> bool {
         let state = self.inner.state.lock().unwrap();
         let (state, _) = self
             .inner
             .changed
             .wait_timeout_while(state, Duration::from_secs(2), |state| !state.entered)
             .unwrap();
-        let entered = state.entered;
-        drop(state);
+        state.entered
+    }
+    pub(crate) fn wait_entered(&self) {
         assert!(
-            entered,
+            self.entered_within_deadline(),
             "{}",
             if self.inner.after_write {
                 "writer never reached its result-published barrier"
