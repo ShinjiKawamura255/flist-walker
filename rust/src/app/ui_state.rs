@@ -30,6 +30,7 @@ pub(super) struct RuntimeUiState {
     // Invalidate held toolbar actions without copying every pinned path.
     pub(super) pin_revision: u64,
     pub(super) frame_pin_revision: u64,
+    pub(super) painted_preview_focus: bool,
     pub(super) painted_selection: Option<(u64, Option<std::path::PathBuf>)>,
     pub(super) painted_rows: Vec<PaintedResultRow>,
     pub(super) pending_tab_edits: Option<(u64, Vec<egui::Event>)>,
@@ -78,6 +79,7 @@ impl RuntimeUiState {
             pin_revision: 0,
             frame_pin_revision: 0,
             activation: None,
+            painted_preview_focus: false,
             painted_selection: None,
             painted_rows: Vec::new(),
             pending_tab_edits: None,

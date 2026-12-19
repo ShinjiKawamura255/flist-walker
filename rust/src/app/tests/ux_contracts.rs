@@ -2930,3 +2930,74 @@ fn activation_background_filelist_refresh_cannot_reenable_interrupted_results() 
     assert!(rx.try_recv().is_err());
     assert!(!app.selection_activation_enabled());
 }
+
+#[test]
+fn activation_pin_key_after_click_never_pins_previous_row() {
+    use egui::{Event, Key, Modifiers as M};
+    for (key, mods) in [(Key::Tab, M::NONE), (Key::Tab, M::SHIFT), (Key::I, M::CTRL)] {
+        for modifier_click in [false, true] {
+            let scope = test_settings_scope("activation-pin-click");
+            let root = test_root("activation-pin-click");
+            let mut app = scope.app(root.clone(), 50, String::new());
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+            prepare(&mut app, &paths);
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(4);
+            app.shell.worker_bus.action.tx = tx;
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            let pos = text_rect(&gui.idle(&mut app), |s| s.ends_with("beta.txt")).center();
+            let modifiers = if modifier_click {
+                M {
+                    command: true,
+                    ..gui_shortcut_modifiers(false)
+                }
+            } else {
+                M::NONE
+            };
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            gui.frame(
+                &mut app,
+                vec![Event::PointerMoved(pos), click(true)],
+                modifiers,
+            );
+            gui.frame(&mut app, vec![click(false), key_event(key, mods)], mods);
+            gui.frame(&mut app, vec![release_key(key, mods)], M::NONE);
+            assert_eq!(app.shell.runtime.current_row, Some(1));
+            assert!(!app.shell.runtime.pinned_paths.contains(&paths[0]));
+            assert_eq!(
+                app.shell.runtime.pinned_paths.contains(&paths[1]),
+                modifier_click
+            );
+            assert!(rx.try_recv().is_err());
+            gui.frame(&mut app, vec![key_event(Key::Enter, M::NONE)], M::NONE);
+            assert_eq!(rx.try_recv().unwrap().paths, vec![paths[1].clone()]);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn activation_edit_then_pin_does_not_capture_the_pre_edit_row() {
+    use egui::{Event, Key, Modifiers as M};
+    let scope = test_settings_scope("activation-edit-pin");
+    let root = test_root("activation-edit-pin");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    prepare(&mut app, &[root.join("alpha.txt"), root.join("beta.txt")]);
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    gui.ctx
+        .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+    gui.frame(
+        &mut app,
+        vec![Event::Paste("beta".into()), key_event(Key::Tab, M::NONE)],
+        M::NONE,
+    );
+    assert_eq!(app.shell.runtime.query_state.query, "beta");
+    assert!(app.shell.runtime.pinned_paths.is_empty());
+}

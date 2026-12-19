@@ -92,7 +92,13 @@ impl FlistWalkerApp {
 
     pub(in crate::app) fn activation_input_reserved(&self, ctx: &egui::Context) -> bool {
         let updates = &self.shell.features.update.state;
-        self.query_composing(ctx)
+        // A failed reload can remove the document or even clear focus
+        // (worker disconnect) before we process the previous paint's input.
+        (self.shell.ui.painted_preview_focus
+            && (!self.paged_preview_view.controls_focused
+                || (self.paged_preview_for_current().is_none()
+                    && !self.preview_controls_loading_current())))
+            || self.query_composing(ctx)
             || egui::Popup::is_any_open(ctx)
             || self.shell.runtime.query_state.is_history_search_active()
             || self.shell.ui.selection_inspector.is_some()

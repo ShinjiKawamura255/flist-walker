@@ -771,8 +771,8 @@ impl FlistWalkerApp {
                     }
                     return false;
                 }
-                // A release is applied by the widgets after shortcuts. Enter
-                // must not execute the selection painted before this click.
+                // Widgets apply the release after shortcuts. Neither a PIN
+                // nor an activation may capture the pre-click row meanwhile.
                 if matches!(event, Event::PointerButton {
                     button: egui::PointerButton::Primary, pressed: false, ..
                 }) {
@@ -800,8 +800,8 @@ impl FlistWalkerApp {
                 let plain = !modifiers.mac_cmd && (modifiers.matches_exact(Modifiers::NONE)
                     || modifiers.matches_exact(Modifiers::SHIFT));
                 commands.push(match key {
-                    Key::Tab if plain && ambiguous_paste => return false,
-                    Key::I if emacs && ambiguous_paste => return false,
+                    Key::Tab if plain && (editing || ambiguous_paste) => return false,
+                    Key::I if emacs && (editing || ambiguous_paste) => return false,
                     Key::Tab if plain => Command::Pin { tab: !preview },
                     Key::I if emacs => Command::Pin { tab: false },
                     _ if preview => return true,
