@@ -48,8 +48,15 @@ impl Cache {
         // verified by the same read; generation-only slots remain unusable.
         let identity_only = matches!(before, version::Observation::Identity(_));
         let fallback = identity_only.then_some(text);
-        let (mut hit, blocks, payload) = self.parse(size, None, cancel)?;
-        read_frames(&mut self.file, &blocks, payload, &mut hit, cancel)?;
+        let (mut hit, blocks, payload) = self.parse(size, ReadMode::Rows(None), cancel)?;
+        read_frames(
+            &mut self.file,
+            &blocks,
+            payload,
+            &mut hit,
+            ReadMode::Rows(None),
+            cancel,
+        )?;
         if let Some(text) = fallback {
             if hit.kinds.iter().all(|&kind| kind == 0) {
                 if let Some(cache) =

@@ -203,13 +203,15 @@ impl Cache {
         self,
         list: &Path,
         size: usize,
-        query: Option<&str>,
+        mode: ReadMode<'_>,
         cancel: &impl Fn() -> bool,
     ) -> Option<Lookup> {
         let expected = match self.stamp {
             Stamp::Generation(value) => {
-                return verify_generation(list, size, value, || self.decode(size, query, cancel))
-                    .map(Lookup::Cached);
+                return verify_generation(list, size, value, || {
+                    self.decode_for(size, mode, cancel)
+                })
+                .map(Lookup::Cached);
             }
             Stamp::Content(value) => value,
         };
@@ -221,12 +223,12 @@ impl Cache {
         })?;
         let digest: [u8; 32] = hash.finalize().into();
         let hit = (digest == expected)
-            .then(|| self.decode(size, query, cancel))
+            .then(|| self.decode_for(size, mode, cancel))
             .flatten();
         let result = if let Some(hit) = hit {
             Lookup::Cached(hit)
         } else {
-            if cancel() {
+            if cancel() || matches!(mode, ReadMode::Kinds) {
                 return None;
             }
             file.rewind().ok()?;
@@ -241,23 +243,40 @@ impl Cache {
         (version::open(list, size)?.1 == before).then_some(result)
     }
 
-    fn decode(mut self, size: usize, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
-        let (mut hit, blocks, offset) = self.parse(size, q, cancel)?;
-        if self.sections.is_some() && q.is_some() && !blocks.is_empty() {
+    fn decode(self, size: usize, q: Option<&str>, cancel: &impl Fn() -> bool) -> Option<Hit> {
+        self.decode_for(size, ReadMode::Rows(q), cancel)
+    }
+
+    fn decode_for(
+        mut self,
+        size: usize,
+        mode: ReadMode<'_>,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Hit> {
+        let (mut hit, blocks, offset) = self.parse(size, mode, cancel)?;
+        if self.sections.is_some() && matches!(mode, ReadMode::Rows(Some(_))) && !blocks.is_empty()
+        {
             self.file
                 .seek(SeekFrom::Start(self.bytes.len() as u64))
                 .ok()?;
         }
-        read_frames(&mut self.file, &blocks, offset, &mut hit, cancel)?;
+        read_frames(&mut self.file, &blocks, offset, &mut hit, mode, cancel)?;
         (!cancel()).then_some(hit)
     }
 
     fn parse(
         &mut self,
         size: usize,
-        q: Option<&str>,
+        mode: ReadMode<'_>,
         cancel: &impl Fn() -> bool,
     ) -> Option<(Hit, Vec<Frame>, usize)> {
+        let q = match mode {
+            ReadMode::Rows(q) => q,
+            ReadMode::Kinds => {
+                self.kind_digest()?;
+                None
+            }
+        };
         let size = size - self.prefix.len();
         let mut src = &self.bytes[self.prefix.end..self.bytes.len() - 32];
         let flags = take(&mut src, 1)?[0];
@@ -312,7 +331,11 @@ impl Cache {
         let mut hit = Hit {
             portable: self.external.is_some()
                 || (!self.prefix.is_empty() && self.sections.is_some()),
-            text: String::with_capacity(if projected { 0 } else { decoded_size }),
+            text: String::with_capacity(if projected || matches!(mode, ReadMode::Kinds) {
+                0
+            } else {
+                decoded_size
+            }),
             ranges: Vec::new(),
             kinds: Vec::new(),
             projected_total: None,
@@ -438,7 +461,7 @@ impl Cache {
         // inline metadata from an older format into a split directory.
         let ascii = sections.ascii.load(&mut self.file, cancel)?;
         let japanese = sections.japanese.load(&mut self.file, cancel)?;
-        let (_, blocks, _) = self.parse(original.len(), None, cancel)?;
+        let (_, blocks, _) = self.parse(original.len(), ReadMode::Rows(None), cancel)?;
         self.file
             .seek(SeekFrom::Start(self.bytes.len() as u64))
             .ok()?;
@@ -584,8 +607,10 @@ fn read_frames(
     mut frames: &[Frame],
     payload: usize,
     hit: &mut Hit,
+    mode: ReadMode<'_>,
     cancel: &impl Fn() -> bool,
 ) -> Option<()> {
+    let kinds_only = matches!(mode, ReadMode::Kinds);
     let needed: usize = frames.iter().map(|f| f.range.len()).sum();
     let dense = needed * 4 >= payload * 3;
     let mut pos = 0;
@@ -598,7 +623,9 @@ fn read_frames(
         let mut end = first.range.end;
         let mut count = 1;
         for next in &frames[1..] {
-            if !dense && next.range.start - end > 4096 {
+            if (kinds_only && next.range.end - start > 1024 * 1024)
+                || (!dense && next.range.start - end > 4096)
+            {
                 break;
             }
             end = next.range.end;
@@ -625,6 +652,12 @@ fn read_frames(
                 return None;
             }
             frame.block.append(hit, &raw, data)?;
+            // Validate every path as before. Only the row-aligned kinds
+            // survive the frame when the writer is retaining old entries.
+            if kinds_only {
+                hit.text.clear();
+                hit.ranges.clear();
+            }
         }
         frames = &frames[count..];
         pos = end;
