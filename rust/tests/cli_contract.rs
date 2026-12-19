@@ -2837,3 +2837,38 @@ fn tc_172_folder_extension_does_not_highlight_empty_match() {
         assert_eq!(out.stdout, b"foo.rs\n");
     }
 }
+
+#[test]
+fn tc_163_saved_roots_read_error_is_not_empty_or_unconfigured() {
+    for (label, args) in [
+        ("text", vec!["--list-saved-roots"]),
+        ("nul", vec!["--list-saved-roots", "--print0"]),
+        ("select", vec!["--saved-root", "1"]),
+        ("preset", vec!["--save-preset", "test", "--saved-root", "1"]),
+    ] {
+        let (mut command, settings) = cli_command_with_settings(&format!("bad-roots-{label}"));
+        fs::create_dir_all(&settings).unwrap();
+        let path = settings.join(".flistwalker_roots.txt");
+        let original = b"valid\n\xff\n";
+        fs::write(&path, original).unwrap();
+        let output = command.arg("--cli").args(args).output().unwrap();
+        // Root selector failures use 2. Listing is a separate batch operation.
+        assert_eq!(
+            output.status.code(),
+            Some(if label == "select" { 2 } else { 1 }),
+            "{label} {output:?}"
+        );
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("read saved roots"),
+            "{output:?}"
+        );
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+    let (mut command, _) = cli_command_with_settings("missing-roots-empty");
+    let output = command
+        .args(["--cli", "--list-saved-roots"])
+        .output()
+        .unwrap();
+    assert!(output.status.success() && output.stdout.is_empty());
+}

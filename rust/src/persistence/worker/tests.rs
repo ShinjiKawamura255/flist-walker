@@ -2043,3 +2043,55 @@ fn tc_167_registry_policy_change_keeps_accepted_history_on_retry() {
         .unwrap();
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn tc_168_invalid_saved_roots_are_preserved_before_commit() {
+    let base = temp_dir("bad-roots");
+    fs::create_dir_all(&base).unwrap();
+    let path = base.join("state.json");
+    let roots = base.join("roots.txt");
+    fs::write(&path, "{}").unwrap();
+    fs::write(&roots, b"keep\n\xff").unwrap();
+    let result = commit_settings(
+        &path,
+        &[],
+        false,
+        Duration::from_millis(100),
+        SettingsCommitRequest {
+            request_id: 1,
+            patch: UiStatePatch::from_ui_state(&UiState::default()),
+            saved_roots: Some((roots.clone(), "replacement".into())),
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&roots).unwrap(), b"keep\n\xff");
+    assert_eq!(fs::read(&path).unwrap(), b"{}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn tc_168_dangling_saved_roots_link_is_never_an_empty_list() {
+    let base = temp_dir("linked-roots");
+    fs::create_dir_all(&base).unwrap();
+    let path = base.join("state.json");
+    let roots = base.join("roots.txt");
+    let missing = base.join("offline");
+    std::os::unix::fs::symlink(&missing, &roots).unwrap();
+    assert!(crate::persistence::try_read_saved_roots_from_path(&roots).is_err());
+    let result = commit_settings(
+        &path,
+        &[],
+        false,
+        Duration::from_millis(100),
+        SettingsCommitRequest {
+            request_id: 1,
+            patch: UiStatePatch::from_ui_state(&UiState::default()),
+            saved_roots: Some((roots.clone(), "replacement".into())),
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_link(roots).unwrap(), missing);
+    assert!(!path.exists());
+    fs::remove_dir_all(base).unwrap();
+}

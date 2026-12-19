@@ -4852,3 +4852,14 @@ fn tc_165_walker_f6_rejects_an_intervening_root_before_confirmation() {
     assert_eq!(fs::read(other.join("FileList.txt")).unwrap(), b"old-B\n");
     assert_eq!(fs::read(base.join("FileList.txt")).unwrap(), b"parent\n");
 }
+
+#[test]
+fn tc_163_f4_reports_failed_root_read_without_an_empty_picker() {
+    let mut state = TuiState::new("query");
+    state.saved_roots_error = Some("Cannot read saved roots".into());
+    let key = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
+    assert!(matches!(route_key(&mut state, key), KeyAction::Continue));
+    assert!(state.root_picker.is_none());
+    assert_eq!(state.status, "Cannot read saved roots");
+    assert_eq!(state.query, "query");
+}

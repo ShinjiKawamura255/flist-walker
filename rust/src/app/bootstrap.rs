@@ -41,7 +41,7 @@ type LaunchSeedParts = (
     usize,
     String,
     VecDeque<String>,
-    Vec<PathBuf>,
+    std::io::Result<Vec<PathBuf>>,
     Option<PathBuf>,
     bool,
     bool,
@@ -69,7 +69,7 @@ pub(super) struct AppLaunchSeed {
     limit: usize,
     query: String,
     query_history: VecDeque<String>,
-    saved_roots: Vec<PathBuf>,
+    saved_roots: std::io::Result<Vec<PathBuf>>,
     default_root: Option<PathBuf>,
     show_preview: bool,
     ignore_list_enabled: bool,
@@ -362,7 +362,7 @@ impl FlistWalkerApp {
         #[cfg(test)]
         let saved_roots = test_saved_roots_path
             .map(Self::load_saved_roots_from_path)
-            .unwrap_or_default();
+            .unwrap_or_else(|| Ok(Vec::new()));
         #[cfg(not(test))]
         let saved_roots = Self::load_saved_roots();
         AppLaunchSeed {
@@ -486,7 +486,8 @@ impl FlistWalkerApp {
                         browse_dialog_result: None,
                         #[cfg(test)]
                         last_browse_dialog_root: None,
-                        saved_roots,
+                        saved_roots_error: saved_roots.as_ref().err().map(ToString::to_string),
+                        saved_roots: saved_roots.unwrap_or_default(),
                         default_root,
                         manage_list: Default::default(),
                         next_settings_request_id: 1,

@@ -843,9 +843,8 @@ fn resolve_cli_root(args: &Args) -> std::result::Result<PathBuf, String> {
         return resolve_root(&root).map_err(|error| error.to_string());
     }
     if let Some(index) = args.saved_root {
-        let roots = load_persisted_roots_and_history();
+        let roots = crate::persistence::load_saved_roots().map_err(|err| err.to_string())?;
         let root = roots
-            .saved_roots
             .get(index.saturating_sub(1))
             .filter(|_| index != 0)
             .ok_or_else(|| format!("saved root index {index} is not configured"))?;
@@ -957,9 +956,9 @@ fn absolute_stored_path(path: &Path) -> PathBuf {
 
 fn list_saved_roots(args: &Args) -> Result<()> {
     validate_list_saved_roots_args(args).map_err(anyhow::Error::msg)?;
-    let roots = load_persisted_roots_and_history();
+    let roots = crate::persistence::load_saved_roots()?;
     let mut framed_output = Vec::new();
-    for (position, root) in roots.saved_roots.iter().enumerate() {
+    for (position, root) in roots.iter().enumerate() {
         let path = absolute_stored_path(root);
         if args.print0 {
             framed_output.extend_from_slice(&output_path_bytes(&path, Path::new("."), false, true));

@@ -3,7 +3,7 @@ use crate::indexer::{find_filelist_in_first_level, MaxDepth};
 #[cfg(test)]
 use crate::path_utils::output_path_bytes;
 use crate::persistence::{
-    history_persistence_enabled, load_persisted_roots_and_history, AsyncHistoryPersistence,
+    history_persistence_enabled, load_roots_with_status, AsyncHistoryPersistence,
 };
 use crate::runtime_config::current_runtime_config;
 use crate::search::SearchSortMode;
@@ -125,7 +125,7 @@ pub(crate) fn run_cli_tui_with_ignore_source(
     }
     force_tui_color_output(options.color_enabled);
 
-    let persisted_roots_and_history = load_persisted_roots_and_history();
+    let (persisted_roots_and_history, saved_roots_error) = load_roots_with_status();
     let history_enabled = history_persistence_enabled();
     let history_entries = if history_enabled {
         persisted_roots_and_history.query_history
@@ -155,6 +155,7 @@ pub(crate) fn run_cli_tui_with_ignore_source(
                 initial_filelist_root,
                 initial_filelist_discovery,
                 saved_roots,
+                saved_roots_error,
                 options,
                 history_enabled,
                 history_entries,
@@ -223,6 +224,7 @@ fn run_event_loop<W: Write>(
         initial_filelist_root,
         initial_filelist_discovery,
         saved_roots,
+        saved_roots_error,
         options,
         history_enabled,
         history_entries,
@@ -236,6 +238,7 @@ fn run_event_loop<W: Write>(
     state.tab_pin_moves_to_next_row = runtime_config.tab_pin_moves_to_next_row;
     state.root = root.clone();
     state.saved_roots = saved_roots;
+    state.saved_roots_error = saved_roots_error;
     state.runtime_options = TuiRuntimeOptions::from_startup(options);
     state.max_depth = options.max_depth;
     state.follow_links = options.follow_links;

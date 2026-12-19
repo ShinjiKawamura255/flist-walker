@@ -249,7 +249,9 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                         .manage_list
                         .draft_roots
                         .clone();
-                    if roots.is_empty() {
+                    if let Some(error) = &app.shell.features.root_browser.saved_roots_error {
+                        ui.label(error);
+                    } else if roots.is_empty() {
                         ui.label("No saved roots");
                     }
                     for (index, root) in roots.iter().enumerate() {

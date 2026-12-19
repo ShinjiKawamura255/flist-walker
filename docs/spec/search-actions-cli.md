@@ -116,6 +116,7 @@
 - MUST: `print` は `--color` 未指定、非 TTY の `--color`/`--color auto`、および `--color never` で既存 path-only stdout framing を維持する。色が有効な場合は GUI/TUI と同じクエリ解釈による一致文字列だけを ANSI でハイライトし、非一致部分を装飾してはならない。`--color always` は TTY 判定を上書きする。non-print action は stdout に result path を書かず、progress、diagnostic、partial summary を stderr に書く。non-print action と `--absolute` または `--print0` の組合せは argument error とする。
 - MUST: action/root option の argument または組合せ error は exit 2、authorization/executor/partial failure は exit 1、cancellation は exit 130 とする。no match は既存どおり exit 0、`--fail-no-match` 指定時だけ exit 1 とする。preflight authorization failure は backend 呼び出し 0 件とする。
 - MUST: root selector は `--root PATH`、`--use-default-root`、`--saved-root INDEX` の高々 1 つとする。saved-root index は `--list-saved-roots` の one-based order とし、selector 無しは current-directory behavior を維持する。無効 default/index は indexing 前に exit 2 とする。
+- 保存済みルート一覧が存在しないときは空として扱う。読込不能や不正な UTF-8 では標準出力に候補を出さず、一覧表示とプリセット保存は終了コード 1、検索・作成・TUI 起動での番号指定は 2 とし、標準エラーに原因を示す。TUI は F4 で読込失敗を知らせる（TC-163）。
 - MUST: `--list-saved-roots` は exclusive batch operation とし、indexing/action/write を行わない。通常は one-based index と absolute stored path を newline で、`--print0` では path-only record を NUL で出力する。
 - MUST: `--create-filelist` は query search/action/listing と排他的であり、non-default search/filter/sort option を拒否する。`--overwrite-filelist` と `--propagate-ancestors` は `--create-filelist` を必要とし、root selector は有効である。
 - MUST: batch CLI の既定出力は root 相対 path の改行区切りとし、スコアや ANSI 装飾を付加してはならない。既定の一致なしは stdout 空・exit 0 とする。

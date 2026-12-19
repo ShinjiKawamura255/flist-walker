@@ -491,6 +491,7 @@ pub(super) struct EventLoopContext<'a> {
     pub(super) root: PathBuf,
     pub(super) initial_filelist_root: Arc<FileListRoot>,
     pub(super) initial_filelist_discovery: FileListDiscoveryOwnership,
+    pub(super) saved_roots_error: Option<String>,
     pub(super) saved_roots: Vec<PathBuf>,
     pub(super) options: &'a CliTuiOptions,
     pub(super) history_enabled: bool,

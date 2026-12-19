@@ -57,6 +57,20 @@ where
     let mut roots_rollback = None;
     if let Some((roots_path, roots_text)) = request.saved_roots.as_ref() {
         let previous = read_optional_file(roots_path)?;
+        if previous.is_none() && !crate::persistence::paths::saved_roots_missing(roots_path) {
+            return Err(std::io::Error::other(
+                "Cannot verify saved roots. Check the file and restart.",
+            ));
+        }
+        if previous
+            .as_deref()
+            .is_some_and(|bytes| std::str::from_utf8(bytes).is_err())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Cannot replace saved roots with invalid UTF-8. Repair the file and restart.",
+            ));
+        }
         if let Err(error) = write_atomic(roots_path, roots_text.as_bytes()) {
             if atomic_write_replaced_destination(&error) {
                 if let Err(rollback_error) =

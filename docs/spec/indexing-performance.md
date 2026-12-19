@@ -7,6 +7,7 @@
 ### Requirements
 - MUST: FileList 優先モード有効時のみ、検索ルート直下で `FileList.txt` と `filelist.txt` を検出する。
 - MUST: 両方ある場合は `FileList.txt` を優先する。
+- 親一覧に改名前の表記が残っていても、大小文字の異なるフォルダーが同じ実体だと確認できれば新しい子一覧で置換する。大小文字を区別する別のフォルダーや、リンク経由の別名はまとめない（TC-161）。
 - 一覧中の別名一覧は同じ階層の候補を置換しない。明示参照された下位フォルダーの新しい一覧だけがその配下を置換できる（[TC-161](../../rust/src/indexer/tests/mod.rs) の `tc_161_same_directory_list_is_never_a_subtree_override`）。
 - MUST: 上記2名が無い場合、`filelist.txt` と大文字小文字のみ異なるファイル名（例: `FILELIST.TXT`）をルート直下から検出対象に含める。
 - MUST: 上記の非canonical名が複数存在できるfilesystemでは、case-sensitiveなファイル名の辞書順で最初の候補を選ぶ。`read_dir` の列挙順へ依存してはならず、読み込みとFileList作成の既存target選択は同じ `FileList.txt`、`filelist.txt`、非canonical辞書順の優先規則を使う。
