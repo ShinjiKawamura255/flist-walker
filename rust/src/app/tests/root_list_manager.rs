@@ -1,7 +1,26 @@
+use super::support::settle_settings_commit;
 use super::*;
 use crate::app::worker::protocol::{RootValidationIntent, RootValidationResponse, ValidatedRoot};
 use crate::app::{PendingSettingsCommit, PendingSettingsOperation};
 use std::sync::mpsc;
+
+fn assert_root_commit_persisted(app: &FlistWalkerApp) {
+    assert_eq!(
+        crate::persistence::read_saved_roots_from_path(
+            &app.persistence_saved_roots_file_path().unwrap()
+        ),
+        app.shell.features.root_browser.saved_roots
+    );
+    let json = fs::read(app.persistence_ui_state_file_path().unwrap()).unwrap();
+    let persisted: UiState = serde_json::from_slice(&json).unwrap();
+    assert_eq!(
+        persisted
+            .default_root
+            .map(PathBuf::from)
+            .map(normalize_windows_path_buf),
+        app.shell.features.root_browser.default_root
+    );
+}
 
 fn settle_root_validation(app: &mut FlistWalkerApp) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -10,18 +29,6 @@ fn settle_root_validation(app: &mut FlistWalkerApp) {
         assert!(
             std::time::Instant::now() < deadline,
             "root validation worker did not settle"
-        );
-        std::thread::yield_now();
-    }
-}
-
-fn settle_settings_commit(app: &mut FlistWalkerApp) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.settings_commit_in_progress() {
-        app.poll_settings_commit_response();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "settings persistence worker did not settle"
         );
         std::thread::yield_now();
     }
@@ -471,7 +478,7 @@ fn manage_root_list_apply_commits_added_and_removed_roots() {
 fn manage_root_list_ok_applies_and_closes() {
     let settings = test_settings_scope("manage-root-list-ok-settings");
     let root = test_root("manage-root-list-ok");
-    let saved = root.join("saved");
+    let saved = normalize_windows_path_buf(root.join("saved"));
     let added = root.join("added");
     fs::create_dir_all(&saved).expect("create saved");
     fs::create_dir_all(&added).expect("create added");
@@ -495,6 +502,7 @@ fn manage_root_list_ok_applies_and_closes() {
         .iter()
         .any(|path| path_key(path) == path_key(&added_canonical)));
     assert!(!app.shell.features.root_browser.manage_list.open);
+    assert_root_commit_persisted(&app);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -814,6 +822,7 @@ fn manage_root_list_editing_default_root_follows_replacement_on_apply() {
         app.shell.features.root_browser.default_root,
         Some(replacement_canonical)
     );
+    assert_root_commit_persisted(&app);
     let _ = fs::remove_dir_all(&root);
 }
 

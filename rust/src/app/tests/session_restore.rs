@@ -1,19 +1,8 @@
+use super::support::settle_settings_commit;
 use super::*;
 
 fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn settle_settings_commit(app: &mut FlistWalkerApp) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while app.settings_commit_in_progress() {
-        app.poll_settings_commit_response();
-        assert!(
-            std::time::Instant::now() < deadline,
-            "settings persistence worker did not settle"
-        );
-        std::thread::yield_now();
-    }
 }
 
 #[test]

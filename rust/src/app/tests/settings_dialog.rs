@@ -1,3 +1,4 @@
+use super::support::wait_for_settings_settlement;
 use super::*;
 use crate::app::render::RenderCommand;
 use crate::app::settings_dialog::SettingsView;
@@ -56,25 +57,6 @@ fn settings_wait_diagnostics(app: &FlistWalkerApp, deadline: Instant) -> String 
         app.settings_dialog.generation,
         Instant::now().saturating_duration_since(deadline).as_millis(),
     )
-}
-
-fn wait_for_settings_settlement(
-    deadline: Instant,
-    mut poll_pending: impl FnMut() -> bool,
-    mut now: impl FnMut() -> Instant,
-    mut idle: impl FnMut(),
-) -> bool {
-    loop {
-        // A poll that already consumed the response settles the wait, even
-        // at the deadline. The caller still checks the actual save outcome.
-        if !poll_pending() {
-            return true;
-        }
-        if now() >= deadline {
-            return false;
-        }
-        idle();
-    }
 }
 
 fn settings_watchdog(app: &FlistWalkerApp) -> Duration {
