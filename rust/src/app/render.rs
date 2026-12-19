@@ -711,6 +711,7 @@ impl FlistWalkerApp {
 
     pub(super) fn top_action_enabled(&self, label: &str) -> bool {
         match label {
+            "Open / Execute" => self.selection_activation_enabled(),
             "Stop Indexing" => self
                 .shell
                 .tabs
@@ -788,7 +789,14 @@ impl FlistWalkerApp {
         }
         // Handle app shortcuts before widget rendering so Tab is not consumed by egui focus traversal.
         self.shell.ui.frame_pin_revision = self.shell.ui.pin_revision;
+        // Preserve input ownership even if a shortcut closes its modal or commits IME.
+        self.shell.ui.activation = Some(super::ui_state::ActivationFrame {
+            source_tab: self.current_tab_id(),
+            blocked: self.activation_input_reserved(&ctx),
+            consumed: false,
+        });
         self.handle_shortcuts(&ctx);
+        self.reserve_activation_input(&ctx);
         // Register the modal layer before background widgets so first-frame input cannot leak.
         let previous_update_failure_visible = self
             .shell
@@ -844,11 +852,13 @@ impl FlistWalkerApp {
                 render_dialogs::render_update_dialog(self, &ctx);
             }
         }
+        self.reserve_activation_input(&ctx);
         self.render_central_panel(ui);
         if !choosing_update && !previous_update_failure_visible && !update_install_failure_visible {
             render_dialogs::render_manage_root_list_dialog(self, &ctx);
         }
         self.dispatch_render_commands(&ctx);
+        self.shell.ui.activation = None;
         // egui resolves Tab traversal using the modal layer of the previous
         // pass. Only constrain focus while a popup is still open.
         if egui::Popup::is_any_open(&ctx) {
@@ -859,6 +869,14 @@ impl FlistWalkerApp {
             }
         }
         self.maybe_save_ui_state(false);
+    }
+
+    fn reserve_activation_input(&mut self, ctx: &egui::Context) {
+        if self.activation_input_reserved(ctx) {
+            if let Some(frame) = self.shell.ui.activation.as_mut() {
+                frame.blocked = true;
+            }
+        }
     }
 
     pub(super) fn results_scroll_enabled(preview_resize_in_progress: bool) -> bool {
@@ -961,16 +979,20 @@ impl FlistWalkerApp {
                 }
                 // A deferred tab change can precede a toolbar command in this
                 // same queue. Revalidate again just before using the live row.
-                RenderCommand::TopAction(
-                    RenderTopActionCommand::ExecuteSelected
-                    | RenderTopActionCommand::CopySelectedPaths,
-                ) if source_tab != self.current_tab_id()
-                    || self.shell.ui.frame_pin_revision != self.shell.ui.pin_revision
-                    || !self.selection_matches_paint() =>
+                RenderCommand::TopAction(RenderTopActionCommand::ExecuteSelected)
+                    if source_tab != self.current_tab_id() =>
+                {
+                    continue
+                }
+                RenderCommand::TopAction(RenderTopActionCommand::CopySelectedPaths)
+                    if source_tab != self.current_tab_id()
+                        || self.shell.ui.frame_pin_revision != self.shell.ui.pin_revision
+                        || !self.selection_matches_paint() =>
                 {
                     continue
                 }
                 RenderCommand::TopAction(RenderTopActionCommand::ExecuteSelected) => {
+                    self.reserve_activation_input(ctx);
                     self.execute_selected();
                 }
                 RenderCommand::TopAction(RenderTopActionCommand::CopySelectedPaths) => {

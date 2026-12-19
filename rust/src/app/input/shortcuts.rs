@@ -679,6 +679,15 @@ impl FlistWalkerApp {
             || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     }
 
+    fn confirm_history_input(&mut self, ctx: &egui::Context) {
+        // The history editor refreshes its candidates during rendering.
+        if ctx.input(|i| i.events.iter().any(|event| self.query_edit_event(event))) {
+            self.queue_top_action("Apply History");
+        } else {
+            self.accept_history_search();
+        }
+    }
+
     fn query_edit_event(&self, event: &egui::Event) -> bool {
         use egui::{Event, Key, Modifiers};
         match event {
@@ -699,15 +708,6 @@ impl FlistWalkerApp {
             }
             _ => false,
         }
-    }
-
-    fn awaiting_result_row(&self) -> bool {
-        self.shell.runtime.pinned_paths.is_empty()
-            && (self.shell.search.in_progress()
-                || self.active_entry_filter_pending()
-                || self.shell.worker_bus.sort.in_progress
-                || self.shell.runtime.query_state.sort_failed
-                || self.current_search_error().is_some())
     }
 
     // Apply changes to the selection and activation in input order. Later
@@ -841,8 +841,6 @@ impl FlistWalkerApp {
             && self.current_row_matches_paint();
         let copy_allowed = commands.iter().any(|cmd| matches!(cmd, Command::Copy))
             && self.selection_matches_paint();
-        // Repeats were consumed above. Coalesce distinct accepts within a pass.
-        let mut activated = false;
         for command in commands {
             if self.shell.runtime.query_state.is_history_search_active() {
                 match command {
@@ -852,7 +850,7 @@ impl FlistWalkerApp {
                         break;
                     }
                     Command::Activate { .. } => {
-                        self.accept_history_search();
+                        self.confirm_history_input(ctx);
                         break;
                     }
                     Command::Copy
@@ -882,12 +880,7 @@ impl FlistWalkerApp {
                 Command::Last => self.move_to_last_row(),
                 Command::Clear => self.clear_query_and_selection(),
                 Command::Activate { reveal, editing } => {
-                    if editing || self.awaiting_result_row() {
-                        self.set_notice("Check the new results and confirm again.");
-                    } else if !activated && self.selection_matches_paint() {
-                        self.execute_selected_for_activation(reveal);
-                    }
-                    activated = true;
+                    self.activate_from_key(reveal, editing);
                 }
                 Command::Pin { tab } => {
                     if initial_selection_matches && self.row_destination_matches_paint() {
@@ -992,6 +985,9 @@ impl FlistWalkerApp {
             }
         }
         if self.consume_ctrl_w_search_edit(ctx, query_focused) || switched || composing {
+            if let Some(frame) = self.shell.ui.activation.as_mut() {
+                frame.blocked = true;
+            }
             return;
         }
         // History takes ownership of this frame's auxiliary result shortcuts.
@@ -1040,7 +1036,7 @@ impl FlistWalkerApp {
                 self.cancel_history_search();
             }
             if self.consume_gui_accept(ctx) {
-                self.accept_history_search();
+                self.confirm_history_input(ctx);
             }
             if query_focused {
                 ctx.memory_mut(|m| m.request_focus(self.shell.ui.query_input_id));

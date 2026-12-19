@@ -834,7 +834,7 @@ impl FlistWalkerApp {
         if root_changed {
             self.apply_root_change_direct(new_root);
         } else if requires_reindex {
-            self.request_index_refresh();
+            self.request_filter_refresh(false);
         } else {
             self.shell.worker_bus.sort.clear_request();
             self.shell.runtime.result_sort_mode = sort_mode;

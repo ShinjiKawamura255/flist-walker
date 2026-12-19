@@ -1491,8 +1491,15 @@ impl FlistWalkerApp {
         }
         let default_ignore_changed =
             self.shell.ui.ignore_default() != self.shell.ui.ignore_list_enabled;
-        let requires_default_walk_reindex =
-            !self.shell.runtime.max_depth.is_unlimited() || self.shell.runtime.follow_links;
+        let requires_default_walk_reindex = !self.shell.runtime.max_depth.is_unlimited()
+            || self.shell.runtime.follow_links
+            || self.shell.runtime.query_state.activation_index_floor
+                > self
+                    .shell
+                    .runtime
+                    .freshness
+                    .as_ref()
+                    .map_or(0, |snapshot| snapshot.request_id);
         let id = self.shell.tabs.take_next_tab_id();
         let tab = AppTabState::new_tab_from_shell(self, id);
         let previous_active = self.shell.tabs.active_tab_index();
@@ -1529,7 +1536,7 @@ impl FlistWalkerApp {
             self.apply_entry_filters(false);
         }
         if requires_default_walk_reindex {
-            self.request_index_refresh();
+            self.request_filter_refresh(false);
         }
         // Inherited results produce no index/search completion event. Start their
         // display work explicitly, after any reindex has established its epoch.

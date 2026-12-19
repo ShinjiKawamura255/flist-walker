@@ -31,7 +31,7 @@ impl FlistWalkerApp {
             "Tab / Shift+Tab — Keep toggling the current row pin".to_string(),
             "".to_string(),
             "Selection and actions".to_string(),
-            "Enter — Open or execute the current row and pinned items".to_string(),
+            "Enter — Open or execute pinned items, or the current row if none are pinned".to_string(),
             "Shift+Enter — Reveal the current row or pinned items in their folders".to_string(),
             "Tab / Shift+Tab — Toggle pin on the current row".to_string(),
             format!("{primary}+click — Toggle a result pin (configurable in Settings; enabled by default)"),

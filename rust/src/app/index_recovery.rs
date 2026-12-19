@@ -101,6 +101,9 @@ impl FlistWalkerApp {
         workflow
             .pending_index_completion_notices
             .retain(|_, pending| pending.tab_id != tab_id);
+        if let Some(index) = self.find_tab_index_by_id(tab_id) {
+            self.guard_interrupted_tab_results(index);
+        }
         self.shell.search.clear_for_tab(tab_id);
         let active = self.current_tab_id() == Some(tab_id);
         if active {

@@ -159,7 +159,33 @@ impl FlistWalkerApp {
         self.shell.indexing.refresh_after_pending_finish = Some(mode);
     }
 
+    pub(super) fn guard_interrupted_results(&mut self) {
+        if self.shell.search.in_progress()
+            || self.shell.search.pending_request_id().is_some()
+            || self.shell.worker_bus.sort.in_progress
+            || self.active_entry_filter_pending()
+        {
+            self.shell.runtime.query_state.activation_index_floor =
+                self.shell.indexing.next_request_id;
+        }
+    }
+
+    pub(super) fn guard_interrupted_tab_results(&mut self, index: usize) {
+        if index == self.shell.tabs.active_tab {
+            self.guard_interrupted_results();
+        } else if let Some(tab) = self.shell.tabs.get_mut(index) {
+            if tab.search_in_progress
+                || tab.pending_request_id.is_some()
+                || tab.result_state.sort_in_progress
+                || tab.index_state.build.active_filter.is_some()
+            {
+                tab.query_state.activation_index_floor = self.shell.indexing.next_request_id;
+            }
+        }
+    }
+
     fn request_index_refresh_with_mode(&mut self, mode: super::PendingIndexRefreshMode) {
+        self.guard_interrupted_results();
         if self
             .current_tab_id()
             .is_some_and(|tab| !self.shell.indexing.index_start_admitted(tab))
@@ -343,6 +369,7 @@ impl FlistWalkerApp {
             }
             return;
         }
+        self.guard_interrupted_tab_results(tab_index);
         if !self.try_retire_tab_index_build_resources(tab_index) {
             if let Some(tab) = self.shell.tabs.get_mut(tab_index) {
                 tab.index_state.refresh_after_pending_finish = Some(mode);
@@ -463,6 +490,15 @@ impl FlistWalkerApp {
         self.set_notice(notice.clone());
     }
 
+    pub(super) fn request_filter_refresh(&mut self, preserve_sort: bool) {
+        self.shell.runtime.query_state.activation_index_floor = self.shell.indexing.next_request_id;
+        if preserve_sort {
+            self.request_index_refresh_preserving_sort();
+        } else {
+            self.request_index_refresh();
+        }
+    }
+
     pub(super) fn maybe_reindex_from_filter_toggles(
         &mut self,
         use_filelist_changed: bool,
@@ -498,11 +534,7 @@ impl FlistWalkerApp {
             if user_changed_filter {
                 self.shell.tabs.mark_active_tab_meaningfully_engaged();
             }
-            if ignore_list_changed && !use_filelist_changed && !files_changed && !dirs_changed {
-                self.request_index_refresh_preserving_sort();
-            } else {
-                self.request_index_refresh();
-            }
+            self.request_filter_refresh(ignore_list_changed && !source_or_kind_changed);
         }
     }
 
