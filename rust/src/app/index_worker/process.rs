@@ -515,6 +515,11 @@ impl ChildSink {
             .transpose()
             .map_err(|_| ())?;
         self.emit(Event::Snapshot {
+            warnings: self
+                .walked_root
+                .get()
+                .map(|(w, _)| w.warnings.clone())
+                .unwrap_or_default(),
             reusable_walker: self
                 .walked_root
                 .get()

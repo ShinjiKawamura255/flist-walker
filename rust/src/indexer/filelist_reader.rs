@@ -944,7 +944,7 @@ fn read_stream(
     } else {
         batch_query.and_then(required_subsequence)
     };
-    if (both || selection.required.is_some()) && max_depth.is_unlimited() {
+    if both || (selection.required.is_some() && max_depth.is_unlimited()) {
         let projection = if both {
             batch_query
         } else {
@@ -958,7 +958,9 @@ fn read_stream(
                         anyhow::bail!("superseded");
                     }
                     if both {
-                        on_entry(FileListRow::Entry(path, hint));
+                        if max_depth.includes_path(root, &path) {
+                            on_entry(FileListRow::Entry(path, hint));
+                        }
                     } else if selection.possible(&path, root) {
                         if let Some(is_dir) = selection.live_kind(&path) {
                             selection.emit_typed(path, is_dir, root, &mut on_entry);

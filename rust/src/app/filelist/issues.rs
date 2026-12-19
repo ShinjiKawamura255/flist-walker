@@ -14,6 +14,8 @@ pub(super) enum Choice {
 fn title(info: &Info) -> &'static str {
     if info.paused {
         "FileList update error"
+    } else if !info.warnings.is_empty() {
+        "FileList scan warning"
     } else {
         "FileList settings warning"
     }
@@ -25,7 +27,7 @@ fn status(info: &Info) -> &'static str {
     } else if !info.enabled {
         "Automatic updates are off."
     } else if !info.approved {
-        "This PC is read-only."
+        "Automatic updates are off on this PC."
     } else {
         "Automatic updates remain enabled."
     }
@@ -82,6 +84,28 @@ fn icon(ui: &mut egui::Ui, info: &Info) -> egui::Response {
     response
 }
 
+pub(super) fn scan_details(ui: &mut egui::Ui, info: &Info) {
+    if info.warnings.is_empty() {
+        return;
+    }
+    ui.label(format!(
+        "{} scan warnings. Previous entries retained where available.",
+        info.warnings.len()
+    ));
+    if ui.button("Copy details").clicked() {
+        ui.ctx().copy_text(
+            info.warnings
+                .iter()
+                .map(|w| format!("{} — {}", w.path, w.reason))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    for w in &info.warnings {
+        ui.label(format!("{} — {}", w.path, w.reason));
+    }
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -89,12 +113,12 @@ pub(super) fn show(
     info: &Info,
     changed: bool,
 ) -> Option<Choice> {
-    let Some(first) = info
+    let first = info
         .problems
         .iter()
         .find(|p| p.error)
-        .or_else(|| info.problems.first())
-    else {
+        .or_else(|| info.problems.first());
+    if first.is_none() && info.warnings.is_empty() {
         egui::Popup::close_id(ui.ctx(), id);
         return None;
     };
@@ -106,7 +130,14 @@ pub(super) fn show(
         response.on_hover_ui(|ui| {
             ui.set_max_width(330.);
             ui.strong(title(info));
-            explain(ui, first, true);
+            if let Some(first) = first {
+                explain(ui, first, true);
+            } else {
+                ui.label(format!(
+                    "{} scan warnings. Click to view unreadable paths.",
+                    info.warnings.len()
+                ));
+            }
             ui.label(status(info));
             ui.label("Click for details.");
         });
@@ -128,6 +159,7 @@ pub(super) fn show(
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new(normalize_path_for_display(path)).weak());
+                    scan_details(ui, info);
                     for problem in &info.problems {
                         ui.separator();
                         explain(ui, problem, false);

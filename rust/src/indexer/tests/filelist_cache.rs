@@ -1139,3 +1139,56 @@ fn tc165_cancel_during_large_backup_preserves_original() {
     assert_eq!(report.exit_code(), 130);
     assert_eq!(fs::read(list).unwrap(), prior);
 }
+
+#[test]
+fn tc_165_partial_creation_and_rebuild_preserve_known_kinds() {
+    use crate::entry::EntryKind;
+    let tmp = TempDir::new("partial-kind");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let denied = || auto::Warning {
+        path: "blocked".into(),
+        reason: "Access denied".into(),
+    };
+    cache::with_test_dir(&root.join("local"), || {
+        let save = |snapshot: &WalkSnapshot| {
+            let plan = plan_snapshot(
+                &root,
+                snapshot,
+                FileListWriteOptions {
+                    allow_root_overwrite: true,
+                    propagate_to_ancestors: false,
+                },
+                &|| false,
+            )
+            .unwrap();
+            let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+            assert_eq!(report.status, FileListWriteStatus::Completed);
+            assert_eq!(skip, None);
+        };
+        let mut fresh = WalkSnapshot::for_root(&root).unwrap();
+        for n in 0..11000 {
+            fresh.push(
+                root.join(format!("public/document_{n:06}_test.txt")),
+                Some(EntryKind::file()),
+            );
+        }
+        fresh.walked.as_mut().unwrap().warnings.push(denied());
+        save(&fresh);
+        assert!(fs::read_to_string(&list)
+            .unwrap()
+            .lines()
+            .any(|l| l == "blocked"));
+        fresh.walked.as_mut().unwrap().warnings.clear();
+        fresh.push(root.join("blocked/old"), Some(EntryKind::link_unknown()));
+        fresh.push(root.join("blocked2/remove"), Some(EntryKind::file()));
+        save(&fresh);
+        fresh.retain(|p| !p.ends_with("old") && !p.ends_with("remove"));
+        fresh.walked.as_mut().unwrap().warnings.push(denied());
+        save(&fresh);
+        let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+        let row = hit.rows(&root).find(|(p, _)| p.ends_with("old")).unwrap();
+        assert_eq!(row.1.unwrap().display, EntryKind::link_unknown().display);
+        assert!(!hit.paths(&root).any(|p| p.ends_with("remove")));
+    });
+}

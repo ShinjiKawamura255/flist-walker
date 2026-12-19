@@ -7,7 +7,7 @@ pub(super) enum FileListUiCommand {
 }
 
 pub(super) enum FileListWorkerCommand {
-    Start(FileListRequest),
+    Start(Box<FileListRequest>),
 }
 
 pub(super) enum FileListAppCommand {
@@ -38,11 +38,21 @@ impl FlistWalkerApp {
                     self.set_notice(notice);
                 }
                 FileListCommand::Worker(FileListWorkerCommand::Start(req)) => {
+                    let req = *req;
+                    #[cfg(test)]
+                    let req = {
+                        let mut req = req;
+                        req.profile = self
+                            .test_settings_paths
+                            .as_ref()
+                            .and_then(|p| p.ui_state.parent().map(std::path::Path::to_owned));
+                        req
+                    };
                     let discard_only = matches!(req.phase, FileListRequestPhase::Discard);
                     if let Err(error) = self.shell.worker_bus.filelist.tx.send(req) {
                         // A reused snapshot is still held by the active tab.
                         if let Some(
-                            input @ (FileListInput::Paths(_) | FileListInput::Dedicated(_)),
+                            input @ (FileListInput::Paths(_) | FileListInput::Dedicated { .. }),
                         ) = error.0.entries
                         {
                             self.stage_filelist_snapshot_reclaim(input);

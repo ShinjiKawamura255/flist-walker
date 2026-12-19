@@ -73,6 +73,7 @@ impl FlistWalkerApp {
         path: PathBuf,
         count: usize,
         cache_skip: Option<crate::indexer::CacheSkip>,
+        scan_warning: String,
     ) {
         if matches!(
             context.root_scope,
@@ -118,7 +119,7 @@ impl FlistWalkerApp {
         match context.root_scope {
             FileListResponseScope::PreviousRoot => {
                 let completion_notice = format!(
-                    "Created {}: {} entries (previous root){warning} · {cache}",
+                    "Created {}: {} entries (previous root){warning}{scan_warning} · {cache}",
                     path.display(),
                     count
                 );
@@ -141,7 +142,7 @@ impl FlistWalkerApp {
             }
             FileListResponseScope::CurrentRoot => {
                 let completion_notice = format!(
-                    "Created {}: {} entries{warning} · {cache}",
+                    "Created {}: {} entries{warning}{scan_warning} · {cache}",
                     path.display(),
                     count
                 );
@@ -272,6 +273,7 @@ impl FlistWalkerApp {
                     path,
                     count,
                     cache_skip,
+                    warning,
                 } => {
                     let Some((context, commands)) = self
                         .shell
@@ -282,7 +284,9 @@ impl FlistWalkerApp {
                         continue;
                     };
                     self.dispatch_filelist_commands(commands);
-                    self.handle_filelist_finished_response(context, root, path, count, cache_skip);
+                    self.handle_filelist_finished_response(
+                        context, root, path, count, cache_skip, warning,
+                    );
                 }
                 FileListResponse::Failed {
                     request_id,

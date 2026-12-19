@@ -11,7 +11,9 @@ use std::time::Duration;
 
 mod inspection;
 mod lease;
+mod local;
 mod location;
+pub(crate) use local::{save_warnings, Warning, MAX_WARNINGS};
 mod policy;
 pub(in crate::indexer) mod refresh;
 pub(crate) use inspection::Info;
@@ -172,7 +174,8 @@ fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -
         target.content = text.into_bytes();
     }
     let prior = target.prior.bytes.as_deref().unwrap_or_default();
-    let policy = Policy::parse(prior);
+    let mut policy = Policy::parse(prior);
+    policy.partial = target.partial;
     ensure!(
         !policy.invalid,
         "Fix malformed FileList directives before enabling updates"
@@ -267,6 +270,14 @@ pub(crate) struct Outcome {
     pub info: Info,
     pub refresh: bool,
     pub message: String,
+}
+
+pub(crate) fn enable_local(profile: &Path, root: &Path) -> Result<()> {
+    ensure!(profile.is_absolute(), "Missing settings directory");
+    let permit = permit_path(profile, root);
+    fs::create_dir_all(permit.parent().unwrap())?;
+    crate::fs_atomic::write_bytes_atomic(&permit, b"allow")?;
+    Ok(())
 }
 
 fn permit_path(profile: &Path, root: &Path) -> PathBuf {
@@ -394,8 +405,7 @@ fn run_checked(
         Action::Permit(enable) => {
             ensure!(!cancel(), "Canceled");
             if enable {
-                fs::create_dir_all(permit.parent().unwrap())?;
-                crate::fs_atomic::write_bytes_atomic(&permit, b"allow")?;
+                enable_local(profile, &root)?;
             } else {
                 revoke_permission(&permit, |path| fs::remove_file(path))
                     .context("Could not revoke update permission on this PC")?;
@@ -410,9 +420,12 @@ fn run_checked(
         }
         _ => {}
     }
+    let manual_off =
+        matches!(&action, Action::Update { now: true, expected } if !expected.approved);
+    let authorize = || permitted(&permit).ok() == Some(!manual_off);
     if let Action::Update { now, ref expected } = action {
         ensure!(
-            permitted(&permit)?,
+            authorize() && (now || expected.approved),
             "This PC is not authorized to update this folder"
         );
         if !now && !expected.due() {
@@ -460,6 +473,8 @@ fn run_checked(
     );
     let mut scan_check = None;
     let message: String;
+    let mut warnings = Vec::new();
+    let mut activate = false;
     let mut reuse = None;
     if let Action::SetInterval { hours, expected } = action {
         ensure!(
@@ -472,12 +487,13 @@ fn run_checked(
                 && p.matches(original)
                 && expected.modified == target.prior.modified
                 && expected.digest == p.digest
-                && expected.hours == p.hours(&root),
+                && expected.hours == local::hours(&permit, &p, &root)?,
             "FileList changed. Recheck the settings before saving."
         );
-        p.interval = Some(hours);
-        target.content = p.render(&root, true, original, body)?;
-        message = "FileList update interval saved".into();
+        ensure!(!cancel() && claim.current(), "Canceled or lock lost");
+        revalidate_filelist_target(&target)?;
+        local::save_hours(&permit, hours)?;
+        return finish(status()?, false, "Update interval saved on this PC");
     } else if let Action::Configure { enable, reviewed } = action {
         if enable {
             ensure!(
@@ -489,6 +505,7 @@ fn run_checked(
             !p.invalid,
             "Fix duplicate or malformed directives in the FileList"
         );
+        activate = enable && !p.enabled;
         target.content = p.render(&root, enable, original, body)?;
         message = if enable {
             "FileList auto-update enabled".into()
@@ -505,12 +522,15 @@ fn run_checked(
             Ok(time) => time,
             Err(reason) => return finish(status()?, false, reason),
         };
-        let current = Info {
+        let mut current = Info {
             resolved_root: root.clone(),
             enabled: p.enabled,
             approved: permitted(&permit)?,
-            paused: p.invalid || !p.matches(original),
-            hours: p.hours(&root),
+            paused: p.invalid || (p.enabled && !p.matches(original)),
+            hours: local::hours(&permit, &p, &root)?,
+            partial: p.partial,
+            partial_at: None,
+            warnings: Vec::new(),
             problems: p.problems.clone(),
             checked,
             check_error: None,
@@ -518,6 +538,14 @@ fn run_checked(
             digest: p.digest.clone(),
             reviewed: None,
         };
+        local::restore(&permit, &mut current)?;
+        if now
+            && !p.enabled
+            && !p.invalid
+            && expected.reviewed == Some(Sha256::digest(original).into())
+        {
+            current.reviewed = expected.reviewed;
+        }
         if current != expected || (!now && !current.due()) {
             let info = if current.paused || !current.enabled {
                 status()?
@@ -540,7 +568,9 @@ fn run_checked(
             return finish(info, false, message);
         }
         ensure!(
-            current.enabled && current.approved && !current.paused,
+            !current.paused
+                && ((current.enabled && (now || current.approved))
+                    || (now && current.reviewed.is_some())),
             "Automatic update paused"
         );
         check_ancestors(&root)?;
@@ -548,44 +578,66 @@ fn run_checked(
             claim.current() && !cancel(),
             "FileList lease lost or canceled"
         );
-        let changes = walker(&root, body_text, &|| cancel() || claim.stopped())?;
+        let mut changes = walker(&root, body_text, &|| cancel() || claim.stopped())?;
         ensure!(
-            !cancel() && claim.current() && permitted(&permit)?,
+            !cancel() && claim.current() && authorize(),
             "Update canceled or ownership changed"
         );
+        warnings = std::mem::take(&mut changes.warnings);
+        if !changes.retained.is_empty() {
+            if let Some(old) = filelist_cache::preserved_kinds(&list, cancel) {
+                for &(new, prior) in &changes.retained {
+                    if let Some(&code) = old.get(prior) {
+                        changes.kinds[new] = code;
+                    }
+                }
+            }
+        }
         let added = changes.added;
         let removed = changes.removed.len();
         if added == 0 && removed == 0 {
             claim.seal()?;
             revalidate_filelist_target(&target)?;
             ensure!(!cancel() && claim.current(), "Canceled");
-            let digest = p.digest.unwrap();
-            write_bytes_atomic_with_metadata_observed(
-                &root.join(CHECK),
-                format!("FWCHECK1{digest}").as_bytes(),
-                AtomicWriteMetadata::default(),
-                |_| {
-                    check_ancestors(&root)?;
-                    check_root_selection(&target)?;
-                    revalidate_filelist_target(&target)?;
-                    if cancel()
-                        || !claim.current()
-                        || !permitted(&permit).unwrap_or(false)
-                        || last_check(&root, &digest).ok() != Some(current.checked)
-                    {
-                        return Err(std::io::Error::other("FileList check canceled or changed"));
-                    }
-                    Ok(())
-                },
-            )?;
-            let info = Info {
-                checked: last_check(&root, &digest).map_err(anyhow::Error::msg)?,
-                ..current
-            };
-            drop(claim);
+            let digest = p.digest.unwrap_or_default();
+            if warnings.is_empty() && p.enabled {
+                write_bytes_atomic_with_metadata_observed(
+                    &root.join(CHECK),
+                    format!("FWCHECK1{digest}").as_bytes(),
+                    AtomicWriteMetadata::default(),
+                    |_| {
+                        check_ancestors(&root)?;
+                        check_root_selection(&target)?;
+                        revalidate_filelist_target(&target)?;
+                        if cancel()
+                            || !claim.current()
+                            || !authorize()
+                            || last_check(&root, &digest).ok() != Some(checked)
+                        {
+                            return Err(std::io::Error::other(
+                                "FileList check canceled or changed",
+                            ));
+                        }
+                        Ok(())
+                    },
+                )?;
+            } else {
+                check_ancestors(&root)?;
+                check_root_selection(&target)?;
+                revalidate_filelist_target(&target)?;
+                ensure!(
+                    !cancel()
+                        && claim.current()
+                        && authorize()
+                        && last_check(&root, &digest).ok() == Some(checked),
+                    "FileList check canceled or changed"
+                );
+            }
+            let mut refreshed = false;
+            let mut local_only = false;
             if !cancel() && !filelist_cache::current_kinds(&list, original, &changes.kinds, cancel)
             {
-                let _ = filelist_cache::publish_inner(
+                let publication = filelist_cache::publish_inner(
                     &list,
                     original,
                     cancel,
@@ -593,11 +645,38 @@ fn run_checked(
                     Some(&target.parent_identity),
                     &changes.kinds,
                 );
+                local_only = matches!(publication, Err(filelist_cache::CacheSkip::SharedStorage));
+                refreshed = publication.is_ok() || local_only;
             }
-            return finish(info, false, "Checked — no changes");
+            let message = if warnings.is_empty() {
+                if current.partial_at.is_some() {
+                    fs::remove_file(permit.with_extension("partial"))
+                        .context("Could not clear previous FileList warnings")?;
+                }
+                "Checked — no changes".to_owned()
+            } else {
+                let message = format!(
+                    "Checked with {} warnings. Unreadable entries retained.",
+                    warnings.len()
+                );
+                save_warnings(profile, &list, warnings)?;
+                message
+            };
+            let mut message = message;
+            if local_only {
+                message.push_str(" · Local cache saved. Shared cache unavailable.");
+            }
+            return finish(status()?, refreshed, &message);
         }
-        target.content = p.render(&root, true, original, changes.body.as_bytes())?;
-        scan_check = Some((p.digest.context("Missing FileList digest")?, checked));
+        p.partial = !warnings.is_empty();
+        target.content = if p.enabled {
+            p.render(&root, true, original, changes.body.as_bytes())?
+        } else {
+            let mut data = original[..original.len() - body.len()].to_vec();
+            data.extend_from_slice(changes.body.as_bytes());
+            data
+        };
+        scan_check = Some((p.digest.unwrap_or_default(), checked));
         reuse = Some(
             filelist_cache::prepare_reuse(&list, original, &changes, &|| {
                 cancel() || claim.stopped()
@@ -605,7 +684,14 @@ fn run_checked(
             .unwrap_or_default(),
         );
         target.kinds = changes.kinds;
-        message = format!("FileList updated (+{added}, −{removed})");
+        message = if warnings.is_empty() {
+            format!("FileList updated (+{added}, −{removed})")
+        } else {
+            format!(
+                "Updated with {} warnings (+{added}, −{removed}). Unreadable entries retained.",
+                warnings.len()
+            )
+        };
     }
     if scan_check.is_none() {
         target.kinds = filelist_cache::preserved_kinds(&list, cancel).unwrap_or_default();
@@ -638,9 +724,7 @@ fn run_checked(
                     }
                     capture_prepared_filelist_target(target, tmp, phase, fp)?;
                     if committing
-                        && (cancel()
-                            || !claim.current()
-                            || (scan_check.is_some() && !permitted(&permit).unwrap_or(false)))
+                        && (cancel() || !claim.current() || (scan_check.is_some() && !authorize()))
                     {
                         return Err(std::io::Error::other("Update canceled or lock lost"));
                     }
@@ -653,6 +737,17 @@ fn run_checked(
         "{}",
         report.summary()
     );
+    let mut message = message;
+    if activate && !cancel() {
+        if let Err(error) = enable_local(profile, &root) {
+            message = format!("FileList saved. Could not enable updates on this PC: {error}");
+        }
+    }
+    if !warnings.is_empty() {
+        if let Err(error) = save_warnings(profile, &list, warnings) {
+            message.push_str(&format!(" Could not save warning details: {error}"));
+        }
+    }
     drop(claim);
     // Publication is best effort, after the transaction and outside the lease.
     if !cancel() {

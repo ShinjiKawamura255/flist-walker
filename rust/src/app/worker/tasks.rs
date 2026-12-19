@@ -681,8 +681,9 @@ impl FileListInput {
     ) -> Box<dyn Iterator<Item = (&'a PathBuf, u8)> + 'a> {
         match self {
             Self::Paths(paths) => Box::new(paths.rows()),
-            Self::Dedicated(rows) => Box::new(
-                rows.iter()
+            Self::Dedicated { entries, .. } => Box::new(
+                entries
+                    .iter()
                     .map(|e| (&e.path, crate::indexer::kind_code(e.kind))),
             ),
             Self::Walker {
@@ -732,6 +733,7 @@ pub(in crate::app) fn spawn_filelist_worker(
             tab_id: u64,
             root: PathBuf,
             plan: FileListWritePlan,
+            warnings: Vec<crate::indexer::auto::Warning>,
         }
 
         let mut prepared_write: Option<PreparedFileListWrite> = None;
@@ -796,6 +798,26 @@ pub(in crate::app) fn spawn_filelist_worker(
                         continue;
                     };
                     let paths = entries.paths(&req.root, &cancellation_requested);
+                    // The normal entries were filtered during finalization. Apply
+                    // that same selection to rows recovered from the old list.
+                    let retained_filter = match &entries {
+                        FileListInput::Dedicated {
+                            ignore_terms: Some(terms),
+                            ignore_case,
+                            ..
+                        } if req
+                            .walked_root
+                            .as_ref()
+                            .is_some_and(|w| !w.warnings.is_empty())
+                            && !terms.is_empty() =>
+                        {
+                            Some((
+                                crate::query::CompiledIgnoreTerms::compile(terms, *ignore_case),
+                                *ignore_case,
+                            ))
+                        }
+                        _ => None,
+                    };
                     match plan_walked_rows(
                         &req.root,
                         paths,
@@ -804,6 +826,20 @@ pub(in crate::app) fn spawn_filelist_worker(
                             propagate_to_ancestors: true,
                         },
                         req.walked_root.as_ref(),
+                        &|path| {
+                            retained_filter
+                                .as_ref()
+                                .is_none_or(|(matcher, ignore_case)| {
+                                    !matcher.matches_path(
+                                        path,
+                                        crate::query::QueryScope {
+                                            root: Some(&req.root),
+                                            prefer_relative: true,
+                                            ignore_case: *ignore_case,
+                                        },
+                                    )
+                                })
+                        },
                         &cancellation_requested,
                     ) {
                         Ok(plan) => {
@@ -817,6 +853,11 @@ pub(in crate::app) fn spawn_filelist_worker(
                                 tab_id: req.tab_id,
                                 root: req.root.clone(),
                                 plan,
+                                warnings: req
+                                    .walked_root
+                                    .take()
+                                    .map(|w| w.warnings)
+                                    .unwrap_or_default(),
                             });
                             FileListResponse::PreflightFinished {
                                 request_id: req.request_id,
@@ -893,13 +934,50 @@ pub(in crate::app) fn spawn_filelist_worker(
                     let (report, cache_skip) =
                         execute_filelist_write_plan_with_cache(&plan, &cancellation_requested);
                     match report.status {
-                        FileListWriteStatus::Completed => FileListResponse::Finished {
-                            request_id: req.request_id,
-                            root: req.root.clone(),
-                            path,
-                            cache_skip,
-                            count: plan.created_entries,
-                        },
+                        FileListWriteStatus::Completed => {
+                            let mut warning = String::new();
+                            #[cfg(test)]
+                            let profile = req.profile.clone();
+                            #[cfg(not(test))]
+                            let profile = crate::runtime_config::settings_base_dir();
+                            if !prepared.warnings.is_empty() || req.managed {
+                                let saved = (|| -> anyhow::Result<()> {
+                                    let profile = profile
+                                        .as_deref()
+                                        .ok_or_else(|| anyhow::anyhow!("Settings unavailable"))?;
+                                    if !prepared.warnings.is_empty() {
+                                        warning = format!(
+                                            " · {} scan warnings. See File List...",
+                                            prepared.warnings.len()
+                                        );
+                                        crate::indexer::auto::save_warnings(
+                                            profile,
+                                            &path,
+                                            prepared.warnings,
+                                        )?;
+                                    }
+                                    if req.managed && !cancellation_requested() {
+                                        crate::indexer::auto::enable_local(
+                                            profile,
+                                            path.parent().unwrap(),
+                                        )?;
+                                    }
+                                    Ok(())
+                                })();
+                                if let Err(e) = saved {
+                                    warning
+                                        .push_str(&format!(" · Check local update settings: {e}"));
+                                }
+                            }
+                            FileListResponse::Finished {
+                                warning,
+                                request_id: req.request_id,
+                                root: req.root.clone(),
+                                path,
+                                cache_skip,
+                                count: plan.created_entries,
+                            }
+                        }
                         FileListWriteStatus::Canceled if report.exit_code() == 130 => {
                             canceled_response()
                         }
@@ -936,6 +1014,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                     path,
                     count,
                     cache_skip,
+                    ..
                 } => info!(
                     flow = "filelist",
                     cache_skip = ?cache_skip,
@@ -1588,6 +1667,7 @@ mod filelist_worker_tests {
         canceled: bool,
     ) -> FileListRequest {
         FileListRequest {
+            profile: None,
             walked_root: root
                 .canonicalize()
                 .ok()

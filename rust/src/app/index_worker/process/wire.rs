@@ -242,6 +242,8 @@ pub(super) enum Event {
         walked_root: Option<(NativePath, crate::indexer::FileSystemObjectIdentity)>,
         #[serde(default)]
         reusable_walker: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<crate::indexer::auto::Warning>,
         source: Source,
         baseline: FileObservation,
         current: FileObservation,
@@ -394,6 +396,7 @@ impl Protocol {
                     .collect::<Result<_, _>>()?,
             },
             Event::Snapshot {
+                warnings,
                 reusable_walker,
                 walked_root,
                 source,
@@ -410,6 +413,17 @@ impl Protocol {
                     baseline,
                     current,
                 );
+                if !warnings.is_empty()
+                    && (reusable_walker
+                        || self.truncated
+                        || !req.covers_full_tree()
+                        || !req.complete_walker_snapshot
+                        || walked_root.is_none()
+                        || warnings.len() > crate::indexer::auto::MAX_WARNINGS
+                        || warnings.iter().any(|w| !w.valid()))
+                {
+                    return Err("invalid partial Walker snapshot".into());
+                }
                 if reusable_walker {
                     if self.truncated || !req.covers_full_tree() || walked_root.is_none() {
                         return Err("incomplete Walker snapshot".into());
@@ -424,6 +438,7 @@ impl Protocol {
                     }
                     snapshot.walked_root = Some(crate::indexer::WalkedRoot {
                         path: path.decode()?,
+                        warnings,
                         identity,
                     });
                 }

@@ -1789,7 +1789,15 @@ impl FlistWalkerApp {
                 self.request_walked_filelist_creation(
                     self.current_tab_id().expect("owned creation request"),
                     root,
-                    super::FileListInput::Dedicated(entries),
+                    super::FileListInput::Dedicated {
+                        entries,
+                        ignore_terms: self
+                            .shell
+                            .ui
+                            .ignore_list_enabled
+                            .then(|| Arc::clone(&self.shell.runtime.ignore_list_terms)),
+                        ignore_case: self.shell.runtime.ignore_case,
+                    },
                     snapshot.walked_root,
                 );
             } else if owns_intent {

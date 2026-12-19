@@ -9,6 +9,7 @@ impl Cache {
         list: &Path,
         size: usize,
         q: Option<&str>,
+        local: Option<Self>,
         cancel: &impl Fn() -> bool,
     ) -> Option<Lookup> {
         let Stamp::Content(expected) = self.stamp else {
@@ -39,14 +40,27 @@ impl Cache {
         if version::open(list, size)?.1 != before {
             return None;
         }
-        if matches!(before, version::Observation::Identity(_))
-            || checksum(&text, cancel)? != expected
-        {
+        if checksum(&text, cancel)? != expected {
             return Some(Lookup::Text(text));
         }
-        drop(text);
+        // Without a generation, validate the text and every decoded row on
+        // each read. If the peer has no kinds, prefer a local content slot
+        // verified by the same read; generation-only slots remain unusable.
+        let identity_only = matches!(before, version::Observation::Identity(_));
+        let fallback = identity_only.then_some(text);
         let (mut hit, blocks, payload) = self.parse(size, None, cancel)?;
         read_frames(&mut self.file, &blocks, payload, &mut hit, cancel)?;
+        if let Some(text) = fallback {
+            if hit.kinds.iter().all(|&kind| kind == 0) {
+                if let Some(cache) =
+                    local.filter(|c| c.needs_digest() && c.matches_source(list, size, expected))
+                {
+                    let hit = cache.decode(size, q, cancel)?;
+                    return (version::open(list, size)?.1 == before).then_some(Lookup::Cached(hit));
+                }
+                return Some(Lookup::Text(text));
+            }
+        }
         self.check_rows(list, &hit, &blocks, expected, cancel)?;
         if cancel() || version::open(list, size)?.1 != before {
             return None;

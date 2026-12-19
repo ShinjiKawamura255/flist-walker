@@ -585,11 +585,12 @@ pub(super) fn lookup(
             if let Some(shared) =
                 reader::Cache::portable_unless_same(list, size, cache.kind_digest(), cancel)
             {
-                if (shared.kind_digest().is_some()
-                    || cache.needs_digest() && cache.kind_digest().is_none())
-                    && version::observe(list, size).is_some()
+                if shared.kind_digest().is_some()
+                    || (cache.needs_digest()
+                        && cache.kind_digest().is_none()
+                        && version::observe(list, size).is_some())
                 {
-                    return shared.lookup_shared(list, size, q, cancel);
+                    return shared.lookup_shared(list, size, q, Some(cache), cancel);
                 }
             }
             if let Some(result) = cache.lookup(list, size, q, cancel) {
@@ -603,7 +604,7 @@ pub(super) fn lookup(
         if cancel() {
             return None;
         }
-        reader::Cache::portable(list, size, cancel)?.lookup_shared(list, size, q, cancel)
+        reader::Cache::portable(list, size, cancel)?.lookup_shared(list, size, q, None, cancel)
     })();
     if cancel() {
         anyhow::bail!("superseded");

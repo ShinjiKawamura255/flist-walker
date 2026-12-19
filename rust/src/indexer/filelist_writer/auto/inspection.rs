@@ -7,6 +7,9 @@ pub(crate) struct Info {
     pub resolved_root: PathBuf,
     pub enabled: bool,
     pub approved: bool,
+    pub partial: bool,
+    pub partial_at: Option<SystemTime>,
+    pub warnings: Vec<Warning>,
     pub paused: bool,
     pub hours: u64,
     pub checked: Option<SystemTime>,
@@ -151,7 +154,7 @@ pub(super) fn inspect(
     } = read_policy(path, usize::try_from(meta.len())?, review, cancel)?;
     let approved = permitted(permit).context("Cannot verify update permission on this PC")?;
     // A shared check record cannot invalidate the independent local permission.
-    let check = if approved && p.enabled {
+    let check = if p.enabled {
         last_check(root, p.digest.as_deref().unwrap_or_default())
     } else {
         Ok(None)
@@ -191,24 +194,29 @@ pub(super) fn inspect(
             error: true,
         });
     }
-    Ok(Info {
+    let mut info = Info {
         resolved_root: root.to_owned(),
         problems,
         enabled: p.enabled,
         approved,
         paused: check.is_err() || p.invalid || (p.enabled && !verified),
-        hours: p.hours(root),
+        hours: local::hours(permit, &p, root)?,
+        partial: p.partial,
+        partial_at: None,
+        warnings: Vec::new(),
         checked: check.ok().flatten(),
         check_error: check.err(),
         modified: Some(meta.modified()?),
         digest: p.digest,
         reviewed,
-    })
+    };
+    local::restore(permit, &mut info)?;
+    Ok(info)
 }
 
 impl Info {
     pub(crate) fn permission_status(&self) -> &'static str {
-        if self.check_error.is_some() {
+        if self.approved && self.check_error.is_some() {
             "This PC has permission, but updates are paused"
         } else if self.approved {
             "This PC can update the FileList"
@@ -222,7 +230,13 @@ impl Info {
             return None;
         }
         let interval = Duration::from_secs(self.hours.checked_mul(3600)?);
-        self.modified.max(self.checked)?.checked_add(interval)
+        if self.partial && self.checked < self.modified && self.partial_at.is_none() {
+            return Some(SystemTime::UNIX_EPOCH);
+        }
+        self.modified
+            .max(self.checked)
+            .max(self.partial_at)?
+            .checked_add(interval)
     }
 
     pub(crate) fn due(&self) -> bool {

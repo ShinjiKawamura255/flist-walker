@@ -20,6 +20,8 @@ pub(in crate::indexer) struct Changes {
     pub(in crate::indexer) removed: Vec<Range<usize>>,
     pub(in crate::indexer) added: usize,
     pub(in crate::indexer) kinds: Vec<u8>,
+    pub(in crate::indexer) warnings: Vec<Warning>,
+    pub(in crate::indexer) retained: Vec<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -42,6 +44,7 @@ pub(in crate::indexer) struct Listing {
     names: String,
     kinds: Vec<u8>,
     children: Vec<String>,
+    warnings: Vec<Warning>,
 }
 
 impl Listing {
@@ -84,6 +87,10 @@ impl Listing {
     }
 }
 
+fn recoverable(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound)
+}
+
 fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
     use crate::walker_runtime::{classify_walker_entry, inventory_policy};
     let mut out = Listing::default();
@@ -104,7 +111,32 @@ fn read(root: &Path, dir: &str, budget: &Budget) -> Result<Listing> {
     );
     for child in entries {
         let entry = child?;
-        let ty = entry.file_type()?;
+        let ty = match entry.file_type() {
+            Ok(ty) => ty,
+            Err(e) if recoverable(&e) => {
+                let name = entry.file_name();
+                let name = name.to_str().context("Non-UTF-8 path")?;
+                ensure!(
+                    !name.eq_ignore_ascii_case("FileList.txt")
+                        && !(dir.is_empty()
+                            && (management_entry(name) || management_alias(root, name))),
+                    "Cannot identify management entry"
+                );
+                let warning = Warning {
+                    path: format!("{dir}{name}"),
+                    reason: e.to_string(),
+                };
+                ensure!(
+                    warning.valid() && out.warnings.len() < MAX_WARNINGS,
+                    "Too many or invalid scan warnings"
+                );
+                out.warnings.push(warning);
+                out.push(dir, name, false, budget)?;
+                *out.kinds.last_mut().context("Missing entry")? = 255;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let Some(descend) = inventory_policy(&entry, &ty) else {
             continue;
         };
@@ -141,7 +173,7 @@ struct Merge<'a> {
 }
 
 impl<'a> Merge<'a> {
-    fn new(text: &'a str, stop: &dyn Fn() -> bool) -> Result<Self> {
+    fn new(root: &Path, text: &'a str, stop: &dyn Fn() -> bool) -> Result<Self> {
         let mut folders: HashMap<&str, Vec<(Range<u32>, u32)>> = HashMap::new();
         let mut previous = 0;
         let mut offset = 0;
@@ -153,7 +185,7 @@ impl<'a> Merge<'a> {
             };
             // Group by decoded paths, retaining original byte offsets for
             // unchanged rows and the cache's incremental update.
-            let line = strip_wrapping_quotes(line);
+            let line = prior_relative(strip_wrapping_quotes(line), root)?;
             if previous % 1024 == 0 {
                 ensure!(!stop(), "Canceled");
             }
@@ -211,7 +243,11 @@ impl<'a> Merge<'a> {
                     ensure!(!stop(), "Canceled");
                 }
                 let raw = &self.text[row.start as usize..row.end as usize];
-                let name = &strip_wrapping_quotes(raw.trim())[dir.len()..];
+                let name = strip_wrapping_quotes(raw.trim())
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap();
                 if let Some(code) = current.remove(name) {
                     self.changes.kinds[index as usize] = code;
                 } else {
@@ -236,14 +272,51 @@ impl<'a> Merge<'a> {
     }
 
     fn finish(mut self, original: &str, stop: &dyn Fn() -> bool) -> Result<Changes> {
-        for rows in std::mem::take(&mut self.folders).into_values() {
+        let protected: std::collections::HashSet<_> = self
+            .changes
+            .warnings
+            .iter()
+            .map(|w| w.path.clone())
+            .collect();
+        for (dir, rows) in std::mem::take(&mut self.folders) {
+            ensure!(!stop(), "Canceled");
+            if !protected.is_empty()
+                && dir
+                    .match_indices('/')
+                    .any(|(n, _)| protected.contains(&dir[..n]))
+            {
+                for (_, index) in rows {
+                    self.changes.kinds[index as usize] = 255;
+                }
+                continue;
+            }
             for (row, _) in rows {
                 self.remove(row)?;
             }
         }
         let changes = &mut self.changes;
         // Surviving rows stay in original order. Newly discovered rows follow.
-        changes.kinds.retain(|k| *k != 0);
+        let mut index = 0;
+        let mut kept = 0;
+        changes.kinds.retain_mut(|k| {
+            let old = index;
+            index += 1;
+            if *k == 0 {
+                return false;
+            }
+            if *k == 255 {
+                if old < self.previous {
+                    changes.retained.push((kept, old));
+                }
+                *k = 0;
+            }
+            kept += 1;
+            true
+        });
+        ensure!(
+            kept <= filelist_cache::MAX_ROWS,
+            "FileList exceeds automatic update limit"
+        );
         if changes.removed.is_empty() && changes.added == 0 {
             return Ok(self.changes);
         }
@@ -285,15 +358,40 @@ pub(in crate::indexer) fn scan(
     body: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Changes> {
-    enumerate(body, stop, |dir, budget| {
-        read(root, dir, budget).map_err(|error| {
+    enumerate_at(root, body, stop, |dir, budget| {
+        read(root, dir, budget).or_else(|error| {
+            if !dir.is_empty()
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(recoverable)
+            {
+                let warning = Warning {
+                    path: dir.trim_end_matches('/').to_owned(),
+                    reason: error.to_string(),
+                };
+                ensure!(warning.valid(), "Cannot safely retain {dir}");
+                return Ok(Listing {
+                    warnings: vec![warning],
+                    ..Default::default()
+                });
+            }
             let folder = if dir.is_empty() { "." } else { dir };
-            anyhow::anyhow!("Could not scan {folder}: {error}")
+            Err(anyhow::anyhow!("Could not scan {folder}: {error}"))
         })
     })
 }
 
+#[cfg(test)]
 pub(in crate::indexer) fn enumerate(
+    body: &str,
+    stop: &dyn Fn() -> bool,
+    list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
+) -> Result<Changes> {
+    enumerate_at(Path::new("."), body, stop, list)
+}
+
+fn enumerate_at(
+    root: &Path,
     body: &str,
     stop: &dyn Fn() -> bool,
     list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
@@ -309,7 +407,7 @@ pub(in crate::indexer) fn enumerate(
     } else {
         body
     };
-    let mut merge = Merge::new(text, stop)?;
+    let mut merge = Merge::new(root, text, stop)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(WORKERS)
         .build()?;
@@ -369,6 +467,18 @@ pub(in crate::indexer) fn enumerate(
         for (dir, slot) in dirs.iter().zip(slots) {
             let listing = slot.context("Missing directory listing")?;
             ensure!(!stop(), "Canceled");
+            let failed = listing
+                .warnings
+                .iter()
+                .any(|w| w.path == dir.trim_end_matches('/'));
+            ensure!(
+                merge.changes.warnings.len() + listing.warnings.len() <= MAX_WARNINGS,
+                "Too many scan errors. FileList unchanged"
+            );
+            merge.changes.warnings.extend(listing.warnings);
+            if failed {
+                continue;
+            }
             merge.accept(dir, &listing.names, &listing.kinds, stop)?;
             queue.extend(listing.children);
         }
@@ -391,5 +501,48 @@ fn tc_241_replaced_ancestor_cannot_expose_external_tree() -> Result<()> {
     fs::rename(root.join("a"), root.join("old"))?;
     std::os::unix::fs::symlink(base.join("external"), root.join("a"))?;
     assert!(read(&root, &queued[0], &budget).is_err());
+    Ok(())
+}
+
+#[test]
+fn tc_241_legacy_paths_are_scoped_before_partial_merge() -> Result<()> {
+    let tmp = crate::indexer::tests::TempDir::new("partial-legacy");
+    let root = tmp.path().canonicalize()?;
+    let full = root.join("private/absolute");
+    let original = format!("{}\n./private/relative\nprivate2/deleted\n", full.display());
+    let partial = |body: &str| {
+        enumerate_at(&root, body, &|| false, |dir, budget| {
+            let mut listing = Listing::default();
+            if dir.is_empty() {
+                listing.push(dir, "private", true, budget)?;
+            } else {
+                listing.warnings.push(Warning {
+                    path: "private".into(),
+                    reason: "Access denied".into(),
+                });
+            }
+            Ok(listing)
+        })
+    };
+    let result = partial(&original)?;
+    assert_eq!(result.retained, [(0, 0), (1, 1)]);
+    assert_eq!(result.removed.len(), 1);
+    assert!(result.body.contains("absolute") && result.body.contains("relative"));
+    assert!(partial("private/../unscoped\n").is_err());
+    Ok(())
+}
+
+#[test]
+fn tc_241_extended_unc_rows_must_stay_within_the_same_share() -> Result<()> {
+    // The merger already translates separators before checking the root.
+    let old = "//?/UNC/server/share/root/private/entry.txt";
+    let root = Path::new("//server/share/root");
+    assert_eq!(prior_relative(old, root)?, "private/entry.txt");
+    assert!(prior_relative(old, Path::new("//server/share2/root")).is_err());
+    #[cfg(windows)]
+    assert_eq!(
+        prior_relative(old, Path::new(r"\\?\UNC\server\share\root"))?,
+        "private/entry.txt"
+    );
     Ok(())
 }

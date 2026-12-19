@@ -821,7 +821,7 @@ fn stream_walker_index(
             .and_then(|m| m.get(&req.tab_id).copied())
             != Some(req.request_id)
     };
-    let adaptive_metrics = walk_adaptive_with_options(
+    let mut adaptive_metrics = walk_adaptive_with_options(
         root,
         settings.adaptive_max_limit,
         settings.adaptive_initial_limit,
@@ -834,6 +834,7 @@ fn stream_walker_index(
         |entry: AdaptiveWalkerEntry| handle_entry(entry.path, entry.file_type),
         should_cancel_for_walk,
     );
+    let failures = std::mem::take(&mut adaptive_metrics.failures);
     metrics.record_adaptive(adaptive_metrics);
 
     if stream_err.is_none() && should_cancel() {
@@ -848,15 +849,37 @@ fn stream_walker_index(
     }
 
     let reusable = req.covers_full_tree() && !truncated && metrics.read_dir_errors == 0;
-    if req.complete_walker_snapshot && !reusable {
+    if req.complete_walker_snapshot
+        && (!req.covers_full_tree() || truncated || metrics.read_dir_errors != failures.len())
+    {
         return Err(format!(
             "Walker scan incomplete ({} enumeration errors, truncated: {truncated}). No FileList was changed. Check access and retry.",
             metrics.read_dir_errors
         ));
     }
-    if let Some(root) = walked.filter(|_| reusable) {
+    if let Some(mut walked) = walked.filter(|_| reusable || req.complete_walker_snapshot) {
+        for failure in failures {
+            let relative = failure
+                .path
+                .strip_prefix(root)
+                .ok()
+                .and_then(Path::to_str)
+                .unwrap_or_default();
+            let warning = crate::indexer::auto::Warning {
+                path: relative.replace(std::path::MAIN_SEPARATOR, "/"),
+                reason: failure.reason,
+            };
+            if !failure.recoverable || !warning.valid() {
+                return Err(format!(
+                    "Walker scan incomplete at {}: {}. No FileList was changed.",
+                    failure.path.display(),
+                    warning.reason
+                ));
+            }
+            walked.warnings.push(warning);
+        }
         tx_res
-            .record_walked_root(root, reusable.then_some(req.follow_links))
+            .record_walked_root(walked, reusable.then_some(req.follow_links))
             .map_err(|_| "Cannot record Walker root")?;
     }
     if !flush_walker_batch(tx_res, req.request_id, &mut buffer, &mut metrics) {
