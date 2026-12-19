@@ -1,6 +1,9 @@
 ﻿# Indexing and Performance Specification
 
 ## SP-001 FileList 優先読み込み
+
+- 下位一覧の展開は参照元のディレクトリより下に限る。参照元からの相対部分に `..` がある行は展開しない。行自体の検索可否は従来の深さ指定に従う。
+- 自動更新では下位の `FileList.txt` が通常のディレクトリなら子を走査する。下位一覧ファイルや種別を安全に判別できない場合は更新を止める。ロックの時刻だけでは所有者を断定せず、15分後の再試行を案内する。
 ### Requirements
 - MUST: FileList 優先モード有効時のみ、検索ルート直下で `FileList.txt` と `filelist.txt` を検出する。
 - MUST: 両方ある場合は `FileList.txt` を優先する。

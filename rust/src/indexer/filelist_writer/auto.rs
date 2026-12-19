@@ -23,6 +23,7 @@ pub(crate) use policy::Problem;
 mod tests;
 
 const PREFIX: &str = "#@FlistWalker ";
+const LOCK_BUSY: &str = "FileList update lock is busy or recent. Retry after 15 minutes.";
 const LOCK: &str = ".filelist-auto.lock";
 const CHECK: &str = ".filelist-auto.checked";
 const LEGACY_LOCK: &str = ".flistwalker-auto.lock";
@@ -234,9 +235,7 @@ pub(super) fn reserve_write(plan: &FileListWritePlan) -> Result<Option<Claim>> {
                 target.kind == FileListWriteTargetKind::Root,
                 "Cannot append to an automatically maintained ancestor. Choose current root only"
             );
-            claim = Some(
-                Claim::take(&plan.root)?.context("Another update owns the lock. Retry later")?,
-            );
+            claim = Some(Claim::take(&plan.root)?.context(LOCK_BUSY)?);
         }
     }
     if let Some(lock) = &mut claim {
@@ -427,7 +426,7 @@ fn run_checked(
             Action::Update { expected, .. } => expected,
             _ => status()?,
         };
-        return finish(info, false, "Another update owns the lock. Retry later.");
+        return finish(info, false, LOCK_BUSY);
     };
     // Discovery probes FileList.txt first, which also opens filelist.txt
     // on case-insensitive volumes. Preserve the actual directory spelling.
