@@ -1074,8 +1074,24 @@ fn tc_237_staged_kinds_keep_first_occurrence_and_projected_row_alignment() {
                 }
                 assert_eq!(n, 42);
             }
+            let codes = cache::preserved_kinds(&list, &|| false).unwrap();
+            assert_eq!(codes.len(), 14000);
+            assert!(codes
+                .iter()
+                .enumerate()
+                .all(|(i, &k)| k == kind_code(Some(kinds[i % 3]))));
         });
     }
+    // Never return a prefix of the kind column if a late frame is corrupt.
+    fs::rename(root.join("FileList.cache"), root.join("offline")).unwrap();
+    cache::with_test_dir(&root.join("private"), || {
+        let local = cache::location(&list).unwrap();
+        let mut image = fs::read(&local).unwrap();
+        let last = cache::test_sections(&image)[0].end - 1;
+        image[last] ^= 1;
+        fs::write(&local, image).unwrap();
+        assert!(cache::preserved_kinds(&list, &|| false).is_none());
+    });
 }
 
 #[test]
@@ -1185,10 +1201,157 @@ fn tc_165_partial_creation_and_rebuild_preserve_known_kinds() {
         save(&fresh);
         fresh.retain(|p| !p.ends_with("old") && !p.ends_with("remove"));
         fresh.walked.as_mut().unwrap().warnings.push(denied());
+        cache::KIND_PATH_BYTES.set(usize::MAX);
         save(&fresh);
+        assert!(cache::KIND_PATH_BYTES.get() <= 2 * 40 * 1024);
         let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
         let row = hit.rows(&root).find(|(p, _)| p.ends_with("old")).unwrap();
         assert_eq!(row.1.unwrap().display, EntryKind::link_unknown().display);
         assert!(!hit.paths(&root).any(|p| p.ends_with("remove")));
+
+        // Edit the same file after kind verification, hiding the change
+        // from length/mtime checks. A stale plan must never publish.
+        let before = fs::read_to_string(&list).unwrap();
+        let peer = before.replace("old", "new");
+        assert_ne!(before, peer);
+        let modified = list.metadata().unwrap().modified().unwrap();
+        let changed = std::cell::Cell::new(false);
+        cache::KIND_PATH_BYTES.set(usize::MAX);
+        let pending = plan_snapshot(
+            &root,
+            &fresh,
+            FileListWriteOptions {
+                allow_root_overwrite: true,
+                propagate_to_ancestors: false,
+            },
+            &|| {
+                if cache::KIND_PATH_BYTES.get() != usize::MAX && !changed.replace(true) {
+                    fs::write(&list, &peer).unwrap();
+                    fs::File::options()
+                        .write(true)
+                        .open(&list)
+                        .unwrap()
+                        .set_modified(modified)
+                        .unwrap();
+                }
+                false
+            },
+        );
+        assert!(changed.get());
+        if let Ok(plan) = pending {
+            assert_eq!(
+                execute_filelist_write_plan(&plan, &|| false).status,
+                FileListWriteStatus::Failed
+            );
+        }
+        assert_eq!(fs::read_to_string(&list).unwrap(), peer);
+        fs::write(&list, before).unwrap();
+        save(&fresh);
+
+        // The cache read and rollback snapshot must share one preflight.
+        cache::CACHE_BYTES.set(0);
+        let edited = std::cell::Cell::new(false);
+        let plan = plan_snapshot(
+            &root,
+            &fresh,
+            FileListWriteOptions {
+                allow_root_overwrite: true,
+                propagate_to_ancestors: false,
+            },
+            &|| {
+                if cache::CACHE_BYTES.get() > 0 && !edited.replace(true) {
+                    fs::write(&list, "peer-edit\n").unwrap();
+                }
+                false
+            },
+        );
+        assert!(edited.get());
+        assert!(plan.is_err());
+        assert_eq!(fs::read_to_string(&list).unwrap(), "peer-edit\n");
     });
+}
+
+#[test]
+fn tc_165_partial_rebuild_filters_retained_rows_incrementally() {
+    let tmp = TempDir::new("partial-retain");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
+    snapshot
+        .walked
+        .as_mut()
+        .unwrap()
+        .warnings
+        .push(auto::Warning {
+            path: "blocked".into(),
+            reason: "Access denied".into(),
+        });
+    let options = FileListWriteOptions {
+        allow_root_overwrite: true,
+        propagate_to_ancestors: false,
+    };
+    let old = "blocked/first\n../outside\n";
+    fs::write(&list, old).unwrap();
+    let stopped = std::cell::Cell::new(false);
+    let err = plan_walked_rows(
+        &root,
+        snapshot.rows(),
+        options,
+        snapshot.walked.as_ref(),
+        &|path| {
+            assert_eq!(path, root.join("blocked").join("first"));
+            stopped.set(true);
+            false
+        },
+        &|| stopped.get(),
+    )
+    .unwrap_err();
+    assert_eq!(err.status, FileListWriteStatus::Canceled);
+    assert_eq!(fs::read_to_string(&list).unwrap(), old);
+    // Without cancellation the unsafe suffix must still prevent a write.
+    assert!(plan_snapshot(&root, &snapshot, options, &|| false).is_err());
+    assert_eq!(fs::read_to_string(&list).unwrap(), old);
+}
+
+#[test]
+fn tc_165_partial_rebuild_normalizes_legacy_rows_once_in_first_seen_order() {
+    let tmp = TempDir::new("partial-legacy");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let blocked = root.join("blocked");
+    let first = blocked.join("first");
+    let old = format!(
+        "\u{feff}# comment\r\nblocked/first\r\n{}\n./blocked/second\nblocked\\second\n\"blocked/with space \"\nblocked2/other\n",
+        blocked.join("second").display()
+    );
+    fs::write(&list, old).unwrap();
+    let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
+    snapshot.push(first, None);
+    snapshot
+        .walked
+        .as_mut()
+        .unwrap()
+        .warnings
+        .push(auto::Warning {
+            path: "blocked".into(),
+            reason: "Access denied".into(),
+        });
+    let plan = plan_snapshot(
+        &root,
+        &snapshot,
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(plan.created_entries, 4);
+    let (report, _) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+    assert_eq!(report.status, FileListWriteStatus::Completed);
+    assert_eq!(
+        fs::read_to_string(list).unwrap(),
+        "blocked/first\nblocked/second\n\"blocked/with space \"\nblocked\n"
+            .replace('/', std::path::MAIN_SEPARATOR_STR)
+    );
 }

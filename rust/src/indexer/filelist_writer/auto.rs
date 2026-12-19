@@ -459,13 +459,7 @@ fn run_checked(
         ensure!(id(&list)? == id(&requested)?, "FileList selection changed");
     }
     let status = || inspect(&root, &list, &permit, false, cancel);
-    let mut target = prepare_filelist_target(
-        list.clone(),
-        FileListWriteTargetKind::Root,
-        Vec::new(),
-        Some(LIMIT as u64),
-        cancel,
-    )?;
+    let mut target = prepare_filelist_target(list.clone(), TargetRead::Managed, cancel)?;
     let original = target.prior.bytes.as_deref().context("FileList removed")?;
     let mut p = Policy::parse(original);
     let body = if p.offset == 0 {

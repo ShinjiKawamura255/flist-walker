@@ -323,7 +323,7 @@ fn select_from_text(
     cancel: &impl Fn() -> bool,
 ) -> Option<Hit> {
     index.payload?;
-    let (mut hit, frames, _) = index.parse(data.len(), query, cancel)?;
+    let (mut hit, frames, _) = index.parse(data.len(), ReadMode::Rows(query), cancel)?;
     let body = data.get(index.prefix.len()..)?;
     for frame in frames {
         if cancel() {

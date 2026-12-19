@@ -69,6 +69,7 @@ thread_local! {
     pub(super) static NO_VERSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static SLOT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static KIND_PATH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -225,9 +226,12 @@ pub(super) fn current_kinds(
 // Header edits keep the same body and order. Reuse only hints from a fully
 // validated read of the old list. The transaction revalidates it before commit.
 pub(super) fn preserved_kinds(list: &Path, cancel: &impl Fn() -> bool) -> Option<Vec<u8>> {
-    let Lookup::Cached(hit) = lookup(list, list.parent()?, None, cancel).ok()?? else {
+    let Lookup::Cached(hit) = lookup_for(list, list.parent()?, ReadMode::Kinds, cancel).ok()??
+    else {
         return None;
     };
+    #[cfg(test)]
+    KIND_PATH_BYTES.set(hit.text.capacity());
     hit.kinds.iter().any(|&code| code != 0).then_some(hit.kinds)
 }
 
@@ -564,12 +568,32 @@ pub(super) enum Lookup {
     Text(Vec<u8>),
 }
 
+#[derive(Clone, Copy)]
+enum ReadMode<'a> {
+    Rows(Option<&'a str>),
+    Kinds,
+}
+
 pub(super) fn lookup(
     list: &Path,
     root: &Path,
     q: Option<&str>,
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<Option<Lookup>> {
+    lookup_for(list, root, ReadMode::Rows(q), cancel)
+}
+
+fn lookup_for(
+    list: &Path,
+    root: &Path,
+    mode: ReadMode<'_>,
+    cancel: &impl Fn() -> bool,
+) -> anyhow::Result<Option<Lookup>> {
+    // Shared caches still require the full row-by-row proof on first contact.
+    let q = match mode {
+        ReadMode::Rows(q) => q,
+        ReadMode::Kinds => None,
+    };
     let result = (|| {
         if list.parent() != Some(root) || cancel() {
             return None;
@@ -594,7 +618,7 @@ pub(super) fn lookup(
                     return shared.lookup_shared(list, size, q, Some(cache), cancel);
                 }
             }
-            if let Some(result) = cache.lookup(list, size, q, cancel) {
+            if let Some(result) = cache.lookup(list, size, mode, cancel) {
                 return Some(result);
             }
             // Do not attempt a second cache with a stale source length.

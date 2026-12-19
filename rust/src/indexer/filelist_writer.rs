@@ -244,6 +244,7 @@ pub fn build_filelist_text(entries: &[PathBuf], root: &Path) -> String {
         entries.iter().map(|p| (p, 0)),
         root,
         None,
+        None,
         &|| false,
         |text, line, _| {
             append_path(text, "", line);
@@ -266,16 +267,18 @@ where
         entries.iter().map(|p| (p, 0)),
         root,
         None,
+        None,
         should_cancel,
         append_checked_line,
     )
     .map(|(text, _, _)| text)
 }
 
-fn serialize_filelist<'a>(
-    entries: impl Iterator<Item = (&'a PathBuf, u8)>,
+fn serialize_filelist<'a, 'walk: 'a>(
+    entries: impl Iterator<Item = (&'walk PathBuf, u8)>,
     root: &Path,
     stage: Option<&Path>,
+    retained: Option<RetainedRows<'a>>,
     should_cancel: &impl Fn() -> bool,
     append: impl Fn(&mut String, &str, &Path) -> Result<()>,
 ) -> Result<(String, Vec<u8>, Option<Generated>)> {
@@ -302,6 +305,24 @@ fn serialize_filelist<'a>(
         reserve
     });
     let mut kinds = Vec::with_capacity(capacity);
+    let mut insert = |line: Cow<'a, str>, entry: &Path, kind| -> Result<()> {
+        let start = text.len();
+        append(&mut text, &line, entry)?;
+        text.push('\n');
+        let unique = match line {
+            Cow::Borrowed(s) => (owned.is_empty() || !owned.contains(s)) && seen.insert(s),
+            Cow::Owned(s) => !seen.contains(s.as_str()) && owned.insert(s),
+        };
+        if !unique {
+            text.truncate(start);
+        } else {
+            kinds.push(kind);
+            if let Some(list) = stage {
+                generator.flush(list, &mut text, &kinds, false, should_cancel)?;
+            }
+        }
+        Ok(())
+    };
     for (entry, kind) in entries {
         if should_cancel() {
             anyhow::bail!("filelist creation canceled");
@@ -329,21 +350,10 @@ fn serialize_filelist<'a>(
                 root_canonical.as_deref(),
             )),
         };
-        let start = text.len();
-        append(&mut text, &line, entry)?;
-        text.push('\n');
-        let unique = match line {
-            Cow::Borrowed(s) => (owned.is_empty() || !owned.contains(s)) && seen.insert(s),
-            Cow::Owned(s) => !seen.contains(s.as_str()) && owned.insert(s),
-        };
-        if !unique {
-            text.truncate(start);
-        } else {
-            kinds.push(kind);
-            if let Some(list) = stage {
-                generator.flush(list, &mut text, &kinds, false, should_cancel)?;
-            }
-        }
+        insert(line, entry, kind)?;
+    }
+    if let Some(rows) = retained {
+        rows.append_to(root, should_cancel, insert)?;
     }
     if let Some(list) = stage {
         generator.flush(list, &mut text, &kinds, true, should_cancel)?;
@@ -723,13 +733,7 @@ fn plan_ancestor_append(
     child: &Path,
     should_cancel: &impl Fn() -> bool,
 ) -> Result<Option<FileListWriteTarget>> {
-    let mut target = prepare_filelist_target(
-        path.to_owned(),
-        FileListWriteTargetKind::Ancestor,
-        Vec::new(),
-        None,
-        should_cancel,
-    )?;
+    let mut target = prepare_filelist_target(path.to_owned(), TargetRead::Ancestor, should_cancel)?;
     let prior = target
         .prior
         .bytes
@@ -915,57 +919,80 @@ fn prior_relative<'a>(normalized: &'a str, root: &Path) -> Result<&'a str> {
 
 // Preserve rows only from the exact preflight snapshot that commit revalidates.
 // A failed directory does not authorize dropping any of its descendants.
-fn retained_rows(
-    target: &FileListWriteTarget,
-    root: &Path,
-    warnings: &[auto::Warning],
-    cancel: &impl Fn() -> bool,
-) -> Result<Vec<(PathBuf, u8)>> {
-    let bytes = target.prior.bytes.as_deref().unwrap_or_default();
-    let text = std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}');
-    anyhow::ensure!(
-        !text.contains('\0'),
-        "Cannot retain rows from an invalid FileList"
-    );
-    let old = super::filelist_cache::preserved_kinds(&target.path, cancel).unwrap_or_default();
-    let mut retained = Vec::new();
-    let blocked: HashSet<_> = warnings.iter().map(|w| w.path.as_str()).collect();
-    for (i, line) in text
-        .lines()
-        .filter_map(super::filelist_reader::entry_line)
-        .enumerate()
-    {
-        if i % 1024 == 0 {
-            anyhow::ensure!(!cancel(), "Canceled")
-        }
-        anyhow::ensure!(
-            i < super::filelist_cache::MAX_ROWS,
-            "Previous FileList exceeds partial update limit"
-        );
-        let name = strip_wrapping_quotes(line);
-        let normalized = name.replace('\\', "/");
-        let path = prior_relative(&normalized, root)?;
-        if blocked.contains(path)
-            || path
-                .match_indices('/')
-                .any(|(n, _)| blocked.contains(&path[..n]))
+struct RetainedRows<'a> {
+    text: &'a str,
+    kinds: Vec<u8>,
+    warnings: &'a [auto::Warning],
+    include: &'a dyn Fn(&Path) -> bool,
+}
+
+impl<'a> RetainedRows<'a> {
+    fn append_to(
+        self,
+        root: &Path,
+        cancel: &impl Fn() -> bool,
+        mut insert: impl FnMut(Cow<'a, str>, &Path, u8) -> Result<()>,
+    ) -> Result<()> {
+        let blocked: HashSet<_> = self.warnings.iter().map(|w| w.path.as_str()).collect();
+        let mut absolute = PathBuf::new();
+        let mut emit = |name: &'a str, path: &str, kind| -> Result<()> {
+            anyhow::ensure!(!cancel(), "Canceled");
+            // Borrow canonical spellings for deduplication. Only legacy rows
+            // requiring separator or root conversion need their own string.
+            let local = if name.len() == path.len() && already_normalized(name) {
+                Cow::Borrowed(name)
+            } else {
+                Cow::Owned(path.replace('/', std::path::MAIN_SEPARATOR_STR))
+            };
+            absolute.clear();
+            absolute.push(root);
+            absolute.push(local.as_ref());
+            if (self.include)(&absolute) {
+                insert(local, &absolute, kind)?;
+            }
+            anyhow::ensure!(!cancel(), "Canceled");
+            Ok(())
+        };
+        for (i, line) in self
+            .text
+            .lines()
+            .filter_map(super::filelist_reader::entry_line)
+            .enumerate()
         {
-            retained.push((
-                root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR)),
-                old.get(i).copied().unwrap_or(0),
-            ));
+            if i % 1024 == 0 {
+                anyhow::ensure!(!cancel(), "Canceled")
+            }
+            anyhow::ensure!(
+                i < super::filelist_cache::MAX_ROWS,
+                "Previous FileList exceeds partial update limit"
+            );
+            let name = strip_wrapping_quotes(line);
+            let normalized;
+            let path = prior_relative(
+                if name.contains('\\') {
+                    normalized = name.replace('\\', "/");
+                    &normalized
+                } else {
+                    name
+                },
+                root,
+            )?;
+            if blocked.contains(path)
+                || path
+                    .match_indices('/')
+                    .any(|(n, _)| blocked.contains(&path[..n]))
+            {
+                emit(name, path, self.kinds.get(i).copied().unwrap_or(0))?;
+            }
         }
+        // A failed file_type still identifies the entry. Emit it last so
+        // measured and retained kinds take priority on duplicate paths.
+        for warning in self.warnings {
+            anyhow::ensure!(warning.valid(), "Invalid partial scan path");
+            emit(&warning.path, &warning.path, 0)?;
+        }
+        Ok(())
     }
-    // A failed file_type still identifies the directory entry. Serialization
-    // keeps the first occurrence, so a measured or retained kind takes priority.
-    for warning in warnings {
-        anyhow::ensure!(warning.valid(), "Invalid partial scan path");
-        retained.push((
-            root.join(warning.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
-            0,
-        ));
-    }
-    Ok(retained)
 }
 
 fn plan_filelist_write_cancellable_inner<'a, C>(
@@ -1037,34 +1064,39 @@ where
     };
     let warnings = walked.map(|w| w.warnings.as_slice()).unwrap_or_default();
     let partial = !warnings.is_empty();
-    let mut root_write_target = prepare_filelist_target(
-        root_target.clone(),
-        FileListWriteTargetKind::Root,
-        Vec::new(),
-        partial.then_some(super::filelist_cache::MAX as u64),
-        should_cancel,
-    )
-    .map_err(planning_error)?;
+    let mut prior_kinds = Vec::new();
+    let read = if partial {
+        TargetRead::Partial(&mut prior_kinds)
+    } else {
+        TargetRead::Manual
+    };
+    let mut root_write_target = prepare_filelist_target(root_target.clone(), read, should_cancel)
+        .map_err(planning_error)?;
     root_write_target.partial = partial;
     let retained = if partial {
-        retained_rows(&root_write_target, root, warnings, should_cancel).map_err(planning_error)?
+        let bytes = root_write_target.prior.bytes.as_deref().unwrap_or_default();
+        let text = std::str::from_utf8(bytes).map_err(|e| planning_error(e.into()))?;
+        if text.contains('\0') {
+            return Err(planning_error(anyhow::anyhow!(
+                "Cannot retain rows from an invalid FileList"
+            )));
+        }
+        Some(RetainedRows {
+            text: text.trim_start_matches('\u{feff}'),
+            kinds: prior_kinds,
+            warnings,
+            include: include_retained,
+        })
     } else {
-        Vec::new()
+        None
     };
     let (root_text, kinds, generated) = serialize_filelist(
         entries
             .into_iter()
-            .filter_map(|(entry, kind)| {
-                (!super::filelist_cache::generated(entry)).then_some((entry, kind))
-            })
-            .chain(
-                retained
-                    .iter()
-                    .filter(|(p, _)| should_cancel() || include_retained(p))
-                    .map(|(p, k)| (p, *k)),
-            ),
+            .filter(|(entry, _)| !super::filelist_cache::generated(entry)),
         root,
         Some(&root_target),
+        retained,
         should_cancel,
         append_checked_line,
     )
@@ -1808,13 +1840,22 @@ fn revalidate_filelist_state(
     }
 }
 
+enum TargetRead<'a> {
+    Ancestor,
+    Manual,
+    Partial(&'a mut Vec<u8>),
+    Managed,
+}
+
 fn prepare_filelist_target(
     path: PathBuf,
-    kind: FileListWriteTargetKind,
-    content: Vec<u8>,
-    max_prior_bytes: Option<u64>,
+    read: TargetRead<'_>,
     should_cancel: &impl Fn() -> bool,
 ) -> Result<FileListWriteTarget> {
+    let kind = match read {
+        TargetRead::Ancestor => FileListWriteTargetKind::Ancestor,
+        _ => FileListWriteTargetKind::Root,
+    };
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("FileList target has no parent: {}", path.display()))?;
@@ -1830,14 +1871,16 @@ fn prepare_filelist_target(
             use std::io::Read;
             let len = metadata_before.len();
             anyhow::ensure!(
-                max_prior_bytes.is_none_or(|max| len <= max),
+                matches!(read, TargetRead::Ancestor | TargetRead::Manual)
+                    || len <= super::filelist_cache::MAX as u64,
                 "Oversized FileList"
             );
             let mut source = fs::File::open(&path)?.take(len.saturating_add(1));
+            let manual = matches!(read, TargetRead::Manual);
             let mut backup = None;
             let bytes = if kind == FileListWriteTargetKind::Ancestor {
                 read_filelist_snapshot(&path, source, should_cancel)?.into_bytes()
-            } else if max_prior_bytes.is_none() && len > 1024 * 1024 {
+            } else if manual && len > 1024 * 1024 {
                 let mut saved = super::filelist_cache::Spool::default();
                 let mut prefix = Vec::new();
                 let mut buf = [0; 64 * 1024];
@@ -1865,6 +1908,14 @@ fn prepare_filelist_target(
                 "FileList length changed while planning: {}",
                 path.display()
             );
+            if let TargetRead::Partial(kinds) = read {
+                // Capture the rollback bytes first. A concurrent edit during or
+                // after kind lookup must still fail the byte check at commit,
+                // even if the editor restores the timestamp and length.
+                *kinds = super::filelist_cache::preserved_kinds(&path, should_cancel)
+                    .unwrap_or_default();
+                anyhow::ensure!(!should_cancel(), "filelist creation canceled");
+            }
             let metadata_after = inspect_filelist_target(&path)?.ok_or_else(|| {
                 anyhow::anyhow!("FileList target changed while planning: {}", path.display())
             })?;
@@ -1901,7 +1952,7 @@ fn prepare_filelist_target(
     Ok(FileListWriteTarget {
         path,
         kind,
-        content,
+        content: Vec::new(),
         kinds: Vec::new(),
         generated: None,
         prior,
