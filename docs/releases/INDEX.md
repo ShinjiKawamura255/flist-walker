@@ -2,12 +2,13 @@
 
 This directory contains records and evidence from specific release or candidate runs. It does not define the release procedure.
 
-GitHub Releases is authoritative for published releases. At this repository revision, the latest published release is [v0.36.1 (2026-12-18 UTC)](https://github.com/ShinjiKawamura255/flist-walker/releases/tag/v0.36.1).
+GitHub Releases is authoritative for published releases. At this repository revision, the latest published release is [v0.37.0 (2026-12-19 UTC)](https://github.com/ShinjiKawamura255/flist-walker/releases/tag/v0.37.0).
 
 ## Release And Candidate Records
 
 | Record | Role |
 | --- | --- |
+| [v0.37.0 Execution Packet](v0.37.0.md) | Background FileList refresh, tab actions, desktop retests, Windows test corrections and signed public downloads |
 | [v0.36.1 Execution Packet](v0.36.1.md) | File List and Index menus, 256 MiB limit, Windows verification gaps and signed public downloads |
 | [v0.36.0 Execution Packet](v0.36.0.md) | Shared FileList caches, protected tabs, Windows and macOS retests, signed builds and public download verification |
 | [v0.35.0 Execution Packet](v0.35.0.md) | FileList caching, shared refresh and faster creation. Signed builds, macOS interaction checks, Windows coverage limits and public asset verification |
