@@ -54,7 +54,10 @@ impl Listing {
     ) -> Result<()> {
         ensure!(!budget.is_stopped(), "Scan canceled");
         let is_list = name.eq_ignore_ascii_case("filelist.txt");
-        ensure!(!is_list || dir.is_empty(), "Nested FileList detected");
+        ensure!(
+            descend || !is_list || dir.is_empty(),
+            "Nested FileList detected"
+        );
         let exclude = dir.is_empty() && (is_list || management_entry(name));
         if exclude && !descend {
             return Ok(());

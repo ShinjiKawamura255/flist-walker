@@ -2082,3 +2082,62 @@ fn tc_238_management_identity_includes_hardlinks() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tc_238_list_named_directory_allows_refresh_but_nested_file_stops_it() -> Result<()> {
+    let tmp = TempDir::new("list-named-dir");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    let dir = root.join("a/FileList.txt");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("note.txt"), [])?;
+    let update = || {
+        run(
+            &file,
+            &pc,
+            Action::Update {
+                now: true,
+                expected: run(&file, &pc, Action::Inspect, &|| false)?.info,
+            },
+            &|| false,
+        )
+    };
+    let report = update()?;
+    let saved = fs::read_to_string(&file)?;
+    assert!(saved.contains("note.txt"), "{}", report.message);
+    fs::write(dir.join("FileList.txt"), [])?;
+    let _ = update();
+    assert_eq!(fs::read_to_string(&file)?, saved);
+    Ok(())
+}
+
+#[test]
+fn tc_238_recent_unknown_lock_does_not_assert_ownership() -> Result<()> {
+    let tmp = TempDir::new("recent-lock");
+    let (file, pc) = fixture(&tmp);
+    let before = fs::read(&file)?;
+    let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    let lock = file.parent().unwrap().join(LOCK);
+    fs::write(&lock, b"????")?;
+    fs::File::options()
+        .write(true)
+        .open(&lock)?
+        .set_modified(SystemTime::now() - Duration::from_secs(15))?;
+    let report = run(
+        &file,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(
+        report.message.contains("recent") && report.message.contains("Retry"),
+        "{}",
+        report.message
+    );
+    assert_eq!(fs::read(lock)?, b"????");
+    assert_eq!(fs::read(file)?, before);
+    Ok(())
+}

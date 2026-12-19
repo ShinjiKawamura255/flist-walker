@@ -301,7 +301,15 @@ fn enqueue_nested_filelists_from_entries<'a>(
         // A sibling spelling remains searchable, but cannot replace the
         // referring list's subtree, including at deeper levels.
         let parent = referring_filelist.parent().unwrap_or(root);
-        if path.parent() == Some(parent) || !path.starts_with(parent) || !path.starts_with(root) {
+        let Ok(relative) = path.strip_prefix(parent) else {
+            continue;
+        };
+        if path.parent() == Some(parent)
+            || !path.starts_with(root)
+            || relative
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
             continue;
         }
         if !super::hierarchy_name_supported(path) {
@@ -602,6 +610,28 @@ fn tc_161_nested_list_cannot_delegate_to_a_sibling_spelling() {
     let sub = root.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
     let alias = sub.join("filelist.txt");
+    std::fs::write(&alias, "B.txt\n").unwrap();
+    let mut pending = std::collections::BinaryHeap::new();
+    enqueue_nested_filelists_from_entries(
+        [alias.as_path()],
+        &sub.join("FileList.txt"),
+        root,
+        &mut HashSet::new(),
+        &mut pending,
+        &mut 0,
+        &|| false,
+    )
+    .unwrap();
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn tc_161_parent_traversal_never_delegates_to_another_list() {
+    let tmp = super::tests::TempDir::new("nested-case");
+    let root = tmp.path();
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let alias = sub.join("../FileList.txt");
     std::fs::write(&alias, "B.txt\n").unwrap();
     let mut pending = std::collections::BinaryHeap::new();
     enqueue_nested_filelists_from_entries(
