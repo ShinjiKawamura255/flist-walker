@@ -91,6 +91,53 @@ fn is_windows_shortcut(path: &Path) -> bool {
     }
 }
 
+// Called only by FileList writers, never while filtering search results.
+pub(crate) fn link_target_is_dir(path: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    if is_windows_shortcut(path) && std::fs::symlink_metadata(path).ok()?.is_file() {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut header = [0u8; 76];
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(path)
+            .ok()?
+            .read_exact(&mut header)
+            .ok()?;
+        return shortcut_target_is_dir(&header);
+    }
+    let target = std::fs::metadata(path).ok()?;
+    (target.is_file() || target.is_dir()).then_some(target.is_dir())
+}
+
+// MS-SHLLINK 2.1. Read only saved target attributes, never activate a shortcut.
+#[cfg(any(windows, test))]
+fn shortcut_target_is_dir(header: &[u8; 76]) -> Option<bool> {
+    if header[..4] != 76u32.to_le_bytes()
+        || header[4..20] != [1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70]
+    {
+        return None;
+    }
+    let attrs = u32::from_le_bytes(header[24..28].try_into().ok()?);
+    (attrs != 0 && attrs != u32::MAX).then_some(attrs & 0x10 != 0)
+}
+
+#[test]
+fn tc_237_shortcut_target_uses_only_identified_shell_link_attributes() {
+    let mut header = [0u8; 76];
+    header[24] = 16;
+    assert_eq!(shortcut_target_is_dir(&header), None);
+    header[..20].copy_from_slice(&[
+        76, 0, 0, 0, 1, 20, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70,
+    ]);
+    assert_eq!(shortcut_target_is_dir(&header), Some(true));
+    header[24] = 32;
+    assert_eq!(shortcut_target_is_dir(&header), Some(false));
+    header[24] = 0;
+    assert_eq!(shortcut_target_is_dir(&header), None);
+}
+
 pub(crate) fn resolve_entry_kind(path: &Path) -> Option<EntryKind> {
     let symlink_meta = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,

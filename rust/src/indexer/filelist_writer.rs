@@ -186,7 +186,7 @@ pub struct FileListWritePlan {
 pub(crate) struct WalkedRoot {
     pub(crate) path: PathBuf,
     pub(crate) identity: FileSystemObjectIdentity,
-    pub(crate) warnings: Vec<auto::Warning>,
+    pub(crate) warnings: auto::Warnings,
 }
 
 impl WalkedRoot {
@@ -196,7 +196,7 @@ impl WalkedRoot {
         let identity = filelist_directory_identity(root)?;
         Ok(Self {
             path: root.canonicalize()?,
-            warnings: Vec::new(),
+            warnings: Default::default(),
             identity,
         })
     }
@@ -205,12 +205,46 @@ impl WalkedRoot {
         Ok(Self {
             path: resolved.to_owned(),
             identity: filelist_directory_identity(resolved)?,
-            warnings: Vec::new(),
+            warnings: Default::default(),
         })
     }
 }
 
 impl FileListWritePlan {
+    // Reuse the preflight target (including its original fingerprint, parent
+    // identity and rollback data). Never re-open an edited list as a new baseline.
+    pub(crate) fn use_observed_rows<'a>(
+        &mut self,
+        entries: impl Iterator<Item = (&'a PathBuf, u8)>,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<()> {
+        let target = self
+            .targets
+            .iter_mut()
+            .find(|t| t.kind == FileListWriteTargetKind::Root)
+            .context("Missing FileList target")?;
+        anyhow::ensure!(
+            target.partial && target.prior.bytes.is_some(),
+            "Missing partial overwrite"
+        );
+        target.generated = None;
+        target.content = Vec::new();
+        target.kinds = Vec::new();
+        let (text, kinds, generated) = serialize_filelist(
+            entries.filter(|(p, _)| !super::filelist_cache::generated(p)),
+            target.requested_root.as_deref().unwrap_or(&self.root),
+            Some(&target.path),
+            None,
+            cancel,
+            append_checked_line,
+        )?;
+        target.content = text.into_bytes();
+        target.generated = generated.map(std::sync::Arc::new);
+        target.kinds = kinds;
+        self.created_entries = auto::preserve_policy(target, target.kinds.len(), cancel)?;
+        Ok(())
+    }
+
     pub fn root_target(&self) -> &Path {
         &self.root_target
     }
@@ -272,6 +306,14 @@ where
         append_checked_line,
     )
     .map(|(text, _, _)| text)
+}
+
+fn link_snapshot_code(path: &Path) -> u8 {
+    match crate::walker_runtime::link_target_is_dir(path) {
+        Some(false) => 4,
+        Some(true) => 5,
+        None => 3,
+    }
 }
 
 fn serialize_filelist<'a, 'walk: 'a>(
@@ -349,6 +391,13 @@ fn serialize_filelist<'a, 'walk: 'a>(
                 root,
                 root_canonical.as_deref(),
             )),
+        };
+        // Only probe links observed by the Walker. Never open a retained
+        // path from a previous list or reclassify ordinary files here.
+        let kind = if kind == 3 && stage.is_some() {
+            link_snapshot_code(entry)
+        } else {
+            kind
         };
         insert(line, entry, kind)?;
     }
@@ -922,7 +971,7 @@ fn prior_relative<'a>(normalized: &'a str, root: &Path) -> Result<&'a str> {
 struct RetainedRows<'a> {
     text: &'a str,
     kinds: Vec<u8>,
-    warnings: &'a [auto::Warning],
+    warnings: &'a auto::Warnings,
     include: &'a dyn Fn(&Path) -> bool,
 }
 
@@ -933,7 +982,7 @@ impl<'a> RetainedRows<'a> {
         cancel: &impl Fn() -> bool,
         mut insert: impl FnMut(Cow<'a, str>, &Path, u8) -> Result<()>,
     ) -> Result<()> {
-        let blocked: HashSet<_> = self.warnings.iter().map(|w| w.path.as_str()).collect();
+        let blocked: HashSet<_> = self.warnings.paths().collect();
         let mut absolute = PathBuf::new();
         let mut emit = |name: &'a str, path: &str, kind| -> Result<()> {
             anyhow::ensure!(!cancel(), "Canceled");
@@ -987,9 +1036,8 @@ impl<'a> RetainedRows<'a> {
         }
         // A failed file_type still identifies the entry. Emit it last so
         // measured and retained kinds take priority on duplicate paths.
-        for warning in self.warnings {
-            anyhow::ensure!(warning.valid(), "Invalid partial scan path");
-            emit(&warning.path, &warning.path, 0)?;
+        for path in self.warnings.paths() {
+            emit(path, path, 0)?;
         }
         Ok(())
     }
@@ -1062,7 +1110,8 @@ where
             ))
         }
     };
-    let warnings = walked.map(|w| w.warnings.as_slice()).unwrap_or_default();
+    let empty = auto::Warnings::default();
+    let warnings = walked.map(|w| &w.warnings).unwrap_or(&empty);
     let partial = !warnings.is_empty();
     let mut prior_kinds = Vec::new();
     let read = if partial {

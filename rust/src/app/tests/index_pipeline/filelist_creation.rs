@@ -1481,6 +1481,54 @@ fn tc_165_gui_partial_rebuild_preserves_old_rows_and_updates_siblings() {
             app.shell.runtime.notice
         );
     }
+    if denied {
+        // The same user can deliberately drop the stale path on the next rebuild.
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        app.create_filelist();
+        app.confirm_pending_filelist_use_walker();
+        settle(&mut app);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        let ctx = eframe::egui::Context::default();
+        let mut frame = |events| {
+            ctx.run_ui(
+                eframe::egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::app::render_dialogs::render_filelist_dialogs(&mut app, ui.ctx());
+                },
+            )
+            .shapes
+        };
+        let label = |shapes: &[eframe::egui::epaint::ClippedShape], text: &str| {
+            shapes.iter().find_map(|shape| match &shape.shape {
+                eframe::egui::Shape::Text(t) if t.galley.text().starts_with(text) => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        };
+        frame(vec![]);
+        let dialog = frame(vec![]);
+        assert!(label(&dialog, "Confirm full update").is_none());
+        let pos = label(&dialog, "Full update (").expect("full update checkbox");
+        use eframe::egui::{Event, PointerButton};
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![Event::PointerMoved(pos), click(true), click(false)]);
+        assert!(label(&frame(vec![]), "Confirm full update").is_some());
+        assert_eq!(fs::read_to_string(&list).unwrap(), result);
+        app.confirm_pending_filelist_overwrite();
+        settle(&mut app);
+        let text = fs::read_to_string(&list).unwrap();
+        assert!(!text.contains("old.txt") && text.contains("new.txt"));
+        assert!(blocked.is_dir());
+    }
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

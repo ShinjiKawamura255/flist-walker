@@ -1330,6 +1330,7 @@ mod preview_render_tests {
             .map(|(path, display)| IndexEntry {
                 path: path.clone(),
                 kind: EntryKind {
+                    cached_link_is_dir: None,
                     display,
                     is_dir: None,
                 },

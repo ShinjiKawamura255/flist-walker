@@ -22,7 +22,7 @@ use std::{
 
 const FILELIST_BUSY: &str = "Wait for the current FileList operation to finish.";
 const UPDATE_SCOPE: &str = "Auto-update and its interval apply only to this PC and this folder. Updates scan the whole folder and replace the FileList. Unreadable entries are retained.";
-const UPDATE_HELP: &str = "Update Now scans this folder once, even when auto-update is off.";
+const UPDATE_HELP: &str = "Update Now scans this folder once, even when auto-update is off. It keeps old entries that cannot be verified.";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Owner {
@@ -93,7 +93,11 @@ impl Schedule {
 }
 
 type Reply = Result<(Outcome, Schedule), String>;
-struct Job {
+enum Job {
+    Work(Box<Operation>),
+    Copy(auto::Warnings, mpsc::SyncSender<String>),
+}
+struct Operation {
     inspected: Option<PathBuf>,
     #[cfg(test)]
     profile: Option<PathBuf>,
@@ -121,9 +125,46 @@ pub(in crate::app) struct Maintenance {
     interval_draft: u64,
     message: String,
     create: Option<(u64, PathBuf)>,
+    confirm_full: bool,
+    copying: Option<(Owner, Option<SystemTime>, mpsc::Receiver<String>)>,
 }
 
 impl Maintenance {
+    fn copy_details(&mut self, ctx: &egui::Context) {
+        if self.copying.is_some() {
+            return;
+        }
+        let (Some(worker), Some(owner), Some(info)) = (&self.tx, &self.owner, &self.info) else {
+            return;
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        if worker
+            .try_send(Job::Copy(info.warnings.clone(), tx))
+            .is_ok()
+        {
+            self.copying = Some((owner.clone(), info.partial_at, rx));
+            ctx.request_repaint();
+        }
+    }
+    fn poll_copy(&mut self, ctx: &egui::Context) {
+        let Some((owner, stamp, rx)) = &self.copying else {
+            return;
+        };
+        if self.owner.as_ref() == Some(owner)
+            && self.info.as_ref().is_some_and(|i| i.partial_at == *stamp)
+        {
+            match rx.try_recv() {
+                Ok(text) => ctx.copy_text(text),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(20));
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        self.copying = None;
+    }
+
     pub(in crate::app) fn activity(&self) -> Option<&str> {
         if let Some(job) = &self.pending {
             if self.owner.as_ref() != Some(&job.owner) || job.cancel.load(Ordering::Acquire) {
@@ -169,7 +210,11 @@ impl Maintenance {
 fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Acquire) {
         let job = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(j) => j,
+            Ok(Job::Work(j)) => *j,
+            Ok(Job::Copy(report, reply)) => {
+                let _ = reply.try_send(report.copy_text());
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break,
         };
@@ -293,7 +338,9 @@ impl FlistWalkerApp {
                 return;
             };
             let shutdown = runtime.shutdown_token();
-            let (tx, rx) = mpsc::sync_channel(1);
+            // At most one operation and one copy. Copy must never consume
+            // the only slot for a scheduled update.
+            let (tx, rx) = mpsc::sync_channel(2);
             match std::thread::Builder::new()
                 .name("flistwalker-shared-list".into())
                 .spawn(move || worker(rx, shutdown))
@@ -309,10 +356,11 @@ impl FlistWalkerApp {
         }
         let (reply, rx) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
-        let updating = matches!(action, Action::Update { .. });
+        let updating = matches!(action, Action::Update { .. } | Action::FullUpdate { .. });
+        shared.confirm_full = false;
         shared.next = None;
         shared.message.clear();
-        let job = Job {
+        let job = Operation {
             inspected: shared.info.as_ref().map(|i| i.resolved_root.clone()),
             #[cfg(test)]
             profile: self
@@ -324,7 +372,13 @@ impl FlistWalkerApp {
             cancel: cancel.clone(),
             reply,
         };
-        if shared.tx.as_ref().unwrap().try_send(job).is_err() {
+        if shared
+            .tx
+            .as_ref()
+            .unwrap()
+            .try_send(Job::Work(Box::new(job)))
+            .is_err()
+        {
             shared.message = "FileList worker unavailable".into();
             return;
         }
@@ -392,6 +446,7 @@ impl FlistWalkerApp {
                 p.cancel.store(true, Ordering::Release);
             }
             shared.owner = owner.clone();
+            shared.confirm_full = false;
             shared.info = None;
             shared.message = pause
                 .map(|(_, message)| message.clone())
@@ -401,6 +456,11 @@ impl FlistWalkerApp {
             shared.observed = None;
         }
         let new_edit = observation != shared.observed;
+        if closing || new_edit {
+            shared.copying = None;
+        } else {
+            shared.poll_copy(ctx);
+        }
         if ctx.input(|i| !i.events.is_empty()) || busy {
             shared.last_input = Some(now);
         }
@@ -590,7 +650,7 @@ impl FlistWalkerApp {
         ui.separator();
         ui.strong("Auto-update");
         let Some(owner) = self.shared_owner() else {
-            if self.use_filelist_requires_locked_filters() {
+            if self.filelist_source_selected() {
                 ui.label("Wait for indexing to finish or use Index... → Refresh Index.");
             } else {
                 self.shared_creation_toggle(ui);
@@ -605,6 +665,9 @@ impl FlistWalkerApp {
         ui.label(UPDATE_HELP);
         ui.label(format!("FileList settings for {}", owner.path.display()))
             .on_hover_text(UPDATE_SCOPE);
+        if opened {
+            state.confirm_full = false;
+        }
         let pending = state.pending.is_some();
         if !pending && state.info.is_none() && state.next.is_none() && !state.message.is_empty() {
             ui.label("Next update: Paused");
@@ -709,7 +772,14 @@ impl FlistWalkerApp {
                     }
                 }
                 let ready = !info.paused && (info.enabled || info.reviewed.is_some());
-                let update = ui.add_enabled(ready, action_button("Update Now"));
+                let update = ui.horizontal_wrapped(|ui| {
+                    let partial = ui.add_enabled(ready, action_button("Update Now"));
+                    if ui.add_enabled(ready, action_button("Full update..."))
+                        .on_hover_text("Omit old rows that cannot be verified during this scan.").clicked() {
+                        state.confirm_full = true;
+                    }
+                    partial
+                }).inner;
                 if !update.enabled() {
                     let reason = if pending {
                         FILELIST_BUSY
@@ -723,6 +793,17 @@ impl FlistWalkerApp {
                     action = Some(Action::Update {
                         now: true,
                         expected: info.clone(),
+                    });
+                }
+                if state.confirm_full && ready {
+                    ui.label("Full update removes unverified entries from this FileList, including paths you cannot access. Other users of this list will see the change. Files on disk are untouched.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(action_button("Cancel")).clicked() {
+                            state.confirm_full = false;
+                        }
+                        if ui.add(action_button("Confirm full update")).clicked() {
+                            action = Some(Action::FullUpdate { expected: info.clone() });
+                        }
                     });
                 }
             });
@@ -747,14 +828,17 @@ impl FlistWalkerApp {
         if let Some(info) = &state.info {
             if !info.warnings.is_empty() {
                 ui.label(format!(
-                    "{} scan warnings · Previous entries retained where available",
-                    info.warnings.len()
+                    "{} scan warnings · {}",
+                    info.warnings.len(),
+                    info.warnings.summary(info.full_scan)
                 ));
-                ui.collapsing("View details", |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(180.)
-                        .show(ui, |ui| super::issues::scan_details(ui, info));
-                });
+                let copy = ui
+                    .collapsing("View details", |ui| super::issues::scan_details(ui, info))
+                    .body_returned
+                    .unwrap_or(false);
+                if copy {
+                    state.copy_details(ui.ctx());
+                }
             } else if info.partial && info.checked < info.modified {
                 ui.label("Partial scan on another PC. A full check is due.");
             }
@@ -779,6 +863,9 @@ impl FlistWalkerApp {
         let paused = info.paused;
         let id = egui::Id::new(("filelist-settings-issues", owner.tab, owner.generation));
         match super::issues::show(ui, id, &owner.path, info, changed) {
+            Some(super::issues::Choice::Copy) => {
+                self.shell.features.filelist.shared.copy_details(ui.ctx())
+            }
             Some(super::issues::Choice::Recheck) => self.start_shared(Action::Inspect),
             Some(super::issues::Choice::Refresh) => self.refresh_changed_filelist(),
             None => (),
@@ -1540,6 +1627,15 @@ mod tests {
         assert!(text_rect(&after, "Enable auto-update").is_some());
         assert!(text_rect(&after, "Let this PC update the FileList").is_none());
         assert!(text_rect(&after, "Check FileList settings").is_some());
+        let full = text_rect(&after, "Full update...").unwrap().center();
+        frame(&mut app, click(full));
+        let confirm = frame(&mut app, vec![]);
+        assert!(text_rect(&confirm, "Confirm full update").is_some());
+        assert!(app.shell.features.filelist.shared.pending.is_none());
+        let cancel = text_rect(&confirm, "Cancel").unwrap().center();
+        frame(&mut app, click(cancel));
+        assert!(text_rect(&frame(&mut app, vec![]), "Confirm full update").is_none());
+        assert!(app.shell.features.filelist.shared.pending.is_none());
         let state = &mut app.shell.features.filelist.shared;
         let info = state.info.as_mut().unwrap();
         info.enabled = true;
@@ -1995,7 +2091,9 @@ fn cancelled_worker_explains_wait_until_settings_return() {
     let (tx, rx) = mpsc::sync_channel(1);
     app.shell.features.filelist.shared.tx = Some(tx);
     app.start_shared(Action::Inspect);
-    let blocked = rx.try_recv().unwrap();
+    let Job::Work(blocked) = rx.try_recv().unwrap() else {
+        panic!("expected inspection")
+    };
     app.stop_current_indexing();
     frame(&mut app);
     assert!(blocked.cancel.load(Ordering::Acquire));
@@ -2066,6 +2164,7 @@ fn tc_241_update_now_reloads_cache_kinds_without_refresh() {
         if state.owner.is_some()
             && state.pending.is_none()
             && !app.shell.runtime.results.is_empty()
+            && !app.active_entry_filter_pending()
             && app.shell.indexing.pending_finish.is_none()
             && !app.shell.indexing.in_progress
         {
@@ -2101,11 +2200,157 @@ fn tc_241_update_now_reloads_cache_kinds_without_refresh() {
     settle(&mut app);
     assert_eq!(fs::read(&list).unwrap(), before);
     assert!(root.join("FileList.cache").is_file());
+    assert!(!app.use_filelist_requires_locked_filters());
+    let epoch = app.shell.indexing.next_request_id;
+    let all = Arc::clone(&app.shell.runtime.all_entries);
+    // The target now differs from the snapshot. The filter must not probe it.
+    fs::remove_file(root.join("ccc")).unwrap();
+    std::os::unix::fs::symlink("bbb", root.join("ccc")).unwrap();
+    for (files, dirs, n) in [(false, true, 1), (true, false, 1302), (true, true, 1303)] {
+        app.shell.runtime.include_files = files;
+        app.shell.runtime.include_dirs = dirs;
+        app.maybe_reindex_from_filter_toggles(false, true, true, false);
+        while app.active_entry_filter_pending() {
+            assert!(Instant::now() < deadline);
+            app.poll_active_entry_filter();
+        }
+        assert_eq!(app.shell.indexing.next_request_id, epoch);
+        assert!(Arc::ptr_eq(&all, &app.shell.runtime.all_entries));
+        assert_eq!(app.shell.runtime.entries.len(), n);
+        assert_eq!(
+            app.shell
+                .runtime
+                .entries
+                .iter()
+                .any(|e| e.path.ends_with("ccc")),
+            files
+        );
+        assert!(app.shell.indexing.build.pending_kind_paths.is_empty());
+    }
     let after = paint(&mut app);
     assert!(
         after.contains("FILE aaa.txt") && after.contains("DIR  bbb") && after.contains("LINK ccc"),
         "{after}"
     );
+    use super::issues::tests::{click, text_rect};
+    let frame = |app: &mut FlistWalkerApp, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 760.),
+                )),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                crate::app::render_panels::render_top_panel(app, ui);
+            },
+        )
+        .shapes
+    };
+    frame(&mut app, vec![]);
+    let files = text_rect(&frame(&mut app, vec![]), "Files")
+        .unwrap()
+        .center();
+    frame(&mut app, vec![egui::Event::PointerMoved(files)]);
+    frame(&mut app, click(files));
+    settle(&mut app);
+    assert!(!app.shell.runtime.include_files);
+    assert_eq!(app.shell.runtime.entries.len(), 1);
+    assert_eq!(app.shell.indexing.next_request_id, epoch);
+    app.request_index_refresh();
+    settle(&mut app);
+    assert_eq!(app.shell.runtime.all_entries.len(), 1303);
+    assert_eq!(app.shell.runtime.entries.len(), 1);
+    assert!(!app.shell.runtime.include_files);
+
+    // An update refreshes LINK membership even when the text has not changed.
+    app.start_shared(Action::Inspect);
+    settle(&mut app);
+    let expected = app.shell.features.filelist.shared.info.clone().unwrap();
+    app.start_shared(Action::Update {
+        now: true,
+        expected,
+    });
+    settle(&mut app);
+    assert_eq!(fs::read(&list).unwrap(), before);
+    assert_eq!(app.shell.runtime.entries.len(), 2);
+    assert!(app
+        .shell
+        .runtime
+        .entries
+        .iter()
+        .any(|e| e.path.ends_with("ccc")));
+    assert!(!app.shell.runtime.include_files);
+    app.create_new_tab();
+    app.maybe_reindex_from_filter_toggles(false, false, false, false);
+    assert!(app.cached_filelist_filters_available(), "shared tab");
+    assert!(!app.shell.runtime.include_files);
+    app.switch_to_tab_index(0);
+    app.create_filelist();
+    app.confirm_pending_filelist_use_walker();
+    while app
+        .shell
+        .features
+        .filelist
+        .workflow
+        .pending_confirmation
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_filelist_response();
+        app.poll_search_response();
+        std::thread::yield_now();
+    }
+    app.cancel_pending_filelist_overwrite();
+    app.maybe_reindex_from_filter_toggles(false, false, false, false);
+    assert!(
+        app.cached_filelist_filters_available(),
+        "overwrite cancellation"
+    );
+    assert!(!app.shell.runtime.include_files);
+    assert_eq!(app.shell.runtime.entries.len(), 2);
+
+    // A failed refresh must leave the previous complete snapshot usable.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::mem::replace(&mut app.shell.indexing.rx, rx);
+    let (requests, queued) = crate::app::worker::channel::bounded_request_channel(2);
+    let dispatcher = std::mem::replace(&mut app.shell.indexing.tx, requests);
+    app.request_index_refresh();
+    let req = queued.try_recv().unwrap();
+    tx.send(crate::app::IndexResponse::Failed {
+        request_id: req.request_id,
+        error: "fixture error".into(),
+    })
+    .unwrap();
+    app.poll_index_response();
+    app.maybe_reindex_from_filter_toggles(false, false, false, false);
+    assert!(app.cached_filelist_filters_available(), "refresh failure");
+    assert!(!app.shell.runtime.include_files);
+    // Both off defaults to Files, even with the index worker suspended.
+    app.shell.runtime.include_dirs = false;
+    app.maybe_reindex_from_filter_toggles(false, false, true, false);
+    while app.active_entry_filter_pending() {
+        assert!(Instant::now() < deadline);
+        app.poll_active_entry_filter();
+    }
+    assert!(app.shell.runtime.include_files && !app.shell.runtime.include_dirs);
+    assert_eq!(app.shell.runtime.entries.len(), 1301);
+    assert!(queued.try_recv().is_err());
+    app.shell.indexing.rx = worker;
+    app.shell.indexing.tx = dispatcher;
+
+    // An external text edit invalidates the hint cache.
+    fs::write(&list, "aaa.txt\nbbb\n").unwrap();
+    app.restart_current_index();
+    settle(&mut app);
+    assert!(app.use_filelist_requires_locked_filters());
+    assert!(app.shell.runtime.include_files && app.shell.runtime.include_dirs);
+    assert_eq!(app.shell.runtime.entries.len(), 2);
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

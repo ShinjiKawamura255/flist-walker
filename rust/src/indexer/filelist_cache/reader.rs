@@ -361,7 +361,13 @@ impl Cache {
             rows += count;
             raw += len;
             let mode = take(&mut src, 1)?[0];
-            if mode > 3 || (mode >= 2) != (flags & KINDS != 0) {
+            let packing = match mode & !1 {
+                0 => KindPacking::Absent,
+                2 => KindPacking::Legacy,
+                6 => KindPacking::Targets,
+                _ => return None,
+            };
+            if (mode >= 2) != (flags & KINDS != 0) {
                 return None;
             }
             let front = mode & 1 != 0;
@@ -391,12 +397,12 @@ impl Cache {
                 count,
                 len,
                 front,
-                has_kinds: mode & 2 != 0,
+                packing,
                 masks,
             };
             if let Some(payload) = self.payload {
                 let packed = number(&mut src)?;
-                if !(12..=CHUNK + 12 + BLOCK.div_ceil(4)).contains(&packed)
+                if !(12..=CHUNK + 12 + packing.len(count)).contains(&packed)
                     || offset + packed > payload
                 {
                     return None;
@@ -487,7 +493,7 @@ impl Cache {
             {
                 spans.push_back(Span {
                     start,
-                    has_kinds: frame.block.has_kinds,
+                    packing: frame.block.packing,
                     len: frame.block.len,
                     count: frame.block.count,
                     ascii: frame.ascii_range,
@@ -552,7 +558,7 @@ struct Block {
     count: usize,
     len: usize,
     front: bool,
-    has_kinds: bool,
+    packing: KindPacking,
     // No filter on a full load, including a skipped or unavailable map.
     masks: Vec<u64>,
 }
@@ -565,12 +571,15 @@ impl Block {
             if len > self.len {
                 return None;
             }
-            self.select(
-                hit,
-                i,
-                path,
-                kinds.get(i / 4).map_or(0, |b| (b >> (2 * (i % 4))) & 3),
-            )
+            let code = match self.packing {
+                KindPacking::Absent => 0,
+                KindPacking::Legacy => (kinds.get(i / 4)? >> (2 * (i % 4))) & 3,
+                KindPacking::Targets => (kinds.get(i / 2)? >> (4 * (i % 2))) & 15,
+            };
+            if code > 5 {
+                return None;
+            }
+            self.select(hit, i, path, code)
         })?;
         (len == self.len).then_some(())
     }
@@ -642,13 +651,7 @@ fn read_frames(
                 return None;
             }
             let raw = unpack(&mut data)?;
-            if data.len()
-                != if frame.block.has_kinds {
-                    frame.block.count.div_ceil(4)
-                } else {
-                    0
-                }
-            {
+            if data.len() != frame.block.packing.len(frame.block.count) {
                 return None;
             }
             frame.block.append(hit, &raw, data)?;
@@ -689,7 +692,7 @@ mod tests {
             let (front, packed) = paths::encode(&[path]);
             let block = Block {
                 count: 1,
-                has_kinds: false,
+                packing: KindPacking::Absent,
                 front,
                 len: path.len() + 1,
                 masks: Vec::new(),

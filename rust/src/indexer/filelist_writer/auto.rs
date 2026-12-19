@@ -13,7 +13,9 @@ mod inspection;
 mod lease;
 mod local;
 mod location;
-pub(crate) use local::{save_warnings, Warning, MAX_WARNINGS};
+pub(crate) use local::{save_warnings, Warning};
+mod warnings;
+pub(crate) use warnings::{Warnings, MAX_WARNINGS, MAX_WARNING_BYTES, WARNING_LIMIT};
 mod policy;
 pub(in crate::indexer) mod refresh;
 pub(crate) use inspection::Info;
@@ -267,6 +269,9 @@ pub(crate) enum Action {
         hours: u64,
         expected: Info,
     },
+    FullUpdate {
+        expected: Info,
+    },
     Update {
         now: bool,
         expected: Info,
@@ -322,7 +327,8 @@ pub(crate) fn run(
     action: Action,
     cancel: &impl Fn() -> bool,
 ) -> Result<Outcome> {
-    run_with(path, profile, action, cancel, refresh::scan)
+    let root = path.parent().context("Missing root")?.canonicalize()?;
+    run_inspected(path, profile, action, Some(&root), cancel)
 }
 
 // Automatic refresh must not publish a new hierarchy or record a
@@ -357,7 +363,15 @@ pub(crate) fn run_inspected(
     inspected: Option<&Path>,
     cancel: &impl Fn() -> bool,
 ) -> Result<Outcome> {
-    run_checked(path, profile, action, inspected, cancel, refresh::scan)
+    let full = matches!(action, Action::FullUpdate { .. });
+    run_checked(
+        path,
+        profile,
+        action,
+        inspected,
+        cancel,
+        |root, body, stop| refresh::scan_mode(root, body, stop, full),
+    )
 }
 
 fn run_checked(
@@ -427,6 +441,15 @@ fn run_checked(
         }
         _ => {}
     }
+    // Only the explicit one-shot action can request removal of unverified rows.
+    let full = matches!(action, Action::FullUpdate { .. });
+    let action = match action {
+        Action::FullUpdate { expected } => Action::Update {
+            now: true,
+            expected,
+        },
+        other => other,
+    };
     let manual_off =
         matches!(&action, Action::Update { now: true, expected } if !expected.approved);
     let authorize = || permitted(&permit).ok() == Some(!manual_off);
@@ -494,7 +517,7 @@ fn run_checked(
     }
     let mut scan_check = None;
     let message: String;
-    let mut warnings = Vec::new();
+    let mut warnings = Warnings::default();
     let mut activate = false;
     let mut reuse = None;
     if let Action::SetInterval { hours, expected } = action {
@@ -551,7 +574,8 @@ fn run_checked(
             hours: local::hours(&permit, &p, &root)?,
             partial: p.partial,
             partial_at: None,
-            warnings: Vec::new(),
+            warnings: Warnings::default(),
+            full_scan: false,
             problems: p.problems.clone(),
             checked,
             check_error: None,
@@ -604,7 +628,7 @@ fn run_checked(
             !cancel() && claim.current() && authorize(),
             "Update canceled or ownership changed"
         );
-        warnings = std::mem::take(&mut changes.warnings);
+        warnings = Warnings::collect(std::mem::take(&mut changes.warnings))?;
         if !changes.retained.is_empty() {
             if let Some(old) = filelist_cache::preserved_kinds(&list, cancel) {
                 for &(new, prior) in &changes.retained {
@@ -677,10 +701,11 @@ fn run_checked(
                 "Checked — no changes".to_owned()
             } else {
                 let message = format!(
-                    "Checked with {} warnings. Unreadable entries retained.",
-                    warnings.len()
+                    "Checked with {} warnings. {}",
+                    warnings.len(),
+                    warnings.summary(full)
                 );
-                save_warnings(profile, &list, warnings)?;
+                save_warnings(profile, &list, warnings, full)?;
                 message
             };
             let mut message = message;
@@ -709,8 +734,9 @@ fn run_checked(
             format!("FileList updated (+{added}, −{removed})")
         } else {
             format!(
-                "Updated with {} warnings (+{added}, −{removed}). Unreadable entries retained.",
-                warnings.len()
+                "Updated with {} warnings (+{added}, −{removed}). {}",
+                warnings.len(),
+                warnings.summary(full)
             )
         };
     }
@@ -765,7 +791,7 @@ fn run_checked(
         }
     }
     if !warnings.is_empty() {
-        if let Err(error) = save_warnings(profile, &list, warnings) {
+        if let Err(error) = save_warnings(profile, &list, warnings, full) {
             message.push_str(&format!(" Could not save warning details: {error}"));
         }
     }

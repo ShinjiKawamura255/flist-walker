@@ -3,8 +3,9 @@
 use super::{
     block_limit, checksum,
     codec::{pack, put},
-    paths, shared, CacheSkip, Reuse, Stamp, BLOCK_BYTES, CONTENT, INDEXED, KINDS, LOGICAL_ROWS,
-    MAX_ASCII, MAX_DIRECTORY, MAX_JAPANESE, MAX_PATHS, MAX_ROWS, NESTED, SECTION_HEADER,
+    paths, shared, CacheSkip, KindPacking, Reuse, Stamp, BLOCK_BYTES, CONTENT, INDEXED, KINDS,
+    LOGICAL_ROWS, MAX_ASCII, MAX_DIRECTORY, MAX_JAPANESE, MAX_PATHS, MAX_ROWS, NESTED,
+    SECTION_HEADER,
 };
 #[cfg(test)]
 use super::{BUILDS, REUSED};
@@ -132,23 +133,17 @@ pub(super) fn build_with_kinds(
             }
             // Reuse compressed paths even when a same-name entry changed kind.
             // Rebind the small hint suffix and its checksum to the new row order.
-            let mut packed = &reuse.data[span.packed];
-            if span.has_kinds {
-                packed = packed
-                    .get(
-                        ..packed
-                            .len()
-                            .checked_sub(span.count.div_ceil(4))
-                            .ok_or(UnsupportedRows)?,
-                    )
-                    .ok_or(UnsupportedRows)?;
-            }
-            let mut frame = packed.to_vec();
+            let packed = &reuse.data[span.packed];
+            let end = packed
+                .len()
+                .checked_sub(span.packing.len(span.count))
+                .ok_or(UnsupportedRows)?;
+            let mut frame = packed[..end].to_vec();
             let hints = kinds.get(count..count + span.count).unwrap_or_default();
-            pack_kinds(&mut frame, hints);
+            let packing = pack_kinds(&mut frame, hints)?;
             let start = bytes.len();
             bytes.extend_from_slice(&reuse.index[span.index][..17]);
-            bytes[start + 8] = (bytes[start + 8] & 1) | (u8::from(!hints.is_empty()) << 1);
+            bytes[start + 8] = (bytes[start + 8] & 1) | packing as u8;
             put(&mut bytes, frame.len());
             bytes.extend(Sha256::digest(&frame));
             frames.append(&frame).map_err(|_| CacheSkip::Storage)?;
@@ -278,8 +273,8 @@ fn encode_block(
     put(bytes, rows.len());
     put(bytes, len);
     let (front, mut packed) = paths::encode(rows);
-    bytes.push(u8::from(front) | (u8::from(!hints.is_empty()) << 1));
-    pack_kinds(&mut packed, hints);
+    let packing = pack_kinds(&mut packed, hints)?;
+    bytes.push(u8::from(front) | packing as u8);
     let (map, japanese) = heatmaps(rows);
     put(bytes, map.len());
     put(bytes, japanese.len());
@@ -362,12 +357,19 @@ pub(super) fn heatmaps(rows: &[&str]) -> (Vec<u8>, Vec<u8>) {
 }
 
 // The frame checksum covers both the path stream and its row-aligned hints.
-pub(super) fn pack_kinds(dst: &mut Vec<u8>, kinds: &[u8]) {
-    dst.extend(kinds.chunks(4).map(|row| {
+fn pack_kinds(dst: &mut Vec<u8>, kinds: &[u8]) -> Result<KindPacking, CacheSkip> {
+    let (packing, width) = match kinds.iter().max().copied() {
+        None => return Ok(KindPacking::Absent),
+        Some(0..=3) => (KindPacking::Legacy, 2),
+        Some(4..=5) => (KindPacking::Targets, 4),
+        _ => return Err(CacheSkip::UnsupportedRows),
+    };
+    dst.extend(kinds.chunks(8 / width).map(|row| {
         row.iter()
             .enumerate()
-            .fold(0, |bits, (i, &k)| bits | (k << (2 * i)))
+            .fold(0, |bits, (i, &k)| bits | (k << (width * i)))
     }));
+    Ok(packing)
 }
 
 mod generated;

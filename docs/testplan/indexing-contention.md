@@ -70,7 +70,7 @@ Ordinary extension setup verifies an empty committed active snapshot before the 
 
 | Family | Work and acceptance |
 | --- | --- |
-| F1 | Walker Files-only/Folders-only, Ignore List and case sensitivity, a finite mid-index filter edit; S1+ignore and S2+Files-only. Manual FileList mode locks both kind filters. Preset restrictions are tested separately from the worker-level parser profile. |
+| F1 | Walker Files-only/Folders-only, Ignore List and case sensitivity, a finite mid-index filter edit; S1+ignore and S2+Files-only. Manual FileList filtering requires saved types. Keep text-only fixtures on both kinds. Preset restrictions are tested separately from the worker-level parser profile. |
 | O1 | Empty-query NameAsc/ModifiedDesc for Shown and AllMatches. Shown checks the independently ordered displayed subset; AllMatches checks the global top set. Metadata and kind responses must belong to the current tab/epoch. |
 | T1 | Active+Warm, promotion and finite A→B→C→A; all measured requests and background finalizers settle. Stable Active-search/Warm-index variants keep A's committed100k candidates fixed and measure B's100k request against the same setup without a query. |
 | R1 | Refresh from an existing snapshot with distinguishable generation membership, including natural reclamation. Controlled reclaimer Full positive/negative guards are separate from naturally observed timing. |

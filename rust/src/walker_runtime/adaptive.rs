@@ -40,21 +40,36 @@ pub(crate) struct AdaptiveWalkerEntry {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScanFailure {
-    pub path: PathBuf,
+    pub relative_path: PathBuf,
     pub reason: String,
     pub recoverable: bool,
 }
 
 impl ScanFailure {
-    fn new(path: &Path, error: &std::io::Error) -> Self {
-        Self {
-            path: path.to_owned(),
-            reason: error.to_string(),
+    fn bounded(
+        root: &Path,
+        path: &Path,
+        error: &std::io::Error,
+        used: &AtomicUsize,
+    ) -> Option<Self> {
+        // Do not charge the same share prefix for every failed path.
+        let path = path.strip_prefix(root).ok()?;
+        // An omitted failure makes the final count mismatch and blocks publication.
+        let reason = error.to_string();
+        let cost = path.as_os_str().as_encoded_bytes().len() + reason.len();
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(cost)
+                .filter(|&n| n <= crate::indexer::auto::MAX_WARNING_BYTES)
+        })
+        .ok()?;
+        Some(Self {
+            relative_path: path.to_owned(),
+            reason,
             recoverable: matches!(
                 error.kind(),
                 std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
             ),
-        }
+        })
     }
 }
 
@@ -201,8 +216,10 @@ struct LimitControlState {
 
 #[derive(Default)]
 struct AdaptiveAtomicMetrics {
+    root: PathBuf,
     dirs_read: AtomicUsize,
     read_dir_errors: AtomicUsize,
+    failure_bytes: AtomicUsize,
     failures: Mutex<Vec<ScanFailure>>,
     max_inflight_read_dirs: AtomicUsize,
     throttle_events: AtomicUsize,
@@ -225,18 +242,19 @@ impl AdaptiveAtomicMetrics {
     fn record_error(&self, path: &Path, e: &std::io::Error) {
         if self.read_dir_errors.fetch_add(1, Ordering::Relaxed) < crate::indexer::auto::MAX_WARNINGS
         {
-            self.failures
-                .lock()
-                .unwrap()
-                .push(ScanFailure::new(path, e));
+            if let Some(failure) = ScanFailure::bounded(&self.root, path, e, &self.failure_bytes) {
+                self.failures.lock().unwrap().push(failure);
+            }
         }
     }
     fn new(
+        root: &Path,
         initial_limit: usize,
         frontier_soft_limit: Option<usize>,
         open_directory_frame_budget: usize,
     ) -> Self {
         Self {
+            root: root.to_path_buf(),
             adaptive_limit_min: AtomicUsize::new(initial_limit),
             adaptive_limit_max: AtomicUsize::new(initial_limit),
             max_queued_dirs: AtomicUsize::new(1),
@@ -272,7 +290,7 @@ impl AdaptiveAtomicMetrics {
         AdaptiveWalkerMetrics {
             dirs_read: self.dirs_read.load(Ordering::Relaxed),
             read_dir_errors: self.read_dir_errors.load(Ordering::Relaxed),
-            failures: self.failures.lock().unwrap().clone(),
+            failures: std::mem::take(&mut *self.failures.lock().unwrap()),
             max_inflight_read_dirs: self.max_inflight_read_dirs.load(Ordering::Relaxed),
             throttle_events: self.throttle_events.load(Ordering::Relaxed),
             child_dir_publish_batches: self.child_dir_publish_batches.load(Ordering::Relaxed),
@@ -1192,6 +1210,7 @@ fn walk_adaptive_with_options_mode(
             change_count: 0,
         }),
         metrics: AdaptiveAtomicMetrics::new(
+            root,
             initial_limit,
             frontier_soft_limit,
             open_directory_frame_budget,
@@ -1272,10 +1291,13 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
         max_queued_dirs: 1,
         ..AdaptiveWalkerMetrics::default()
     };
+    let failure_bytes = AtomicUsize::new(0);
     let record_error = |metrics: &mut AdaptiveWalkerMetrics, path: &Path, e: &std::io::Error| {
         metrics.read_dir_errors += 1;
-        if metrics.failures.len() < crate::indexer::auto::MAX_WARNINGS {
-            metrics.failures.push(ScanFailure::new(path, e));
+        if metrics.read_dir_errors <= crate::indexer::auto::MAX_WARNINGS {
+            metrics
+                .failures
+                .extend(ScanFailure::bounded(root, path, e, &failure_bytes));
         }
     };
     let mut queue = VecDeque::from([QueuedDirectory {
@@ -1373,6 +1395,20 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn tc_165_warning_budget_excludes_repeated_long_root() {
+        let root = PathBuf::from("long_root/".repeat(50));
+        let path = root.join("x".repeat(200));
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let budget = AtomicUsize::new(0);
+        let failure = ScanFailure::bounded(&root, &path, &error, &budget).unwrap();
+        assert_eq!(failure.relative_path.as_os_str().len(), 200);
+        assert_eq!(
+            budget.load(Ordering::Relaxed),
+            200 + error.to_string().len()
+        );
+    }
 
     fn test_root(name: &str) -> PathBuf {
         let nonce = SystemTime::now()

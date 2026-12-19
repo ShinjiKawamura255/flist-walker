@@ -40,7 +40,11 @@ GUI の `Index...` メニューで、`Refresh Index` は現在のタブを再試
 
 新しく作成する場合は `File List...` → `Create File List` を選びます。作成時に有効にするには `Enable auto-update on creation` を選びます。すでに有効な一覧を再作成した場合は設定を引き継ぎます。
 
-`Update Now` は自動更新がオフでも今回だけ走査・更新できます。自動更新の設定は変わりません。フォルダー全体を一覧にするため、手作業で項目を選んだ一覧では使わないでください。
+`Update Now` は自動更新がオフでも今回だけ走査・更新できます。自動更新と同様に、アクセスできなかった範囲の旧行を残します。フォルダー全体を一覧にするため、手作業で項目を選んだ一覧では使わないでください。
+
+未確認の旧行も一覧から外すには、`Update Now` の隣の `Full update...` を選び、`Confirm full update` で確定します。`Create File List` で既存の一覧を再作成する場合も、警告があれば上書き画面で `Full update` を選べます。実ファイルと自動更新の設定は変わりません。共有先では全員の一覧が変わります。大量削除のため更新が止まった場合は、対象を確認してから再作成してください。
+
+`Source` 横の警告を開くと、原因ごとの件数とパスを確認できます。9 件以上では見たい原因を選んで展開します。`Copy details` は折りたたんだ分も含めて全件をコピーします。警告は 10 万件かつ換算 32 MiB まで扱い、超えた場合は保存を見送ります。
 
 選択中のタブでは、別のアプリを使用中も最小化中も定期更新が続きます。別のタブに切り替えると対象が変わり、アプリ終了で止まります。`Settings` → `Search` の `Check root FileList for changes` は外部変更の通知を切り替える独立した設定です。
 
@@ -233,13 +237,14 @@ CLI では:
 - child process は FlistWalker のユーザ権限、環境変数、標準 stream を継承します。Windows では暗黙の shell 起動を防ぐため `.bat` / `.cmd` の直接指定を拒否します。shell interpreter と batch script は独自の引数解釈を持つため、`sh -c`、`cmd.exe /C script.cmd`、PowerShell command string の指定はその解釈への明示的な opt-in です。
 - `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。対象は 256 KiB～512 MiB、500 万行以内の一覧です。キャッシュが元の一覧より大きくても保存できます。 手動管理の一覧は上限を超えても作成・検索できます。
 - 作成・更新した一覧と同じフォルダーに、圧縮した相対パスと走査時の種類を `FileList.cache`、検索用ヒートマップを `FileList.heatmap` として保存します。同じ共有フォルダーを使う別の PC でも利用できます。GUI は保存された FILE・DIR・LINK を先に表示し、表示中の項目を確認して実際の種類に更新します。種類のない旧キャッシュでも、表示中の項目から確認して種類を表示します。`Update Now` で種類だけが更新された場合も自動で読み直します。
+- `Use FileList` がオンでも、保存した種類を使える一覧の読み込みが終わると `Files` と `Folders` を切り替えられます。再走査は行いません。LINK は保存されたリンク先の種類で絞り込みます。種類やリンク先が不明な行を見るには両方をオンにします。保存した種類を使えない一覧では、プリセットで指定した場合を除き、両方がオンで固定されます。
 - 初めて使う PC は原文と照合します。ファイルの変更を識別できる共有先なら、次回からは変更がない限り原文全体の読み込みを省きます。識別できない場合や破損時は原文を確認します。検索に必要なときだけヒートマップを読みます。
 - 端末側の保存先は Windows では `%LOCALAPPDATA%\flistwalker\filelist-cache`、macOS と Linux では `~/.flistwalker/filelist-cache` です。最大8枠のキャッシュと検証記録を再利用します。共有・端末のキャッシュは一覧を削除しても残ることがあり、相対パスを含むため共有範囲に注意してください。正本の `FileList.txt` を残せば、生成したキャッシュは削除できます。
 - `--create-filelist` は prompt を出さず walker ベースで root の FileList を作成し、標準出力には書き込みません。既存 root FileList の置換には `--overwrite-filelist`、既存 ancestor FileList の更新には `--propagate-ancestors` が必要です。作成時は query/search/output/action の指定を拒否し、成功は exit 0、完全 rollback を伴う clean cancel は 130、read/write/rollback failure は 1 です。
 
 ### 名前付き root と検索 preset
 
-Source が `FileList` のプリセットはルート直下の一覧を必須とします。GUI で `FileList required` を外すと Walker、再びオンにすると一覧優先の Auto になります。一覧を使う場合も、プリセットで指定したファイル限定・フォルダー限定をそのタブで維持します。手動で一覧利用をオンにすると両方が対象になります。プリセットの Ignore 設定は適用したタブだけで有効です。手動で切り替えると、そのタブの上書きを解除して共通の既定値を更新します。他のタブの上書きは維持します。再起動後は通常の一覧優先と共通の既定値に戻るため、必須指定や個別設定が必要なら再適用してください。
+Source が `FileList` のプリセットはルート直下の一覧を必須とします。GUI で `FileList required` を外すと Walker、再びオンにすると一覧優先の Auto になります。一覧を使う場合も、プリセットで指定したファイル限定・フォルダー限定をそのタブで維持します。手動で一覧利用をオンにすると両方を対象に開始します。プリセットの Ignore 設定は適用したタブだけで有効です。手動で切り替えると、そのタブの上書きを解除して共通の既定値を更新します。他のタブの上書きは維持します。再起動後は通常の一覧優先と共通の既定値に戻るため、必須指定や個別設定が必要なら再適用してください。
 
 名前付き root は検索 root に安定した名前を付けます。preset は名前付き root または root の snapshot と、query、対象種別、source、regex、case、ignore、sort、最大深さ、リンク追跡の設定を保存します。action や外部 command は保存しません。GUI では `Presets...` button または `Ctrl+Shift+P`（macOS は `Cmd+Shift+P`）で同じpickerを開き、preset 名または任意の検索用文字列を fuzzy filter して `Up` / `Down` で選択し、`Enter` で現在 tab へ適用するか `Esc` で現在の検索状態を変えず閉じます。preset 適用で変わるのは active tab だけで、深さは2行目の `Depth: All` / `Depth: ≤ N` control または別 preset で変更するまで維持されます。他 tab へは波及せず、新規 tab は `All` で始まり、session 復元でも tab ごとに保持されます。depth control は `Folders` の後、`Preview` の前です。`Add`は現在tabのpure-search stateから新規draftを作ります。追加・編集画面の任意欄 `Search text` に `syashin` を登録すると、表示名が「写真」のままでも `syashin` で見つけられます。名前の一致を検索用文字列だけの一致より優先し、同じ検索用文字列の重複登録を許可します。自動ローマ字変換は行わず、保存 query や表示名も変更しません。選択中に `F2` または `Edit` を使うと draft editor が開き、名前、root/query/type/source/regex/case/ignore/sort/max depth/follow links を編集でき、`Delete`から確認付きで削除できます。`Ctrl+Enter`（macOS は `Cmd+Enter`）または `Save` は catalog だけを更新し、現在 tab へ適用しません。picker 見出しの `Manage named roots...` または preset editor の `Manage...` から名前付き root の一覧、追加、名称・path編集、削除を行えます。名称変更は参照中presetも追従し、削除後は各presetの保存済みpath snapshotを利用します。`Esc` / `Cancel` は未保存 draft または削除確認を破棄します。GUI picker は検索結果を開く／実行せず、メインpanelにはlauncher buttonだけを置いてpresetの選択・管理をmodal内に保ちます。
 名前付きルートがプリセットの保存中に削除されたり別のパスへ変更されたりすると、保存を中止します。登録を読み直し、対象を確認してから保存してください。

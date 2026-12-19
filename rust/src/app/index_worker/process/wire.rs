@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_PATH_UNITS: usize = 65_536;
 pub(super) const MAX_ENTRIES: usize = 1024;
+// Even 256 maximally escaped 4,608-byte warnings fit an 8 MiB frame.
+pub(super) const WARNING_CHUNK: usize = 256;
 
 #[cfg(unix)]
 type NativeUnit = u8;
@@ -119,6 +121,8 @@ pub(super) struct Request {
     use_filelist: bool,
     #[serde(default)]
     pub(super) require_filelist: bool,
+    #[serde(default)]
+    pub(super) snapshot_filter: bool,
     include_files: bool,
     include_dirs: bool,
     max_depth: crate::indexer::MaxDepth,
@@ -127,12 +131,16 @@ pub(super) struct Request {
     pub(super) settings: Settings,
 }
 impl Request {
-    pub(super) fn capture(r: &IndexRequest, require_filelist: bool) -> Self {
+    pub(super) fn capture(
+        r: &IndexRequest,
+        mailbox: &crate::app::index_mailbox::IndexResponseMailbox,
+    ) -> Self {
         Self {
             request_id: r.request_id,
             tab_id: r.tab_id,
             use_filelist: r.use_filelist,
-            require_filelist,
+            require_filelist: mailbox.require_filelist,
+            snapshot_filter: mailbox.snapshot_filter,
             include_files: r.include_files,
             include_dirs: r.include_dirs,
             max_depth: r.max_depth,
@@ -184,6 +192,13 @@ impl Entry {
             EntryDisplayKind::Dir if e.kind.is_dir.is_none() => 7,
             EntryDisplayKind::File => 0,
             EntryDisplayKind::Dir => 1,
+            EntryDisplayKind::Link if e.kind.cached_link_is_dir.is_some() => {
+                if e.kind.cached_link_is_dir == Some(true) {
+                    9
+                } else {
+                    8
+                }
+            }
             EntryDisplayKind::Link => match e.kind.is_dir {
                 Some(false) => 2,
                 Some(true) => 3,
@@ -205,14 +220,15 @@ impl Entry {
             3 => crate::entry::EntryKind::link(true),
             4 => crate::entry::EntryKind::link_unknown(),
             5 => crate::entry::EntryKind::other(),
-            6 | 7 if !self.kind_known => crate::entry::EntryKind {
-                display: if self.kind == 6 {
-                    EntryDisplayKind::File
-                } else {
-                    EntryDisplayKind::Dir
-                },
-                is_dir: None,
-            },
+            6..=9 if !self.kind_known => {
+                let code = match self.kind {
+                    6 => 1,
+                    7 => 2,
+                    8 => 4,
+                    _ => 5,
+                };
+                crate::entry::EntryKind::filelist_hint(code).ok_or("invalid FileList hint")?
+            }
             _ => return Err("invalid index IPC entry kind".into()),
         };
         Ok(IndexEntry {
@@ -236,6 +252,10 @@ pub(super) enum Event {
     },
     ReplaceAll {
         entries: Vec<Entry>,
+    },
+    ScanWarnings {
+        total: usize,
+        rows: Vec<crate::indexer::auto::Warning>,
     },
     Snapshot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +333,10 @@ pub(super) struct Protocol {
     terminal: bool,
     snapshot: bool,
     truncated: bool,
+    walker_complete: bool,
+    warning_rows: Vec<crate::indexer::auto::Warning>,
+    warning_total: usize,
+    warning_bytes: usize,
     pending_terminal: Option<IndexResponse>,
 }
 impl Protocol {
@@ -323,6 +347,10 @@ impl Protocol {
             terminal: false,
             snapshot: false,
             truncated: false,
+            walker_complete: false,
+            warning_rows: Vec::new(),
+            warning_total: 0,
+            warning_bytes: 0,
             pending_terminal: None,
         }
     }
@@ -346,7 +374,47 @@ impl Protocol {
             .ok_or("index IPC sequence overflow")?;
         sink.mailbox.record_worker_activity();
         let id = req.request_id;
+        if self.walker_complete
+            && !matches!(
+                frame.event,
+                Event::Finished { .. } | Event::Failed { .. } | Event::Phase { .. }
+            )
+        {
+            return Err("unexpected data after final Walker snapshot".into());
+        }
+        if self.warning_total != 0
+            && !matches!(
+                frame.event,
+                Event::ScanWarnings { .. } | Event::Snapshot { .. } | Event::Failed { .. }
+            )
+        {
+            return Err("incomplete Walker warning stream".into());
+        }
         let response = match frame.event {
+            Event::ScanWarnings { total, rows } => {
+                use crate::indexer::auto::{MAX_WARNINGS, MAX_WARNING_BYTES};
+                if !req.complete_walker_snapshot
+                    || !req.covers_full_tree()
+                    || self.source != Some(Source::Walker)
+                    || self.truncated
+                    || rows.is_empty()
+                    || rows.len() > WARNING_CHUNK
+                    || total > MAX_WARNINGS
+                    || (self.warning_total != 0 && total != self.warning_total)
+                    || self.warning_rows.len() + rows.len() > total
+                {
+                    return Err("invalid Walker warning stream".into());
+                }
+                self.warning_total = total;
+                for w in rows {
+                    self.warning_bytes += w.weight();
+                    if !w.valid() || self.warning_bytes > MAX_WARNING_BYTES {
+                        return Err("invalid Walker warning row".into());
+                    }
+                    self.warning_rows.push(w);
+                }
+                return Ok(());
+            }
             Event::Phase { phase } => {
                 if phase.len() > 96 || phase.chars().any(char::is_control) {
                     return Err("invalid index IPC phase".into());
@@ -413,6 +481,15 @@ impl Protocol {
                     baseline,
                     current,
                 );
+                let warnings = if self.warning_total == 0 {
+                    warnings
+                } else {
+                    if self.warning_rows.len() != self.warning_total || !warnings.is_empty() {
+                        return Err("incomplete Walker warnings".into());
+                    }
+                    self.warning_total = 0;
+                    std::mem::take(&mut self.warning_rows)
+                };
                 if !warnings.is_empty()
                     && (reusable_walker
                         || self.truncated
@@ -436,9 +513,11 @@ impl Protocol {
                     {
                         return Err("unexpected Walker root".into());
                     }
+                    self.walker_complete = true;
                     snapshot.walked_root = Some(crate::indexer::WalkedRoot {
                         path: path.decode()?,
-                        warnings,
+                        warnings: crate::indexer::auto::Warnings::collect(warnings)
+                            .map_err(|e| e.to_string())?,
                         identity,
                     });
                 }
@@ -511,5 +590,39 @@ impl Protocol {
         sink.publish(terminal, false)
             .map_err(|()| "superseded".to_string())?;
         Ok(outcome)
+    }
+}
+
+#[test]
+fn tc_237_filelist_hints_round_trip_without_live_authority() {
+    use crate::entry::EntryKind;
+    for (code, dir) in [
+        (1, Some(false)),
+        (2, Some(true)),
+        (3, None),
+        (4, Some(false)),
+        (5, Some(true)),
+    ] {
+        let hint = EntryKind::filelist_hint(code).unwrap();
+        let wire = Entry::encode(IndexEntry {
+            path: "hint".into(),
+            kind: hint,
+            kind_known: false,
+        })
+        .unwrap();
+        let decoded = wire.decode().unwrap();
+        assert!(!decoded.kind_known);
+        assert_eq!(decoded.kind, hint);
+        assert!(decoded.kind.needs_resolution());
+        let entry = crate::entry::Entry::from(decoded);
+        assert!(entry.matches_filelist_filter(true, true));
+        assert_eq!(
+            entry.matches_filelist_filter(true, false),
+            dir == Some(false)
+        );
+        assert_eq!(
+            entry.matches_filelist_filter(false, true),
+            dir == Some(true)
+        );
     }
 }

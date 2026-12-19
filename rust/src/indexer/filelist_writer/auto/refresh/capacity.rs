@@ -125,7 +125,7 @@ impl Dataset {
             },
             &|| false,
             |root, old, cancel| {
-                enumerate_at(root, old, cancel, |dir, budget| {
+                enumerate_at(root, old, cancel, false, |dir, budget| {
                     let mut listing = Listing::default();
                     match dir {
                         "" => {
@@ -286,4 +286,127 @@ fn perf_filelist_capacity() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "run each scale and stage separately under a peak RSS monitor"]
+fn perf_filelist_warning_volume() -> Result<()> {
+    let n: usize = std::env::var("FW_WARNING_COUNT")?.parse()?;
+    ensure!((1..=100_000).contains(&n));
+    let stage = std::env::var("FW_WARNING_STAGE")?;
+    let temp = TempDir::new("warning-volume");
+    let base = temp.path().canonicalize()?;
+    let root = base.join("root");
+    fs::create_dir(&root)?;
+    let pc = base.join("profile");
+    let list = root.join("FileList.txt");
+    let dir = |i: usize| format!("{i:06}_{}", "x".repeat(193));
+    let warning = |i| Warning {
+        path: dir(i),
+        reason: "アクセスが拒否されました。 (os error 5)".into(),
+    };
+    {
+        use std::io::Write;
+        let mut file = std::io::BufWriter::new(fs::File::create(&list)?);
+        writeln!(file, "obsolete")?;
+        for i in 0..n {
+            let path = dir(i);
+            writeln!(file, "{path}\n{path}/secret")?;
+        }
+        file.flush()?;
+    }
+    filelist_cache::with_test_dir(&base.join("cache"), || -> Result<()> {
+        let expected = run(&list, &pc, Action::Review, &|| false)?.info;
+        let start = Instant::now();
+        match stage.as_str() {
+            "update" => {
+                let out = run_with(
+                    &list,
+                    &pc,
+                    Action::Update {
+                        now: true,
+                        expected,
+                    },
+                    &|| false,
+                    |root, body, cancel| {
+                        enumerate_at(root, body, cancel, false, |folder, budget| {
+                            let mut listing = Listing::default();
+                            if folder.is_empty() {
+                                listing.push(folder, "visible", false, budget)?;
+                                for i in 0..n {
+                                    listing.push(folder, &dir(i), true, budget)?;
+                                }
+                            } else {
+                                listing.warnings.push(warning(folder[..6].parse()?));
+                            }
+                            Ok(listing)
+                        })
+                    },
+                )?;
+                ensure!(
+                    out.refresh && out.info.warnings.len() == n,
+                    "{}",
+                    out.message
+                );
+            }
+            "rebuild" => {
+                let mut snapshot = WalkSnapshot::for_root(&root)?;
+                snapshot.push(root.join("visible"), Some(EntryKind::file()));
+                for i in 0..n {
+                    snapshot.push(root.join(dir(i)), Some(EntryKind::dir()));
+                }
+                let warnings = Warnings::collect((0..n).map(warning).collect())?;
+                snapshot.walked.as_mut().unwrap().warnings = warnings.clone();
+                let plan = plan_snapshot(
+                    &root,
+                    &snapshot,
+                    FileListWriteOptions {
+                        allow_root_overwrite: true,
+                        propagate_to_ancestors: false,
+                    },
+                    &|| false,
+                )
+                .map_err(|r| anyhow::anyhow!(r.summary()))?;
+                ensure!(plan.created_entries == 2 * n + 1);
+                let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+                ensure!(
+                    report.status == FileListWriteStatus::Completed && skip.is_none(),
+                    "{} {skip:?}",
+                    report.summary()
+                );
+                save_warnings(&pc, &list, warnings, false)?;
+            }
+            _ => anyhow::bail!("Unknown benchmark stage"),
+        }
+        let elapsed = start.elapsed();
+        let receipt = permit_path(&pc, &root).with_extension("partial");
+        let start = Instant::now();
+        let mut info = Info {
+            modified: Some(fs::metadata(&list)?.modified()?),
+            ..Default::default()
+        };
+        local::restore(&permit_path(&pc, &root), &mut info)?;
+        let reload = start.elapsed();
+        ensure!(info.warnings.len() == n && info.warnings.group_count() == 1);
+        for (i, path) in info.warnings.paths().enumerate() {
+            ensure!(path == dir(i));
+        }
+        let text = fs::read_to_string(&list)?.replace('\\', "/");
+        ensure!(
+            text.lines().count() == 2 * n + 1
+                && text.contains("visible")
+                && !text.contains("obsolete")
+        );
+        let mut kept = 0;
+        for line in text.lines().filter_map(|s| s.strip_suffix("/secret")) {
+            ensure!(line == dir(kept));
+            kept += 1;
+        }
+        ensure!(kept == n);
+        let cache =
+            filelist_cache::load(&list, &root, None, &|| false)?.context("missing cache")?;
+        ensure!(cache.rows(&root).count() == 2 * n + 1);
+        eprintln!("warning-volume stage={stage} count={n} elapsed={elapsed:?} reload={reload:?} receipt={}",fs::metadata(receipt)?.len());
+        Ok(())
+    })
 }

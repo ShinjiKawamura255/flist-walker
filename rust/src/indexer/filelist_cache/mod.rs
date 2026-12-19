@@ -33,7 +33,7 @@ const INLINE_CONTENT: &[u8; 8] = b"FWLIST07";
 
 // Bound each section before allocation, independently of compression ratio.
 // Distinct directories cost three u32 fields per path in dictionary mode,
-// minus the newline. Allow two kind bits, 18 + 8 bitmap bytes per row
+// minus the newline. Allow up to four kind bits, 18 + 8 bitmap bytes per row
 // rounded to 64-row groups, plus block and checksum overhead.
 const MAX_DIRECTORY: usize = 1024 * 1024;
 const MAX_PATHS: usize = MAX + 56 * 1024 * 1024;
@@ -179,8 +179,27 @@ fn block_limit(body_len: usize) -> usize {
     1 + MAX_ROWS / BLOCK + body_len / (BLOCK_BYTES - 4097)
 }
 
+// Low bit of the block mode is the path codec. Older readers reject
+// the extended mode and fall back to the authoritative text.
+#[derive(Clone, Copy)]
+enum KindPacking {
+    Absent = 0,
+    Legacy = 2,
+    Targets = 6,
+}
+
+impl KindPacking {
+    fn len(self, count: usize) -> usize {
+        match self {
+            Self::Absent => 0,
+            Self::Legacy => count.div_ceil(4),
+            Self::Targets => count.div_ceil(2),
+        }
+    }
+}
+
 struct Span {
-    has_kinds: bool,
+    packing: KindPacking,
     start: usize,
     len: usize,
     count: usize,
@@ -518,19 +537,11 @@ impl Hit {
         &'a self,
         root: &'a Path,
     ) -> impl Iterator<Item = (PathBuf, Option<crate::entry::EntryKind>)> + 'a {
-        use crate::entry::{EntryDisplayKind, EntryKind};
-        self.paths(root).zip(self.kinds.iter().map(|code| {
-            let display = match code {
-                1 => EntryDisplayKind::File,
-                2 => EntryDisplayKind::Dir,
-                3 => EntryDisplayKind::Link,
-                _ => return None,
-            };
-            Some(EntryKind {
-                display,
-                is_dir: None,
-            })
-        }))
+        self.paths(root).zip(
+            self.kinds
+                .iter()
+                .map(|&code| crate::entry::EntryKind::filelist_hint(code)),
+        )
     }
     pub(super) fn paths<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
         self.ranges.iter().map(move |r| {
@@ -663,7 +674,7 @@ fn tc_241_cache_scale() {
     let padded = MAX_ROWS + 63 * blocks;
     assert!(4096 + 256 + 53 * blocks <= MAX_DIRECTORY);
     // Dictionary count, pack header and kind rounding cost up to 4 + 12 + 1 per block.
-    assert!(MAX + 11 * MAX_ROWS + MAX_ROWS.div_ceil(4) + 17 * blocks <= MAX_PATHS);
+    assert!(MAX + 11 * MAX_ROWS + MAX_ROWS.div_ceil(2) + 17 * blocks <= MAX_PATHS);
     assert!(18 * padded + 12 * blocks <= MAX_ASCII);
     assert!(8 * padded + (12 + crate::japanese_bitmap::SUMMARY_BYTES) * blocks <= MAX_JAPANESE);
 }

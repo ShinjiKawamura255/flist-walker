@@ -165,7 +165,11 @@ GSM-012 / UC-007. Use 601 short numbered lines. Load through line 600 in tab A a
 
 ### Creating and using a list
 
+GSM-006 / UC-001. Load a generated list with saved FILE, DIR and LINK rows. Toggle Files and Folders with a query active. Verify links match their saved target type and unknown targets appear only with both checked. Refresh the index with one kind selected. Change a link target and run Update Now. Confirm membership changes while the label stays LINK. Load text without usable types and confirm both controls are checked and locked.
+
 GSM-006 / UC-008. In a fresh root, let a complete Walker scan settle, then add a matching file. Under the [reuse conditions](spec/indexing-performance.md), compare creation directly with a separate run that uses Refresh Index before creation. Only the refreshed snapshot includes the addition. In each run compare the saved path count with the notice after successful automatic search, then verify matching results come from the saved list. See [TC-052](../rust/src/app/tests/index_pipeline/filelist_creation.rs), including `create_filelist_reuses_complete_walker_without_index_request`.
+
+Check the outline warning against the Source text in both themes at 100%, 125% and 200%. With four warnings, check the visible paths. With nine or more, check collapsed reason counts, scrolling and copying all paths. On a disposable list, cancel a full update and verify the original bytes. Confirm it from the menu and again from the overwrite dialog with the same fixture reset between runs. Use the arrow keys to reach the full update checkbox and Space to toggle it, then confirm separately. Verify unobserved rows disappear, disk files survive and the next scheduled update retains unverified rows.
 
 Repeat with an unreadable child and a readable sibling. Rebuild after removing a row from each and adding a file in the sibling. Verify the warning details, retention of only the unreadable subtree, and recovery on the next scan. With auto-update off, use `Update Now` on an unchanged list with an old cache. Verify FILE, DIR and LINK on visible rows without Refresh Index (TC-165, TC-241).
 

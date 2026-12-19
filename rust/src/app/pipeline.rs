@@ -134,7 +134,10 @@ impl FlistWalkerApp {
 
     pub(super) fn resume_index_refresh(&mut self, mode: super::PendingIndexRefreshMode) {
         match mode {
-            super::PendingIndexRefreshMode::Normal => self.request_index_refresh(),
+            super::PendingIndexRefreshMode::Normal
+            | super::PendingIndexRefreshMode::EnableFileList => {
+                self.request_index_refresh_with_mode(mode)
+            }
             super::PendingIndexRefreshMode::PreserveSort => {
                 self.request_index_refresh_preserving_sort()
             }
@@ -216,11 +219,15 @@ impl FlistWalkerApp {
         self.cancel_stale_pending_filelist_confirmations_for_active_root();
         self.cancel_stale_pending_after_index_for_active_root();
         let tab_id = self.current_tab_id();
-        let request_id = self
-            .shell
-            .indexing
-            .allocate_index_request(tab_id, self.requires_filelist());
+        let snapshot_filter = self.shell.runtime.use_filelist && !self.active_preset_owns_kind();
+        let request_id = self.shell.indexing.allocate_index_request(
+            tab_id,
+            self.requires_filelist(),
+            snapshot_filter,
+        );
         self.prepare_active_index_refresh_request(request_id, false);
+        self.shell.indexing.build.enabling_filelist =
+            matches!(mode, super::PendingIndexRefreshMode::EnableFileList);
         if !matches!(mode, super::PendingIndexRefreshMode::PreserveSort) {
             // Reset the old index epoch before reapplying retained results.
             // That can request a preview and start kind resolution in the new epoch.
@@ -301,8 +308,9 @@ impl FlistWalkerApp {
             tab_id: tab_id.unwrap_or_default(),
             root: self.shell.runtime.root.clone(),
             use_filelist: false,
-            include_files: self.shell.runtime.include_files,
-            include_dirs: self.shell.runtime.include_dirs,
+            // Always write the complete tree without changing the search tab.
+            include_files: true,
+            include_dirs: true,
             max_depth: crate::indexer::MaxDepth::unlimited(),
             follow_links: self.shell.runtime.follow_links,
             complete_walker_snapshot: true,
@@ -386,6 +394,9 @@ impl FlistWalkerApp {
             Some(tab_id),
             tab.require_filelist
                 && !matches!(mode, super::PendingIndexRefreshMode::CreateFileListWalker),
+            tab.use_filelist
+                && !tab.preset_filelist_kind
+                && !matches!(mode, super::PendingIndexRefreshMode::CreateFileListWalker),
         );
         if matches!(mode, super::PendingIndexRefreshMode::CreateFileListWalker) {
             if let Some(pending) = shell
@@ -406,6 +417,8 @@ impl FlistWalkerApp {
             snapshot.reusable_walker_follow_links = None;
         }
         indexing.begin_background_refresh(tab, request_id, "Refreshing from created FileList");
+        tab.index_state.build.enabling_filelist =
+            matches!(mode, super::PendingIndexRefreshMode::EnableFileList);
 
         let req = IndexRequest {
             request_id,
@@ -413,14 +426,18 @@ impl FlistWalkerApp {
             root: tab.root.clone(),
             use_filelist: match mode {
                 super::PendingIndexRefreshMode::Normal
+                | super::PendingIndexRefreshMode::EnableFileList
                 | super::PendingIndexRefreshMode::PreserveSort => tab.use_filelist,
                 super::PendingIndexRefreshMode::CreateFileListWalker => false,
             },
-            include_files: tab.include_files,
-            include_dirs: tab.include_dirs,
+            include_files: matches!(mode, super::PendingIndexRefreshMode::CreateFileListWalker)
+                || tab.include_files,
+            include_dirs: matches!(mode, super::PendingIndexRefreshMode::CreateFileListWalker)
+                || tab.include_dirs,
             follow_links: tab.follow_links,
             max_depth: match mode {
                 super::PendingIndexRefreshMode::Normal
+                | super::PendingIndexRefreshMode::EnableFileList
                 | super::PendingIndexRefreshMode::PreserveSort => tab.max_depth,
                 super::PendingIndexRefreshMode::CreateFileListWalker => {
                     crate::indexer::MaxDepth::unlimited()
@@ -509,22 +526,28 @@ impl FlistWalkerApp {
         let source_or_kind_changed = use_filelist_changed || files_changed || dirs_changed;
         let user_changed_filter = source_or_kind_changed || ignore_list_changed;
         let mut reindex = user_changed_filter;
-        // A FileList locks manual editing, but a preset can already own a
-        // narrower scope. Rendering or changing Ignore must not broaden it.
+        // A preset can own a live, narrower scope even without a kind cache.
         let active = self.shell.tabs.active_tab_index();
         if source_or_kind_changed {
             if let Some(tab) = self.shell.tabs.get_mut(active) {
                 tab.preset_filelist_kind = false;
             }
         }
-        if self.use_filelist_requires_locked_filters()
+        let cached = self.cached_filelist_filters_available();
+        let settled_list = matches!(
+            self.shell.indexing.build.index.source,
+            IndexSource::FileList(_)
+        ) && !self.shell.indexing.in_progress
+            && self.shell.indexing.pending_finish.is_none();
+        let restore_both = self.filelist_source_selected()
+            && (use_filelist_changed || (settled_list && !cached))
             && (!self.shell.runtime.include_files || !self.shell.runtime.include_dirs)
             && !self
                 .shell
                 .tabs
                 .get(active)
-                .is_some_and(|tab| tab.preset_filelist_kind)
-        {
+                .is_some_and(|tab| tab.preset_filelist_kind);
+        if restore_both {
             self.shell.runtime.include_files = true;
             self.shell.runtime.include_dirs = true;
             reindex = true;
@@ -534,7 +557,23 @@ impl FlistWalkerApp {
             if user_changed_filter {
                 self.shell.tabs.mark_active_tab_meaningfully_engaged();
             }
-            self.request_filter_refresh(ignore_list_changed && !source_or_kind_changed);
+            if !use_filelist_changed
+                && (restore_both || (cached && (files_changed || dirs_changed)))
+            {
+                // Reuse the complete snapshot; ordinary live checks of visible
+                // paths must never change membership or force a new scan.
+                self.sync_active_tab_state();
+                self.mark_ui_state_dirty();
+                self.apply_entry_filters(false);
+            } else if use_filelist_changed && self.shell.runtime.use_filelist {
+                self.shell.runtime.query_state.activation_index_floor =
+                    self.shell.indexing.next_request_id;
+                self.request_index_refresh_with_mode(
+                    super::PendingIndexRefreshMode::EnableFileList,
+                );
+            } else {
+                self.request_filter_refresh(ignore_list_changed && !source_or_kind_changed);
+            }
         }
     }
 
@@ -1383,14 +1422,21 @@ impl FlistWalkerApp {
     }
 
     fn ingest_ordered_index_entry(&mut self, entry: Entry) {
+        // A dedicated creation scan belongs to the writer. It must not
+        // populate the displayed list's kind cache or search candidates.
+        if self.collecting_filelist_only() {
+            self.shell.indexing.build.index.entries.push(entry);
+            return;
+        }
         if let Some(kind) = entry.kind {
             let build = &mut self.shell.indexing.build;
-            if kind.needs_resolution() && matches!(build.index.source, IndexSource::FileList(_)) {
+            if matches!(build.index.source, IndexSource::FileList(_)) {
                 build
                     .entry_kind_cache
                     .hints
-                    .insert(entry.path(), build.index.entries.len());
-            } else {
+                    .observe(entry.path(), build.index.entries.len(), kind);
+            }
+            if !kind.needs_resolution() || !matches!(build.index.source, IndexSource::FileList(_)) {
                 build.entry_kind_cache.set(entry.path.clone(), kind);
             }
         }
@@ -1526,7 +1572,10 @@ impl FlistWalkerApp {
         if self.shell.indexing.build.pending_entries.is_empty() {
             self.shell.indexing.pending_entries_request_id = None;
         }
-        if incremental_current && self.should_track_incremental_filtered_entries() {
+        if !self.collecting_filelist_only()
+            && incremental_current
+            && self.should_track_incremental_filtered_entries()
+        {
             self.mark_incremental_entry_filter_current();
         }
         let mut owner_retired = false;
@@ -1658,8 +1707,8 @@ impl FlistWalkerApp {
                 source: source.clone(),
             },
             super::BackgroundIndexFinalizePolicy {
-                include_files: self.shell.runtime.include_files,
-                include_dirs: self.shell.runtime.include_dirs,
+                include_files: self.collecting_filelist_only() || self.shell.runtime.include_files,
+                include_dirs: self.collecting_filelist_only() || self.shell.runtime.include_dirs,
                 root: self.shell.runtime.root.clone(),
                 prefer_relative: Self::prefer_relative_display_for(&source),
                 ignore_case: self.shell.runtime.ignore_case,
@@ -1808,6 +1857,30 @@ impl FlistWalkerApp {
             }
             return true;
         }
+        // Wait for all batches: a late block or a nested override may be
+        // the first one with usable kinds. Never widen a typed preset.
+        if matches!(pending_finish.source, IndexSource::FileList(_))
+            && !self
+                .shell
+                .indexing
+                .background_finalizations
+                .contains_key(&pending_finish.request_id)
+            && !self.shell.indexing.build.entry_kind_cache.hints.filterable
+            && !self
+                .shell
+                .indexing
+                .build
+                .entry_kind_cache
+                .hints
+                .has_resolved
+            && self.shell.runtime.use_filelist
+            && !self.active_preset_owns_kind()
+            && (!self.shell.runtime.include_files || !self.shell.runtime.include_dirs)
+        {
+            self.shell.runtime.include_files = true;
+            self.shell.runtime.include_dirs = true;
+            self.mark_ui_state_dirty();
+        }
         // A finalization replaces the incremental scratch; unfiltered completion
         // does not need it. Admit its retirement before touching committed owners
         // or settling the terminal. Backpressure retains the exact allocation.
@@ -1932,8 +2005,8 @@ impl FlistWalkerApp {
                 source: pending_finish.source.clone(),
             },
             super::BackgroundIndexFinalizePolicy {
-                include_files: self.shell.runtime.include_files,
-                include_dirs: self.shell.runtime.include_dirs,
+                include_files: self.collecting_filelist_only() || self.shell.runtime.include_files,
+                include_dirs: self.collecting_filelist_only() || self.shell.runtime.include_dirs,
                 root: self.shell.runtime.root.clone(),
                 prefer_relative: Self::prefer_relative_display_for(&pending_finish.source),
                 ignore_case: self.shell.runtime.ignore_case,
@@ -1996,6 +2069,18 @@ impl FlistWalkerApp {
         self.shell.indexing.build.index.source = pending_finish.source;
         let all_entries = Arc::new(std::mem::take(&mut self.shell.indexing.build.index.entries));
         self.shell.runtime.replace_all_entries(all_entries);
+        self.shell.runtime.set_cached_filelist_filters(
+            matches!(
+                self.shell.indexing.build.index.source,
+                IndexSource::FileList(_)
+            ) && self
+                .shell
+                .indexing
+                .build
+                .entry_kind_cache
+                .hints
+                .can_filter(),
+        );
         let preserve_empty_query_sort = self.shell.runtime.query_state.query.trim().is_empty()
             && self.shell.runtime.result_sort_mode != ResultSortMode::Score;
         let mut pending_empty_query_total_match_count = None;

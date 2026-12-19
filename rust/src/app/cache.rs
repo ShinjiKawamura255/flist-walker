@@ -254,15 +254,28 @@ impl SortMetadataCacheState {
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct KindHints {
+    pub(super) filterable: bool,
+    // Typed requests can deliver a live, already narrowed stream. That
+    // stream cannot be widened by filtering the local snapshot.
+    pub(super) has_resolved: bool,
     rows: HashMap<u64, u32>,
     hash: std::hash::RandomState,
 }
 impl KindHints {
+    pub(super) fn can_filter(&self) -> bool {
+        self.filterable && !self.has_resolved
+    }
+
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }
-    pub(super) fn insert(&mut self, path: &Path, row: usize) {
+    pub(super) fn observe(&mut self, path: &Path, row: usize, kind: EntryKind) {
         use std::hash::BuildHasher;
+        if !kind.needs_resolution() {
+            self.has_resolved |= kind.is_dir.is_some();
+            return;
+        }
+        self.filterable |= kind.snapshot_is_dir().is_some();
         if let Ok(i) = u32::try_from(row) {
             self.rows.insert(self.hash.hash_one(path), i);
         }

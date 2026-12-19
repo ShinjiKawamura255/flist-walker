@@ -180,7 +180,7 @@ impl ProcessPool {
         req: &IndexRequest,
         sink: &MailboxResponseSink,
     ) -> Result<ProcessOutcome, String> {
-        let snapshot = serde_json::to_string(&Request::capture(req, sink.mailbox.require_filelist))
+        let snapshot = serde_json::to_string(&Request::capture(req, &sink.mailbox))
             .map_err(|e| e.to_string())?;
         if snapshot.len() > 16_384 {
             return Err("index worker settings exceed argument limit".into());
@@ -514,12 +514,30 @@ impl ChildSink {
             })
             .transpose()
             .map_err(|_| ())?;
+        let mut warnings = Vec::new();
+        if let Some((walked, _)) = self.walked_root.get() {
+            let total = walked.warnings.len();
+            for (path, reason) in walked.warnings.rows() {
+                warnings.push(crate::indexer::auto::Warning {
+                    path: path.into(),
+                    reason: reason.into(),
+                });
+                if total > wire::WARNING_CHUNK && warnings.len() == wire::WARNING_CHUNK {
+                    self.emit(Event::ScanWarnings {
+                        total,
+                        rows: std::mem::take(&mut warnings),
+                    })?;
+                }
+            }
+            if total > wire::WARNING_CHUNK && !warnings.is_empty() {
+                self.emit(Event::ScanWarnings {
+                    total,
+                    rows: std::mem::take(&mut warnings),
+                })?;
+            }
+        }
         self.emit(Event::Snapshot {
-            warnings: self
-                .walked_root
-                .get()
-                .map(|(w, _)| w.warnings.clone())
-                .unwrap_or_default(),
+            warnings,
             reusable_walker: self
                 .walked_root
                 .get()
@@ -596,6 +614,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
     );
     let request = serde_json::from_str::<Request>(raw)?;
     let require_filelist = request.require_filelist;
+    let snapshot_filter = request.snapshot_filter;
     let req = request.into_request(root).map_err(anyhow::Error::msg)?;
     let sink = ChildSink {
         walked_root: OnceLock::new(),
@@ -608,9 +627,15 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
     let shutdown = AtomicBool::new(false);
     let latest = Mutex::new(HashMap::from([(req.tab_id, req.request_id)]));
     let _ = sink.phase("Resolving root and detecting source");
-    match super::build_index_request(&sink, &req, require_filelist, &shutdown, &latest, &|root| {
-        std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
-    }) {
+    match super::build_index_request(
+        &sink,
+        &req,
+        require_filelist,
+        snapshot_filter,
+        &shutdown,
+        &latest,
+        &|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()),
+    ) {
         Ok(source) => {
             sink.finish(source)
                 .map_err(|()| anyhow::anyhow!("private index IPC closed"))?;

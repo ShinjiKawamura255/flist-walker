@@ -31,8 +31,7 @@ fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
     req.use_filelist = true;
     let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
     Arc::get_mut(&mut sink.mailbox).unwrap().require_filelist = true;
-    let snapshot =
-        serde_json::to_string(&Request::capture(&req, sink.mailbox.require_filelist)).unwrap();
+    let snapshot = serde_json::to_string(&Request::capture(&req, &sink.mailbox)).unwrap();
     assert!(
         serde_json::from_str::<Request>(&snapshot)
             .unwrap()
@@ -763,7 +762,94 @@ fn tc_165_partial_ipc_only_accepts_scoped_creation_warnings() {
         if valid {
             let snapshot = sink.mailbox.snapshot().unwrap();
             assert!(snapshot.reusable_walker_follow_links.is_none());
-            assert_eq!(snapshot.walked_root.unwrap().warnings[0].path, path);
+            assert_eq!(snapshot.walked_root.unwrap().warnings.path(0), path);
+        }
+    }
+}
+
+#[test]
+fn tc_165_warning_frames_are_complete_bounded_and_final() {
+    use crate::indexer::auto::{Warning, MAX_WARNINGS};
+    let root = std::env::temp_dir().canonicalize().unwrap();
+    let walked = crate::indexer::WalkedRoot::capture(&root).unwrap();
+    for (total, n) in [(MAX_WARNINGS + 1, 1), (257, 256), (257, 257), (4_096, 4096)] {
+        let mut req = request(5);
+        req.root = root.clone();
+        req.complete_walker_snapshot = true;
+        let sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        let mut protocol = Protocol::new();
+        let mut sequence = 0;
+        let mut bytes = 0;
+        let mut send = |event| {
+            let frame = Frame {
+                version: 1,
+                request_id: 5,
+                tab_id: 5,
+                sequence,
+                event,
+            };
+            sequence += 1;
+            let payload = serde_json::to_vec(&frame).unwrap();
+            bytes += payload.len();
+            let mut decoder = wire::Decoder::default();
+            decoder.push(&(payload.len() as u32).to_le_bytes()).unwrap();
+            decoder.push(&payload).unwrap();
+            protocol.accept(decoder.next().unwrap().unwrap(), &req, &sink)
+        };
+        send(Event::Started {
+            source: Source::Walker,
+        })
+        .unwrap();
+        sink.mailbox.try_recv().unwrap();
+        for start in (0..n).step_by(wire::WARNING_CHUNK) {
+            let rows = (start..n.min(start + wire::WARNING_CHUNK))
+                .map(|i| Warning {
+                    path: format!("{i}/{}", "x".repeat(2050)),
+                    reason: "denied".into(),
+                })
+                .collect();
+            let result = send(Event::ScanWarnings { total, rows });
+            if total > MAX_WARNINGS {
+                assert!(result.is_err());
+                break;
+            }
+            result.unwrap();
+        }
+        if total > MAX_WARNINGS {
+            continue;
+        }
+        let snapshot = || Event::Snapshot {
+            warnings: vec![],
+            reusable_walker: false,
+            walked_root: Some((
+                wire::NativePath::encode(&root).unwrap(),
+                walked.identity.clone(),
+            )),
+            source: Source::Walker,
+            baseline: FileObservation::Unavailable,
+            current: FileObservation::Unavailable,
+        };
+        if n < total {
+            assert!(send(snapshot()).is_err());
+            continue;
+        }
+        send(snapshot()).unwrap();
+        assert_eq!(
+            sink.mailbox
+                .snapshot()
+                .unwrap()
+                .walked_root
+                .unwrap()
+                .warnings
+                .len(),
+            total
+        );
+        assert!(
+            send(snapshot()).is_err(),
+            "a second snapshot would erase warnings"
+        );
+        if n == 4096 {
+            assert!(bytes > wire::MAX_FRAME);
         }
     }
 }

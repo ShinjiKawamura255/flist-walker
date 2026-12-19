@@ -338,10 +338,15 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 });
                 (false, false)
             } else {
-                (
-                    centered_checkbox(ui, &mut app.shell.runtime.include_files, "Files").changed(),
-                    centered_checkbox(ui, &mut app.shell.runtime.include_dirs, "Folders").changed(),
-                )
+                let files=centered_checkbox(ui, &mut app.shell.runtime.include_files, "Files");
+                let dirs=centered_checkbox(ui, &mut app.shell.runtime.include_dirs, "Folders");
+                let changed=(files.changed(),dirs.changed());
+                if app.cached_filelist_filters_available(){
+                    let help="Filter by saved types. Links follow their saved target type. Select both to include unknown types.";
+                    files.on_hover_text(help);
+                    dirs.on_hover_text(help);
+                }
+                changed
             };
             if centered_checkbox(ui, &mut app.shell.runtime.follow_links, "Follow links").changed()
             {

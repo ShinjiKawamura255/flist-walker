@@ -8,6 +8,7 @@ use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     Recheck,
+    Copy,
     Refresh,
 }
 
@@ -47,6 +48,21 @@ fn explain(ui: &mut egui::Ui, problem: &Problem, brief: bool) {
 }
 
 fn icon(ui: &mut egui::Ui, info: &Info) -> egui::Response {
+    // This control immediately follows the wrapped Source label. Anchor to
+    // the last line of visible glyphs, including platform font offsets.
+    let layer = ui.layer_id();
+    let ink = ui.ctx().graphics(|layers| {
+        let list = layers.get(layer)?;
+        let egui::Shape::Text(t) = &list.all_entries().last()?.shape else {
+            return None;
+        };
+        let row = t.galley.rows.last()?;
+        let bounds = row
+            .visuals
+            .mesh_bounds
+            .translate(t.pos.to_vec2() + row.pos.to_vec2());
+        (bounds.is_finite() && bounds.is_positive()).then_some(bounds)
+    });
     let side = ui.spacing().interact_size.y.max(20.);
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -65,45 +81,115 @@ fn icon(ui: &mut egui::Ui, info: &Info) -> egui::Response {
             painter.line_segment([c - d, c + d], mark);
         }
     } else {
-        let corners = vec![
-            c + egui::vec2(0., -r),
-            c + egui::vec2(-r, r * 0.85),
-            c + egui::vec2(r, r * 0.85),
-        ];
-        painter.add(egui::Shape::convex_polygon(
-            corners,
-            egui::Color32::from_rgb(250, 190, 50),
-            egui::Stroke::NONE,
+        let hot = response.hovered() || response.has_focus();
+        let color = match (ui.visuals().dark_mode, hot) {
+            (true, false) => egui::Color32::from_rgb(177, 150, 95),
+            (true, true) => egui::Color32::from_rgb(236, 192, 99),
+            (false, false) => egui::Color32::from_rgb(135, 92, 32),
+            (false, true) => egui::Color32::from_rgb(107, 62, 8),
+        };
+        let r = (ui.text_style_height(&egui::TextStyle::Body) * 0.43).clamp(5., side * 0.34);
+        let y = ink
+            .filter(|b| rect.y_range().contains(b.center().y))
+            .map_or(c.y, |b| b.center().y)
+            .clamp(rect.top() + r, rect.bottom() - r);
+        let c = egui::pos2(c.x, y);
+        let outline = egui::Stroke::new(1.25, color);
+        painter.add(egui::Shape::closed_line(
+            vec![
+                c + egui::vec2(0., -r * 0.9),
+                c + egui::vec2(-r, r * 0.9),
+                c + egui::vec2(r, r * 0.9),
+            ],
+            outline,
         ));
         painter.line_segment(
-            [c - egui::vec2(0., r * 0.35), c + egui::vec2(0., r * 0.2)],
-            mark,
+            [c - egui::vec2(0., r * 0.22), c + egui::vec2(0., r * 0.21)],
+            outline,
         );
-        painter.circle_filled(c + egui::vec2(0., r * 0.53), 1., egui::Color32::BLACK);
+        painter.circle_filled(c + egui::vec2(0., r * 0.54), 0.8, color);
     }
     response
 }
 
-pub(super) fn scan_details(ui: &mut egui::Ui, info: &Info) {
-    if info.warnings.is_empty() {
-        return;
+pub(super) fn scan_details(ui: &mut egui::Ui, info: &Info) -> bool {
+    let report = &info.warnings;
+    if report.is_empty() {
+        return false;
     }
     ui.label(format!(
-        "{} scan warnings. Previous entries retained where available.",
-        info.warnings.len()
+        "{} scan warnings. {}",
+        report.len(),
+        report.summary(info.full_scan)
     ));
-    if ui.button("Copy details").clicked() {
-        ui.ctx().copy_text(
-            info.warnings
-                .iter()
-                .map(|w| format!("{} — {}", w.path, w.reason))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+    let copy = ui.button("Copy details").clicked();
+    let id = ui.make_persistent_id(("scan-warnings", info.partial_at, info.modified));
+    if report.len() <= 8 {
+        for i in 0..report.group_count() {
+            let (reason, range) = report.group(i);
+            egui::CollapsingHeader::new(format!("{reason} ({})", range.len()))
+                .id_salt(id.with(i))
+                .default_open(true)
+                .show(ui, |ui| {
+                    for n in range {
+                        ui.add(egui::Label::new(report.path(n)).wrap());
+                    }
+                });
+        }
+    } else {
+        // A single expanded group leaves the visible row -> path mapping O(1),
+        // even with one distinct reason for every path.
+        let open = ui
+            .data(|d| d.get_temp::<usize>(id))
+            .filter(|i| *i < report.group_count());
+        let count = open.map_or(0, |i| report.group(i).1.len());
+        let height = ui
+            .spacing()
+            .interact_size
+            .y
+            .max(ui.text_style_height(&egui::TextStyle::Body));
+        egui::ScrollArea::vertical()
+            .id_salt(id.with("rows"))
+            .max_height(145.)
+            .show_rows(ui, height, report.group_count() + count, |ui, visible| {
+                let width = ui.available_width();
+                for row in visible {
+                    if let Some(i) = open.filter(|&i| row > i && row <= i + count) {
+                        let path = report.path(report.group(i).1.start + row - i - 1);
+                        ui.add_sized(
+                            [width, height],
+                            egui::Label::new(path).truncate().halign(egui::Align::Min),
+                        )
+                        .on_hover_text(path);
+                        continue;
+                    }
+                    let i = if open.is_some_and(|i| row > i) {
+                        row - count
+                    } else {
+                        row
+                    };
+                    let (reason, range) = report.group(i);
+                    let expanded = open == Some(i);
+                    let arrow = if expanded { "▼" } else { "▶" };
+                    let title = format!("{arrow} {reason} ({})", range.len());
+                    let button = egui::Button::new(&title).truncate().frame(false);
+                    if ui
+                        .add_sized([width, height], button)
+                        .on_hover_text(&title)
+                        .clicked()
+                    {
+                        ui.data_mut(|d| {
+                            if expanded {
+                                d.remove::<usize>(id)
+                            } else {
+                                d.insert_temp(id, i);
+                            }
+                        });
+                    }
+                }
+            });
     }
-    for w in &info.warnings {
-        ui.label(format!("{} — {}", w.path, w.reason));
-    }
+    copy
 }
 
 pub(super) fn show(
@@ -159,7 +245,9 @@ pub(super) fn show(
                 .max_height(height)
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new(normalize_path_for_display(path)).weak());
-                    scan_details(ui, info);
+                    if scan_details(ui, info) {
+                        choice = Some(Choice::Copy);
+                    }
                     for problem in &info.problems {
                         ui.separator();
                         explain(ui, problem, false);
@@ -172,7 +260,9 @@ pub(super) fn show(
                 if changed && ui.button("Refresh Index").clicked() {
                     choice = Some(Choice::Refresh);
                 }
-                if ui.button("Close").clicked() || choice.is_some() {
+                if ui.button("Close").clicked()
+                    || matches!(choice, Some(Choice::Recheck | Choice::Refresh))
+                {
                     egui::Popup::close_id(ui.ctx(), id);
                 }
             });
@@ -300,5 +390,131 @@ pub(super) mod tests {
             let (_, empty, _) = frame(vec![], &Info::default());
             assert!(empty.width() < 2.);
         }
+    }
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::tests::{click, text_rect};
+    use super::*;
+    use crate::indexer::auto::{Warning, Warnings};
+    fn many(n: usize) -> Info {
+        Info {
+            warnings: Warnings::collect(
+                (0..n)
+                    .map(|i| Warning {
+                        path: format!("shared/{i:06}/{}", "x".repeat(185)),
+                        reason: "Access denied".into(),
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tc_239_warning_outline_follows_source_ink() {
+        for dark in [true, false] {
+            for scale in [1., 1.25, 2.] {
+                let ctx = egui::Context::default();
+                ctx.set_visuals(if dark {
+                    egui::Visuals::dark()
+                } else {
+                    egui::Visuals::light()
+                });
+                ctx.set_pixels_per_point(scale);
+                let info = many(4);
+                let mut rect = egui::Rect::NOTHING;
+                let output = ctx.run_ui(Default::default(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::Label::new("Source: FileList (FileList.txt) · Loaded 1 min ago")
+                                .wrap(),
+                        );
+                        rect = icon(ui, &info).rect;
+                    });
+                });
+                let ink = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text().starts_with("Source:") => {
+                            Some(t.pos.y + t.galley.mesh_bounds.center().y)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let p = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Path(p) if p.points.len() == 3 => Some(p),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(p.fill, egui::Color32::TRANSPARENT);
+                let bounds = egui::Rect::from_points(&p.points);
+                assert!(
+                    (bounds.center().y - ink).abs() * scale <= 1.,
+                    "{bounds:?} {ink}"
+                );
+                assert!(rect.width() >= 20. && bounds.width() <= 14.);
+            }
+        }
+    }
+
+    #[test]
+    fn tc_241_warning_groups_are_collapsed_and_only_visible_paths_are_drawn() {
+        run_frames(1_000, 3);
+    }
+
+    #[test]
+    #[ignore = "measure warning UI under release optimizations"]
+    fn perf_warning_frames() {
+        for n in [1000, 10000, 100000] {
+            run_frames(n, 100);
+        }
+    }
+
+    fn run_frames(n: usize, frames: usize) {
+        let info = many(n);
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(360., 340.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    scan_details(ui, &info);
+                },
+            )
+            .shapes
+        };
+        let collapsed = frame(vec![]);
+        let group = text_rect(&collapsed, &format!("Access denied ({n})"))
+            .unwrap()
+            .center();
+        assert!(text_rect(&collapsed, "shared/").is_none());
+        frame(click(group));
+        let mut samples = Vec::new();
+        for _ in 0..frames {
+            let start = std::time::Instant::now();
+            let shapes = frame(vec![]);
+            samples.push(start.elapsed());
+            assert!(text_rect(&shapes, "shared/").is_some());
+            assert!(shapes.len() < 150, "rendered {} shapes", shapes.len());
+        }
+        samples.sort();
+        eprintln!(
+            "warning-frames count={n} median={:?} p95={:?}",
+            samples[frames / 2],
+            samples[frames * 95 / 100]
+        );
     }
 }
