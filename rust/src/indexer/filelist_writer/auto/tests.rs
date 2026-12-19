@@ -77,7 +77,7 @@ fn fixture(tmp: &TempDir) -> (PathBuf, PathBuf) {
         &|| false,
     )
     .unwrap();
-    assert!(marked.info.enabled && !marked.info.approved);
+    assert!(marked.info.enabled && marked.info.approved);
     let approved = run(&file, &pc, Action::Permit(true), &|| false).unwrap();
     assert!(!approved.info.due());
     expire(&file);
@@ -887,16 +887,16 @@ fn tc_239_interval_save_preserves_body_unknown_keys_and_rejects_stale_edits() {
     };
     let saved = save().unwrap();
     assert_eq!(saved.info.hours, 12);
-    assert!(saved.refresh);
+    assert!(!saved.refresh);
     let new_text = fs::read_to_string(&file).unwrap();
     assert!(
         new_text.contains("  #@FlistWalker UpdateIntervel=6h  \r\n") && new_text.ends_with("one\n")
     );
-    assert!(new_text.contains("UpdateInterval=12h"));
+    assert_eq!(new_text, edited);
     assert_eq!(saved.info.digest, expected.digest);
     assert!(save().is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), new_text);
-    let manual = new_text.replace("UpdateInterval=12h", "UpdateInterval=7h");
+    let manual = new_text.replace("UpdateInterval=24h", "UpdateInterval=7h");
     fs::write(&file, &manual).unwrap();
     assert!(run(
         &file,
@@ -921,7 +921,7 @@ fn tc_239_interval_save_preserves_body_unknown_keys_and_rejects_stale_edits() {
         &|| false,
     )
     .unwrap();
-    assert_eq!(after.info.hours, 7);
+    assert_eq!(after.info.hours, 12);
     assert_eq!(after.info.problems.len(), 1);
     let text = fs::read_to_string(&file).unwrap();
     assert!(
@@ -1812,9 +1812,13 @@ fn tc_241_same_paths_refresh_display_kinds_without_rewriting_list() -> Result<()
     let fingerprint = file_metadata_fingerprint(&list, &list.metadata()?)?;
     filelist_cache::with_test_dir(&base.join("cache"), || -> Result<()> {
         run(&list, &pc, Action::Permit(true), &|| false)?;
-        for directory in [false, true] {
+        for (directory, collision) in [(false, false), (true, false), (false, true)] {
+            if collision {
+                fs::remove_file(root.join("FileList.cache"))?;
+                fs::write(root.join("FileList.cache"), "foreign")?;
+            }
             let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
-            run_with(
+            let result = run_with(
                 &list,
                 &pc,
                 Action::Update {
@@ -1840,6 +1844,7 @@ fn tc_241_same_paths_refresh_display_kinds_without_rewriting_list() -> Result<()
                     })
                 },
             )?;
+            assert!(result.refresh, "changed kinds must reload the GUI");
             assert_eq!(
                 file_metadata_fingerprint(&list, &list.metadata()?)?,
                 fingerprint
@@ -1855,6 +1860,23 @@ fn tc_241_same_paths_refresh_display_kinds_without_rewriting_list() -> Result<()
                 }
             );
             assert_eq!(hint.is_dir, None);
+            if collision {
+                assert!(result.message.contains("Shared cache"));
+                assert_eq!(fs::read_to_string(root.join("FileList.cache"))?, "foreign");
+                continue;
+            }
+            filelist_cache::NO_VERSION.set(true);
+            let verified = filelist_cache::load(&list, &root, None, &|| false)?;
+            filelist_cache::NO_VERSION.set(false);
+            assert_eq!(
+                verified
+                    .expect("verified portable kinds")
+                    .rows(&root)
+                    .nth(1)
+                    .unwrap()
+                    .1,
+                Some(hint)
+            );
         }
         Ok(())
     })
@@ -2139,5 +2161,174 @@ fn tc_238_recent_unknown_lock_does_not_assert_ownership() -> Result<()> {
     );
     assert_eq!(fs::read(lock)?, b"????");
     assert_eq!(fs::read(file)?, before);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn tc_241_partial_scan_keeps_only_unreadable_subtrees_and_allows_peer_retry() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("partial-scan");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    let dir = root.join("private");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("old"), [])?;
+    fs::create_dir(root.join("private2"))?;
+    fs::write(root.join("private2/remove"), [])?;
+    let update = |pc: &Path| {
+        let expected = run(&list, pc, Action::Inspect, &|| false)?.info;
+        run(
+            &list,
+            pc,
+            Action::Update {
+                now: true,
+                expected,
+            },
+            &|| false,
+        )
+    };
+    update(&pc)?;
+    let absolute = dir.join("absolute.txt");
+    let body = format!(
+        "one\nprivate\nprivate/old\n./private/dot.txt\n{}\nprivate2\nprivate2/remove\n",
+        absolute.display()
+    );
+    fs::write(
+        &list,
+        Policy::default().render(root, true, b"", body.as_bytes())?,
+    )?;
+    fs::remove_file(root.join("private2/remove"))?;
+    fs::write(root.join("new"), [])?;
+    fs::remove_file(dir.join("old"))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
+    let inaccessible = fs::read_dir(&dir).is_err();
+    let partial = update(&pc);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    if inaccessible {
+        let partial = partial?;
+        let text = fs::read_to_string(&list)?;
+        assert!(
+            text.contains("private/old")
+                && text.contains("new")
+                && text.contains("absolute.txt")
+                && text.contains("dot.txt")
+                && !text.contains("private2/remove")
+        );
+        assert!(!partial.info.due() && partial.message.contains("warning"));
+        let peer = tmp.path().canonicalize()?.join("other");
+        assert!(run(&list, &peer, Action::Permit(true), &|| false)?
+            .info
+            .due());
+        update(&peer)?;
+        assert!(!fs::read_to_string(&list)?.contains("private/old"));
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_interval_is_local_and_manual_update_does_not_require_scheduling() -> Result<()> {
+    let tmp = TempDir::new("local-interval");
+    let (list, pc) = fixture(&tmp);
+    let peer = tmp.path().canonicalize()?.join("other");
+    let before = fs::read(&list)?;
+    let inspect =
+        |profile: &Path| run(&list, profile, Action::Inspect, &|| false).map(|out| out.info);
+    let expected = inspect(&pc)?;
+    run(
+        &list,
+        &pc,
+        Action::SetInterval { hours: 7, expected },
+        &|| false,
+    )?;
+    assert_eq!(inspect(&pc)?.hours, 7);
+    assert_eq!(inspect(&peer)?.hours, 1);
+    assert_eq!(fs::read(&list)?, before);
+    fs::write(list.parent().unwrap().join("added"), [])?;
+    let expected = inspect(&peer)?;
+    run(
+        &list,
+        &peer,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(!inspect(&peer)?.approved);
+    assert!(fs::read_to_string(list)?.contains("added"));
+    Ok(())
+}
+
+#[test]
+fn tc_238_update_now_on_plain_text_does_not_opt_in_or_overwrite_edits() -> Result<()> {
+    let tmp = TempDir::new("manual-plain");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("manual");
+    fs::create_dir(&root)?;
+    let list = root.join("FileList.txt");
+    let profile = base.join("pc");
+    let run_action = |a| run(&list, &profile, a, &|| false);
+    fs::write(&list, "# comment\nbefore\n")?;
+    fs::write(root.join("after"), [])?;
+    let expected = run_action(Action::Review)?.info;
+    fs::write(&list, "# edited\nbefore\n")?;
+    let unchanged = run_action(Action::Update {
+        now: true,
+        expected,
+    })?;
+    assert!(!unchanged.refresh);
+    assert_eq!(fs::read_to_string(&list)?, "# edited\nbefore\n");
+    let expected = run_action(Action::Review)?.info;
+    let out = run_action(Action::Update {
+        now: true,
+        expected,
+    })?;
+    assert!(out.refresh && !out.info.enabled && !out.info.approved);
+    assert_eq!(fs::read_to_string(&list)?, "# edited\nafter\n");
+    assert!(!root.join(CHECK).exists());
+    Ok(())
+}
+
+#[test]
+fn tc_241_unchanged_partial_does_not_publish_a_complete_check() -> Result<()> {
+    let tmp = TempDir::new("partial-unchanged");
+    let (list, pc) = fixture(&tmp);
+    let inspect = || run(&list, &pc, Action::Inspect, &|| false).map(|o| o.info);
+    let before = fs::read(&list)?;
+    let expected = inspect()?;
+    let out = run_with(
+        &list,
+        &pc,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+        |_, _, _| {
+            Ok(refresh::Changes {
+                warnings: vec![Warning {
+                    path: "one".into(),
+                    reason: "Permission denied".into(),
+                }],
+                ..Default::default()
+            })
+        },
+    )?;
+    assert_eq!(out.info.warnings.len(), 1);
+    assert!(!inspect()?.due());
+    assert!(!list.parent().unwrap().join(CHECK).exists());
+    assert_eq!(fs::read(&list)?, before);
+    let expected = inspect()?;
+    let recovered = run(
+        &list,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(recovered.info.checked.is_some() && recovered.info.warnings.is_empty());
     Ok(())
 }

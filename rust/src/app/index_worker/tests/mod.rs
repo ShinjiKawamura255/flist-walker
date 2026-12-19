@@ -2659,7 +2659,7 @@ fn tc_235_process_sink_keeps_child_freshness_without_parent_probe() {
 
 #[cfg(unix)]
 #[test]
-fn tc_165_creation_rejects_unreadable_subtree_but_search_continues() {
+fn tc_165_creation_reports_unreadable_subtree_but_search_continues() {
     use std::os::unix::fs::PermissionsExt;
     let base = test_root("partial-list");
     let root = base.join("project");
@@ -2700,7 +2700,7 @@ fn tc_165_creation_rejects_unreadable_subtree_but_search_continues() {
     let ordinary = scan(false);
     std::fs::set_permissions(&private, mode).unwrap();
     if inaccessible {
-        assert!(partial.0.unwrap_err().contains("incomplete"));
+        assert_eq!(partial, (Ok(IndexSource::Walker), false));
         assert_eq!(ordinary, (Ok(IndexSource::Walker), false));
     }
     assert_eq!(
@@ -2740,44 +2740,49 @@ fn tc_237_nested_cache_hints_survive_replacement() {
                 None
             );
         }
-        let (tx, rx) = mpsc::channel();
-        let req = IndexRequest {
-            request_id: 1,
-            tab_id: 1,
-            root: root.clone(),
-            use_filelist: true,
-            include_files: true,
-            include_dirs: true,
-            max_depth: crate::indexer::MaxDepth::unlimited(),
-            follow_links: false,
-            complete_walker_snapshot: false,
-        };
-        stream_filelist_index(
-            &tx,
-            &req,
-            &root,
-            root.join("FileList.txt"),
-            &AtomicBool::new(false),
-            &Mutex::new(HashMap::from([(1, 1)])),
-        )
-        .unwrap();
-        let mut rows = Vec::new();
-        for response in rx.try_iter() {
-            match response {
-                IndexResponse::ReplaceAll { entries, .. } => rows = entries,
-                IndexResponse::Batch { entries, .. } => rows.extend(entries),
-                _ => {}
+        for max_depth in [
+            crate::indexer::MaxDepth::unlimited(),
+            crate::indexer::MaxDepth::limited(2).unwrap(),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let req = IndexRequest {
+                request_id: 1,
+                tab_id: 1,
+                root: root.clone(),
+                use_filelist: true,
+                include_files: true,
+                include_dirs: true,
+                max_depth,
+                follow_links: false,
+                complete_walker_snapshot: false,
+            };
+            stream_filelist_index(
+                &tx,
+                &req,
+                &root,
+                root.join("FileList.txt"),
+                &AtomicBool::new(false),
+                &Mutex::new(HashMap::from([(1, 1)])),
+            )
+            .unwrap();
+            let mut rows = Vec::new();
+            for response in rx.try_iter() {
+                match response {
+                    IndexResponse::ReplaceAll { entries, .. } => rows = entries,
+                    IndexResponse::Batch { entries, .. } => rows.extend(entries),
+                    _ => {}
+                }
             }
-        }
-        assert_eq!(rows.len(), 22000);
-        for dir in [&root, &child] {
-            let row = rows
-                .iter()
-                .find(|row| row.path.parent() == Some(dir))
-                .unwrap();
-            assert_eq!(row.kind.display, EntryKind::dir().display);
-            assert!(!row.kind_known);
-            assert!(row.kind.needs_resolution());
+            assert_eq!(rows.len(), 22000);
+            for dir in [&root, &child] {
+                let row = rows
+                    .iter()
+                    .find(|row| row.path.parent() == Some(dir))
+                    .unwrap();
+                assert_eq!(row.kind.display, EntryKind::dir().display);
+                assert!(!row.kind_known);
+                assert!(row.kind.needs_resolution());
+            }
         }
     });
     std::fs::remove_dir_all(tmp).unwrap();

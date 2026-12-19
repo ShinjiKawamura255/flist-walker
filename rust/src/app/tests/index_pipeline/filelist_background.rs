@@ -88,7 +88,7 @@ fn deferred_filelist_starts_after_index_finished() {
     assert_eq!(req.tab_id, tab_id);
     assert_eq!(req.root, root);
     assert!(
-        matches!(req.entries, Some(FileListInput::Dedicated(rows)) if rows == vec![crate::entry::Entry::file(path)])
+        matches!(req.entries, Some(FileListInput::Dedicated {entries: rows, ..}) if rows == vec![crate::entry::Entry::file(path)])
     );
     assert_eq!(req.phase, FileListRequestPhase::Preflight);
     assert!(app
@@ -356,6 +356,7 @@ fn filelist_finish_reindexes_original_tab_after_tab_switch() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            warning: String::new(),
             cache_skip: None,
             request_id: 1,
             root: root_a.clone(),
@@ -414,6 +415,7 @@ fn filelist_finish_ignores_original_tab_when_its_root_changed() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            warning: String::new(),
             cache_skip: None,
             request_id: 2,
             root: root_old.clone(),

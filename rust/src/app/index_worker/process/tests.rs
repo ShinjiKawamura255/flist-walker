@@ -265,6 +265,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
             source: Source::Walker,
         },
         Event::Snapshot {
+            warnings: Vec::new(),
             walked_root: None,
             reusable_walker: false,
             source: Source::Walker,
@@ -683,6 +684,7 @@ fn walker_reuse_requires_an_untruncated_full_request_across_ipc() {
             sink.mailbox.try_recv().unwrap();
         }
         let result = send(Event::Snapshot {
+            warnings: Vec::new(),
             reusable_walker: true,
             walked_root: Some((
                 wire::NativePath::encode(&root).unwrap(),
@@ -697,6 +699,71 @@ fn walker_reuse_requires_an_untruncated_full_request_across_ipc() {
             let snapshot = sink.mailbox.snapshot().unwrap();
             assert_eq!(snapshot.walked_root.as_ref(), Some(&walked));
             assert_eq!(snapshot.reusable_walker_follow_links, Some(true));
+        }
+    }
+}
+
+#[test]
+fn tc_165_partial_ipc_only_accepts_scoped_creation_warnings() {
+    let root = std::env::temp_dir().canonicalize().unwrap();
+    let walked = crate::indexer::WalkedRoot::capture(&root).unwrap();
+    for (creation, reusable, files, path, valid) in [
+        (true, false, true, "hidden/item", true),
+        (false, false, true, "hidden/item", false),
+        (true, true, true, "hidden/item", false),
+        (true, false, false, "hidden/item", false),
+        (true, false, true, "../outside", false),
+        (true, false, true, "", false),
+    ] {
+        let mut req = request(5);
+        req.root = root.clone();
+        req.complete_walker_snapshot = creation;
+        req.include_files = files;
+        let sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        let mut protocol = Protocol::new();
+        let mut send = |sequence, event| {
+            protocol.accept(
+                Frame {
+                    version: 1,
+                    request_id: 5,
+                    tab_id: 5,
+                    sequence,
+                    event,
+                },
+                &req,
+                &sink,
+            )
+        };
+        send(
+            0,
+            Event::Started {
+                source: Source::Walker,
+            },
+        )
+        .unwrap();
+        sink.mailbox.try_recv().unwrap();
+        let result = send(
+            1,
+            Event::Snapshot {
+                warnings: vec![crate::indexer::auto::Warning {
+                    path: path.into(),
+                    reason: "access denied".into(),
+                }],
+                reusable_walker: reusable,
+                walked_root: Some((
+                    wire::NativePath::encode(&root).unwrap(),
+                    walked.identity.clone(),
+                )),
+                source: Source::Walker,
+                baseline: FileObservation::Unavailable,
+                current: FileObservation::Unavailable,
+            },
+        );
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            let snapshot = sink.mailbox.snapshot().unwrap();
+            assert!(snapshot.reusable_walker_follow_links.is_none());
+            assert_eq!(snapshot.walked_root.unwrap().warnings[0].path, path);
         }
     }
 }

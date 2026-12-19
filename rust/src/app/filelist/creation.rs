@@ -249,6 +249,16 @@ impl FlistWalkerApp {
                 index_request_id: None,
             });
         self.request_create_filelist_walker_refresh();
+        if self
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_after_index
+            .is_none()
+        {
+            return;
+        }
         self.set_notice(if filters_adjusted {
             "Preparing complete Walker snapshot with files/folders enabled before Create File List"
         } else {

@@ -197,8 +197,11 @@ impl<'a> IndexResponseApplicationOwner<'a> {
                 IndexResponseApplicationEffect::break_after_message(0)
             }
             IndexResponse::Failed { request_id, error } => {
-                if let Some(tab) = self.app.current_tab_id() {
-                    self.app.shell.indexing.suspend_index_retry(tab);
+                let creation_only = self.app.collecting_filelist_only();
+                if !creation_only {
+                    if let Some(tab) = self.app.current_tab_id() {
+                        self.app.shell.indexing.suspend_index_retry(tab);
+                    }
                 }
                 self.app
                     .shell
@@ -212,7 +215,11 @@ impl<'a> IndexResponseApplicationOwner<'a> {
                 self.app
                     .shell
                     .indexing
-                    .apply_resource_transition(TabResourceTransition::Failure);
+                    .apply_resource_transition(if creation_only {
+                        TabResourceTransition::Cancel
+                    } else {
+                        TabResourceTransition::Failure
+                    });
                 self.app.shell.indexing.settle_active_terminal_state();
                 self.app.shell.indexing.build_reclaim_pending = true;
                 self.app.shell.indexing.build_reclaim_request_id = Some(request_id);

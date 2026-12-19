@@ -12,6 +12,7 @@ pub(crate) struct Problem {
 #[derive(Default, Debug)]
 pub(super) struct Policy {
     pub enabled: bool,
+    pub partial: bool,
     pub interval: Option<u64>,
     pub digest: Option<String>,
     pub offset: usize,
@@ -49,7 +50,7 @@ impl Policy {
 
     pub(super) fn parse(bytes: &[u8]) -> Self {
         let mut p = Self::default();
-        let mut seen = [false; 3];
+        let mut seen = [false; 4];
         let data = bytes.strip_prefix(BOM).unwrap_or(bytes);
         let bom = bytes.len() - data.len();
         // Keep the inspection bounded even for a single very long first row.
@@ -97,7 +98,7 @@ impl Policy {
             };
             let key = key.trim();
             let value = value.trim();
-            let Some(index) = ["AutoUpdate", "UpdateInterval", "BodySHA256"]
+            let Some(index) = ["AutoUpdate", "UpdateInterval", "BodySHA256", "Partial"]
                 .iter()
                 .position(|s| s.eq_ignore_ascii_case(key))
             else {
@@ -160,6 +161,14 @@ impl Policy {
                         );
                     }
                 }
+                3 if value.eq_ignore_ascii_case("true") => p.partial = true,
+                3 => p.problem(
+                    n,
+                    line,
+                    "Invalid partial update marker.",
+                    "Review the FileList header.",
+                    true,
+                ),
                 _ if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) => {
                     p.digest = Some(value.to_ascii_lowercase())
                 }
@@ -229,6 +238,9 @@ impl Policy {
         );
         if let Some(digest) = digest {
             data.extend(format!("{PREFIX}BodySHA256={digest}\n").bytes());
+        }
+        if self.partial {
+            data.extend_from_slice(b"#@FlistWalker Partial=true\n");
         }
         data.extend(self.extra.as_bytes());
         ensure!(

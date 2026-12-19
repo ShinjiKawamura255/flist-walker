@@ -1190,9 +1190,14 @@ fn render_result_row(
         } else {
             app.shell.runtime.all_entries.as_slice()
         };
-        let hint = build.entry_kind_cache.hints.get(path, entries)?;
-        app.queue_kind_resolution(path.to_owned());
-        Some(hint)
+        let hint = build.entry_kind_cache.hints.get(path, entries);
+        if build.pending_kind_paths.len() < 512
+            && (hint.is_some()
+                || matches!(build.index.source, crate::indexer::IndexSource::FileList(_)))
+        {
+            app.queue_kind_resolution(path.to_owned());
+        }
+        hint
     });
     let display = super::display_path_with_mode(path, &app.shell.runtime.root, prefer_relative);
     let positions = app.highlight_positions_for_path_cached(path, prefer_relative);
@@ -1625,4 +1630,19 @@ mod preview_render_tests {
         );
         fs::remove_file(path).expect("cleanup fixture");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_237_visible_text_only_rows_queue_live_kind_checks() {
+    let root = std::path::PathBuf::from("untyped");
+    let path = root.join("item");
+    let mut app = FlistWalkerApp::new(root.clone(), 30, String::new());
+    app.shell.indexing.build.index.source =
+        crate::indexer::IndexSource::FileList(root.join("FileList.txt"));
+    let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+        let rect = ui.max_rect();
+        render_result_row(&mut app, ui, rect, &path, false, true, rect.center().y);
+    });
+    assert!(app.shell.indexing.build.pending_kind_paths.contains(&path));
 }

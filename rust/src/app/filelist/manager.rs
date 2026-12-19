@@ -57,6 +57,8 @@ impl FileListManager {
             .map(|(entries, root)| (Some(entries), root))
             .unwrap_or_default();
         let req = FileListRequest {
+            #[cfg(test)]
+            profile: None,
             walked_root,
             request_id,
             tab_id,
@@ -71,7 +73,7 @@ impl FileListManager {
         };
         vec![
             FileListCommand::Ui(FileListUiCommand::RefreshStatusLine),
-            FileListCommand::Worker(FileListWorkerCommand::Start(req)),
+            FileListCommand::Worker(FileListWorkerCommand::Start(Box::new(req))),
         ]
     }
 
@@ -80,7 +82,9 @@ impl FileListManager {
         prepared_request_id: u64,
     ) -> Vec<FileListCommand> {
         vec![FileListCommand::Worker(FileListWorkerCommand::Start(
-            FileListRequest {
+            Box::new(FileListRequest {
+                #[cfg(test)]
+                profile: None,
                 request_id: prepared_request_id,
                 tab_id: 0,
                 root: PathBuf::new(),
@@ -91,7 +95,7 @@ impl FileListManager {
                 managed: false,
                 propagate_to_ancestors: false,
                 cancel: Arc::new(AtomicBool::new(false)),
-            },
+            }),
         ))]
     }
 

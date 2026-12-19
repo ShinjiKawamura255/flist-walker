@@ -245,6 +245,16 @@ impl FlistWalkerApp {
             self.shell.runtime.include_dirs = true;
         }
         self.request_create_filelist_walker_refresh();
+        if self
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_after_index
+            .is_none()
+        {
+            return;
+        }
         self.set_notice("Preparing background Walker index for Create File List");
     }
 

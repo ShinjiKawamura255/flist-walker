@@ -33,29 +33,29 @@ The GUI source label shows when its index snapshot was loaded (FileList) or inde
 
 Open `Index...` and choose `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexing, or `Stop All Indexing` to stop every tab. The last committed results remain available. An explicit refresh resumes only that tab; new tabs also stay paused after a global stop. An unavailable server can still fail to load. If the OS cannot terminate old work and the process budget is exhausted, the application reports the failure instead of spawning unlimited replacements.
 
-A creation scan keeps the current list searchable until the replacement is saved and reloaded. Canceling the overwrite or encountering an unreadable folder leaves the list intact. Restore access before trying again.
+The current list remains searchable during creation. Canceling the overwrite keeps it intact. The GUI saves readable entries even if a subfolder denies access. During a rebuild or update, it keeps previous rows under that folder and applies additions and deletions elsewhere. Open `File List...` → `View details` to inspect or copy the paths and reasons. After access returns, the next scan checks them again.
 
 ### Automatic FileList updates
 
-Load the existing list with `Use FileList` and open `File List...`. Select `Check FileList settings` if needed. If you see `Review FileList before enabling updates`, select it and wait for the check to finish. Choose `Enable auto-update` in the same menu. This saves settings without rescanning the folder or replacing the listed paths. The setting and interval apply to all PCs using this list.
+Load the existing list with `Use FileList` and open `File List...`. Select `Check FileList settings` if needed. If you see `Review FileList before enabling updates`, select it and wait for the check to finish. Choose `Enable auto-update` in the same menu. This saves settings without rescanning the folder or replacing the listed paths. This setting and the interval apply only to this PC and folder.
 
 To generate a new list, choose `File List...` → `Create File List`. You can select `Enable auto-update on creation` before creation. Rebuilding a managed list keeps auto-update enabled.
 
-For scheduled updates and `Update Now`, select `Let this PC update the FileList`. This permission applies only to this PC and this folder. Each update replaces the list with a full scan, so enable it only on PCs that can read every entry. Use `Update Now` to scan sooner.
+Use `Update Now` for a single scan, even with auto-update off. It replaces the list with the folder inventory, so avoid using it on curated lists. It leaves your schedule unchanged.
 
-Keep `Check root FileList for changes` enabled under `Settings` → `Search`. The selected tab continues scheduled updates while you use another app or minimize the window. Switching tabs changes the target. Quitting the app stops updates.
+The selected tab continues scheduled updates while you use another app or minimize the window. Switching tabs changes the target. Quitting the app stops updates. The separate `Check root FileList for changes` option in Settings controls notifications about external edits.
 
 Open `File List...` to see `Last checked` and `Next update`. The menu shows `No record` if there is no recorded check, or `Unavailable` if this PC lacks permission to retrieve it. A more recent save appears as `Last saved`. The next update is due one interval after the later of the last save and check. Input, searches and updates on another PC can delay the scan.
 
 If another PC checked the list before `Update Now` could scan, select `Check FileList settings` and try again. Use the same check after fixing a paused scan or a failed permission change. Revoke permission again if still enabled. `Change check delayed` means another check is taking longer than expected. The time shown is the last successful observation for this tab.
 
-A scan failure pauses updates in that tab, even when you switch away and back. If the shared check record cannot be read, updates pause and you can still revoke a verified local permission. After restoring access or repairing the record, select `Check FileList settings` to check again.
+A failure that prevents safe updates pauses updates in that tab, even when you switch away and back. If the shared check record cannot be read, updates pause and you can still revoke a verified local permission. After restoring access or repairing the record, select `Check FileList settings` to check again.
 
-Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList including its settings exceeds 256 MiB, or a folder cannot be read, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes.
+Each automatic update checks all folders in parallel. If the scan exceeds 3 million entries, the FileList including its settings exceeds 256 MiB, or the root becomes inaccessible, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes. A partial scan does not count as a complete check for other PCs. This PC waits for its next interval.
 
-When you create or enable a managed list, FlistWalker fills in a missing `UpdateInterval` with **1 hour on local storage** or **24 hours on remote or unidentified storage**. All PCs use the saved value, including an existing `24h`. To change it, edit `Interval (hours)` in `File List...` and select `Apply`, or edit the file directly.
+Set `Interval (hours)` to 1–8760 and select `Apply` to save the interval locally. Until then, the list’s existing `UpdateInterval` applies. A new list defaults to **1 hour locally** or **24 hours on remote or unidentified storage**.
 
-The settings are leading comments in `FileList.txt`. Set an integer interval of 1–8760 hours. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.
+The leading comments in `FileList.txt` identify a managed list and provide its default interval. They cannot enable scheduling on another PC by themselves. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.
 
 If another update holds the lock, the interval you entered stays in the editor while the list is unchanged. Press `Apply` again when the other update finishes.
 
@@ -68,7 +68,7 @@ With change checks enabled, the active tab picks up saved settings automatically
 
 Select `Check FileList settings` to check the settings without closing the menu. The status bar at the bottom shows progress and results.
 
-During a scan the writer renews `.filelist-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A check without changes records `.filelist-auto.checked`.
+During a scan the writer renews `.filelist-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A complete check without changes records `.filelist-auto.checked`.
 
 Automatic updates check the parent folders for other FileLists. If a writer cannot list a parent folder or finds a FileList there, it leaves both the list and the check time unchanged. You can still search and recreate the list manually.
 
@@ -249,7 +249,7 @@ In CLI mode:
 - `-x` / `--exec` consumes the remaining command template and replaces exactly one standalone `{}` argument with every post-limit result as separate absolute argv values. Results are packed greedily up to the current platform command-line limit and run sequentially; `--exec-max-args N` adds a per-batch path cap and `--dry-run` reports counts without starting the command. Zero results start no command. Exec mode rejects output framing and built-in non-print action options and never invokes a shell implicitly; put all FlistWalker options before `-x`.
 - The child inherits FlistWalker's user privileges, environment, and standard streams. On Windows, direct `.bat` / `.cmd` programs are rejected to prevent an implicit shell launch. Shell interpreters and batch scripts have their own parsing rules; using `sh -c`, `cmd.exe /C script.cmd`, or PowerShell command strings explicitly opts into those rules.
 - The `Create File List` notice reports whether the cache was saved and why it was skipped. Lists from 256 KiB to 256 MiB with up to 3 million rows can be cached even when the cache is larger than the list.
-- Creation and updates save compressed relative paths and the observed entry types in `FileList.cache` and search bitmaps in `FileList.heatmap` next to the list. Other computers can use these files on the share. The GUI shows stored FILE, DIR and LINK labels immediately and checks visible rows in the background. To generate them for an existing list, use `Create File List` only if replacing its contents with a new scan is appropriate.
+- Creation and updates save compressed relative paths and the observed entry types in `FileList.cache` and search bitmaps in `FileList.heatmap` next to the list. Other computers can use these files on the share. The GUI shows stored FILE, DIR and LINK labels immediately and checks visible rows in the background. With an older cache, labels appear as visible rows are checked. To refresh stored labels, use `Update Now` only if replacing its contents with a new scan is appropriate.
 - A new computer verifies the shared cache against the original text. On shares with a usable change indicator, subsequent searches skip reading the unchanged text. Otherwise the app checks the source contents. Search reads the bitmaps only when needed.
 - Each computer also keeps up to eight cache slots and verification records in `%LOCALAPPDATA%\flistwalker\filelist-cache` on Windows or `~/.flistwalker/filelist-cache` on macOS and Linux. Shared and private caches contain relative paths and can outlive the list. Review access to the folder when sharing. You can remove generated caches while keeping `FileList.txt`.
 - `--create-filelist` builds a fresh walker-based root FileList without prompting and writes no stdout. `--overwrite-filelist` is required to replace an existing root FileList; `--propagate-ancestors` is an explicit opt-in for existing ancestor FileLists. Creation rejects query/search/output/action options, returns 0 on success, 130 on clean cancellation, and 1 for read/write/rollback failures.

@@ -170,6 +170,7 @@ pub struct FileListWriteTarget {
     parent_identity: FileSystemObjectIdentity,
     requested_root: Option<PathBuf>,
     preserve_mtime_on_success: bool,
+    partial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +186,7 @@ pub struct FileListWritePlan {
 pub(crate) struct WalkedRoot {
     pub(crate) path: PathBuf,
     pub(crate) identity: FileSystemObjectIdentity,
+    pub(crate) warnings: Vec<auto::Warning>,
 }
 
 impl WalkedRoot {
@@ -194,6 +196,7 @@ impl WalkedRoot {
         let identity = filelist_directory_identity(root)?;
         Ok(Self {
             path: root.canonicalize()?,
+            warnings: Vec::new(),
             identity,
         })
     }
@@ -202,6 +205,7 @@ impl WalkedRoot {
         Ok(Self {
             path: resolved.to_owned(),
             identity: filelist_directory_identity(resolved)?,
+            warnings: Vec::new(),
         })
     }
 }
@@ -765,6 +769,7 @@ where
         options,
         None,
         None,
+        &|_| true,
         should_cancel,
     )
 }
@@ -792,6 +797,7 @@ pub(crate) fn plan_snapshot(
         entries.rows(),
         options,
         entries.walked.as_ref(),
+        &|_| true,
         should_cancel,
     )
 }
@@ -808,6 +814,7 @@ pub(crate) fn plan_walked_filelist<'a>(
         entries.into_iter().map(|p| (p, 0)),
         options,
         walked,
+        &|_| true,
         should_cancel,
     )
 }
@@ -816,6 +823,7 @@ pub(crate) fn plan_walked_rows<'a>(
     entries: impl IntoIterator<Item = (&'a PathBuf, u8)>,
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
+    include_retained: &dyn Fn(&Path) -> bool,
     should_cancel: &impl Fn() -> bool,
 ) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
     let Some(walked) = walked else {
@@ -825,7 +833,15 @@ pub(crate) fn plan_walked_rows<'a>(
             "Walker root unavailable. Run Refresh Index, then retry Create File List.",
         )));
     };
-    plan_filelist_write_cancellable_inner(root, entries, options, Some(walked), None, should_cancel)
+    plan_filelist_write_cancellable_inner(
+        root,
+        entries,
+        options,
+        Some(walked),
+        None,
+        include_retained,
+        should_cancel,
+    )
 }
 
 #[cfg(test)]
@@ -845,8 +861,111 @@ where
         options,
         None,
         Some(exclusive_ancestor_boundary),
+        &|_| true,
         should_cancel,
     )
+}
+
+// Scope old absolute and ./ spellings to the scanned root. Never resolve an
+// unreadable child through the filesystem, or guess at a parent traversal.
+fn prior_relative<'a>(normalized: &'a str, root: &Path) -> Result<&'a str> {
+    let raw = normalized.trim_end_matches('/');
+    let relative =
+        if raw.starts_with('/') || super::filelist_reader::looks_like_windows_absolute_path(raw) {
+            let root = crate::path_utils::normalize_windows_path(root);
+            // Avoid allocating a replacement absolute path for every UNC row.
+            // Strip the namespace from both sides, retaining the server and
+            // share as components of the prefix that must match.
+            let (raw, base) = if raw
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("//?/UNC/"))
+            {
+                let share = root
+                    .to_str()
+                    .and_then(|s| s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//")))
+                    .context("UNC path outside the scan root")?;
+                (&raw[8..], Path::new(share))
+            } else {
+                #[cfg(windows)]
+                let raw = raw.strip_prefix("//?/").unwrap_or(raw);
+                (raw, root.as_path())
+            };
+            Path::new(raw)
+                .strip_prefix(base)
+                .context("Previous FileList path is outside the scan root")?
+                .to_str()
+                .context("Invalid prior path")?
+        } else {
+            raw
+        };
+    let relative = relative.trim_start_matches("./");
+    anyhow::ensure!(
+        !relative.split('/').any(|c| matches!(c, "" | "." | "..")),
+        "Ambiguous previous FileList path"
+    );
+    #[cfg(windows)]
+    anyhow::ensure!(
+        Path::new(relative)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_))),
+        "Invalid relative FileList path"
+    );
+    Ok(relative)
+}
+
+// Preserve rows only from the exact preflight snapshot that commit revalidates.
+// A failed directory does not authorize dropping any of its descendants.
+fn retained_rows(
+    target: &FileListWriteTarget,
+    root: &Path,
+    warnings: &[auto::Warning],
+    cancel: &impl Fn() -> bool,
+) -> Result<Vec<(PathBuf, u8)>> {
+    let bytes = target.prior.bytes.as_deref().unwrap_or_default();
+    let text = std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}');
+    anyhow::ensure!(
+        !text.contains('\0'),
+        "Cannot retain rows from an invalid FileList"
+    );
+    let old = super::filelist_cache::preserved_kinds(&target.path, cancel).unwrap_or_default();
+    let mut retained = Vec::new();
+    let blocked: HashSet<_> = warnings.iter().map(|w| w.path.as_str()).collect();
+    for (i, line) in text
+        .lines()
+        .filter_map(super::filelist_reader::entry_line)
+        .enumerate()
+    {
+        if i % 1024 == 0 {
+            anyhow::ensure!(!cancel(), "Canceled")
+        }
+        anyhow::ensure!(
+            i < super::filelist_cache::MAX_ROWS,
+            "Previous FileList exceeds partial update limit"
+        );
+        let name = strip_wrapping_quotes(line);
+        let normalized = name.replace('\\', "/");
+        let path = prior_relative(&normalized, root)?;
+        if blocked.contains(path)
+            || path
+                .match_indices('/')
+                .any(|(n, _)| blocked.contains(&path[..n]))
+        {
+            retained.push((
+                root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+                old.get(i).copied().unwrap_or(0),
+            ));
+        }
+    }
+    // A failed file_type still identifies the directory entry. Serialization
+    // keeps the first occurrence, so a measured or retained kind takes priority.
+    for warning in warnings {
+        anyhow::ensure!(warning.valid(), "Invalid partial scan path");
+        retained.push((
+            root.join(warning.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            0,
+        ));
+    }
+    Ok(retained)
 }
 
 fn plan_filelist_write_cancellable_inner<'a, C>(
@@ -855,6 +974,7 @@ fn plan_filelist_write_cancellable_inner<'a, C>(
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
     exclusive_ancestor_boundary: Option<&Path>,
+    include_retained: &dyn Fn(&Path) -> bool,
     should_cancel: &C,
 ) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>>
 where
@@ -915,24 +1035,41 @@ where
             ))
         }
     };
+    let warnings = walked.map(|w| w.warnings.as_slice()).unwrap_or_default();
+    let partial = !warnings.is_empty();
+    let mut root_write_target = prepare_filelist_target(
+        root_target.clone(),
+        FileListWriteTargetKind::Root,
+        Vec::new(),
+        partial.then_some(super::filelist_cache::MAX as u64),
+        should_cancel,
+    )
+    .map_err(planning_error)?;
+    root_write_target.partial = partial;
+    let retained = if partial {
+        retained_rows(&root_write_target, root, warnings, should_cancel).map_err(planning_error)?
+    } else {
+        Vec::new()
+    };
     let (root_text, kinds, generated) = serialize_filelist(
         entries
             .into_iter()
-            .filter(|(entry, _)| !super::filelist_cache::generated(entry)),
+            .filter_map(|(entry, kind)| {
+                (!super::filelist_cache::generated(entry)).then_some((entry, kind))
+            })
+            .chain(
+                retained
+                    .iter()
+                    .filter(|(p, _)| should_cancel() || include_retained(p))
+                    .map(|(p, k)| (p, *k)),
+            ),
         root,
         Some(&root_target),
         should_cancel,
         append_checked_line,
     )
     .map_err(planning_error)?;
-    let mut root_write_target = prepare_filelist_target(
-        root_target.clone(),
-        FileListWriteTargetKind::Root,
-        root_text.into_bytes(),
-        None,
-        should_cancel,
-    )
-    .map_err(planning_error)?;
+    root_write_target.content = root_text.into_bytes();
     if let Some(walked) = walked {
         if walked.identity != root_write_target.parent_identity {
             return Err(preflight_error(anyhow::anyhow!(
@@ -943,7 +1080,9 @@ where
         validate_requested_root(&root_write_target).map_err(|e| preflight_error(e.into()))?;
     }
     // A peer may have created the list while we serialized the entries.
-    if !options.allow_root_overwrite && root_write_target.prior.bytes.is_some() {
+    if !options.allow_root_overwrite
+        && (root_write_target.prior.bytes.is_some() || fs::symlink_metadata(&root_target).is_ok())
+    {
         return Err(missing_consent());
     }
     let mut targets = Vec::new();
@@ -1768,6 +1907,7 @@ fn prepare_filelist_target(
         prior,
         parent_identity,
         requested_root: None,
+        partial: false,
         preserve_mtime_on_success: kind == FileListWriteTargetKind::Ancestor,
     })
 }
@@ -1890,6 +2030,7 @@ where
         },
         None,
         exclusive_ancestor_boundary,
+        &|_| true,
         should_cancel,
     )
     .map_err(|report| anyhow::anyhow!(report.summary()))?;

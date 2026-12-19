@@ -198,7 +198,11 @@ pub(in crate::app) struct KindResolveResponse {
 
 pub(in crate::app) enum FileListInput {
     Paths(crate::indexer::WalkSnapshot),
-    Dedicated(Vec<Entry>),
+    Dedicated {
+        entries: Vec<Entry>,
+        ignore_terms: Option<Arc<Vec<String>>>,
+        ignore_case: bool,
+    },
     Walker {
         entries: Arc<Vec<Entry>>,
         ignore_terms: Option<Arc<Vec<String>>>,
@@ -207,6 +211,8 @@ pub(in crate::app) enum FileListInput {
 }
 
 pub(in crate::app) struct FileListRequest {
+    #[cfg(test)]
+    pub(in crate::app) profile: Option<PathBuf>,
     pub(in crate::app) walked_root: Option<crate::indexer::WalkedRoot>,
     pub(in crate::app) request_id: u64,
     pub(in crate::app) tab_id: u64,
@@ -238,6 +244,7 @@ pub(in crate::app) enum FileListResponse {
         root: PathBuf,
         path: PathBuf,
         cache_skip: Option<crate::indexer::CacheSkip>,
+        warning: String,
         count: usize,
     },
     Failed {

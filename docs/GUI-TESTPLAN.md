@@ -151,11 +151,11 @@ Select the affected parts of the [use cases](testplan/validation-matrix.md#produ
 
 ### Scheduled FileList updates
 
-GSM-006 / UC-006. Use a dedicated writable root with no ancestor or nested FileList. Enable scheduled updates, the GUI change check and this PC's permission. Keep one writer, the loaded tab selected and the machine awake. Record the saved or checked time, interval and due time. Document any clock acceleration and set a bounded observation window with room for the scan.
+GSM-006 / UC-006. Use a dedicated writable root with no ancestor or nested FileList. Enable auto-update on this PC. Repeat with the root change check off. Keep one writer, the loaded tab selected and the machine awake. Record the saved or checked time, interval and due time. Document any clock acceleration and set a bounded observation window with room for the scan.
 
 1. Before the deadline, switch to another app and add a uniquely named matching file from outside the GUI. Leave the app idle through the deadline. Test obscured and minimized states separately where selected.
 2. **Before restoring focus**, use a read-only observer to verify the new row in the on-disk list. A scan that starts only on return fails this check. Then confirm the result is searchable without a manual refresh. On an unchanged cycle check that the verification record advances without replacing the list.
-3. For affected controls, repeat with permission revoked or indexing stopped before the deadline. Confirm no new scheduled write. Switching tabs must not apply a stale response to the new tab. Save the change-check setting in both directions with the response arriving while hidden when this path changes.
+3. For affected controls, repeat with auto-update off or indexing stopped before the deadline. Confirm no new scheduled write. Switching tabs must not apply a stale response to the new tab. Save the change-check setting in both directions with the response arriving while hidden when this path changes.
 
 [TC-238](testplan/test-cases.md) covers [idle and hidden frames](../rust/src/app/filelist/shared.rs) and [settings responses](../rust/src/app/tests/settings_dialog.rs). Simulated visibility does not establish native delivery. If timing or window state cannot be established, record that axis as NOT RUN.
 
@@ -166,6 +166,8 @@ GSM-012 / UC-007. Use 601 short numbered lines. Load through line 600 in tab A a
 ### Creating and using a list
 
 GSM-006 / UC-008. In a fresh root, let a complete Walker scan settle, then add a matching file. Under the [reuse conditions](spec/indexing-performance.md), compare creation directly with a separate run that uses Refresh Index before creation. Only the refreshed snapshot includes the addition. In each run compare the saved path count with the notice after successful automatic search, then verify matching results come from the saved list. See [TC-052](../rust/src/app/tests/index_pipeline/filelist_creation.rs), including `create_filelist_reuses_complete_walker_without_index_request`.
+
+Repeat with an unreadable child and a readable sibling. Rebuild after removing a row from each and adding a file in the sibling. Verify the warning details, retention of only the unreadable subtree, and recovery on the next scan. With auto-update off, use `Update Now` on an unchanged list with an old cache. Verify FILE, DIR and LINK on visible rows without Refresh Index (TC-165, TC-241).
 
 ## Automation Boundary
 - `scripts/gui-deterministic-scenarios.tsv` is the canonical group inventory consumed by both wrappers. They use `cargo test --locked --lib`, reject zero/under-count discovery, explicitly skip the ignored `measure_cjk_font_load_headless` and `perf_tc_154_tab_transition_coordinator_p95_stays_below_hard_ceiling` measurements without `--ignored`, and require zero unexpected ignored executions.

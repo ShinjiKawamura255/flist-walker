@@ -128,7 +128,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                         &mut draft.filelist_auto_check_enabled,
                         "Check root FileList for changes",
                     );
-                    ui.label("Checks the loaded root FileList while this window is active. Scheduled updates for the selected tab also run in the background when this PC has permission.");
+                    ui.label("Checks the loaded root FileList while this window is active. Scheduled updates run independently of this setting.");
                     ui.horizontal(|ui| {
                         ui.label("Walker entry limit");
                         FlistWalkerApp::emacs_singleline_text_edit(

@@ -228,6 +228,7 @@ fn filelist_finished_updates_state_and_notice() {
 
     let filelist = root.join("FileList.txt");
     tx.send(FileListResponse::Finished {
+        warning: String::new(),
         cache_skip: None,
         request_id: 11,
         root: root.clone(),
@@ -276,6 +277,7 @@ fn filelist_finished_enables_use_filelist_for_creator_tab() {
     app.shell.features.filelist.workflow.in_progress = true;
 
     tx.send(FileListResponse::Finished {
+        warning: String::new(),
         cache_skip: None,
         request_id: 101,
         root: root.clone(),
@@ -624,6 +626,7 @@ fn filelist_finished_triggers_reindex_when_enabled() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            warning: String::new(),
             cache_skip: None,
             request_id: 12,
             root: root.clone(),
@@ -663,6 +666,7 @@ fn regression_filelist_completion_notice_survives_reindex_settlement() {
     let filelist = root.join("FileList.txt");
     filelist_tx
         .send(FileListResponse::Finished {
+            warning: String::new(),
             cache_skip: Some(crate::indexer::CacheSkip::TooSmall),
             request_id: 13,
             root: root.clone(),
@@ -881,6 +885,7 @@ fn filelist_completion_notice_is_restored_after_background_reindex_finishes() {
 
     filelist_tx
         .send(FileListResponse::Finished {
+            warning: String::new(),
             cache_skip: None,
             request_id: 14,
             root: root.clone(),
@@ -943,6 +948,7 @@ fn filelist_completion_notice_follows_creator_when_tab_switch_precedes_response(
 
     filelist_tx
         .send(FileListResponse::Finished {
+            warning: String::new(),
             cache_skip: None,
             request_id: 15,
             root: root.clone(),
@@ -1389,6 +1395,122 @@ fn tc_052_creation_only_cancel_restores_ready_and_keeps_pending_search() {
         TabResourceLifecycle::Refreshing
     );
     app.cancel_create_filelist();
+    assert_eq!(
+        (
+            app.shell.indexing.lifecycle(),
+            app.shell.search.pending_request_id()
+        ),
+        (TabResourceLifecycle::Ready, Some(77))
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn tc_165_gui_partial_rebuild_preserves_old_rows_and_updates_siblings() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = test_settings_scope("partial-walker");
+    let root = test_root("partial-walker");
+    let list = root.join("FileList.txt");
+    let blocked = root.join("private");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(root.join("new.txt"), []).unwrap();
+    fs::write(&list, "private/old.txt\nprivate/ignored.txt\nobsolete\n").unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let denied = fs::read_dir(&blocked).is_err();
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let settle = |app: &mut FlistWalkerApp| loop {
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_active_entry_filter();
+        app.poll_filelist_response();
+        if !app.shell.indexing.in_progress
+            && app.shell.indexing.pending_finish.is_none()
+            && app.shell.indexing.pending_request_id.is_none()
+            && !app.shell.features.filelist.workflow.in_progress
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        thread::sleep(Duration::from_millis(1));
+    };
+    settle(&mut app);
+    app.shell.ui.ignore_list_enabled = true;
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".into()]);
+    app.create_filelist();
+    app.confirm_pending_filelist_use_walker();
+    settle(&mut app);
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&list).unwrap(),
+        "private/old.txt\nprivate/ignored.txt\nobsolete\n"
+    );
+    assert!(
+        app.shell
+            .features
+            .filelist
+            .workflow
+            .pending_confirmation
+            .is_some(),
+        "{}",
+        app.shell.runtime.notice
+    );
+    app.confirm_pending_filelist_overwrite();
+    settle(&mut app);
+    let result = fs::read_to_string(&list).unwrap();
+    assert!(result.contains("new.txt") && !result.contains("obsolete"));
+    if denied {
+        assert!(result.contains("private/old.txt"));
+        assert!(!result.contains("ignored.txt"));
+        assert!(
+            app.shell.runtime.notice.contains("warning"),
+            "{}",
+            app.shell.runtime.notice
+        );
+    }
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_165_creation_only_failure_restores_ready_and_keeps_pending_search() {
+    let scope = test_settings_scope("fail-while-scanning");
+    let root = test_root("fail-while-scanning");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = scope.app(root.clone(), 50, "needle".into());
+    reset_index_request_state_for_test(&mut app);
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.shell
+        .indexing
+        .set_lifecycle_for_test(TabResourceLifecycle::Ready);
+    app.shell
+        .indexing
+        .set_committed_snapshot_present_for_test(true);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.search.set_pending_request_id(Some(77));
+    app.shell.search.set_in_progress(true);
+    app.create_filelist();
+    app.confirm_pending_filelist_use_walker();
+    let request_id = rx.try_recv().unwrap().request_id;
+    assert_eq!(
+        app.shell.indexing.lifecycle(),
+        TabResourceLifecycle::Refreshing
+    );
+    let (tx, rx) = mpsc::channel();
+    app.shell.indexing.rx = rx;
+    tx.send(IndexResponse::Failed {
+        request_id,
+        error: "Too many enumeration errors".into(),
+    })
+    .unwrap();
+    app.poll_index_response();
+    assert!(app
+        .shell
+        .indexing
+        .index_start_admitted(app.current_tab_id().unwrap()));
     assert_eq!(
         (
             app.shell.indexing.lifecycle(),

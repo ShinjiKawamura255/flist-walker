@@ -38,10 +38,31 @@ pub(crate) struct AdaptiveWalkerEntry {
     pub(crate) file_type: fs::FileType,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ScanFailure {
+    pub path: PathBuf,
+    pub reason: String,
+    pub recoverable: bool,
+}
+
+impl ScanFailure {
+    fn new(path: &Path, error: &std::io::Error) -> Self {
+        Self {
+            path: path.to_owned(),
+            reason: error.to_string(),
+            recoverable: matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AdaptiveWalkerMetrics {
     pub(crate) dirs_read: usize,
     pub(crate) read_dir_errors: usize,
+    pub(crate) failures: Vec<ScanFailure>,
     pub(crate) max_inflight_read_dirs: usize,
     pub(crate) throttle_events: usize,
     pub(crate) child_dir_publish_batches: usize,
@@ -182,6 +203,7 @@ struct LimitControlState {
 struct AdaptiveAtomicMetrics {
     dirs_read: AtomicUsize,
     read_dir_errors: AtomicUsize,
+    failures: Mutex<Vec<ScanFailure>>,
     max_inflight_read_dirs: AtomicUsize,
     throttle_events: AtomicUsize,
     child_dir_publish_batches: AtomicUsize,
@@ -200,6 +222,15 @@ struct AdaptiveAtomicMetrics {
 }
 
 impl AdaptiveAtomicMetrics {
+    fn record_error(&self, path: &Path, e: &std::io::Error) {
+        if self.read_dir_errors.fetch_add(1, Ordering::Relaxed) < crate::indexer::auto::MAX_WARNINGS
+        {
+            self.failures
+                .lock()
+                .unwrap()
+                .push(ScanFailure::new(path, e));
+        }
+    }
     fn new(
         initial_limit: usize,
         frontier_soft_limit: Option<usize>,
@@ -241,6 +272,7 @@ impl AdaptiveAtomicMetrics {
         AdaptiveWalkerMetrics {
             dirs_read: self.dirs_read.load(Ordering::Relaxed),
             read_dir_errors: self.read_dir_errors.load(Ordering::Relaxed),
+            failures: self.failures.lock().unwrap().clone(),
             max_inflight_read_dirs: self.max_inflight_read_dirs.load(Ordering::Relaxed),
             throttle_events: self.throttle_events.load(Ordering::Relaxed),
             child_dir_publish_batches: self.child_dir_publish_batches.load(Ordering::Relaxed),
@@ -422,6 +454,7 @@ pub(crate) fn next_limit_from_throughput(
 }
 
 struct DirectoryFrame {
+    path: PathBuf,
     read_dir: fs::ReadDir,
     ancestors: Ancestors,
     depth: usize,
@@ -543,19 +576,19 @@ fn process_directory_task<const FILTER_ENTRIES: bool>(
                 if shared.stop.load(Ordering::Relaxed) {
                     break FrameAction::Stop;
                 }
-                let Ok(child) = child else {
-                    shared
-                        .metrics
-                        .read_dir_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
+                let child = match child {
+                    Ok(v) => v,
+                    Err(e) => {
+                        shared.metrics.record_error(&frame.path, &e);
+                        continue;
+                    }
                 };
-                let Ok(file_type) = child.file_type() else {
-                    shared
-                        .metrics
-                        .read_dir_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
+                let file_type = match child.file_type() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        shared.metrics.record_error(&child.path(), &e);
+                        continue;
+                    }
                 };
                 let policy = adaptive_entry_policy(&child, &file_type);
                 if policy.skip {
@@ -651,11 +684,8 @@ fn open_directory_frame(shared: &Shared, dir: QueuedDirectory) -> Option<Directo
     let ancestors = match directory_ancestors(&dir, shared.follow_links) {
         Ok(Some(ancestors)) => ancestors,
         Ok(None) => return None,
-        Err(_) => {
-            shared
-                .metrics
-                .read_dir_errors
-                .fetch_add(1, Ordering::Relaxed);
+        Err(e) => {
+            shared.metrics.record_error(&dir.path, &e);
             return None;
         }
     };
@@ -672,6 +702,7 @@ fn open_directory_frame(shared: &Shared, dir: QueuedDirectory) -> Option<Directo
                 .saturating_add(1);
             fetch_max(&shared.metrics.max_open_directory_frames, open_frames);
             Some(DirectoryFrame {
+                path: dir.path,
                 read_dir,
                 ancestors,
                 depth: dir.depth,
@@ -679,11 +710,8 @@ fn open_directory_frame(shared: &Shared, dir: QueuedDirectory) -> Option<Directo
                 read_elapsed: started.elapsed(),
             })
         }
-        Err(_) => {
-            shared
-                .metrics
-                .read_dir_errors
-                .fetch_add(1, Ordering::Relaxed);
+        Err(e) => {
+            shared.metrics.record_error(&dir.path, &e);
             shared.metrics.record_read_dir(started.elapsed());
             adjust_limit(shared);
             None
@@ -1244,6 +1272,12 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
         max_queued_dirs: 1,
         ..AdaptiveWalkerMetrics::default()
     };
+    let record_error = |metrics: &mut AdaptiveWalkerMetrics, path: &Path, e: &std::io::Error| {
+        metrics.read_dir_errors += 1;
+        if metrics.failures.len() < crate::indexer::auto::MAX_WARNINGS {
+            metrics.failures.push(ScanFailure::new(path, e));
+        }
+    };
     let mut queue = VecDeque::from([QueuedDirectory {
         path: root.to_path_buf(),
         depth: 0,
@@ -1257,8 +1291,8 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
         let ancestors = match directory_ancestors(&dir, options.follow_links) {
             Ok(Some(ancestors)) => ancestors,
             Ok(None) => continue,
-            Err(_) => {
-                metrics.read_dir_errors += 1;
+            Err(e) => {
+                record_error(&mut metrics, &dir.path, &e);
                 continue;
             }
         };
@@ -1275,13 +1309,19 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
                         stop = true;
                         break;
                     }
-                    let Ok(child) = child else {
-                        metrics.read_dir_errors = metrics.read_dir_errors.saturating_add(1);
-                        continue;
+                    let child = match child {
+                        Ok(v) => v,
+                        Err(e) => {
+                            record_error(&mut metrics, &dir.path, &e);
+                            continue;
+                        }
                     };
-                    let Ok(file_type) = child.file_type() else {
-                        metrics.read_dir_errors = metrics.read_dir_errors.saturating_add(1);
-                        continue;
+                    let file_type = match child.file_type() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            record_error(&mut metrics, &child.path(), &e);
+                            continue;
+                        }
                     };
                     let policy = adaptive_entry_policy(&child, &file_type);
                     if policy.skip {
@@ -1313,8 +1353,8 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
                     }
                 }
             }
-            Err(_) => {
-                metrics.read_dir_errors = metrics.read_dir_errors.saturating_add(1);
+            Err(e) => {
+                record_error(&mut metrics, &dir.path, &e);
             }
         }
         let elapsed_us = started.elapsed().as_micros();
