@@ -36,7 +36,13 @@ impl MaxDepth {
 
     pub(crate) fn includes_path(self, root: &Path, path: &Path) -> bool {
         if self.is_unlimited() {
-            return true;
+            // Unbounded lists may refer outside the root, but the root itself
+            // has no relative output row. Compare Windows namespaces too.
+            #[cfg(windows)]
+            if root.components().next() != path.components().next() {
+                return lexical_depth_from_root(root, path) != Some(0);
+            }
+            return path != root;
         }
         lexical_depth_from_root(root, path).is_some_and(|depth| self.allows_depth(depth))
     }
@@ -78,6 +84,18 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn unlimited_filelist_excludes_only_root_itself() {
+        let root = Path::new("root");
+        let depth = MaxDepth::unlimited();
+        for path in ["root", "root/.", "root/./"] {
+            assert!(!depth.includes_path(root, Path::new(path)));
+        }
+        for path in ["root/child", "root/../other", "outside"] {
+            assert!(depth.includes_path(root, Path::new(path)));
+        }
+    }
+
+    #[test]
     fn tc_180_lexical_depth_rejects_root_escape_without_io() {
         let depth = MaxDepth::limited(2).expect("valid depth");
         let root = Path::new("root");
@@ -95,6 +113,9 @@ mod windows_alignment_tests {
     use super::*;
     #[test]
     fn alignment_depth_accepts_equivalent_windows_path_namespaces() {
+        assert!(
+            !MaxDepth::unlimited().includes_path(Path::new(r"\\?\C:\Root"), Path::new(r"C:\Root"))
+        );
         let depth = MaxDepth::limited(1).unwrap();
         for (root, path) in [
             (r"\\?\C:\Root", r"C:\Root\file.txt"),
