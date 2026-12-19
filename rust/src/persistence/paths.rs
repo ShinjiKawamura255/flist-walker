@@ -70,12 +70,17 @@ pub(crate) fn saved_roots_file_path_in(base: &Path) -> PathBuf {
     base.join(".flistwalker_roots.txt")
 }
 
-pub(crate) fn load_saved_roots() -> Vec<PathBuf> {
+pub(crate) fn load_saved_roots() -> std::io::Result<Vec<PathBuf>> {
     let Some(file) = saved_roots_file_path() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let file = migrate_or_legacy_saved_roots_path(&file);
-    read_saved_roots_from_path(&file)
+    // An inaccessible current list must not be treated as a migration target.
+    let file = if saved_roots_missing(&file) {
+        migrate_or_legacy_saved_roots_path(&file)
+    } else {
+        file
+    };
+    try_read_saved_roots_from_path(&file)
 }
 
 pub(crate) fn migrate_or_legacy_ui_state_path(current_path: &Path) -> PathBuf {
@@ -112,8 +117,26 @@ pub(crate) fn migrate_or_legacy_path(current_path: &Path, legacy_paths: &[PathBu
 }
 
 pub(crate) fn read_saved_roots_from_path(file: &Path) -> Vec<PathBuf> {
-    let Ok(text) = fs::read_to_string(file) else {
-        return Vec::new();
+    try_read_saved_roots_from_path(file).unwrap_or_default()
+}
+
+pub(super) fn saved_roots_missing(file: &Path) -> bool {
+    fs::symlink_metadata(file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+pub(crate) fn try_read_saved_roots_from_path(file: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) => {
+            // A dangling link still represents an existing configuration.
+            if error.kind() == std::io::ErrorKind::NotFound && saved_roots_missing(file) {
+                return Ok(Vec::new());
+            }
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!("Cannot read saved roots at {}. Check access and UTF-8 encoding, then restart. {error}", file.display()),
+            ));
+        }
     };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -127,5 +150,5 @@ pub(crate) fn read_saved_roots_from_path(file: &Path) -> Vec<PathBuf> {
             out.push(path);
         }
     }
-    out
+    Ok(out)
 }

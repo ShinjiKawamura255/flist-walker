@@ -341,13 +341,13 @@ impl FlistWalkerApp {
     }
 
     #[cfg(not(test))]
-    pub(super) fn load_saved_roots() -> Vec<PathBuf> {
+    pub(super) fn load_saved_roots() -> std::io::Result<Vec<PathBuf>> {
         crate::persistence::load_saved_roots()
     }
 
     #[cfg(test)]
-    pub(super) fn load_saved_roots_from_path(file: &Path) -> Vec<PathBuf> {
-        crate::persistence::read_saved_roots_from_path(file)
+    pub(super) fn load_saved_roots_from_path(file: &Path) -> std::io::Result<Vec<PathBuf>> {
+        crate::persistence::try_read_saved_roots_from_path(file)
     }
 }
 

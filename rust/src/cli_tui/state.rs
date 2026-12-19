@@ -43,6 +43,7 @@ pub(super) struct TuiState {
     pub(super) index_discovery_invalidated: bool,
     pub(super) entries: CandidateBatches,
     pub(super) root: PathBuf,
+    pub(super) saved_roots_error: Option<String>,
     pub(super) saved_roots: Vec<PathBuf>,
     pub(super) root_picker: Option<RootPicker>,
     pub(super) runtime_options: TuiRuntimeOptions,
@@ -283,6 +284,7 @@ impl TuiState {
             index_discovery_invalidated: false,
             entries: CandidateBatches::default(),
             root: PathBuf::new(),
+            saved_roots_error: None,
             saved_roots: Vec::new(),
             root_picker: None,
             runtime_options: TuiRuntimeOptions {
@@ -555,6 +557,11 @@ impl TuiState {
     }
 
     pub(super) fn open_root_picker(&mut self) {
+        if let Some(error) = &self.saved_roots_error {
+            self.status = error.clone();
+            self.dirty = true;
+            return;
+        }
         self.root_picker = Some(RootPicker { selected: 0 });
     }
 

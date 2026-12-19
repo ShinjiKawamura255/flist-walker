@@ -223,6 +223,7 @@ CLI では:
 - プリセットには独自の除外ファイルを保存できません。`--ignore-file` を使う検索は毎回そのパスを指定してください。`--save-preset` との併用と、独自の除外が有効な間の TUI での保存はできません。
 - ignore fileはUTF-8で、先頭UTF-8 BOMとCRLFを許容します。rule内の `/` と `\\` は同じpath separatorとして扱います。既定sidecarが無ければruleなしで継続し、存在するfileが読めない／UTF-8不正ならCLI/TUIは明示errorにします。
 - batch モードの `--progress` は indexing 開始、候補件数と時間、一致/返却件数と時間だけを標準エラー出力へ表示します。`--limit` が一致結果を切り詰めた場合は返却件数と全一致件数をwarningとして明示し、`--progress` なしの既定実行は静かなままです。batch 専用の `--fail-no-match` は上限適用後の結果が空なら exit 1 を返します。`--limit 0` では一致があっても exit 1 です。存在確認には `--limit 1` を使ってください。interactive モードでは両 option を拒否します。キャンセルは exit 130 です。
+- 保存済みルートの読込エラーが出たら、表示された一覧ファイルのアクセス権と UTF-8 の内容を確認し、修復してから再起動してください。一覧が壊れている間は上書きを防ぐため、管理画面から保存できません。
 - `--sort score|name-asc|name-desc|path-asc|path-desc|modified-desc|modified-asc|created-desc|created-asc|size-desc|size-asc` は `--limit` より先にソートします。nameは末尾のfile/folder名、pathは正規化済みの完全pathをキーにします。`--type` は `all` に加えて `file|files|f` と `folder|folders|directory|directories|dir|d` を受理します。保存済み root は `--use-default-root`、`--saved-root INDEX`、`--list-saved-roots` で明示的に利用でき、一覧は `--print0` に対応します。
 - 名前付き root と純粋な検索 preset は CLI/TUI と GUI picker 内で管理・適用できます。作成から適用までの手順は[名前付き root と検索 preset](#名前付き-root-と検索-preset)を参照してください。
 - termごとに `name:`、`path:`、`dir:`、`ext:` で対象fieldを限定できます。fieldなしtermは従来どおりvisible path全体を検索します。fieldは `!`、`'`、`^`、`$`、token内 `|`、regex modeと併用できます。shell解釈を安定させるため、1 tokenだけでもQUERY全体を引用してください。対話型Bash/Zshで `!` を含む場合は、履歴展開がFlistWalker起動前に行われるため、QUERY全体をシングルクォートで囲みます（例: `fw '!.git'`）。ダブルクォートではBashの履歴展開を抑止できません。

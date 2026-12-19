@@ -15,8 +15,62 @@ thread_local! {
     static REPLACEMENT_MUTATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Folding only bounds the lookup. Keep the exact path as a tie-breaker:
+// case-sensitive directories can contain both spellings.
+type ComponentKey = (Vec<OsString>, PathBuf);
+
+fn folded_components(path: &Path) -> Vec<OsString> {
+    path.components()
+        .map(|part| {
+            let name = part.as_os_str();
+            if name.is_ascii() {
+                name.to_ascii_lowercase()
+            } else if let Some(text) = name.to_str() {
+                OsString::from(
+                    text.chars()
+                        .flat_map(char::to_uppercase)
+                        .flat_map(char::to_lowercase)
+                        .collect::<String>(),
+                )
+            } else {
+                name.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+fn same_directory_spelling(a: &Path, b: &Path, should_cancel: &impl Fn() -> bool) -> bool {
+    fn identity(path: &Path) -> Option<super::FileSystemObjectIdentity> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.is_dir() || metadata.is_symlink() {
+            return None;
+        }
+        super::filelist_writer::file_system_object_identity(path, &metadata).ok()
+    }
+    // Compare from the first differing component. A distinct or unresolved
+    // parent (including a directory link) cannot grant subtree replacement.
+    let mut left = PathBuf::new();
+    let mut right = PathBuf::new();
+    for (x, y) in a.components().zip(b.components()) {
+        left.push(x);
+        right.push(y);
+        if x != y {
+            if should_cancel() {
+                return false;
+            }
+            let Some(id) = identity(&left) else {
+                return false;
+            };
+            if should_cancel() || Some(id) != identity(&right) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 struct OrderedPathIndex<T> {
-    by_components: BTreeMap<Vec<OsString>, u64>,
+    by_components: BTreeMap<ComponentKey, u64>,
     by_order: BTreeMap<u64, T>,
     next_order: u64,
 }
@@ -60,10 +114,8 @@ impl<T: HierarchyEntry> OrderedPathIndex<T> {
         Ok(index)
     }
 
-    fn components(path: &Path) -> Vec<OsString> {
-        path.components()
-            .map(|component| component.as_os_str().to_os_string())
-            .collect()
+    fn components(path: &Path) -> ComponentKey {
+        (folded_components(path), path.to_owned())
     }
 
     fn insert(&mut self, path: T) -> bool {
@@ -88,18 +140,29 @@ impl<T: HierarchyEntry> OrderedPathIndex<T> {
         C: Fn() -> bool,
     {
         let before_len = self.by_order.len();
-        let prefix = Self::components(subtree_root);
+        let prefix = folded_components(subtree_root);
+        let mut aliases = HashMap::new();
         // Regression guard: component keys keep a subtree contiguous in the BTree.
         // Do not replace this range lookup with a scan of every catalog entry.
         let mut removed = Vec::new();
-        for (key, order) in self.by_components.range(prefix.clone()..) {
+        for (key, order) in self.by_components.range((prefix.clone(), PathBuf::new())..) {
             #[cfg(test)]
             SUBTREE_INDEX_PROBES.with(|visits| visits.set(visits.get().saturating_add(1)));
-            if !key.starts_with(&prefix) {
+            if !key.0.starts_with(&prefix) {
                 break;
             }
             if should_cancel() {
                 anyhow::bail!("superseded");
+            }
+            if !key.1.starts_with(subtree_root) {
+                let Some(candidate) = key.1.ancestors().nth(key.0.len() - prefix.len()) else {
+                    continue;
+                };
+                if !*aliases.entry(candidate).or_insert_with(|| {
+                    same_directory_spelling(candidate, subtree_root, should_cancel)
+                }) {
+                    continue;
+                }
             }
             removed.push((key.clone(), *order));
         }
@@ -168,8 +231,8 @@ impl<T: HierarchyEntry> OrderedPathIndex<T> {
 
     fn restore_replacement(
         &mut self,
-        deleted: Vec<(Vec<OsString>, u64, T)>,
-        inserted: Vec<(Vec<OsString>, u64)>,
+        deleted: Vec<(ComponentKey, u64, T)>,
+        inserted: Vec<(ComponentKey, u64)>,
         original_next_order: u64,
     ) {
         for (key, order) in inserted {
@@ -203,8 +266,11 @@ where
     type PendingFileList = (Reverse<usize>, u64, PathBuf);
 
     let mut changed = false;
-    let mut active_filelist_modified: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
-    active_filelist_modified.insert(root.to_path_buf(), root_modified);
+    let mut active_filelist_modified = ActiveLists::new();
+    active_filelist_modified.insert(
+        folded_components(root),
+        vec![(root.to_path_buf(), root_modified)],
+    );
 
     let mut discovered = HashSet::new();
     let mut pending: std::collections::BinaryHeap<PendingFileList> =
@@ -232,8 +298,12 @@ where
             let Some(child_root) = child_filelist.parent().map(Path::to_path_buf) else {
                 continue;
             };
-            let active_modified =
-                nearest_active_modified(&child_root, root, &active_filelist_modified).flatten();
+            let active_modified = nearest_active_modified(
+                &child_root,
+                root,
+                &active_filelist_modified,
+                should_cancel,
+            );
             let child_modified = filelist_modified_time(&child_filelist);
             if !is_filelist_newer(child_modified, active_modified) {
                 continue;
@@ -274,7 +344,10 @@ where
                 .as_mut()
                 .expect("accepted child initializes the index")
                 .replace_subtree(&child_root, child_entries, should_cancel)?;
-            active_filelist_modified.insert(child_root, child_modified);
+            active_filelist_modified
+                .entry(folded_components(&child_root))
+                .or_default()
+                .push((child_root, child_modified));
         }
         Ok(())
     })();
@@ -333,20 +406,29 @@ fn path_depth_from_root(path: &Path, root: &Path) -> Option<usize> {
         .map(|rel| rel.components().count())
 }
 
+type ActiveLists = HashMap<Vec<OsString>, Vec<(PathBuf, Option<SystemTime>)>>;
+
 fn nearest_active_modified(
     subtree_root: &Path,
     root: &Path,
-    active_filelist_modified: &HashMap<PathBuf, Option<SystemTime>>,
-) -> Option<Option<SystemTime>> {
-    let mut current = Some(subtree_root);
-    while let Some(path) = current {
-        if let Some(found) = active_filelist_modified.get(path) {
-            return Some(*found);
+    active_filelist_modified: &ActiveLists,
+    should_cancel: &impl Fn() -> bool,
+) -> Option<SystemTime> {
+    let mut key = folded_components(subtree_root);
+    for path in subtree_root.ancestors() {
+        if let Some(found) = active_filelist_modified.get(&key) {
+            // A differently cased grandchild must not bypass the timestamp
+            // of a newer parent loaded through another spelling.
+            for (active, modified) in found.iter().rev() {
+                if path == active || same_directory_spelling(path, active, should_cancel) {
+                    return *modified;
+                }
+            }
         }
         if path == root {
             break;
         }
-        current = path.parent();
+        key.pop();
     }
     None
 }

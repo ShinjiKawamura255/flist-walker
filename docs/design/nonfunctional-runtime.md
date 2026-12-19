@@ -60,6 +60,7 @@
 - `developer.walker_metrics = true` の場合だけ、GUI index worker は Walker request の terminal point で summary metrics を 1 件出力する。per-entry/per-directory log は出さず、Indexing 完了・キャンセル・失敗後に継続ロギングしない。
 - `developer.walker_metrics_log_path` が空でない場合、上記 summary metrics を指定ファイルへ append する。これは Windows release GUI build のように stderr が取得しにくい環境での開発者向け計測導線とする。
 - 階層 FileList 展開は全ディレクトリ走査ではなく、読み込み済み候補から `FileList.txt` / `filelist.txt` の完全一致エントリを抽出して判定する。
+- 部分木を探す索引には小文字にそろえた構成要素と元のパスを保持する。表記が違う範囲だけディレクトリの識別情報を照合し、同じ表記の照合結果は置換中に再利用する。新旧の比較でも同じ実体の直近の親一覧を参照する。
 - 階層 FileList 展開で子 FileList を解析する経路も `should_cancel` を伝播し、supersede 時に中断できるようにする。
 - include_files/include_dirs が両方有効な FileList 解析では、初期ロード時の `metadata` 依存を避けて候補パスの投入を優先し、FILE/DIR/LINK 表示種別は別ワーカーで遅延解決する。
 - regex モードは include term をクエリ単位で事前コンパイルし、候補ごとの再コンパイルを禁止する。
@@ -132,6 +133,7 @@
 - Emacs 風 keybindings は runtime config の `emacs_keybindings_enabled` で制御する。既定は `true` で既存操作を維持し、`false` のときは `consume_emacs_shortcut` と検索欄編集の Emacs 風処理を入口で無効化する。GUI の `ctrl_w_deletes_word_in_query` は既定 `false` とし、両設定が有効な検索欄・履歴検索フィルターだけで `Ctrl+W` をタブ終了より先に共有 text editing reducer へ渡す。reducer は空白と単語componentを後退し、直前が非空白・非単語separatorなら1 Unicode scalarを削除して停止を防ぐ。描画前 owner が key event の消費、TextEdit cursor 更新、query/history 再評価までを一度で完了し、後段 TextEdit との二重削除を防ぐ。IME 合成中の `Ctrl+W` は削除にも Windows/Linux のタブ終了にも流さない。macOS は `Ctrl+W` の編集と primary `Cmd+W` のタブ終了を分離する。TUI は競合がないため新設定に依存しない。
 - IME 合成中は履歴確定を抑止し、`CompositionEnd` 後に反映された確定文字列のみが履歴候補になるようにする。
 - `Ctrl+R` は履歴検索モードを開始し、同じ検索欄を履歴検索入力へ切り替える。履歴検索中は `Enter` / `Ctrl+J` / `Ctrl+M` で選択中履歴を query へ展開し、`Esc` / `Ctrl+G` で開始前 query を復元してキャンセルする。
+- 保存済みルートの初期読込失敗は一覧と区別して GUI と TUI に引き渡す。GUI は読込失敗時に一覧の保存要求を送らず、保存ワーカーもロック内で既存データが UTF-8 であることを検証してから置換する。
 - query 履歴は通常終了時の UI state に最大 100 件まで永続化し、次回起動時に後方互換を保って復元する。
 - runtime config の `history_persist_disabled` が有効なときは、UI state 読み書き時に query history フィールドを空として扱い、履歴の永続化だけを無効にする。
 - runtime config の migration、初回 seed、GUI 設定 open による不足 file 生成は同じ sidecar lock と in-lock current recheck を共有する。設定 open は現在プロセスの実効 config を候補にするが、待機中に別の協調 writer が current を作成した場合はその winner を保持し、process env を再適用しない。

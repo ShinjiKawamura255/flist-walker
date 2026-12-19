@@ -863,3 +863,25 @@ fn tc192_add_and_edit_preserve_trailing_path_space() {
     assert_eq!(stored, app.shell.features.root_browser.saved_roots);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn tc_168_failed_saved_roots_read_blocks_even_an_apparently_empty_draft() {
+    let settings = test_settings_scope("invalid-roots-manager");
+    let original = b"valid\n\xff\n";
+    fs::write(settings.saved_roots_path(), original).unwrap();
+    let mut app = settings.app(test_root("bad-roots"), 50, String::new());
+    app.open_manage_root_list();
+    assert!(app
+        .shell
+        .features
+        .root_browser
+        .saved_roots_error
+        .as_ref()
+        .unwrap()
+        .contains("read saved roots"));
+    app.confirm_manage_root_list_changes();
+    assert!(!app.settings_commit_in_progress());
+    let manager = &app.shell.features.root_browser.manage_list;
+    assert!(manager.open && manager.notice.contains("read saved roots"));
+    assert_eq!(fs::read(settings.saved_roots_path()).unwrap(), original);
+}

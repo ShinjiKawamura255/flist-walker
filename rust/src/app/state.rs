@@ -536,6 +536,7 @@ pub(super) struct RootBrowserState {
     pub(super) browse_dialog_result: Option<Result<Option<PathBuf>, String>>,
     #[cfg(test)]
     pub(super) last_browse_dialog_root: Option<PathBuf>,
+    pub(super) saved_roots_error: Option<String>,
     pub(super) saved_roots: Vec<PathBuf>,
     pub(super) default_root: Option<PathBuf>,
     pub(super) manage_list: RootListManagerState,

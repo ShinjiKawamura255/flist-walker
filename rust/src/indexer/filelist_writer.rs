@@ -1394,7 +1394,7 @@ fn inspect_filelist_directory(directory: &Path) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 
-fn file_system_object_identity(
+pub(super) fn file_system_object_identity(
     _path: &Path,
     metadata: &fs::Metadata,
 ) -> Result<FileSystemObjectIdentity> {

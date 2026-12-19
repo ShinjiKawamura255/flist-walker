@@ -3208,3 +3208,109 @@ fn tc_001_discovered_symlink_keeps_the_selected_root_as_list_base() {
         }
     }
 }
+
+#[test]
+fn tc_161_case_only_rename_replaces_only_the_same_directory() {
+    let root = test_root("nested-case-rename");
+    let old = root.join("Reports");
+    let child = root.join("reports");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("same.txt"), "a").unwrap();
+    fs::rename(&old, root.join("renaming")).unwrap();
+    fs::rename(root.join("renaming"), &child).unwrap();
+    let separate = !old.exists();
+    if separate {
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("same.txt"), "b").unwrap();
+    }
+    fs::write(
+        root.join("FileList.txt"),
+        "Reports/same.txt\nReports/stale.txt\nreports/FileList.txt\n",
+    )
+    .unwrap();
+    sleep_for_timestamp_tick();
+    fs::write(child.join("FileList.txt"), "same.txt\n").unwrap();
+    let out = build_index_with_metadata(&root, true, true, true).unwrap();
+    assert!(contains_path(&out.entries, &child.join("same.txt")));
+    // contains_path canonicalizes and would treat the two spellings as equal.
+    assert_eq!(
+        out.entries
+            .iter()
+            .filter(|entry| entry.path.ends_with("same.txt"))
+            .count(),
+        1 + usize::from(separate)
+    );
+    assert_eq!(
+        contains_path(&out.entries, &old.join("stale.txt")),
+        separate
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn tc_161_case_variant_directory_links_keep_their_own_rows() {
+    let root = test_root("nested-case-links");
+    let child = root.join("reports");
+    let other = root.join("Reports");
+    fs::create_dir_all(&child).unwrap();
+    if !other.exists() {
+        std::os::unix::fs::symlink(&child, &other).unwrap();
+        fs::write(child.join("new.txt"), "new").unwrap();
+        fs::write(
+            root.join("FileList.txt"),
+            "Reports/other.txt\nreports/FileList.txt\n",
+        )
+        .unwrap();
+        sleep_for_timestamp_tick();
+        fs::write(child.join("FileList.txt"), "new.txt\n").unwrap();
+        let out = build_index_with_metadata(&root, true, true, true).unwrap();
+        assert!(contains_path(&out.entries, &other.join("other.txt")));
+        assert!(contains_path(&out.entries, &child.join("new.txt")));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_161_case_variant_grandchild_obeys_the_nearest_active_list() {
+    let root = test_root("nested-case-times");
+    let child = root.join("reports");
+    let old = root.join("Reports");
+    fs::create_dir_all(child.join("sub")).unwrap();
+    let separate = !old.exists();
+    if separate {
+        fs::create_dir_all(old.join("sub")).unwrap();
+    }
+    fs::write(child.join("sub/new.txt"), "new").unwrap();
+    fs::write(old.join("sub/old.txt"), "old").unwrap();
+    let write = |dir: &Path, text: &str, seconds: u64| {
+        let list = dir.join("FileList.txt");
+        fs::write(&list, text).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(list)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000 + seconds),
+            )
+            .unwrap();
+    };
+    write(
+        &root,
+        "reports/FileList.txt\nReports/sub/FileList.txt\n",
+        10,
+    );
+    write(&old.join("sub"), "old.txt\n", 20);
+    write(&child, "sub/new.txt\n", 30);
+    let out = build_index_with_metadata(&root, true, true, true).unwrap();
+    assert!(
+        contains_path(&out.entries, &child.join("sub/new.txt")),
+        "{:?}",
+        out.entries
+    );
+    assert_eq!(
+        contains_path(&out.entries, &old.join("sub/old.txt")),
+        separate
+    );
+    fs::remove_dir_all(root).unwrap();
+}

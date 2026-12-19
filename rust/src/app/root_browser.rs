@@ -383,6 +383,10 @@ impl FlistWalkerApp {
         default_root: Option<PathBuf>,
         close_on_success: bool,
     ) {
+        if let Some(error) = self.shell.features.root_browser.saved_roots_error.clone() {
+            self.apply_settings_commit_start_error(&error);
+            return;
+        }
         let Some(ui_state_path) = self.persistence_ui_state_file_path() else {
             self.apply_settings_commit_start_error("Settings path is unavailable");
             return;

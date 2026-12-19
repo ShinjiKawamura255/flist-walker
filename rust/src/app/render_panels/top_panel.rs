@@ -232,6 +232,9 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                         .width(field_width)
                         .show(|ui: &mut egui::Ui| {
                             ui.set_min_width(field_width);
+                            if let Some(error)=&app.shell.features.root_browser.saved_roots_error{
+                                ui.label(error);
+                            }
                             for (index, path) in app
                                 .shell
                                 .features

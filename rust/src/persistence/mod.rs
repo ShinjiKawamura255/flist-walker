@@ -11,7 +11,8 @@ pub(crate) use paths::{
 };
 #[cfg(test)]
 pub(crate) use paths::{
-    read_saved_roots_from_path, saved_roots_file_path_in, ui_state_file_path_in,
+    read_saved_roots_from_path, saved_roots_file_path_in, try_read_saved_roots_from_path,
+    ui_state_file_path_in,
 };
 pub(crate) use schema::{SavedTabState, SavedWindowGeometry, TabAccentColor, UiState};
 use std::path::{Path, PathBuf};
@@ -43,9 +44,23 @@ pub fn history_persistence_enabled() -> bool {
 }
 
 pub fn load_persisted_roots_and_history() -> PersistedRootsAndHistory {
+    load_roots_with_status().0
+}
+
+pub(crate) fn load_roots_with_status() -> (PersistedRootsAndHistory, Option<String>) {
     let ui_state = load_ui_state();
-    let saved_roots = load_saved_roots();
-    persisted_roots_and_history_from_ui_state(ui_state, saved_roots, history_persist_disabled())
+    let (saved_roots, error) = match load_saved_roots() {
+        Ok(roots) => (roots, None),
+        Err(err) => (Vec::new(), Some(err.to_string())),
+    };
+    (
+        persisted_roots_and_history_from_ui_state(
+            ui_state,
+            saved_roots,
+            history_persist_disabled(),
+        ),
+        error,
+    )
 }
 
 pub fn load_persisted_roots_and_history_from_paths(
