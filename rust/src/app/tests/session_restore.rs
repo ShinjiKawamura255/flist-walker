@@ -1087,6 +1087,7 @@ fn protected_tab_survives_close_reorder_and_session_restore() {
     });
     let mut protected = legacy.clone();
     protected["protected"] = true.into();
+    protected["tab_accent"] = serde_json::json!(TabAccentColor::Azure);
     let tabs = serde_json::from_value::<Vec<SavedTabState>>(serde_json::json!([protected, legacy]))
         .unwrap();
     let (tabs, active) = FlistWalkerApp::sanitize_saved_tabs(&tabs, Some(0), false).unwrap();
@@ -1108,6 +1109,11 @@ fn protected_tab_survives_close_reorder_and_session_restore() {
     let saved = serde_json::to_value(app.saved_tabs_for_ui_state()).unwrap();
     assert_ne!(saved[0]["protected"], true);
     assert_eq!(saved[1]["protected"], true);
+    assert_eq!(
+        saved[1]["tab_accent"],
+        serde_json::json!(TabAccentColor::Azure)
+    );
+    assert!(saved[0]["tab_accent"].is_null());
     app.close_active_tab();
     assert_eq!(app.current_tab_id(), id);
 }

@@ -843,7 +843,26 @@ fn tab_menu_protection_blocks_middle_click_and_shortcut_until_unprotected() {
         click(&mut app, title, egui::PointerButton::Secondary);
         frame(&mut app, vec![]);
         let menu = frame(&mut app, vec![]);
-        let item = painted_text(&menu, label).0.visual_bounding_rect().center();
+        let ink = painted_text(&menu, label).0.visual_bounding_rect();
+        let lock = menu
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Path(p)
+                    if p.points.len() > 8
+                        && p.points.iter().all(|pt| {
+                            pt.x < ink.left()
+                                && pt.x > ink.left() - 30.
+                                && (pt.y - ink.center().y).abs() < 12.
+                        }) =>
+                {
+                    Some(&p.points)
+                }
+                _ => None,
+            })
+            .expect("lock next to caption");
+        assert_eq!(lock.first().unwrap().y == lock.last().unwrap().y, protected);
+        let item = if protected { lock[0] } else { ink.center() };
         click(&mut app, item, egui::PointerButton::Primary);
         assert_eq!(app.shell.tabs.get(0).unwrap().protected, protected);
         app.switch_to_tab_index(0);
@@ -1029,4 +1048,212 @@ fn toolbar_execute_rejects_a_row_repainted_while_pressed() {
     frame(&mut app, button(false));
     assert_eq!(actions.try_recv().unwrap().paths, vec![replacement]);
     assert!(actions.try_recv().is_err());
+}
+
+#[test]
+fn tab_menu_grid_keeps_cells_stable_and_edits_only_its_owner() {
+    let scope = test_settings_scope("tab-menu-grid");
+    for (scale, offset, dark) in [(1.0, -3.0, false), (1.25, 0.0, true), (2.0, 3.0, false)] {
+        let mut app = scope.app(
+            test_root("tab-menu-grid").join("Reports"),
+            30,
+            String::new(),
+        );
+        app.create_new_tab();
+        let active = app.current_tab_id();
+        let ctx = typography_context(scale, 16.0, offset);
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+        let frame = |app: &mut FlistWalkerApp, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640., 480.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    render_tabs::render_tab_bar(app, ui);
+                },
+            );
+            app.dispatch_render_commands(&ctx);
+            output
+        };
+        let click = |app: &mut FlistWalkerApp, pos, button| {
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        frame(&mut app, vec![]);
+        let mut previous = None;
+        let choices = TabAccentColor::ALL
+            .map(Some)
+            .into_iter()
+            .chain([None])
+            .collect::<Vec<_>>();
+        for &choice in &choices {
+            let output = frame(&mut app, vec![]);
+            let title = painted_text(&output, "Reports")
+                .0
+                .visual_bounding_rect()
+                .center();
+            click(&mut app, title, egui::PointerButton::Secondary);
+            frame(&mut app, vec![]);
+            let menu = frame(&mut app, vec![]);
+            let button = |label: &str| {
+                let (text, clip) = painted_text(&menu, label);
+                let ink = text.visual_bounding_rect();
+                assert!(clip.contains_rect(ink), "{label} {ink:?} {clip:?}");
+                let rect = menu
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(r) if r.rect.contains(ink.center()) && r.fill.a() > 0 => {
+                            Some(r)
+                        }
+                        _ => None,
+                    })
+                    .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                    .unwrap();
+                assert!(
+                    rect.rect.contains_rect(ink),
+                    "{label} {ink:?} {:?}",
+                    rect.rect
+                );
+                // Align the cap height. Descenders such as the g in Magenta
+                // must not shift the whole caption above its neighbors.
+                let font = text.galley.job.sections[0].format.font_id.clone();
+                let cap_y = ctx.fonts_mut(|fonts| {
+                    fonts
+                        .layout_no_wrap("H".into(), font, egui::Color32::WHITE)
+                        .mesh_bounds
+                        .center()
+                        .y
+                });
+                assert!(
+                    (rect.rect.center().y - (text.pos.y + cap_y)).abs() * scale <= 1.,
+                    "{label} {ink:?} {:?}",
+                    rect.rect
+                );
+                rect
+            };
+            let cells = choices
+                .iter()
+                .map(|c| button(c.map_or("No color", TabAccentColor::label)))
+                .collect::<Vec<_>>();
+            for labels in [
+                ["Teal", "Indigo", "Azure"],
+                ["Amber", "Olive", "Emerald"],
+                ["Crimson", "Magenta", "No color"],
+            ] {
+                assert_toolbar_run(
+                    &menu,
+                    &labels,
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.)),
+                    scale,
+                );
+            }
+            let first = cells[0].rect;
+            let protection = button("Protect tab").rect;
+            assert!(
+                (protection.left() - first.left()).abs() < 1.
+                    && (protection.right() - cells[2].rect.right()).abs() < 1.
+            );
+            assert!(protection.bottom() < first.top());
+            for (i, cell) in cells.iter().enumerate() {
+                assert!(
+                    (cell.rect.size() - first.size()).length() < 1.,
+                    "{i} {:?} {first:?}",
+                    cell.rect
+                );
+                assert!((cell.rect.left() - cells[i % 3].rect.left()).abs() < 1.);
+                assert!((cell.rect.top() - cells[i / 3 * 3].rect.top()).abs() < 1.);
+                assert!(cells[..i]
+                    .iter()
+                    .all(|other| !other.rect.intersects(cell.rect)));
+                let selected = app.shell.tabs.get(0).unwrap().tab_accent == choices[i];
+                assert_eq!(cell.stroke.width >= 2., selected);
+                let check = menu.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Path(p)
+                        if p.points.len() == 3
+                            && p.points.iter().all(|pt| cell.rect.contains(*pt)) =>
+                    {
+                        Some(&p.points)
+                    }
+                    _ => None,
+                });
+                assert_eq!(check.is_some(), selected);
+                if let Some(points) = check {
+                    let ink =
+                        painted_text(&menu, choices[i].map_or("No color", TabAccentColor::label))
+                            .0
+                            .visual_bounding_rect();
+                    assert!(
+                        points.iter().all(|p| p.x + 3. < ink.left()),
+                        "check overlaps {ink:?}"
+                    );
+                }
+            }
+            let geometry = cells.iter().map(|cell| cell.rect).collect::<Vec<_>>();
+            if let Some(prev) = previous {
+                assert_eq!(geometry, prev);
+            }
+            let idx = choices.iter().position(|c| *c == choice).unwrap();
+            click(
+                &mut app,
+                geometry[idx].center(),
+                egui::PointerButton::Primary,
+            );
+            previous = Some(geometry);
+            assert_eq!(app.shell.tabs.get(0).unwrap().tab_accent, choice);
+            assert_eq!(app.current_tab_id(), active);
+            assert_eq!(app.shell.tabs.get(1).unwrap().tab_accent, None);
+            assert!(!egui::Popup::is_any_open(&ctx));
+        }
+    }
+}
+
+#[test]
+fn tab_menu_commands_follow_tab_identity_across_reorder_and_close() {
+    use crate::app::render::{RenderCommand, RenderTabBarCommand};
+    let scope = test_settings_scope("tab-menu-owner");
+    let mut app = scope.app(test_root("tab-menu-owner"), 30, String::new());
+    let tab_id = app.current_tab_id().unwrap();
+    app.create_new_tab();
+    let ctx = egui::Context::default();
+    let command =
+        |accent| RenderCommand::TabBar(RenderTabBarCommand::SetTabAccent { tab_id, accent });
+    app.queue_render_command(command(Some(TabAccentColor::Azure)));
+    app.move_tab(0, 1);
+    app.dispatch_render_commands(&ctx);
+    assert_eq!(
+        app.shell.tabs.get(1).unwrap().tab_accent,
+        Some(TabAccentColor::Azure)
+    );
+    assert_eq!(app.shell.tabs.get(0).unwrap().tab_accent, None);
+    app.queue_render_command(command(None));
+    app.close_tab_index(1);
+    app.create_new_tab();
+    app.set_tab_accent(1, Some(TabAccentColor::Amber));
+    app.dispatch_render_commands(&ctx);
+    assert_eq!(
+        app.shell.tabs.get(1).unwrap().tab_accent,
+        Some(TabAccentColor::Amber)
+    );
 }
