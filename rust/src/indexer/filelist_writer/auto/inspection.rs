@@ -172,7 +172,7 @@ pub(super) fn inspect(
     if p.enabled && !verified {
         let (reason, fix) = if meta.len() > LIMIT as u64 {
             (
-                "FileList exceeds 256 MiB.",
+                "FileList exceeds 512 MiB.",
                 "Use manual updates for this list.",
             )
         } else if p.digest.is_none() {

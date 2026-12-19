@@ -546,3 +546,36 @@ fn tc_241_extended_unc_rows_must_stay_within_the_same_share() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod capacity;
+
+#[test]
+fn tc_241_retained_rows_count_towards_the_update_limit() -> Result<()> {
+    let old = "blocked/old.txt\n";
+    let mut merge = Merge::new(Path::new("."), old, &|| false)?;
+    merge.changes.warnings.push(Warning {
+        path: "blocked".into(),
+        reason: "Access denied".into(),
+    });
+    // Model a full scan budget with one additional row to retain.
+    merge.changes.kinds.resize(filelist_cache::MAX_ROWS + 1, 1);
+    assert!(
+        matches!(merge.finish(old, &|| false), Err(e) if e.to_string().contains("update limit"))
+    );
+    Ok(())
+}
+
+#[test]
+fn tc_241_scan_limits_are_inclusive_and_independent() -> Result<()> {
+    for (count, bytes) in [(filelist_cache::MAX_ROWS - 1, 0), (0, LIMIT - 2)] {
+        let budget = Budget::default();
+        budget.count.store(count, Relaxed);
+        budget.bytes.store(bytes, Relaxed);
+        let mut listing = Listing::default();
+        listing.push("", "x", false, &budget)?;
+        assert!(listing.push("", "y", false, &budget).is_err());
+        assert_eq!(listing.names, "x\n");
+    }
+    Ok(())
+}

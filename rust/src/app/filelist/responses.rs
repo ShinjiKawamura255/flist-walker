@@ -96,7 +96,7 @@ impl FlistWalkerApp {
         let cache = match cache_skip {
             None => "Cache saved next to FileList.txt",
             Some(TooSmall) => "Cache skipped: under 256 KiB",
-            Some(TooLarge) => "Cache skipped: over 256 MiB",
+            Some(TooLarge) => "Cache skipped: over 512 MiB",
             Some(SourceUnavailable) => "Cache skipped: cannot identify or read FileList",
             Some(Storage) => "Cache skipped: check cache locations and permissions",
             Some(SharedStorage) => "Local cache saved. Shared cache skipped: check for conflicting files or permissions",
@@ -109,7 +109,7 @@ impl FlistWalkerApp {
                 details = format!("Cache skipped: duplicate path on line {line}");
                 &details
             }
-            Some(TooManyRows) => "Cache skipped: over 3 million rows",
+            Some(TooManyRows) => "Cache skipped: over 5 million rows",
             Some(CacheLimit) => "Cache skipped: cache size limit exceeded",
             Some(Verification) => "Cache skipped: could not verify saved FileList",
             Some(Canceled) => "Cache creation canceled",

@@ -4,6 +4,7 @@ This directory contains completed maintenance and closure records. These documen
 
 | Record | Contents |
 | --- | --- |
+| [FileList の件数・サイズ上限と部分更新のメモリ 2026-12-20](filelist-capacity-2026-12-20.md) | 300 万〜1,000 万件、256 MiB〜1 GiB の作成・更新・再作成とピーク RSS |
 | [FileList 作成と Walker の受け渡しの計測 2026-12-17](filelist-create-performance-2026-12-17.md) | 10 万件の走査と保存、100 万件の本文生成とメモリ、キャッシュの相互読み込み、まとめて送信する場合の初回表示と取消 |
 | [FileListCache と共有更新の運用点検 2026-12-17](filelist-cache-operations-2026-12-17.md) | 同時編集、上書き同意、取消、復旧、保存先障害の検証と検索性能 |
 | [変更世代がない共有での FileListCache 製品計測 2026-12-17](filelist-share-verified-2026-12-17.md) | FWLIST07 の 10 万〜300 万件での検索時間、手編集後の再読、作成費用 |
