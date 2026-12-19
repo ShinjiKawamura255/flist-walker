@@ -172,7 +172,20 @@ impl SyntaxHighlight {
                         if i.is_multiple_of(4096) && canceled() {
                             return;
                         }
-                        if !triple && bytes[i] == b'\\' {
+                        let yaml_single = self.language == SyntaxLanguage::Yaml && quote == b'\'';
+                        if yaml_single && bytes[i] == quote {
+                            if i + 1 == bytes.len() {
+                                // A second quote on the next page escapes this one.
+                                self.push(start..i, SyntaxTokenKind::String);
+                                self.parsed_bytes = i;
+                                return;
+                            }
+                            if bytes[i + 1] == quote {
+                                i += 2;
+                                continue;
+                            }
+                        }
+                        if !triple && !yaml_single && bytes[i] == b'\\' {
                             if i + 1 == bytes.len() {
                                 self.push(start..i, SyntaxTokenKind::String);
                                 self.parsed_bytes = i;
@@ -378,7 +391,12 @@ impl SyntaxHighlight {
                             return;
                         }
                         i += 1;
-                    } else if is_quote(language, bytes[i]) {
+                    } else if is_quote(language, bytes[i])
+                        && (language != SyntaxLanguage::Yaml
+                            || i == 0
+                            || bytes[i - 1].is_ascii_whitespace()
+                            || matches!(bytes[i - 1], b'[' | b'{' | b',' | b':'))
+                    {
                         let quote = bytes[i];
                         if language == SyntaxLanguage::Python
                             && bytes[i..].starts_with(&[quote, quote, quote])
@@ -765,6 +783,45 @@ mod tests {
                 .spans()
                 .iter()
                 .all(|span| span.range.end as usize <= source.len()));
+        }
+    }
+
+    #[test]
+    fn yaml_doubled_quote_keeps_the_whole_value_across_pages() {
+        let source = "name: 'It''s OK '\ncity: 東京\n";
+        for split in [9, 10, 11, source.len()] {
+            let mut syntax = SyntaxHighlight::new(SyntaxLanguage::Yaml);
+            syntax.append(&source[..split], &|| false);
+            syntax.append(source, &|| false);
+            syntax.finish(source);
+            assert!(syntax
+                .spans()
+                .iter()
+                .any(|s| s.kind == SyntaxTokenKind::String
+                    && &source[s.range.start as usize..s.range.end as usize] == "'It''s OK '"));
+            assert!(syntax
+                .spans()
+                .iter()
+                .any(|s| s.kind == SyntaxTokenKind::Attribute
+                    && &source[s.range.start as usize..s.range.end as usize] == "city"));
+        }
+    }
+
+    #[test]
+    fn yaml_plain_apostrophe_preserves_following_keys() {
+        for source in [
+            "name: It's OK\ncity: 東京\nenabled: true\n",
+            "name: 'It''s OK'\ncity: 東京\nenabled: true\n",
+        ] {
+            let mut syntax = SyntaxHighlight::new(SyntaxLanguage::Yaml);
+            syntax.append(source, &|| false);
+            let keys: Vec<_> = syntax
+                .spans()
+                .iter()
+                .filter(|s| s.kind == SyntaxTokenKind::Attribute)
+                .map(|s| &source[s.range.start as usize..s.range.end as usize])
+                .collect();
+            assert_eq!(keys, ["name", "city", "enabled"]);
         }
     }
 
