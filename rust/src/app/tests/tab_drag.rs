@@ -276,6 +276,43 @@ fn tab_drag_below_threshold_does_not_reorder_on_release() {
 }
 
 #[test]
+fn tab_drag_returning_to_press_cancels_even_after_crossing_the_next_title() {
+    let scope = test_settings_scope("tab-drag-return");
+    let mut app = scope.app(test_root("tab-drag-return"), 30, String::new());
+    app.create_new_tab();
+    let tabs =
+        [0., 200.].map(|x| egui::Rect::from_min_size(egui::pos2(x, 0.), egui::vec2(200., 24.)));
+    // Right half of a long title. Its x alone would map to the next slot.
+    let press = egui::pos2(130., 12.);
+    for split in [false, true] {
+        let mut state = TabDragState {
+            source_index: 0,
+            hover_index: 0,
+            press_pos: press,
+            dragging: false,
+        };
+        if split {
+            assert_eq!(
+                render_tabs::update_tab_drag_state(
+                    &mut app,
+                    &mut state,
+                    &tabs,
+                    Some(tabs[1].center()),
+                    true
+                ),
+                None
+            );
+            assert!(state.dragging);
+        }
+        assert_eq!(
+            render_tabs::update_tab_drag_state(&mut app, &mut state, &tabs, Some(press), false),
+            None
+        );
+        assert!(app.shell.ui.tab_drag_state.is_none());
+    }
+}
+
+#[test]
 fn tab_drag_above_threshold_reorders_on_release() {
     let root = test_root("tab-drag-above-threshold");
     fs::create_dir_all(&root).expect("create dir");

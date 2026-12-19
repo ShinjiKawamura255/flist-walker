@@ -1260,19 +1260,26 @@ fn tab_menu_commands_follow_tab_identity_across_reorder_and_close() {
 
 #[test]
 fn tab_drag_uses_title_press_and_release_even_without_intermediate_motion_frame() {
-    swift_tab_drag(false, None);
+    swift_tab_drag(Some(0), None);
 }
 
 #[test]
 fn tab_drag_handles_a_whole_gesture_in_one_frame() {
-    swift_tab_drag(true, None);
+    swift_tab_drag(None, None);
+}
+
+#[test]
+fn tab_drag_owns_the_press_when_motion_arrives_before_the_first_paint() {
+    for moves in [1, 2] {
+        swift_tab_drag(Some(moves), None);
+    }
 }
 
 #[test]
 fn tab_drag_rejects_focus_loss_and_mixed_buttons() {
-    swift_tab_drag(false, Some(egui::Event::WindowFocused(false)));
+    swift_tab_drag(Some(0), Some(egui::Event::WindowFocused(false)));
     swift_tab_drag(
-        true,
+        None,
         Some(egui::Event::PointerButton {
             pos: egui::pos2(10., 10.),
             button: egui::PointerButton::Secondary,
@@ -1282,7 +1289,7 @@ fn tab_drag_rejects_focus_loss_and_mixed_buttons() {
     );
 }
 
-fn swift_tab_drag(single_frame: bool, interruption: Option<egui::Event>) {
+fn swift_tab_drag(moves_before_split: Option<usize>, interruption: Option<egui::Event>) {
     let scope = test_settings_scope("swift-tab-drag");
     let mut app = scope.app(
         test_root("swift-tab-drag").join("Reports"),
@@ -1327,7 +1334,11 @@ fn swift_tab_drag(single_frame: bool, interruption: Option<egui::Event>) {
         modifiers: egui::Modifiers::NONE,
     };
     let mut events = vec![egui::Event::PointerMoved(start), event(start, true)];
-    if !single_frame {
+    if let Some(count) = moves_before_split {
+        // The first frame can end at the press, between titles, or over the
+        // other tab. The release and subsequent hover share the next frame.
+        let moves = [start.lerp(end, 0.5), end];
+        events.extend(moves.into_iter().take(count).map(egui::Event::PointerMoved));
         frame(&mut app, std::mem::take(&mut events));
     }
     let expected = usize::from(interruption.is_none());

@@ -85,11 +85,9 @@ impl TabPointer {
         self.press.filter(|&pos| {
             title.enabled()
                 && title.interact_rect.contains(pos)
-                && if self.down {
-                    title.is_pointer_button_down_on()
-                } else {
-                    title.ctx.layer_id_at(pos) == Some(title.layer_id)
-                }
+                // egui's down-on flag uses the last pointer position of the
+                // frame, which can already be over a different tab.
+                && title.ctx.layer_id_at(pos) == Some(title.layer_id)
         })
     }
 }
@@ -783,11 +781,10 @@ pub(super) fn update_tab_drag_state(
     primary_down: bool,
 ) -> Option<(usize, usize)> {
     if let Some(pointer_pos) = pointer_pos {
-        if !state.dragging
-            && pointer_pos.distance(state.press_pos) >= FlistWalkerApp::TAB_DRAG_START_DISTANCE
-        {
-            state.dragging = true;
-        }
+        // Returning to the press point cancels the drop even if an earlier
+        // frame crossed another title.
+        state.dragging =
+            pointer_pos.distance(state.press_pos) >= FlistWalkerApp::TAB_DRAG_START_DISTANCE;
         if state.dragging {
             if let Some(target) = tab_drop_index(tab_rects, pointer_pos) {
                 state.hover_index = target;
