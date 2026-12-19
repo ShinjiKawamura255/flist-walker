@@ -1019,8 +1019,42 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("flistwalker-paged-{name}-{nonce}.txt"));
-        fs::write(&path, bytes).expect("write preview fixture");
+        fixture_at(name, bytes, nonce)
+    }
+
+    #[test]
+    fn tc_219_preview_fixtures_stay_distinct_in_the_same_clock_tick() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let a = fixture_at("same-tick", b"first", nonce);
+        let b = fixture_at("same-tick", b"second", nonce);
+        let first = fs::read(&a).unwrap();
+        let second = fs::read(&b).unwrap();
+        fs::remove_file(&a).unwrap();
+        if b != a {
+            fs::remove_file(&b).unwrap();
+        }
+        assert_ne!(a.with_extension("c"), b.with_extension("c"));
+        assert_eq!(first, b"first");
+        assert_eq!(second, b"second");
+    }
+
+    fn fixture_at(name: &str, bytes: &[u8], nonce: u128) -> PathBuf {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // Parallel cases can share a clock tick. Keep the unique part in the
+        // stem so syntax tests that change extensions never share a file.
+        let pid = std::process::id();
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("flistwalker-paged-{name}-{pid}-{nonce}-{id}.txt"));
+        File::create_new(&path)
+            .expect("create preview fixture")
+            .write_all(bytes)
+            .expect("write preview fixture");
         path
     }
 
