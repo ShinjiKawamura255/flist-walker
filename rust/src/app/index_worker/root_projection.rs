@@ -87,11 +87,14 @@ impl<S: IndexResponseSink> IndexResponseSink for RootProjectionSink<'_, S> {
         if let IndexResponse::Batch { entries, .. } | IndexResponse::ReplaceAll { entries, .. } =
             &mut response
         {
-            for entry in entries {
+            entries.retain_mut(|entry| {
                 if let Some(projected) = self.project(&entry.path) {
                     entry.path = projected;
                 }
-            }
+                // Absolute rows can already name the chosen link, or become
+                // that root during Windows namespace projection.
+                entry.path != self.requested_root
+            });
         }
         self.inner.send(response)
     }
@@ -457,6 +460,11 @@ mod tests {
                     kind: EntryKind::link_unknown(),
                     kind_known: true,
                 },
+                IndexEntry {
+                    path: PathBuf::from(r"c:\PHYSICAL"),
+                    kind: EntryKind::link_unknown(),
+                    kind_known: false,
+                },
             ];
             sink.send(if replace {
                 IndexResponse::ReplaceAll {
@@ -482,6 +490,7 @@ mod tests {
                     assert_eq!(request_id, 23);
                     assert_eq!(entries[0].path, requested.join("alias-a").join("entry.txt"));
                     assert_eq!(entries[1].path, outside);
+                    assert_eq!(entries.len(), 2);
                     assert_eq!(entries[0].kind, EntryKind::link_unknown());
                     assert_eq!(entries[1].kind, EntryKind::link_unknown());
                     assert!(!entries[0].kind_known);
@@ -530,8 +539,9 @@ mod tests {
             std::fs::write(
                 physical.join("FileList.txt"),
                 format!(
-                    "資料/entry.txt\n{}\nchild\nchild/old.txt\nchild/filelist.txt\n",
-                    outside.display()
+                    "資料/entry.txt\n{}\n{}\nchild\nchild/old.txt\nchild/filelist.txt\n",
+                    outside.display(),
+                    linked.display()
                 ),
             )
             .unwrap();
@@ -625,6 +635,7 @@ mod tests {
                 replaced,
                 "nested FileList must exercise ReplaceAll projection"
             );
+            assert!(!paths.contains(&linked), "empty display row: {paths:?}");
             assert!(paths.contains(&linked.join("child/new.txt")));
             assert!(!paths.iter().any(|path| path.ends_with("old.txt")));
             assert!(

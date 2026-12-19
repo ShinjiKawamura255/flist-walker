@@ -198,7 +198,7 @@
 
 ### Requirements
 - MUST: Windowsの通常pathとverbatim drive/UNC pathは、filesystem probeを追加せず同一namespaceとしてdepth判定する。
-- MUST: `max_depth` は検索 root 自体を depth 0、root 直下のファイルまたはフォルダを depth 1 とする root 相対 path component 数の上限として解釈する。root 自体は通常の候補に含めない。
+- MUST: `max_depth` は検索 root 自体を depth 0、root 直下のファイルまたはフォルダを depth 1 とする root 相対 path component 数の上限として解釈する。上限の有無にかかわらず、FileList の `.` やルート自身の絶対パスは候補から除く。
 - MUST: 上限未指定は無制限とし、既存の候補集合を変更しない。明示値は 1 以上の整数とし、0、負数、整数以外は CLI では indexing 前の引数エラーにする。
 - MUST: depth N のフォルダ自体は候補条件を満たす場合に含められるが、Walker はその配下へ再帰してはならない。結果生成後の除外だけで済ませず、不要な `read_dir` を開始しない。
 - MUST: FileList は root FileList と有効な nested FileList の各候補を同じ root 基準で字句的に判定し、上限を超える候補を stream callback、種別解決、nested override discovery より前に除外する。depth 判定のために canonicalize、metadata、existence probe を追加してはならない。
@@ -219,6 +219,7 @@
 
 ## 共有一覧の更新と監視（SP-001・SP-026）
 
+- 停止や再読込の後も以前の FileList 処理の終了を待つ間は、設定メニューに待機理由を表示する。前の応答を破棄してから現在の一覧の設定確認を再開できる。
 - 設定表示時に解決したルートと処理時の解決先が違えば、端末の許可・解除、設定変更、更新を実行しない。フォルダーを再確認して操作し直す。[TC-238 のリンク差替え](../../rust/src/app/filelist/shared.rs)
 
 - PC ごとの更新許可は、許可ファイルが存在しないと確認できた場合だけオフと表示する。読めない、形式が不正、解除に失敗した場合はエラーを表示し、更新しない。アクセス復旧後に `Check FileList settings` で状態を確認し、まだ許可されていれば改めて解除する。

@@ -727,9 +727,11 @@ impl FlistWalkerApp {
         if pending {
             ui.horizontal(|ui| {
                 ui.spinner();
-                if let Some(label) = state.activity() {
-                    ui.label(label);
-                }
+                ui.label(
+                    state
+                        .activity()
+                        .unwrap_or("Waiting for the previous FileList operation to stop..."),
+                );
             });
         } else if (opened
             && self.filelist_auto_check_enabled
@@ -1953,4 +1955,62 @@ fn tc_238_permission_must_stay_bound_to_inspected_root() {
         drop(app);
         fs::remove_dir_all(base).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_worker_explains_wait_until_settings_return() {
+    use crate::app::filelist::issues::tests::text_rect;
+    use crate::app::tests::{test_root, test_settings_scope};
+    use std::fs;
+    let scope = test_settings_scope("deep_busy");
+    let root = test_root("deep_busy");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(&list, "one\n").unwrap();
+    let mut app = scope.app(root.clone(), 30, String::new());
+    app.filelist_auto_check_enabled = false;
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let frame = |app: &mut FlistWalkerApp| {
+        app.poll_index_response();
+        app.poll_search_response();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.tick_shared_filelist(&ctx);
+            app.filelist_menu_contents(ui, false);
+        });
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+        out.shapes
+    };
+    while app.shared_owner().is_none() {
+        frame(&mut app);
+    }
+    let original = app.shared_owner().unwrap();
+    assert!(text_rect(&frame(&mut app), "Check FileList settings").is_some());
+    let (tx, rx) = mpsc::sync_channel(1);
+    app.shell.features.filelist.shared.tx = Some(tx);
+    app.start_shared(Action::Inspect);
+    let blocked = rx.try_recv().unwrap();
+    app.stop_current_indexing();
+    frame(&mut app);
+    assert!(blocked.cancel.load(Ordering::Acquire));
+    app.restart_current_index();
+    while app.shared_owner().is_none() {
+        frame(&mut app);
+    }
+    assert_ne!(original.generation, app.shared_owner().unwrap().generation);
+
+    let output = frame(&mut app);
+    assert!(text_rect(&output, "Check FileList settings").is_none());
+    assert!(text_rect(
+        &output,
+        "Waiting for the previous FileList operation to stop..."
+    )
+    .is_some());
+    assert!(rx.try_recv().is_err());
+    drop(blocked);
+    assert!(text_rect(&frame(&mut app), "Check FileList settings").is_some());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
 }
