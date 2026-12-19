@@ -3316,3 +3316,49 @@ fn input_ownership_preview_accept_does_not_escape_when_pin_moves_to_directory() 
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn activation_failed_preview_reload_does_not_forward_accept_to_pins() {
+    for disconnect in [false, true] {
+        use egui::{Key, Modifiers as M};
+        let (mut app, ctx, root) = preview_focus_fixture("failing-reload-probe");
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(4);
+        app.shell.worker_bus.action.tx = tx;
+        let pin = root.join("other.rs");
+        fs::write(&pin, "pin").unwrap();
+        app.shell.runtime.pinned_paths.insert(pin.clone());
+        preview_key_frame(&mut app, &ctx, Key::L, gui_shortcut_modifiers(true), false);
+        for _ in 0..2 {
+            preview_key_frame(&mut app, &ctx, Key::ArrowRight, M::NONE, false);
+        }
+        assert!(app.paged_preview_view.controls_focused);
+        if !disconnect {
+            fs::remove_file(root.join("sample.rs")).unwrap();
+        }
+        preview_key_frame(&mut app, &ctx, Key::Space, M::NONE, false);
+        assert!(app.paged_preview_view.busy);
+        if disconnect {
+            app.shell.worker_bus.preview.rx = std::sync::mpsc::channel::<PreviewResponse>().1;
+            app.poll_preview_response();
+            assert_eq!(
+                app.paged_preview_view.error,
+                Some(PreviewPageError::ReadFailed)
+            );
+        } else {
+            settle_preview(&mut app);
+            assert_eq!(
+                app.paged_preview_view.error,
+                Some(PreviewPageError::NotFound)
+            );
+        }
+        preview_key_frame(&mut app, &ctx, Key::Enter, M::NONE, false);
+        assert!(rx.try_recv().is_err());
+        assert!(!app.paged_preview_view.controls_focused);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.run_ui_frame(ui));
+        assert!(rx.try_recv().is_err());
+        preview_key_frame(&mut app, &ctx, Key::Enter, M::NONE, false);
+        assert_eq!(rx.try_recv().unwrap().paths, vec![pin]);
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

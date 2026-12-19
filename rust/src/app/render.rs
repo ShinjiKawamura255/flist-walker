@@ -858,6 +858,7 @@ impl FlistWalkerApp {
             render_dialogs::render_manage_root_list_dialog(self, &ctx);
         }
         self.dispatch_render_commands(&ctx);
+        self.shell.ui.painted_preview_focus = self.paged_preview_view.controls_focused;
         self.shell.ui.activation = None;
         // egui resolves Tab traversal using the modal layer of the previous
         // pass. Only constrain focus while a popup is still open.
