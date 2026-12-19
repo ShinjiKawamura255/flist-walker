@@ -82,8 +82,10 @@
 - 単一行の Root／タブ／共通選択行の表示は `render::single_line_display_text` で改行をエスケープし、元の path／catalog 値と分離する。共通選択行は有効なフォントの行高と余白で高さを決め、可視性判定後だけ galley を生成する。実際の字形範囲を中央に置き、行矩形と親 viewport の交差で clip するため、不可視ラベルの layout cache 生成とスクロールによる行高変動を避ける。
 - ダイアログの最下段は `render_dialogs::right_actions` で一行の高さに制限して右寄せし、確定→取消の表示順に揃える。保存 root 管理の固定幅確定行も右端を基準に配置する。項目内編集やページ移動の補助操作は内容側に残す。
 - 履歴/preset/Named Root一覧はegui scope内の選択identity変化だけで最小scrollを要求する。tab barは右端固定の設定ボタンと横ScrollAreaを分離し、追加ボタンはScrollArea内の末尾タブ直後に置く。active identityの変更だけで追従し、末尾タブの場合は追加ボタンを含む矩形を可視化する。
+- タブのショートカットをイベント列の先頭から取り出す。先行する編集を TextEdit が確定する場合、`TabAfterEdit` に後続の編集とタブ操作だけを渡し、切替先の ID とフォーカスを次のフレームで確認する。プリセットも絞り込みの更新を待ってから適用する。
 - 新規タブの継承結果はindex/search完了イベントを生じないため、`create_new_tab`が既存の表示結果kind queueとpreview requestを起動する。default walkへの再indexが必要な場合はその世代の確立後に行い、既存のbounded worker・tab ID/epoch/request IDによる応答制御を使う。
 - 終了キー: `gui_launch.rs` は app creator で egui の `quit_shortcuts` を空にする。macOS は winit の標準メニュー生成後に `gui_launch/macos_menu.rs` が `terminate:` action の key equivalent だけを解除し、メニュー項目と他のキー割り当てを保持する。native close と updater の Close request は既存経路へ渡す。
+- `update_choice_visible` で通常の更新案内の入力と描画を同時に切り替える。承認待ちはほかの画面より先にモーダルを登録し、ダウンロード中は進捗ウィンドウで表示する。
 - 役割: 検索入力、結果表示、プレビュー、複数選択と一括操作を提供。結果ハイライトは search と同じ query 解釈を shared module 経由で使用する。結果スナップショット更新時は current row を行番号ベースで維持し、結果数が減った場合のみ末尾へ丸める。
 - [ページ読込](../../rust/src/ui_model/paged_preview.rs) は BOM と先読みを含む取得済みバイトの SHA-256 を保持する。worker が再オープン後に同じ範囲を 4 KiB 単位で取消を確認しながら再読込する。照合の追加 I/O は 1 回最大 1 MiB で、追加本文の上限とは別に扱う。
 - 役割補足: Preview worker は File/Directory の header に取得可能な size、`Created` / `Updated`、条件付き属性、シンボリックリンクの `Target` を付加する。symlink では size/日時を `Target ...` としてリンク先、属性をリンク自身へ分ける。`ui_model/preview_time.rs` は Unix の `localtime_r` と Windows の dynamic timezone APIで対象日時のoffsetを取得し、SP-010のローカル時刻へ整形する。追加依存・外部コマンドは使わない。段階的Previewはworkerで整形済み文字列をheaderへ保持し、描画はOS timezone lookupを行わない。raw `SystemTime` と比較用fingerprintは維持し、UTC専用formatterはindex取得時刻tooltipに残す。metadata の取得失敗は該当行を省略して本文表示を継続する。

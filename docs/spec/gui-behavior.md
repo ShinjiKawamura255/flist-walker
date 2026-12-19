@@ -175,6 +175,9 @@
 - 結果のページ移動と先頭・末尾への移動を上下移動と同じく入力順に処理する。移動前の行を実行・PIN せず、実行には移動先の選択が表示されてから改めて確定を求める。Emacs キーが有効で、検索欄の外で貼付けとページ移動を区別できない入力が届いた場合も、同じフレームで続く確定・PIN を見送る。選択パスのコピー対象はショートカットを受けた時点の PIN、PIN がなければその時点の行とする。[入力順の試験](../../rust/src/app/tests/ux_contracts.rs)
 - 前回の更新失敗、更新確認失敗、インストール失敗のダイアログでは、通常のコピー操作で選択した詳細を取得できる。背後の検索欄や結果にコピー操作を渡さない。[TC-200](../../rust/src/app/tests/ux_contracts.rs)
 - 検索欄で文字入力・貼付け・削除の直後に同じ描画フレームで確定キーが届いた場合は実行を見送り、予約もしない。PIN がない場合、検索・候補の絞り込み・検索結果の並べ替えが未確定の間、現在の検索語にエラーがある場合、並べ替えに失敗した場合も古い行を確定しない。検索語をクリアしたり並べ替え方法を変えたりして結果が確定すれば、再び実行できる。新しい結果の表示を確認して押し直す。明示した PIN は検索中も実行対象として維持する。[入力順と検索応答の試験](../../rust/src/app/tests/ux_contracts.rs) `input_ownership_edit_cannot_accept_the_previous_row`、`input_ownership_emacs_edit_before_accept_cannot_run_old_query`、`input_ownership_clear_stale_error_restores_enter`、`input_ownership_metadata_wait_and_disconnect_block_old_row`。
+- 結果の実行キーに追加の修飾キーがある場合は実行しない。たとえば `Alt+Enter`、`Ctrl+Shift+J` は PIN の有無にかかわらず実行要求を送らない。
+- タブの巡回・番号指定・新規作成・復元・終了が同じフレームに届いても入力順に処理する。間に入った文字はその時点のタブの検索欄へ渡す。検索欄での単語削除に割り当てた `Ctrl+W` はタブを閉じない。
+- プリセットの絞り込み入力や貼り付けに続けて確定した場合、更新後の候補を適用する。IME 変換の確定時には選択画面を保ち、次の確定で適用する。
 - 結果の実行は `Enter`、`Shift+Enter`、有効な `Ctrl+J`・`Ctrl+M` の新しい押下だけで受け付ける。長押しの自動反復では再実行しない。行移動の反復は維持する。[長押しと押し直しの試験](../../rust/src/app/tests/ux_contracts.rs) `input_ownership_held_accept_requires_a_new_press`。
 - 並べ替え、対象範囲、`File List...`、`Index...`、`Depth` のポップアップを開いている間は、閉じるフレームも含めて背後の結果の移動・実行、PIN 操作、検索のクリアを行わない。`Tab` によるフォーカス移動と `Enter` による決定はポップアップ内で行う。[入力試験](../../rust/src/app/tests/ux_contracts.rs) の `input_ownership_popup_blocks_background_actions_until_closed`、`input_ownership_popup_tab_cannot_activate_background_toolbar` で確認する。
 - 検索欄で IME 変換中の確定キーは結果を実行しない。変換開始・確定と同じフレームに届く `Enter`、`Shift+Enter`、Emacs 設定有効時の `Ctrl+J`・`Ctrl+M` も同様とする。[input_ownership_ime_preedit_and_commit_do_not_activate_results](../../rust/src/app/tests/ux_contracts.rs)

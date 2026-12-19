@@ -22,13 +22,16 @@ impl FlistWalkerApp {
 
     // A press accepted by a popup, history, or IME cannot turn into an action when
     // its owner disappears. Preserve event order for release + new press.
-    fn suppress_held_accept_keys(&mut self, ctx: &egui::Context) {
+    fn suppress_held_shortcut_keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, Key};
         let emacs = self.shell.runtime.emacs_keybindings_enabled;
-        let mut reserved = egui::Popup::is_any_open(ctx)
+        let update_choice = self.update_choice_visible();
+        let mut reserved = update_choice
+            || self.shell.features.presets.picker.open
+            || egui::Popup::is_any_open(ctx)
             || self.query_composing(ctx)
             || self.shell.runtime.query_state.is_history_search_active();
-        let held = &mut self.shell.ui.held_accept_keys;
+        let held = &mut self.shell.ui.held_shortcut_keys;
         if !reserved && held.is_empty() && !(emacs && ctx.input(|i| i.key_pressed(Key::R))) {
             return;
         }
@@ -59,7 +62,10 @@ impl FlistWalkerApp {
                         }
                         if reserved
                             && (*key == Key::Enter
-                                || (emacs && modifiers.ctrl && matches!(key, Key::J | Key::M)))
+                                || (emacs && modifiers.ctrl && matches!(key, Key::J | Key::M))
+                                || (update_choice
+                                    && (*key == Key::Escape
+                                        || (emacs && modifiers.ctrl && *key == Key::G))))
                         {
                             held.insert(*key);
                         }
@@ -83,8 +89,12 @@ impl FlistWalkerApp {
 
     pub(in crate::app) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let pending_edits = self.shell.ui.pending_tab_edits.take();
-        self.suppress_held_accept_keys(ctx);
+        self.suppress_held_shortcut_keys(ctx);
         let restore_query_after_held_escape = self.suppress_held_preview_exit(ctx);
+        if self.update_choice_visible() {
+            // The modal handles its own buttons and cancel after shortcut routing.
+            return;
+        }
         if self.handle_selection_inspector_shortcuts(ctx) {
             return;
         }
@@ -244,6 +254,27 @@ impl FlistWalkerApp {
             return true;
         }
 
+        let filter = egui::Id::new(Self::PRESET_PICKER_QUERY_ID);
+        let composing = &mut self.shell.features.presets.picker.filter_composing;
+        if !ctx.memory(|m| m.has_focus(filter)) {
+            *composing = false;
+        }
+        let was_composing = *composing;
+        ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                        *composing = !text.is_empty()
+                    }
+                    egui::Event::Ime(_) | egui::Event::WindowFocused(false) => *composing = false,
+                    _ => {}
+                }
+            }
+        });
+        if was_composing || self.query_composing(ctx) {
+            self.consume_gui_accept(ctx);
+            return true;
+        }
         if self.consume_gui_cancel(ctx) {
             self.close_preset_picker();
             return true;
@@ -257,7 +288,14 @@ impl FlistWalkerApp {
             return true;
         }
         if self.consume_gui_accept(ctx) {
-            self.apply_selected_preset();
+            if ctx.input(|i| i.events.iter().any(|e| self.query_edit_event(e))) {
+                // TextEdit and the filtered selection are refreshed during rendering.
+                self.queue_render_command(RenderCommand::PresetPicker(
+                    crate::app::render::RenderPresetPickerCommand::Apply,
+                ));
+            } else {
+                self.apply_selected_preset();
+            }
             return true;
         }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2)) {
@@ -537,9 +575,11 @@ impl FlistWalkerApp {
         }
     }
 
-    fn tab_cycle(event: &egui::Event) -> Option<RenderTabBarCommand> {
-        let egui::Event::Key {
-            key: egui::Key::Tab,
+    fn tab_shortcut(event: &egui::Event, reserve_ctrl_w: bool) -> Option<RenderTabBarCommand> {
+        use egui::{Event, Key};
+        use RenderTabBarCommand as Tab;
+        let Event::Key {
+            key,
             modifiers,
             pressed: true,
             ..
@@ -547,20 +587,39 @@ impl FlistWalkerApp {
         else {
             return None;
         };
-        modifiers
-            .matches_logically(
-                egui::Modifiers::CTRL
-                    | if modifiers.shift {
-                        egui::Modifiers::SHIFT
-                    } else {
-                        egui::Modifiers::NONE
-                    },
-            )
-            .then_some(if modifiers.shift {
-                RenderTabBarCommand::PreviousTab
+        if modifiers.alt {
+            return None;
+        }
+        if *key == Key::Tab && modifiers.matches_logically(egui::Modifiers::CTRL) {
+            return Some(if modifiers.shift {
+                Tab::PreviousTab
             } else {
-                RenderTabBarCommand::NextTab
-            })
+                Tab::NextTab
+            });
+        }
+        if !Self::primary_modifier(*modifiers) {
+            return None;
+        }
+        match key {
+            Key::T if modifiers.shift => Some(Tab::RestoreClosedTab),
+            _ if modifiers.shift => None,
+            Key::T => Some(Tab::CreateNewTab),
+            Key::W if !(reserve_ctrl_w && modifiers.ctrl) => Some(Tab::CloseActiveTab),
+            _ => [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ]
+            .iter()
+            .position(|n| n == key)
+            .map(|n| Tab::NumberedTab(n + 1)),
+        }
     }
 
     pub(in crate::app) fn consume_emacs_shortcut(
@@ -737,8 +796,9 @@ impl FlistWalkerApp {
                     return true;
                 };
                 let emacs = self.shell.runtime.emacs_keybindings_enabled
-                    && modifiers.matches_logically(Modifiers::CTRL);
-                let plain = modifiers.matches_logically(Modifiers::NONE);
+                    && !modifiers.mac_cmd && modifiers.matches_exact(Modifiers::CTRL);
+                let plain = !modifiers.mac_cmd && (modifiers.matches_exact(Modifiers::NONE)
+                    || modifiers.matches_exact(Modifiers::SHIFT));
                 commands.push(match key {
                     Key::Tab if plain && ambiguous_paste => return false,
                     Key::I if emacs && ambiguous_paste => return false,
@@ -854,6 +914,15 @@ impl FlistWalkerApp {
         ctx: &egui::Context,
         query_focused: bool,
     ) {
+        // egui can turn an unconsumed Enter into a click on the focused
+        // launch button. Filter before any shortcut can return early.
+        let composing = self.query_composing(ctx);
+        ctx.input_mut(|input| {
+            input.events.retain(|event| !matches!(event,
+                egui::Event::Key {key:egui::Key::Enter, pressed:true, modifiers, repeat,..}
+                    if composing || *repeat || modifiers.alt || modifiers.ctrl || modifiers.mac_cmd || modifiers.command
+            ));
+        });
         if Self::consume_gui_shortcut(ctx, egui::Key::R, true) {
             self.open_root_dropdown(ctx);
             return;
@@ -877,164 +946,52 @@ impl FlistWalkerApp {
             return;
         }
 
-        // The TextEdit updates composition state later in this frame. Keep
-        // Commit/Preedit, but don't let Enter surrender focus before Commit.
-        let composing = self.query_composing(ctx);
-        if composing {
-            ctx.input_mut(|input| {
-                input.events.retain(|e| {
-                    !matches!(
-                        e,
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                })
-            });
-        }
-
-        let has_cycle = ctx.input(|i| {
-            i.events
-                .iter()
-                .any(|event| Self::tab_cycle(event).is_some())
-        });
-        if has_cycle {
-            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-        }
-        // The focused TextEdit must commit edits that precede a tab change.
-        let split = if query_focused && !composing {
-            ctx.input(|input| {
-                use egui::{Event, Key};
-                let mut edited = false;
-                for (index, event) in input.events.iter().enumerate() {
-                    if let Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } = event
-                    {
-                        let tab = match key {
-                            Key::Tab => Self::tab_cycle(event).is_some(),
-                            Key::T
-                            | Key::W
-                            | Key::Num1
-                            | Key::Num2
-                            | Key::Num3
-                            | Key::Num4
-                            | Key::Num5
-                            | Key::Num6
-                            | Key::Num7
-                            | Key::Num8
-                            | Key::Num9 => Self::primary_modifier(*modifiers) && !modifiers.alt,
-                            _ => false,
-                        };
-                        if tab {
-                            return edited.then_some(index);
-                        }
-                    }
-                    edited |= self.query_edit_event(event);
-                }
-                None
-            })
-        } else {
-            None
-        };
-        let tab_command = |app: &mut Self, command, split: Option<usize>| {
-            if composing {
-                app.queue_render_command(RenderCommand::TabBar(command));
-            } else if let Some(split) = split {
-                // The switch key has been consumed. Only edits and further tab cycles cross the
-                // boundary, never a deferred activation or a clipboard command.
-                let mut edits = Vec::new();
-                ctx.input_mut(|input| {
-                    for event in input.events.split_off(split.min(input.events.len())) {
-                        if app.query_edit_event(&event) || Self::tab_cycle(&event).is_some() {
-                            edits.push(event);
-                        } else {
-                            input.events.push(event);
-                        }
-                    }
-                });
-                app.queue_render_command(RenderCommand::TabAfterEdit(command, edits));
-            } else {
-                app.dispatch_tab_bar_command(command);
-            }
-        };
-        if Self::consume_gui_shortcut(ctx, egui::Key::T, true) {
-            tab_command(self, RenderTabBarCommand::RestoreClosedTab, split);
-            return;
-        }
-        if Self::consume_gui_shortcut(ctx, egui::Key::T, false) {
-            tab_command(self, RenderTabBarCommand::CreateNewTab, split);
-            return;
-        }
-        // Regression guard: focused query editing owns Ctrl+W before the global tab
-        // shortcut. Do not reorder this below tab close or defer it to TextEdit, which
-        // can consume the same event twice. Keep it paired with regression_ctrl_w_*.
-        if !has_cycle && self.consume_ctrl_w_search_edit(ctx, query_focused) {
-            return;
-        }
-        let ctrl_w_reserved_for_search_edit = query_focused
+        // A focused query can own Ctrl+W. Resolve this before classifying
+        // tab commands, including those deferred across an edit boundary.
+        let reserve_ctrl_w = query_focused
             && self.shell.runtime.emacs_keybindings_enabled
-            && self.shell.runtime.ctrl_w_deletes_word_in_query
-            && !cfg!(target_os = "macos");
-        if !ctrl_w_reserved_for_search_edit && Self::consume_gui_shortcut(ctx, egui::Key::W, false)
-        {
-            tab_command(self, RenderTabBarCommand::CloseActiveTab, split);
-            return;
-        }
-        // consume_key coalesces repeated presses. Stop at each edit boundary
-        // so the focused widget can commit its own segment before moving on.
-        let mut cycled = false;
-        while let Some((index, command, edited)) = ctx.input_mut(|input| {
+            && self.shell.runtime.ctrl_w_deletes_word_in_query;
+        let tab = |event: &egui::Event| Self::tab_shortcut(event, reserve_ctrl_w);
+        let mut switched = false;
+        while let Some((command, edits)) = ctx.input_mut(|input| {
             let (index, command) = input
                 .events
                 .iter()
                 .enumerate()
-                .find_map(|(i, e)| Self::tab_cycle(e).map(|cmd| (i, cmd)))?;
+                .find_map(|(i, e)| tab(e).map(|cmd| (i, cmd)))?;
+            input.events.remove(index);
             let edited = query_focused
                 && !composing
                 && input.events[..index]
                     .iter()
                     .any(|e| self.query_edit_event(e));
-            input.events.remove(index);
-            Some((index, command, edited))
+            let edits = edited.then(|| {
+                // Only edits and further tab commands cross the boundary.
+                // Never replay activation on the destination tab.
+                let mut edits = Vec::new();
+                for event in input.events.split_off(index) {
+                    if self.query_edit_event(&event) || tab(&event).is_some() {
+                        edits.push(event);
+                    } else {
+                        input.events.push(event);
+                    }
+                }
+                edits
+            });
+            Some((command, edits))
         }) {
-            tab_command(self, command, edited.then_some(index));
-            if edited {
-                self.consume_ctrl_w_search_edit(ctx, query_focused);
-                return;
-            }
-            cycled = true;
-        }
-        if cycled {
-            self.consume_ctrl_w_search_edit(ctx, query_focused);
-            return;
-        }
-        for (shortcut_number, key) in [
-            (1, egui::Key::Num1),
-            (2, egui::Key::Num2),
-            (3, egui::Key::Num3),
-            (4, egui::Key::Num4),
-            (5, egui::Key::Num5),
-            (6, egui::Key::Num6),
-            (7, egui::Key::Num7),
-            (8, egui::Key::Num8),
-            (9, egui::Key::Num9),
-        ] {
-            if Self::consume_gui_shortcut(ctx, key, false) {
-                tab_command(
-                    self,
-                    RenderTabBarCommand::NumberedTab(shortcut_number),
-                    split,
-                );
-                return;
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            switched = true;
+            if composing {
+                self.queue_render_command(RenderCommand::TabBar(command));
+            } else if let Some(edits) = edits {
+                self.queue_render_command(RenderCommand::TabAfterEdit(command, edits));
+                break;
+            } else {
+                self.dispatch_tab_bar_command(command);
             }
         }
-        if composing {
+        if self.consume_ctrl_w_search_edit(ctx, query_focused) || switched || composing {
             return;
         }
         // History takes ownership of this frame's auxiliary result shortcuts.

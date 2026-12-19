@@ -304,7 +304,7 @@ pub(super) fn gui_surface_snapshot(app: &FlistWalkerApp) -> GuiSurfaceSnapshot {
             "Automatic update could not be completed.".to_string(),
             "Your current installation was not changed.".to_string(),
             "Manual recovery".to_string(),
-            "Download the same binary variant and SHA256SUMS from the release page, verify the binary hash, then replace the executable manually.".to_string(),
+            crate::app::render_dialogs::RECOVERY_GUIDANCE.to_string(),
         ];
         if let Some(candidate) = failure.candidate.as_ref() {
             lines.push(format!("Release: v{}", candidate.target_version));

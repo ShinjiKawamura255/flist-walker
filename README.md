@@ -378,6 +378,10 @@ Results in relative mode remain relative when Root itself is a symlink or juncti
 - `Set as default`: save the current root for the next launch
 - `Manage list`: open a non-blocking native saved roots manager window. Add folders by typing a path or using `Browse...`. Select one saved root and use `Edit` to change its path. Use `Remove...` to enter a dedicated removal mode where checkboxes are shown for multi-select removal. Commit draft changes with `Apply` or `OK`; `Cancel` closes the manager without changing the saved roots list.
 
+### Update prompts
+
+Press `Esc` to close Update Available and keep your query and pins. If a signature, manifest or checksum check fails, keep your current installation and retry later. Do not replace the executable manually after a failed verification.
+
 ## Testing
 
 ```bash
