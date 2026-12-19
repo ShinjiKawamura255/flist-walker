@@ -2406,3 +2406,527 @@ fn input_ownership_update_cancel_requires_release() {
         assert_eq!(app.shell.runtime.query_state.query, "");
     }
 }
+
+#[test]
+fn toolbar_waits_for_search_unless_pinned() {
+    use egui::{Event, Key, Modifiers as M};
+    for pinned in [false, true] {
+        let scope = test_settings_scope("input-owner");
+        let root = test_root("input-owner");
+        let mut app = scope.app(root.clone(), 50, "".into());
+        let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+        prepare(&mut app, &paths);
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        if pinned {
+            app.shell.runtime.pinned_paths.insert(paths[0].clone());
+        }
+        gui.idle(&mut app);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        let output = gui.frame(&mut app, vec![Event::Text("beta".into())], M::NONE);
+        assert!(app.shell.search.in_progress());
+        let p = text_rect(&output, |t| {
+            t == "Open / Execute" || t == "Open selected (1)"
+        })
+        .center();
+        gui.click(&mut app, p, M::NONE);
+        assert_eq!(
+            rx.try_recv().ok().map(|r| r.paths),
+            pinned.then(|| vec![paths[0].clone()])
+        );
+    }
+}
+
+#[test]
+fn history_and_help_own_same_frame_paste() {
+    use egui::{Event, Key, Modifiers as M};
+    for k in [Key::Enter, Key::F1] {
+        for split in [true, false] {
+            let scope = test_settings_scope("input-owner");
+            let root = test_root("input-owner");
+            let mut app = scope.app(root.clone(), 50, "item".into());
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            let paths = [root.join("item-a.txt"), root.join("item-b.txt")];
+            prepare(&mut app, &paths);
+            app.shell
+                .runtime
+                .query_state
+                .query_history
+                .push_back("beta".into());
+            app.shell
+                .runtime
+                .query_state
+                .query_history
+                .push_back("alpha".into());
+            let (tx, _rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            gui.ctx
+                .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+            if k != Key::F1 {
+                gui.frame(
+                    &mut app,
+                    vec![key_event(Key::R, M::CTRL), release_key(Key::R, M::CTRL)],
+                    M::NONE,
+                );
+                gui.idle(&mut app);
+            }
+            let mut ev = vec![Event::Paste("bet".into())];
+            if k == Key::F1 {
+                if split {
+                    gui.frame(
+                        &mut app,
+                        vec![key_event(k, M::NONE), release_key(k, M::NONE)],
+                        M::NONE,
+                    );
+                    gui.idle(&mut app);
+                } else {
+                    ev.insert(0, key_event(k, M::NONE));
+                }
+            }
+            if split {
+                gui.frame(&mut app, std::mem::take(&mut ev), M::NONE);
+            }
+            if k != Key::F1 {
+                ev.push(key_event(k, M::NONE));
+            }
+            gui.frame(&mut app, ev, M::NONE);
+            gui.idle(&mut app);
+            assert_eq!(app.shell.ui.help_open, k == Key::F1);
+            assert_eq!(
+                app.shell.runtime.query_state.query,
+                if k == Key::F1 { "item" } else { "beta" }
+            );
+        }
+    }
+}
+
+#[test]
+fn activation_routes_share_readiness_and_never_replay_rejections() {
+    use egui::{Key, Modifiers as M};
+    for state in [
+        "ready", "search", "error", "sort", "failed", "filter", "pinned", "ime", "modal", "offline",
+    ] {
+        for route in ["enter", "reveal", "ctrl-j", "ctrl-m", "button", "row"] {
+            let scope = test_settings_scope("activation");
+            let root = test_root("activation");
+            let mut app = scope.app(root.clone(), 50, "".into());
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            let paths = [root.join("alpha.txt"), root.join("beta.txt")];
+            prepare(&mut app, &paths);
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            let pinned = state == "pinned";
+            if pinned {
+                app.shell.runtime.pinned_paths.insert(paths[1].clone());
+            }
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            let output = gui.idle(&mut app);
+            match state {
+                "search" | "pinned" => app.shell.search.set_in_progress(true),
+                "error" => {
+                    app.shell.runtime.query_state.search_error = Some(("".into(), "failure".into()))
+                }
+                "sort" => app.shell.worker_bus.sort.in_progress = true,
+                "failed" => app.shell.runtime.query_state.sort_failed = true,
+                "filter" => {
+                    app.shell.runtime.include_dirs = false;
+                    app.shell.runtime.committed_for_test_mut().all_entries =
+                        Arc::new(vec![unknown_entry(paths[0].clone()); 20_000]);
+                    app.apply_entry_filters(true);
+                    assert!(app.active_entry_filter_pending());
+                }
+                "offline" => {
+                    let (tx, rx) = mpsc::channel();
+                    drop(tx);
+                    app.shell.search.rx = rx;
+                    app.shell.search.set_in_progress(true);
+                    app.poll_search_response();
+                    assert!(app.current_search_error().is_some());
+                }
+                _ => {}
+            }
+            let trigger = |app: &mut FlistWalkerApp| {
+                if state == "ime" {
+                    app.shell.ui.ime_composition_active = true;
+                }
+                if state == "modal" {
+                    app.shell.ui.help_open = true;
+                }
+            };
+            trigger(&mut app);
+            if matches!(route, "button" | "row") {
+                let pos = text_rect(&output, |s| {
+                    if route == "row" {
+                        s.ends_with("alpha.txt")
+                    } else {
+                        s == "Open / Execute" || s == "Open selected (1)"
+                    }
+                })
+                .center();
+                for _ in 0..if route == "row" { 2 } else { 1 } {
+                    for pressed in [true, false] {
+                        trigger(&mut app);
+                        gui.frame(
+                            &mut app,
+                            vec![
+                                egui::Event::PointerMoved(pos),
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers: M::NONE,
+                                },
+                            ],
+                            M::NONE,
+                        );
+                    }
+                }
+            } else {
+                let (key, mods) = match route {
+                    "reveal" => (Key::Enter, M::SHIFT),
+                    "ctrl-j" => (Key::J, M::CTRL),
+                    "ctrl-m" => (Key::M, M::CTRL),
+                    _ => (Key::Enter, M::NONE),
+                };
+                gui.frame(&mut app, vec![key_event(key, mods)], mods);
+            }
+            let expected = if state == "ready" {
+                Some((vec![paths[0].clone()], route == "reveal"))
+            } else if pinned && route != "row" {
+                Some((vec![paths[1].clone()], route == "reveal"))
+            } else {
+                None
+            };
+            assert_eq!(
+                rx.try_recv()
+                    .ok()
+                    .map(|r| (r.paths, r.open_parent_for_files)),
+                expected,
+                "{state} {route}"
+            );
+            app.shell.search.clear_active_request_state();
+            app.shell.worker_bus.sort.in_progress = false;
+            app.shell.runtime.query_state.sort_failed = false;
+            app.shell.runtime.query_state.search_error = None;
+            app.shell.indexing.build.active_filter = None;
+            app.shell.ui.help_open = false;
+            app.shell.ui.ime_composition_active = false;
+            gui.idle(&mut app);
+            gui.idle(&mut app);
+            assert!(
+                rx.try_recv().is_err(),
+                "{state} {route} duplicate or replay"
+            );
+        }
+    }
+}
+
+#[test]
+fn activation_key_and_pointer_dispatch_at_most_once() {
+    use egui::{Event, Key, Modifiers as M};
+    for row in [false, true] {
+        let scope = test_settings_scope("activation-order");
+        let root = test_root("activation-order");
+        let mut app = scope.app(root.clone(), 50, String::new());
+        let paths = [root.join("alpha.txt"), root.join("pin.txt")];
+        prepare(&mut app, &paths);
+        app.shell.runtime.pinned_paths.insert(paths[1].clone());
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        let out = gui.idle(&mut app);
+        let pos = text_rect(&out, |s| {
+            if row {
+                s.ends_with("alpha.txt")
+            } else {
+                s == "Open selected (1)"
+            }
+        })
+        .center();
+        if row {
+            gui.click(&mut app, pos, M::NONE);
+        }
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        gui.frame(
+            &mut app,
+            vec![Event::PointerMoved(pos), click(true)],
+            M::NONE,
+        );
+        gui.frame(
+            &mut app,
+            vec![key_event(Key::Enter, M::NONE), click(false)],
+            M::NONE,
+        );
+        gui.idle(&mut app);
+        assert_eq!(rx.try_recv().unwrap().paths, vec![paths[1].clone()]);
+        assert!(rx.try_recv().is_err(), "row={row}");
+    }
+}
+
+#[test]
+fn focused_launch_space_requires_release_before_next_activation() {
+    use egui::{Event, Key, Modifiers as M};
+    let scope = test_settings_scope("focused-launch");
+    let root = test_root("focused-launch");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let paths = [root.join("alpha"), root.join("beta")];
+    prepare(&mut app, &paths);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    app.shell.runtime.pinned_paths.insert(paths[0].clone());
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    let view = gui.idle(&mut app);
+    let pos = text_rect(&view, |s| s == "Open selected (1)").center();
+    gui.frame(&mut app, vec![Event::PointerMoved(pos)], M::NONE);
+    let button = gui
+        .ctx
+        .interaction_snapshot(|i| *i.hovered.iter().next().unwrap());
+    assert!(gui.ctx.read_response(button).unwrap().rect.contains(pos));
+    gui.ctx.memory_mut(|m| m.request_focus(button));
+
+    for (repeat, count) in [(false, 1), (true, 0), (false, 1)] {
+        let mut space = key_event(Key::Space, M::NONE);
+        if let Event::Key { repeat: r, .. } = &mut space {
+            *r = repeat;
+        }
+        gui.frame(&mut app, vec![space], M::NONE);
+        assert_eq!(usize::from(rx.try_recv().is_ok()), count);
+        assert!(rx.try_recv().is_err());
+        if repeat && count == 0 {
+            gui.frame(&mut app, vec![release_key(Key::Space, M::NONE)], M::NONE);
+        }
+    }
+}
+
+#[test]
+fn activation_filter_refresh_blocks_previous_catalog() {
+    let scope = test_settings_scope("filter-refresh");
+    let root = test_root("filter-refresh");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let paths = [root.join("old.txt"), root.join("folder")];
+    prepare(&mut app, &paths);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    let (tx, _index) = bounded_request_channel::<IndexRequest>(4);
+    app.shell.indexing.tx = tx;
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    gui.idle(&mut app);
+    app.shell.runtime.include_files = false;
+    app.maybe_reindex_from_filter_toggles(false, true, false, false);
+    assert!(app.shell.indexing.in_progress);
+    assert!(!app.selection_activation_enabled());
+    gui.frame(
+        &mut app,
+        vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    assert!(rx.try_recv().is_err());
+    app.stop_current_indexing();
+    assert!(!app.selection_activation_enabled());
+    let (responses, receiver) = mpsc::channel();
+    app.shell.indexing.rx = receiver;
+    app.restart_current_index();
+    let failed = app.shell.indexing.pending_request_id.unwrap();
+    responses
+        .send(IndexResponse::Failed {
+            request_id: failed,
+            error: "unavailable".into(),
+        })
+        .unwrap();
+    app.poll_index_response();
+    assert!(!app.selection_activation_enabled());
+    app.restart_current_index();
+    let request_id = app.shell.indexing.pending_request_id.unwrap();
+    responses
+        .send(IndexResponse::Batch {
+            request_id,
+            entries: vec![IndexEntry {
+                path: paths[1].clone(),
+                kind: EntryKind::dir(),
+                kind_known: true,
+            }],
+        })
+        .unwrap();
+    responses
+        .send(IndexResponse::Finished {
+            request_id,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+    app.poll_index_response();
+    gui.idle(&mut app);
+    assert!(app.selection_activation_enabled());
+    assert!(rx.try_recv().is_err());
+    gui.frame(
+        &mut app,
+        vec![
+            release_key(egui::Key::Enter, egui::Modifiers::NONE),
+            key_event(egui::Key::Enter, egui::Modifiers::NONE),
+        ],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(rx.try_recv().unwrap().paths, vec![paths[1].clone()]);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn history_open_paste_accept_in_one_frame() {
+    use egui::{Event, Key, Modifiers as M};
+    for paste in ["bet", "zzz"] {
+        for (accept, mods) in [(Key::Enter, M::NONE), (Key::J, M::CTRL), (Key::M, M::CTRL)] {
+            let scope = test_settings_scope("one-history");
+            let root = test_root("one-history");
+            let mut app = scope.app(root.clone(), 50, "item".into());
+            prepare(&mut app, &[root.join("item")]);
+            app.shell.runtime.emacs_keybindings_enabled = true;
+            app.shell
+                .runtime
+                .query_state
+                .query_history
+                .extend(["beta".into(), "alpha".into()]);
+            let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+            app.shell.worker_bus.action.tx = tx;
+            let mut gui = Gui::default();
+            gui.idle(&mut app);
+            gui.ctx
+                .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+            gui.frame(
+                &mut app,
+                vec![
+                    key_event(Key::R, M::CTRL),
+                    release_key(Key::R, M::CTRL),
+                    Event::Paste(paste.into()),
+                    key_event(accept, mods),
+                ],
+                M::NONE,
+            );
+            gui.idle(&mut app);
+            if paste == "bet" {
+                assert_eq!(app.shell.runtime.query_state.query, "beta");
+            } else {
+                assert!(app.shell.runtime.query_state.is_history_search_active());
+                assert_eq!(app.shell.runtime.query_state.query, "item");
+            }
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn help_open_and_close_consume_space_fallback() {
+    use egui::{Key, Modifiers as M};
+    let scope = test_settings_scope("help-space");
+    let mut app = scope.app(test_root("help-space"), 50, "item".into());
+    prepare(&mut app, &[]);
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    for _ in 0..2 {
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        gui.frame(
+            &mut app,
+            vec![key_event(Key::F1, M::NONE), key_event(Key::Space, M::NONE)],
+            M::NONE,
+        );
+        gui.frame(
+            &mut app,
+            vec![
+                release_key(Key::F1, M::NONE),
+                release_key(Key::Space, M::NONE),
+            ],
+            M::NONE,
+        );
+        assert_eq!(app.shell.runtime.query_state.query, "item");
+    }
+}
+
+#[test]
+fn activation_refresh_never_authorizes_an_interrupted_search_or_sort() {
+    for sort in [false, true] {
+        let scope = test_settings_scope("activation-interrupted");
+        let root = test_root("activation-interrupted");
+        let mut app = scope.app(root.clone(), 50, "beta".into());
+        prepare(&mut app, &[root.join("alpha")]);
+        let (tx, _index) = bounded_request_channel::<IndexRequest>(4);
+        app.shell.indexing.tx = tx;
+        let (tx, rx) = bounded_request_channel::<ActionRequest>(4);
+        app.shell.worker_bus.action.tx = tx;
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        app.shell.worker_bus.sort.in_progress = sort;
+        app.shell.search.set_in_progress(!sort);
+        app.restart_current_index();
+        gui.frame(
+            &mut app,
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert!(rx.try_recv().is_err());
+        app.stop_current_indexing();
+        assert!(!app.selection_activation_enabled());
+    }
+}
+#[test]
+fn activation_deferred_filter_survives_earlier_index_publication() {
+    let scope = test_settings_scope("activation-deferred");
+    let root = test_root("activation-deferred");
+    let mut app = scope.app(root.clone(), 50, "".into());
+    let stale = root.join("sub/old.txt");
+    prepare(&mut app, std::slice::from_ref(&stale));
+    let (tx, _index) = bounded_request_channel::<IndexRequest>(4);
+    app.shell.indexing.tx = tx;
+    app.request_index_refresh();
+    let request_id = app.shell.indexing.pending_request_id.unwrap();
+    app.shell.indexing.build.index.entries = vec![file_entry(stale.clone())];
+    app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+        request_id,
+        source: IndexSource::Walker,
+    });
+    app.shell.runtime.max_depth = crate::indexer::MaxDepth::limited(1).unwrap();
+    app.request_filter_refresh(false);
+    assert!(app.try_finish_active_index_after_pending_drain());
+    assert!(app.shell.indexing.pending_request_id.unwrap() > request_id);
+    assert_eq!(app.shell.runtime.results[0].0, stale);
+    assert!(!app.selection_activation_enabled());
+}
+
+#[test]
+fn activation_background_filelist_refresh_cannot_reenable_interrupted_results() {
+    let scope = test_settings_scope("activation-background");
+    let root = test_root("activation-background");
+    let mut app = scope.app(root.clone(), 50, "beta".into());
+    prepare(&mut app, &[root.join("alpha")]);
+    let (tx, _index) = bounded_request_channel::<IndexRequest>(4);
+    app.shell.indexing.tx = tx;
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(4);
+    app.shell.worker_bus.action.tx = tx;
+    app.shell.search.set_in_progress(true);
+    app.create_new_tab();
+    assert_eq!(app.shell.tabs.active_tab, 1);
+    assert!(app.shell.tabs.get(0).unwrap().search_in_progress);
+    app.request_background_index_refresh_for_tab(0);
+    app.switch_to_tab_index(0);
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    assert_eq!(app.shell.runtime.results[0].0, root.join("alpha"));
+    gui.frame(
+        &mut app,
+        vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        egui::Modifiers::NONE,
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(!app.selection_activation_enabled());
+}

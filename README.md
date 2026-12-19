@@ -95,7 +95,7 @@ If you confirm while editing the query, check the new results and press the key 
 
 Shift+Enter / Shift+double-click selects the original files in Explorer or Finder. Linux uses FileManager1 when available and otherwise opens the parent folder. Selected folders still open their contents. Multiple files in one folder are revealed together.
 
-Use `Apply` or `Cancel` to finish editing `Depth`. If sorting changes the selected target and the action is withheld, check the highlighted row and try again. Preview keeps your reading position per tab and follows the current row when shown again.
+Use `Apply` or `Cancel` to finish editing `Depth`. While search, filtering or sorting is pending or has failed, result rows cannot be opened. Check the highlighted row and try again once results settle. Enter and the toolbar still use explicit pins first. Double-click opens only the clicked row. Preview keeps your reading position per tab and follows the current row when shown again.
 
 ### Main Shortcuts
 

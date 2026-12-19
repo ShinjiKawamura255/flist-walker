@@ -54,6 +54,7 @@
 - 実装: `rust/src/query.rs`, `rust/src/search/mod.rs`, `rust/src/search/match_eval.rs`, `rust/src/search/cache.rs`, `rust/src/search/config.rs`, `rust/src/search/execute.rs`, `rust/src/search/rank.rs`, `rust/src/ui_model/highlight.rs`, `rust/src/app/cache.rs`, `rust/src/app/preview_flow.rs`
 
 - DES-004 Action Executor
+- GUI の `app/input/actions.rs` の `activate` で全経路の実行可否と対象を決める。フレーム開始時のタブと入力の所有者を保持し、描画中にモーダルが閉じても背後へ確定操作を渡さない。対象条件を変更するか未完了の検索や並べ替えを再索引で中断した時点で、次の索引要求番号をタブの検索状態に記録し、それより古い一覧からの実行を止める。要求は一度だけ送信し、実行直前の worker 側再検証を維持する。
 - Reveal leaf: `actions/reveal.rs` は認可済み親と全選択項目を受け取り、Windows の COM/PIDL、macOS の filesystem NSURL、Linux の percent-encoded file URI で各 OS API に渡す。Linux の bounded D-Bus 応答失敗は shared lifecycle に返し、再認可・freshness/cancel 確認後に親を通常 open する。GUI と CLI/TUI は同じ leaf を使用する。
 - 役割: UI の action intent、worker の root confinement、OS 固有の open/execute leaf を分離し、認可済み path だけが OS 境界へ到達する testable seam を保つ。
 - 役割補足: UI は同期 filesystem I/O を行わない `Reject` / `Defer` の字句的 precheck と trusted root を含む request 構築だけを担当する。`Defer` は許可を意味せず、worker の権威的な判定へ必ず送る。

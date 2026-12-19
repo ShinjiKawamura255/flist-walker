@@ -2,6 +2,12 @@ use super::super::{normalize_path_for_display, ActionRequest, FlistWalkerApp};
 use eframe::egui;
 use std::path::PathBuf;
 
+enum Activation {
+    Keyboard { editing: bool },
+    Toolbar,
+    ClickedRow(usize),
+}
+
 enum PaintTarget {
     ExistingPins,
     Selection,
@@ -14,10 +20,7 @@ impl FlistWalkerApp {
         row: usize,
         open_parent_for_files: bool,
     ) {
-        let Some((path, _)) = self.shell.runtime.results.get(row) else {
-            return;
-        };
-        self.execute_paths_with_options(vec![path.clone()], open_parent_for_files);
+        self.activate(Activation::ClickedRow(row), open_parent_for_files);
     }
 
     pub(in crate::app) fn selection_matches_paint(&mut self) -> bool {
@@ -87,24 +90,111 @@ impl FlistWalkerApp {
             .unwrap_or_default()
     }
 
-    /// 既定動作で選択 path を実行またはオープンする。
+    pub(in crate::app) fn activation_input_reserved(&self, ctx: &egui::Context) -> bool {
+        let updates = &self.shell.features.update.state;
+        self.query_composing(ctx)
+            || egui::Popup::is_any_open(ctx)
+            || self.shell.runtime.query_state.is_history_search_active()
+            || self.shell.ui.selection_inspector.is_some()
+            || self.shell.ui.help_open
+            || self.settings_dialog.is_open()
+            || self.shell.features.presets.picker.open
+            || self.current_filelist_dialog_kind().is_some()
+            || self.update_choice_visible()
+            || updates.previous_update_failure.is_some()
+            || updates.install_failure.is_some()
+            || updates.check_failure.is_some()
+    }
+
+    fn result_row_ready(&self) -> bool {
+        let floor = self.shell.runtime.query_state.activation_index_floor;
+        let current_catalog = floor == 0
+            || self
+                .shell
+                .runtime
+                .freshness
+                .as_ref()
+                .is_some_and(|s| s.request_id >= floor)
+            || (self.shell.indexing.build.live_results_only
+                && self
+                    .shell
+                    .indexing
+                    .pending_request_id
+                    .is_some_and(|id| id >= floor));
+        current_catalog
+            && !(self.shell.search.in_progress()
+                || self.shell.search.pending_request_id().is_some()
+                || self.active_entry_filter_pending()
+                || self.shell.worker_bus.sort.in_progress
+                || self.shell.runtime.query_state.sort_failed
+                || self.current_search_error().is_some())
+    }
+
+    fn activation_ready(&self, clicked_row: bool) -> bool {
+        !self.shell.ui.activation.as_ref().is_some_and(|frame| {
+            frame.blocked || frame.consumed || frame.source_tab != self.current_tab_id()
+        }) && ((!clicked_row && !self.shell.runtime.pinned_paths.is_empty())
+            || self.result_row_ready())
+    }
+
+    pub(in crate::app) fn row_activation_enabled(&self) -> bool {
+        self.activation_ready(true)
+    }
+
+    pub(in crate::app) fn selection_activation_enabled(&self) -> bool {
+        self.activation_ready(false)
+    }
+
     pub(in crate::app) fn execute_selected(&mut self) {
-        self.execute_selected_with_options(false);
+        self.activate(Activation::Toolbar, false);
     }
 
-    /// Enter 系アクション用に file は親フォルダオープンへ切り替えられる実行入口。
-    pub(in crate::app) fn execute_selected_for_activation(&mut self, open_parent_for_files: bool) {
-        self.execute_selected_with_options(open_parent_for_files);
+    #[cfg(test)]
+    pub(in crate::app) fn execute_selected_for_activation(&mut self, reveal: bool) {
+        self.activate_from_key(reveal, false);
     }
 
-    /// worker dispatch と root 外 path ガードを含めて action を起動する。
-    pub(in crate::app) fn execute_selected_with_options(&mut self, open_parent_for_files: bool) {
-        let paths = self.selected_paths();
-        self.execute_paths_with_options(paths, open_parent_for_files);
+    pub(super) fn activate_from_key(&mut self, reveal: bool, editing: bool) {
+        self.activate(Activation::Keyboard { editing }, reveal);
     }
 
-    /// Both row activation and pinned batch activation retain the same authorization/worker path.
-    fn execute_paths_with_options(&mut self, paths: Vec<PathBuf>, open_parent_for_files: bool) {
+    // The sole request boundary. A key observes PINs at its position in the
+    // event stream. Pointer gestures must still belong to the same paint.
+    fn activate(&mut self, activation: Activation, open_parent_for_files: bool) {
+        let ready = self.activation_ready(matches!(activation, Activation::ClickedRow(_)));
+        if let Some(frame) = self.shell.ui.activation.as_mut() {
+            frame.consumed = true;
+        }
+        if !ready || matches!(activation, Activation::Keyboard { editing: true }) {
+            self.set_notice("Check the new results and confirm again.");
+            return;
+        }
+        if !matches!(activation, Activation::Keyboard { .. })
+            && self.shell.ui.activation.is_some()
+            && self.shell.ui.frame_pin_revision != self.shell.ui.pin_revision
+        {
+            return;
+        }
+        let paths = match activation {
+            Activation::ClickedRow(row) => {
+                let Some(_) = self.shell.runtime.results.get(row) else {
+                    return;
+                };
+                if self.shell.ui.activation.is_some()
+                    && (self.shell.runtime.current_row != Some(row)
+                        || !self.row_destination_matches_paint())
+                {
+                    return;
+                }
+                vec![self.shell.runtime.results[row].0.clone()]
+            }
+            Activation::Keyboard { .. } | Activation::Toolbar => {
+                if !self.selection_matches_paint() {
+                    return;
+                }
+                self.selected_paths()
+            }
+        };
         if paths.is_empty() {
             return;
         }

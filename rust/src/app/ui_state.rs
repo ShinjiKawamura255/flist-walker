@@ -16,7 +16,15 @@ pub(super) struct QueryPreedit {
     pub(super) history_dirty_since: Option<Instant>,
 }
 
+#[derive(Default)]
+pub(super) struct ActivationFrame {
+    pub(super) source_tab: Option<u64>,
+    pub(super) blocked: bool,
+    pub(super) consumed: bool,
+}
+
 pub(super) struct RuntimeUiState {
+    pub(super) activation: Option<ActivationFrame>,
     pub(super) search_assist: super::search_assist::SearchAssist,
     pub(super) selection_inspector: Option<super::selection_ux::SelectionInspector>,
     // Invalidate held toolbar actions without copying every pinned path.
@@ -69,6 +77,7 @@ impl RuntimeUiState {
             selection_inspector: None,
             pin_revision: 0,
             frame_pin_revision: 0,
+            activation: None,
             painted_selection: None,
             painted_rows: Vec::new(),
             pending_tab_edits: None,

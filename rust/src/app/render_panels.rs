@@ -794,9 +794,15 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
     let modifier_pin = pins_with(click_modifiers);
     let mut clicked_row: Option<usize> = None;
     let mut pin_path = None;
-    type RowTarget = (u64, std::path::PathBuf);
+    type RowTarget = (u64, std::path::PathBuf, u64);
     let press_id = egui::Id::new("result-press");
     let click_id = egui::Id::new("result-first-click");
+    // A gesture spanning a blocked frame cannot become a fresh double click.
+    if !app.row_activation_enabled() {
+        ui.ctx().data_mut(|data| {
+            data.remove::<RowTarget>(click_id);
+        });
+    }
     let pressed_at = ui.input(|i| {
         i.events.iter().find_map(|event| match event {
             egui::Event::PointerButton {
@@ -821,7 +827,7 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     .painted_rows
                     .iter()
                     .find(|row| row.rect.contains(pos))
-                    .map(|row| (*tab, row.path.clone()))
+                    .map(|row| (*tab, row.path.clone(), app.shell.ui.pin_revision))
             });
         ui.ctx().data_mut(|data| {
             data.remove::<(RowTarget, bool)>(press_id);
@@ -923,8 +929,10 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 clicked_row = Some(i);
                 // A double click must resolve to the same tab and path at
                 // both clicks, even if the row index and widget ID survived.
-                let matches = |(tab, pressed): &RowTarget| {
-                    Some(*tab) == app.current_tab_id() && *pressed == path
+                let matches = |(tab, pressed, revision): &RowTarget| {
+                    Some(*tab) == app.current_tab_id()
+                        && *pressed == path
+                        && *revision == app.shell.ui.pin_revision
                 };
                 let (verified, first_matches) = ui.ctx().data_mut(|data| {
                     let first_matches = data
@@ -936,7 +944,8 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     let verified = pressed
                         .as_ref()
                         .is_some_and(|(target, pin)| matches(target) && *pin == modifier_pin);
-                    if !double_clicked && !modifier_pin && verified {
+                    if !double_clicked && !modifier_pin && verified && app.row_activation_enabled()
+                    {
                         if let Some((target, _)) = pressed {
                             data.insert_temp(click_id, target);
                         }

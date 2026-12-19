@@ -305,7 +305,7 @@ impl FlistWalkerApp {
                 self.sync_active_tab_state();
                 self.mark_ui_state_dirty();
                 self.persist_ui_state_now();
-                self.request_index_refresh();
+                self.request_filter_refresh(false);
             }
             FilterValue::Ignore(enabled) => {
                 self.shell.ui.ignore_list_enabled = enabled;

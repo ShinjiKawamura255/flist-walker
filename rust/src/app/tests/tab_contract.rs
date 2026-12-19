@@ -7,6 +7,7 @@ use crate::app::tab_state::{
 fn query_payload_swap_preserves_every_tab_field_and_allocation_but_keeps_global_state() {
     fn query_payload(label: &str) -> TabQueryState {
         TabQueryState {
+            activation_index_floor: 17,
             sort_failed: true,
             search_error: Some((format!("{label}["), format!("{label}エラー"))),
             query: format!("{label}検索🙂"),
@@ -183,6 +184,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
     index_state.search_resume_pending = true;
     index_state.search_rerun_pending = false;
     let query_state = TabQueryState {
+        activation_index_floor: 15,
         sort_failed: false,
         search_error: None,
         query: "tab-contract".to_string(),

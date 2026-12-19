@@ -76,16 +76,17 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn handle_help_dialog_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        if !self.shell.ui.help_open {
-            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
-                self.shell.ui.help_open = true;
-                return true;
-            }
+        let toggle = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1));
+        let close = if self.shell.ui.help_open {
+            toggle || self.consume_gui_cancel(ctx)
+        } else if toggle {
+            self.shell.ui.help_open = true;
+            false
+        } else {
             return false;
-        }
-
-        let close = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F1))
-            || self.consume_gui_cancel(ctx);
+        };
+        self.shell.ui.prev_space_down = ctx.input(|input| input.key_down(egui::Key::Space));
+        // The opening frame is modal too. Keep text and IME off the editor.
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 !matches!(

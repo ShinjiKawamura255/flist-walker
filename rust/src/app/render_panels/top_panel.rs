@@ -346,7 +346,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 app.sync_active_tab_state();
                 app.mark_ui_state_dirty();
                 app.persist_ui_state_now();
-                app.request_index_refresh();
+                app.request_filter_refresh(false);
             }
             let depth_label = app.shell.runtime.max_depth.value().map_or_else(
                 || "Depth: All".to_string(),
@@ -410,7 +410,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     app.sync_active_tab_state();
                     app.mark_ui_state_dirty();
                     app.persist_ui_state_now();
-                    app.request_index_refresh();
+                    app.request_filter_refresh(false);
                 }
             } else if cancel_depth {
                 egui::Popup::close_id(ui.ctx(), depth_popup_id);
@@ -665,13 +665,18 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 let uses_selection = matches!(label, "Open / Execute" | "Copy Path(s)");
                 if uses_selection {
                     // Several repaints can occur between pressing and releasing the button.
+                    type ToolbarPress = (Option<u64>, Option<Option<(u64, Option<std::path::PathBuf>)>>, usize, u64);
                     let press = response.id.with("pressed-selection");
-                    let targets = |tab, revision| (
+                    let targets = |tab, revision| -> ToolbarPress { (
                         tab,
                         (count == 0).then(|| app.shell.ui.painted_selection.clone()),
                         count,
                         revision,
-                    );
+                    ) };
+                    if label == "Open / Execute" && !app.selection_activation_enabled() {
+                        ui.data_mut(|data| data.remove::<ToolbarPress>(press));
+                        continue;
+                    }
                     if ui.input(|i| i.pointer.primary_pressed())
                         && (response.is_pointer_button_down_on() || response.clicked())
                     {
@@ -688,6 +693,13 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     }
                 }
                 if !response.clicked() {
+                    continue;
+                }
+                // egui turns repeated Space on a focused button into clicks.
+                if label == "Open / Execute" && !response.clicked_by(egui::PointerButton::Primary)
+                    && ui.input(|i| i.events.iter().any(|e| matches!(e,
+                        egui::Event::Key { key: egui::Key::Space, pressed:true, repeat:true, .. })))
+                {
                     continue;
                 }
                 if uses_selection && !app.selection_matches_paint() {
