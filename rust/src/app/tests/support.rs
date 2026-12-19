@@ -1,7 +1,90 @@
 use super::{egui, FlistWalkerApp, PathBuf};
+use crate::app::PendingSettingsOperation;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub(super) fn wait_for_settings_settlement(
+    deadline: Instant,
+    mut poll_pending: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
+    mut idle: impl FnMut(),
+) -> bool {
+    loop {
+        // A poll that already consumed the response settles the wait, even
+        // at the deadline. The caller still checks the actual save outcome.
+        if !poll_pending() {
+            return true;
+        }
+        if now() >= deadline {
+            return false;
+        }
+        idle();
+    }
+}
+
+fn commit_watchdog(operation: &PendingSettingsOperation) -> Duration {
+    // commit_settings_with_writer replaces saved roots, then UI state.
+    // Allow the same bounded I/O budget per file, with no deadline resets.
+    let per_file = Duration::from_secs(2);
+    match operation {
+        PendingSettingsOperation::RootList { .. } => per_file * 2,
+        PendingSettingsOperation::DefaultRoot => per_file,
+    }
+}
+
+pub(super) fn settle_settings_commit(app: &mut FlistWalkerApp) {
+    let request = app
+        .shell
+        .features
+        .root_browser
+        .pending_settings_commit
+        .as_ref()
+        .expect("expected a settings commit");
+    let id = request.request_id;
+    let budget = commit_watchdog(&request.operation);
+    let settled = wait_for_settings_settlement(
+        Instant::now() + budget,
+        || {
+            app.poll_settings_commit_response();
+            app.settings_commit_in_progress()
+        },
+        Instant::now,
+        || std::thread::sleep(Duration::from_millis(1)),
+    );
+    assert!(
+        settled,
+        "settings commit {id} still pending after {budget:?}"
+    );
+}
+
+#[test]
+fn tc_167_root_list_wait_observes_two_writes_and_rejects_missing_completion() {
+    let start = Instant::now();
+    let budget = commit_watchdog(&PendingSettingsOperation::RootList {
+        roots: Vec::new(),
+        default_root: None,
+        close_on_success: true,
+    });
+    let deadline = start + budget;
+    let mut pending = [true, false].into_iter();
+    assert!(wait_for_settings_settlement(
+        deadline,
+        || pending.next().unwrap(),
+        || start + Duration::from_millis(2750),
+        || {},
+    ));
+    assert!(!wait_for_settings_settlement(
+        deadline,
+        || true,
+        || start + Duration::from_secs(4),
+        || panic!("wait continued past both write budgets"),
+    ));
+    assert_eq!(
+        commit_watchdog(&PendingSettingsOperation::DefaultRoot),
+        Duration::from_secs(2)
+    );
+}
 
 pub(crate) fn test_root(name: &str) -> PathBuf {
     static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
