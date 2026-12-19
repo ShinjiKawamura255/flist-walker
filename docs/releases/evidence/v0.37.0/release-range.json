@@ -1,0 +1,342 @@
+{
+  "previous": "fe9a279a41be0c9463c1419b85ab5cbd33224ff6",
+  "source": "dd465e6eb34d2e5b11f05966c3d5feef8a0b2f78",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/fe9a279a41be0c9463c1419b85ab5cbd33224ff6...dd465e6eb34d2e5b11f05966c3d5feef8a0b2f78",
+  "commits": [
+    {
+      "sha": "cbd6709b0b6c94109615272d2e593fc2930594e4",
+      "subject": "Record v0.36.1 publication, verification scope and signed downloads",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "e6491c4713c8cd4fc189b950b9c3a9df2ee2122d",
+      "subject": "Keep scheduled FileList updates running in the background and show check times",
+      "classification": "Added / Changed – scheduled updates and permissions"
+    },
+    {
+      "sha": "d3008384b4ffe63f4389fad28544c3c24cd043c5",
+      "subject": "Harden Windows updater registration and publish only synced acknowledgements",
+      "classification": "Fixed / Security – updater activation, opt-out and recovery"
+    },
+    {
+      "sha": "dc196101aba14f75afaf3dbc521c9aeab62c15b5",
+      "subject": "docs: connect product use cases to change review and GUI validation",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "a73bbdf28a023fd2b9bd6f49301e5d1c339bb61a",
+      "subject": "Guard GUI actions and ordered PIN navigation against unseen targets and popup input",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "c00b764328226d2d6cd94d810bc1563a89f05e03",
+      "subject": "Explicitly unlock the FileList transaction guard across inherited descriptors",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "71ea1cee051dba81906560ca9c78ced8d29abd06",
+      "subject": "Honor terminal cancellation and current results, explain hidden pins and reject incomplete walks",
+      "classification": "Changed / Fixed – terminal activation, paths, totals and output"
+    },
+    {
+      "sha": "798b2cb5a0f6942df4bfb47366379a5ce2b39b7c",
+      "subject": "Preserve unresolved update recovery, report verified rollback and honor CLI opt-out",
+      "classification": "Fixed / Security – updater activation, opt-out and recovery"
+    },
+    {
+      "sha": "3d71521d7486bc98917b5c5ac75e72a529e45467",
+      "subject": "Verify writer permissions and explain delayed, paused or superseded checks",
+      "classification": "Added / Changed – scheduled updates and permissions"
+    },
+    {
+      "sha": "a3934a45d89a2d417bf5057bc3575f7b63a274a0",
+      "subject": "Separate creation walks from search and restrict list overrides to descendant scopes",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "e9f137d43dcc8eb718a038d944f70f5eb47073ff",
+      "subject": "Explain separate query history and session snapshot settings",
+      "classification": "Changed / Fixed – settings, query semantics, saved roots and presets"
+    },
+    {
+      "sha": "48ff8ba60e30e0899c55073a43b6f35352504b1f",
+      "subject": "Track preview position by tab and document and revalidate on return",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "f0e36e98ddf62f7f3d373eead495e2aab73fc80e",
+      "subject": "Enforce FileList presets through worker dispatch and keep ignore overrides per tab",
+      "classification": "Changed / Fixed – settings, query semantics, saved roots and presets"
+    },
+    {
+      "sha": "e7d175adb71f2d927142bf953dcae9eea6e39236",
+      "subject": "Document source, selection, persistence and recovery behavior across entry points",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "9f1764bb3a54eb24a854e36298c038d53d49d53d",
+      "subject": "Block manual replacement guidance when another updater owns the installation",
+      "classification": "Fixed / Security – updater activation, opt-out and recovery"
+    },
+    {
+      "sha": "ec555efed3ee82247e634af0cbcaacd17c5b5f25",
+      "subject": "Preserve the first parallel scan error when siblings cancel",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "5f8d1609a1e6ab9c78f81685f4659e0e6cc44b74",
+      "subject": "Isolate popup and IME input and copy only painted result paths",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "5898603921ec87aee1743e238aa332cf06d1f9dd",
+      "subject": "Keep FileList hierarchy and preset kinds consistent across reads and tabs",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "cd11497bc98908854544d3d07f2e94e5cdf9d6bf",
+      "subject": "Preserve shared scan pauses and allow revocation with damaged check records",
+      "classification": "Added / Changed – scheduled updates and permissions"
+    },
+    {
+      "sha": "410eba60eebf41a9055ee997f109613d0717c801",
+      "subject": "Reject lossy presets and retain TUI selection and visible path endings",
+      "classification": "Changed / Fixed – terminal activation, paths, totals and output"
+    },
+    {
+      "sha": "035ab970eb46cfa2cb494caa6ba4d83600819113",
+      "subject": "Honor startup update opt-out without rewriting saved preferences",
+      "classification": "Fixed / Security – updater activation, opt-out and recovery"
+    },
+    {
+      "sha": "1445f0c84f09e593e75ec0d49ae8c156ca93d145",
+      "subject": "Apply GUI confirmation before later PIN edits and isolate history shortcuts",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "b282567185373a3e317a94dde832019643dd4dc3",
+      "subject": "Reject special preview files and validate complete encoding samples",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "a6f7131a90af5ab0bb59ef1b0b5549b0dac92ace",
+      "subject": "Keep diagnostics off CLI path output",
+      "classification": "Changed / Fixed – terminal activation, paths, totals and output"
+    },
+    {
+      "sha": "0c07cd675f5ce2b856a2cff6c37eefe384bdad07",
+      "subject": "Advertise TUI history only when available",
+      "classification": "Changed / Fixed – terminal activation, paths, totals and output"
+    },
+    {
+      "sha": "a918bf2cbf4a75d67b00b367e7258d0172845671",
+      "subject": "Point startup recovery errors to preservation instructions",
+      "classification": "Fixed / Security – updater activation, opt-out and recovery"
+    },
+    {
+      "sha": "61f54e7b5c229d372f2783cad55793635d4b438a",
+      "subject": "Wait for the owned settings writer before TC-216 reads the tab snapshot",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "1093806220003ab282a60fd1df4ca27b0b7a6ef0",
+      "subject": "Guard GUI activation across edits, key repeats and unfinished result changes",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "3b2a4db0b5823bdd9e9f062409d9df6282865dab",
+      "subject": "Disambiguate clipped terminal paths and show the total match count",
+      "classification": "Changed / Fixed – terminal activation, paths, totals and output"
+    },
+    {
+      "sha": "70df96d32a613a7ecc477376004b723b2d39c4c4",
+      "subject": "Retain the interval draft on unchanged lists after lock contention",
+      "classification": "Added / Changed – scheduled updates and permissions"
+    },
+    {
+      "sha": "cb898a7a7bc9e8e67ad19ff78464fe29a930ead0",
+      "subject": "Recognize Latin words following an ASCII preview within the initial sample",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "ea880b76fe831eeecc21029e9e203c4a0f4e717d",
+      "subject": "Exercise query edits individually on platforms with one matching shortcut",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "25fced84471d8c589178532896ee8575118cc4a3",
+      "subject": "Identify nearby and distant path differences before shortening visible results",
+      "classification": "Changed / Fixed – terminal activation, paths, totals and output"
+    },
+    {
+      "sha": "5c2ef653092626e7a12b269ebd0dc3f7c14595a0",
+      "subject": "Stage adaptive LZ4 FileList blocks and preserve file kind hints across cache reads",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "b582aad3657d63dc60a46437e9b975b12c6a9607",
+      "subject": "Keep exact root paths and validate regexes before changing saved searches",
+      "classification": "Changed / Fixed – settings, query semantics, saved roots and presets"
+    },
+    {
+      "sha": "50328e97528b591a3ad26e3a057c3d48f174c172",
+      "subject": "Respect GUI event order for navigation, edits, activation and clipboard targets",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "62fadf458e2477dcc616738d8897f55c72b5bf68",
+      "subject": "Block selection and actions until the terminal can display a result row",
+      "classification": "Changed / Fixed – terminal activation, paths, totals and output"
+    },
+    {
+      "sha": "9b7b0cbff089d61cec39709196fec6d9b9ae09d3",
+      "subject": "Carry split CRLF and comment terminators across preview pages",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "6ed84969918a09183681b7cc55568c3449d902c5",
+      "subject": "Exclude root management aliases without losing staged FileList kind hints",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "3b67af065a07403667505e1882c499fd1fa9ac92",
+      "subject": "Avoid preview ledger contention when retiring index resources during preset changes",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "f326a80cf0276dd5c23dc1f8604526dd5627e269",
+      "subject": "Map the ten regression scenarios to their contract tests",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "bd63966265282820ff76bf1206dc08a356496772",
+      "subject": "Bind GUI activation to painted targets and preserve edits across repeated tab switches",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "2fd0f9f2e234ffe513758ce8134bcff0ff6e9ecc",
+      "subject": "Bind FileList permissions to inspected roots and keep nested path selection stable",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "b98fe13d8bbc4f1b4af3b6ff52271074613ba412",
+      "subject": "Match kana voicing consistently and preserve relative match spans and catalog identity",
+      "classification": "Changed / Fixed – settings, query semantics, saved roots and presets"
+    },
+    {
+      "sha": "43ae429e959a85894557b5fb8639b9e5689786bc",
+      "subject": "Verify the full decoder sample and carry lexer state across preview boundaries",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "cf54e1fe4edd32ec2073ac6329e72ffb41df09a2",
+      "subject": "Clarify history and tab settings and link the regression scenarios",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "a78204eed387d8049fb1eea6f097d1cfed158c5d",
+      "subject": "Keep result activation, tab edits and update prompts on their owning surface",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "ba1252840b9efbf9205c6b963c2796c954178f0e",
+      "subject": "Match anchored terms in one field and reject explicit preset queries",
+      "classification": "Changed / Fixed – settings, query semantics, saved roots and presets"
+    },
+    {
+      "sha": "d0b5835a7862bded8e3191828aea0bdbe5d64190",
+      "subject": "Exclude root rows after FileList projection and explain cancelled worker waits",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "0e97a5a279707d658f623250a2cfd5f9c74995dd",
+      "subject": "Keep truncated UTF-8 pages and YAML apostrophes from corrupting previews",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "e7858e191060bf306c0d27ab15b929dc94326317",
+      "subject": "Map input, search, index and preview boundaries to regression tests",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "ecb48305f57ecb3942ff8537afcc3d8cefe0ff06",
+      "subject": "Authorize GUI actions once against the painted target and current search state",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "faa3d3deb1384d8b8139acd42e6d656f3c5e7a43",
+      "subject": "Validate saved searches and preserve exact counts, quotes and folder highlighting",
+      "classification": "Changed / Fixed – settings, query semantics, saved roots and presets"
+    },
+    {
+      "sha": "faf4ff8f5369f23e444a7f45d8211b98704ce287",
+      "subject": "Constrain nested FileLists and distinguish directories and recent leases",
+      "classification": "Fixed / Security – FileList traversal, coordination, identity and cache"
+    },
+    {
+      "sha": "89b8ef3c27098020d36e8919ae12b384c931b0ce",
+      "subject": "Preserve config permissions, links and unknown values during startup",
+      "classification": "Changed / Fixed – settings, query semantics, saved roots and presets"
+    },
+    {
+      "sha": "79df9d72a7f32a08fc21ebdc6f4ca6a75be55612",
+      "subject": "Account for prefetched bytes and continue comments and strings across pages",
+      "classification": "Changed / Fixed – preview position, encoding, page boundaries and copy"
+    },
+    {
+      "sha": "c25805ebc5a2060364cc5b04b80f87ee2dc9445f",
+      "subject": "Link input, configuration, search and FileList contracts to regression cases",
+      "classification": "Internal – previous release record and review, regression and documentation links"
+    },
+    {
+      "sha": "137d257b56e27dc7abae4ce6ef66805cab6232ba",
+      "subject": "Keep early PIN and preview failure input off stale GUI targets",
+      "classification": "Fixed – result, popup and PIN ownership"
+    },
+    {
+      "sha": "38de745bb9f7ea9cd8f6acb7b5a505259827263c",
+      "subject": "Keep FileList writes, selections, preview copies and preset saves bound to their targets",
+      "classification": "Fixed / Security – file writes, selection and copy, preset target"
+    },
+    {
+      "sha": "83e3037b00a6113fbc3ba6d5a22b9a9d1d91b5c7",
+      "subject": "Preserve distinct FileList subtrees across renames and protect unreadable saved roots",
+      "classification": "Fixed – renamed directory and damaged saved roots"
+    },
+    {
+      "sha": "cab2c995eb050ced52484f8d236e15fa64a39863",
+      "subject": "Show tab protection and accent choices in a stable three-by-three menu",
+      "classification": "Changed – tab protection and color menu"
+    },
+    {
+      "sha": "670aea3d0a2e4824a0bc60b1b4c3e3d46e9d4cf8",
+      "subject": "Track fast tab drags through release and cancel conflicting input",
+      "classification": "Fixed – fast tab drag and simultaneous close"
+    },
+    {
+      "sha": "192b75690a01a96f92854c1c3e22d8a928cec18e",
+      "subject": "Isolate concurrent preview syntax fixtures within a clock tick",
+      "classification": "Internal – independent preview syntax fixtures"
+    },
+    {
+      "sha": "9fd7d600fd447ea17dac07347331ee417809d10f",
+      "subject": "Resolve fast tab drag ownership at the original press position",
+      "classification": "Fixed – press ownership across frame boundaries"
+    },
+    {
+      "sha": "b9d91bcbb4640a36a02bfb31922be8137fd7e773",
+      "subject": "Prepare v0.37.0 and verify updates from v0.36.1",
+      "classification": "Internal – release preparation and previous manifest capability checks"
+    },
+    {
+      "sha": "e6dae88455b4bfb33c74403b1e0f597d6f76115c",
+      "subject": "Separate first persistence write results from TC-168 flush timing",
+      "classification": "Internal – observe the first TC-168 write result before timing Flush"
+    },
+    {
+      "sha": "dd465e6eb34d2e5b11f05966c3d5feef8a0b2f78",
+      "subject": "Observe both files in saved root commit tests",
+      "classification": "Internal – verify both saved-root commit files and bounded completion"
+    }
+  ]
+}
