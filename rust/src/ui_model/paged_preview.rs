@@ -543,7 +543,9 @@ impl PagedTextPreview {
         max_new_bytes: usize,
         canceled: &dyn Fn() -> bool,
     ) -> Result<(), PreviewPageError> {
-        let mut page_read = 0usize;
+        // Bytes prefetched past the preceding line limit are part of
+        // this page, even though they no longer require a read.
+        let mut page_read = self.cursor.pending_raw.len() - self.cursor.pending_index;
         let mut added_lines = 0usize;
         let mut decoded_count = 0usize;
         let mut suspicious_count = 0usize;
@@ -1567,6 +1569,26 @@ mod tests {
             Err(PreviewPageError::Changed)
         ));
         fs::remove_file(path).expect("cleanup fixture");
+    }
+
+    #[test]
+    fn page_budget_includes_unconsumed_read_ahead() {
+        for first in [
+            "a\n".repeat(100),
+            format!("{}{}\n", "a\n".repeat(99), "a".repeat(3897)),
+        ] {
+            let chunk = format!("{}\n", "a".repeat(1023)).repeat(256);
+            let path = fixture("carry", format!("{first}{chunk}\0").as_bytes());
+            let initial = PagedTextPreview::initial(&path, &|| false).unwrap();
+            let more = initial.read_more(&path, &|| false).unwrap();
+            assert_eq!(more.body().len() - initial.body().len(), 256 * 1024);
+            assert_eq!(more.state(), PreviewPageState::More);
+            assert!(matches!(
+                more.read_more(&path, &|| false),
+                Err(PreviewPageError::Binary)
+            ));
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

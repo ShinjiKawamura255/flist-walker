@@ -73,6 +73,7 @@ pub struct SyntaxSpan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Normal,
+    LineComment,
     BlockComment,
     HtmlComment,
     Quoted(u8),
@@ -140,6 +141,15 @@ impl SyntaxHighlight {
             }
             let start = i;
             match self.mode {
+                Mode::LineComment => {
+                    if let Some(n) = bytes[i..].iter().position(|b| *b == b'\n') {
+                        i += n;
+                        self.mode = Mode::Normal;
+                    } else {
+                        i = bytes.len();
+                    }
+                    self.push(start..i, SyntaxTokenKind::Comment);
+                }
                 Mode::BlockComment | Mode::HtmlComment => {
                     let end = if self.mode == Mode::BlockComment {
                         b"*/".as_slice()
@@ -193,6 +203,11 @@ impl SyntaxHighlight {
                             }
                             i += 2;
                             continue;
+                        }
+                        if triple && bytes.len() - i < 3 && bytes[i..].iter().all(|b| *b == quote) {
+                            self.push(start..i, SyntaxTokenKind::String);
+                            self.parsed_bytes = i;
+                            return;
                         }
                         if triple && bytes[i..].starts_with(&[quote, quote, quote]) {
                             i += 3;
@@ -334,11 +349,7 @@ impl SyntaxHighlight {
                         i += 2;
                         self.push(start..i, SyntaxTokenKind::Comment);
                     } else if is_line_comment(language, &bytes[i..]) {
-                        i = bytes[i..]
-                            .iter()
-                            .position(|b| *b == b'\n')
-                            .map_or(bytes.len(), |n| i + n);
-                        self.push(start..i, SyntaxTokenKind::Comment);
+                        self.mode = Mode::LineComment;
                     } else if is_preprocessor(language) && line_start && bytes[i] == b'#' {
                         i = bytes[i..]
                             .iter()
@@ -454,7 +465,7 @@ impl SyntaxHighlight {
     pub fn finish(&mut self, body: &str) {
         let bytes = body.as_bytes();
         match self.mode {
-            Mode::Quoted(_) => {
+            Mode::Quoted(_) | Mode::Triple(_) => {
                 self.push(self.parsed_bytes..bytes.len(), SyntaxTokenKind::String);
                 self.parsed_bytes = bytes.len();
             }
@@ -1006,6 +1017,36 @@ mod tests {
             span.kind == SyntaxTokenKind::Column(1)
                 && &eof_source[span.range.start as usize..span.range.end as usize] == "\"x\""
         }));
+    }
+
+    #[test]
+    fn continuing_line_comment_and_triple_quote_keep_following_keywords() {
+        for (language, prefix, rest) in [
+            (SyntaxLanguage::Rust, "// abc", "\"\nfn main() {}"),
+            (
+                SyntaxLanguage::Python,
+                "x = \"\"\"abc\"",
+                "\"\"\nif True: pass",
+            ),
+            (
+                SyntaxLanguage::Python,
+                "x = \"\"\"abc\"\"",
+                "\"\nif True: pass",
+            ),
+        ] {
+            let body = format!("{prefix}{rest}");
+            let mut syntax = SyntaxHighlight::new(language);
+            syntax.append(prefix, &|| false);
+            syntax.append(&body, &|| false);
+            syntax.finish(&body);
+            assert!(
+                syntax
+                    .spans()
+                    .iter()
+                    .any(|span| span.kind == SyntaxTokenKind::Keyword),
+                "{language:?}"
+            );
+        }
     }
 
     #[test]
