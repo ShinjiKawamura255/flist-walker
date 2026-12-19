@@ -132,6 +132,7 @@
 - MUST: `Apply` / `OK` と `Set as default` は filesystem write と path canonicalize を persistence worker へ委譲し、UI frame は完了を待ってはならない。保存成功を受信してから live saved-root/default-root state と成功 notice を更新し、保存失敗または request identity 不一致では live state を維持して理由を表示する。`Manage list` の draft と管理ウィンドウは失敗後も再試行できる状態で保持する。
 - SHOULD: タブ復元時は active tab のみ起動直後に Loading とし、background tab は Dormant のまま初回 activate 時に遅延 load する。
 - MUST: 起動時復元された background tab は初回 activate まで index/search 候補を構築しない。初回 activate した generation は Active mailbox として Warm より先に処理し、Warm の Full data lane や stale terminal によって開始・応答適用を待たせてはならない。
+- タブのタイトルからドラッグした場合は、移動とボタンの解放が同じ描画フレームに届いても、解放位置で並べ替える。解放後のポインター移動で移動先を変えない。操作中にフォーカスを失った場合や、同じフレームで[タブのショートカットを受理した場合](../../rust/src/app/tests/ux_contracts.rs)は並べ替えを取り消す（[短いドラッグの回帰試験](../../rust/src/app/tests/text_geometry.rs)、GSM-007）。
 - 右クリックしたタブのメニュー上段には、閉じた鍵と「Protect tab」または開いた鍵と「Unprotect tab」を全幅のボタンに表示する。下段の「Tab Color」は既存8色と右下の「No color」を等寸の3列×3行に並べ、現在の選択にチェックと太枠を表示する。選択すると対象タブだけに反映して閉じる。色の変更・解除と保護は独立し、非アクティブなタブを編集してもタブを切り替えない（[メニュー描画・操作試験](../../rust/src/app/tests/text_geometry.rs)、GSM-007）。
 - MUST: タブの右クリックメニューで `Protect tab` を選ぶと × を鍵に替え、`Unprotect tab` を選ぶまで中クリックや閉じるショートカットでも閉じない。保護を解除すると、そのタブの保護案内だけを消し、別の通知は残す（[回帰テスト](../../rust/src/app/tests/session_restore.rs)）。保護はタブごとに設定し、並べ替えやセッション復元で維持する。新規タブと旧形式のタブは未保護とする。ウィンドウの終了、タブ復元設定、検索結果の PIN 操作には影響しない（TC-040）。
 - タブ復元が無効のとき、未保護のタブを保護する操作ごとに一度、保護は今回の起動中に限られることと設定名 `Restore previous tabs` を案内する。復元設定は変更しない（[保護通知の試験](../../rust/src/app/tests/session_restore.rs)）。

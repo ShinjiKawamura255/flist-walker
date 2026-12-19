@@ -3001,3 +3001,51 @@ fn activation_edit_then_pin_does_not_capture_the_pre_edit_row() {
     assert_eq!(app.shell.runtime.query_state.query, "beta");
     assert!(app.shell.runtime.pinned_paths.is_empty());
 }
+
+#[test]
+fn tab_drag_cannot_retarget_a_neighbor_when_a_shortcut_closes_the_source() {
+    use egui::{Event, Modifiers as M};
+    for edit in [false, true] {
+        let scope = test_settings_scope("close-and-drag");
+        let mut app = scope.app(
+            test_root("close-and-drag").join("Reports"),
+            30,
+            String::new(),
+        );
+        app.create_new_tab();
+        app.create_new_tab();
+        app.switch_to_tab_index(0);
+        app.shell.runtime.ctrl_w_deletes_word_in_query = false;
+        let ids = [1, 2].map(|i| app.shell.tabs.get(i).unwrap().id);
+        let mut gui = Gui::default();
+        gui.idle(&mut app);
+        let out = gui.idle(&mut app);
+        let start = maybe_text_rect(&out, |s| s == "Reports").unwrap().center();
+        let end = start + egui::vec2(220., 0.);
+        gui.ctx
+            .memory_mut(|m| m.request_focus(app.shell.ui.query_input_id));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: M::NONE,
+        };
+        let mut events = vec![Event::PointerMoved(start), button(start, true)];
+        if edit {
+            events.push(Event::Text("q".into()));
+        }
+        events.extend([
+            key_event(egui::Key::W, gui_shortcut_modifiers(false) | M::COMMAND),
+            Event::PointerMoved(end),
+            button(end, false),
+        ]);
+        gui.frame(&mut app, events, M::NONE);
+        gui.idle(&mut app);
+        assert_eq!(app.shell.tabs.len(), 2);
+        assert_eq!(
+            [0, 1].map(|i| app.shell.tabs.get(i).unwrap().id),
+            ids,
+            "edit {edit}"
+        );
+    }
+}
