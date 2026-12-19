@@ -79,8 +79,12 @@ pub(super) fn action_button<'a>(label: impl egui::IntoAtoms<'a>) -> impl egui::W
 pub(super) fn action_menu(button: &egui::Response) -> egui::Popup<'_> {
     // Keep compact rows but preserve the toolbar's theme-specific button states.
     egui::Popup::menu(button)
-        .style(|style: &mut egui::Style| style.spacing.button_padding.y = 0.)
+        .style(action_menu_style)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+pub(super) fn action_menu_style(style: &mut egui::Style) {
+    style.spacing.button_padding.y = 0.;
 }
 
 pub(super) fn baseline_button(button: egui::Button<'_>) -> impl egui::Widget + '_ {
@@ -305,10 +309,9 @@ pub(super) enum RenderTabBarCommand {
         to_index: usize,
     },
     SwitchToTab(usize),
-    ClearTabAccent(usize),
     SetTabAccent {
-        index: usize,
-        accent: TabAccentColor,
+        tab_id: u64,
+        accent: Option<TabAccentColor>,
     },
 }
 
@@ -1147,8 +1150,11 @@ impl FlistWalkerApp {
                 to_index,
             } => self.move_tab(from_index, to_index),
             SwitchToTab(index) => self.switch_to_tab_index(index),
-            ClearTabAccent(index) => self.set_tab_accent(index, None),
-            SetTabAccent { index, accent } => self.set_tab_accent(index, Some(accent)),
+            SetTabAccent { tab_id, accent } => {
+                if let Some(index) = self.find_tab_index_by_id(tab_id) {
+                    self.set_tab_accent(index, accent);
+                }
+            }
         }
     }
 }

@@ -2,8 +2,8 @@
 
 use super::{
     render::{
-        action_button, baseline_button, ink_centered_button, single_line_ink_bounds, RenderCommand,
-        RenderTabBarCommand,
+        action_menu_style, baseline_button, baseline_control, ink_centered_button,
+        single_line_ink_bounds, RenderCommand, RenderTabBarCommand,
     },
     render_theme, FlistWalkerApp, TabAccentColor, TabAccentPalette, TabDragState,
 };
@@ -233,9 +233,17 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                                     is_drag_source,
                                     is_drop_target,
                                 );
-                                tab_interaction.context_menu(|ui| {
-                                    render_tab_accent_menu(app, ui, i, tab_accent);
-                                });
+                                if let Some(tab) = app.shell.tabs.get(i) {
+                                    let tab_id = tab.id;
+                                    egui::Popup::context_menu(&tab_interaction)
+                                        .id(ui.make_persistent_id(("tab-menu", tab_id)))
+                                        .style(action_menu_style)
+                                        .show(|ui| {
+                                            render_tab_accent_menu(
+                                                app, ui, tab_id, protected, tab_accent,
+                                            )
+                                        });
+                                }
                                 tab_rects
                                     .push(tab_response.response.rect.intersect(ui.clip_rect()));
                             }
@@ -440,15 +448,27 @@ fn render_tab_lock(
         ui.visuals().text_color(),
     )
     .text;
-    let center = rect.center();
-    let body = egui::Rect::from_center_size(center + egui::vec2(0.0, 2.5), egui::vec2(11.0, 8.0));
-    ui.painter().circle_stroke(
-        center - egui::vec2(0.0, 2.5),
-        3.5,
-        egui::Stroke::new(1.6, color),
-    );
-    ui.painter().rect_filled(body, 1.5, color);
+    paint_tab_lock(ui, rect.center(), color, false);
     response
+}
+
+fn paint_tab_lock(ui: &egui::Ui, center: egui::Pos2, color: egui::Color32, open: bool) {
+    let at = |x, y| center + egui::vec2(x, y);
+    let mut shackle = vec![at(-3.5, 0.0)];
+    for step in 0..=10 {
+        let angle = std::f32::consts::PI * step as f32 / 10.0;
+        shackle.push(at(-3.5 * angle.cos(), -3.0 - 3.5 * angle.sin()));
+    }
+    if !open {
+        shackle.push(at(3.5, 0.0));
+    }
+    ui.painter()
+        .add(egui::Shape::line(shackle, egui::Stroke::new(1.6, color)));
+    ui.painter().rect_filled(
+        egui::Rect::from_center_size(at(0., 3.5), egui::vec2(11., 7.)),
+        1.5,
+        color,
+    );
 }
 
 fn render_tab_close_button(
@@ -546,72 +566,124 @@ pub(super) fn paint_tab_accent_decoration(
     );
 }
 
-pub(super) fn render_tab_accent_menu(
+fn render_tab_accent_menu(
     app: &mut FlistWalkerApp,
     ui: &mut egui::Ui,
-    index: usize,
+    tab_id: u64,
+    protected: bool,
     current_accent: Option<TabAccentColor>,
 ) {
-    ui.set_min_width(220.0);
-    if let Some(tab) = app.shell.tabs.get(index) {
-        let label = if tab.protected {
-            "Unprotect tab"
-        } else {
-            "Protect tab"
-        };
-        if ui
-            .add(action_button(label))
-            .on_hover_text(
-                "Enable Restore previous tabs in Settings to keep protected tabs after restart.",
-            )
-            .clicked()
-        {
-            app.queue_render_command(RenderCommand::TabBar(
-                RenderTabBarCommand::SetTabProtection {
-                    tab_id: tab.id,
-                    protected: !tab.protected,
-                },
-            ));
-            ui.close();
-            return;
-        }
-        ui.separator();
-    }
-    ui.label("Tab Color");
-    if ui.add(action_button("Clear")).clicked() {
-        app.queue_render_command(RenderCommand::TabBar(RenderTabBarCommand::ClearTabAccent(
-            index,
-        )));
+    let mut choices = [None; 9];
+    choices[..8].copy_from_slice(&TabAccentColor::ALL.map(Some));
+    let caption = |color: Option<TabAccentColor>| color.map_or("No color", TabAccentColor::label);
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    // Reserve the check mark for the widest caption even when it is not selected.
+    let widest = choices
+        .iter()
+        .map(|&color| {
+            ui.painter()
+                .layout_no_wrap(
+                    caption(color).into(),
+                    font.clone(),
+                    egui::Color32::PLACEHOLDER,
+                )
+                .size()
+                .x
+        })
+        .fold(0.0_f32, f32::max);
+    let cell = egui::vec2((widest.ceil() + 36.).max(90.), (font.size + 14.).max(32.));
+    ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
+    let width = 3. * cell.x + 2. * ui.spacing().item_spacing.x;
+    ui.set_width(width);
+    let label = if protected {
+        "Unprotect tab"
+    } else {
+        "Protect tab"
+    };
+    let icon_id = ui.id().with("lock");
+    let protection = ui.add_sized([width, cell.y], |ui: &mut egui::Ui| {
+        baseline_control(ui, |ui| {
+            let out =
+                egui::Button::new((egui::Atom::custom(icon_id, egui::Vec2::splat(16.)), label))
+                    .gap(8.)
+                    .atom_ui(ui);
+            if let Some(icon) = out.rect(icon_id) {
+                paint_tab_lock(
+                    ui,
+                    egui::pos2(icon.center().x, out.response.rect.center().y),
+                    ui.style().interact(&out.response).text_color(),
+                    protected,
+                );
+            }
+            out.response
+        })
+    });
+    if protection
+        .on_hover_text(
+            "Enable Restore previous tabs in Settings to keep protected tabs after restart.",
+        )
+        .clicked()
+    {
+        app.queue_render_command(RenderCommand::TabBar(
+            RenderTabBarCommand::SetTabProtection {
+                tab_id,
+                protected: !protected,
+            },
+        ));
         ui.close();
         return;
     }
     ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        for accent in TabAccentColor::ALL {
-            let palette = accent.palette(ui.visuals().dark_mode);
-            let mut button =
-                egui::Button::new(egui::RichText::new(accent.label()).color(palette.foreground))
+    ui.strong("Tab Color");
+    let dark = ui.visuals().dark_mode;
+    for row in choices.chunks(3) {
+        ui.horizontal(|ui| {
+            for &accent in row {
+                let palette = accent.map_or_else(
+                    || TabAccentPalette::clear_outline(dark),
+                    |c| c.palette(dark),
+                );
+                let selected = current_accent == accent;
+                let stroke = if selected {
+                    egui::Stroke::new(2., palette.foreground)
+                } else {
+                    egui::Stroke::new(1., palette.border)
+                };
+                let label = egui::RichText::new(caption(accent)).color(palette.foreground);
+                let button = egui::Button::new(label)
+                    .selected(selected)
                     .fill(palette.background)
-                    .stroke(egui::Stroke::new(
-                        if current_accent == Some(accent) {
-                            2.0_f32
-                        } else {
-                            1.0_f32
-                        },
-                        palette.border,
-                    ))
+                    .stroke(stroke)
                     .corner_radius(egui::CornerRadius::same(6));
-            if current_accent == Some(accent) {
-                button = button.min_size(egui::vec2(86.0, 24.0));
+                let response = ui.add_sized(cell, baseline_button(button));
+                if selected {
+                    let pos = response.rect.left_center() + egui::vec2(11., 0.);
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            pos + egui::vec2(-4., 0.),
+                            pos + egui::vec2(-1., 3.),
+                            pos + egui::vec2(5., -3.),
+                        ],
+                        egui::Stroke::new(1.8, palette.foreground),
+                    ));
+                }
+                if response.hovered() || response.has_focus() {
+                    ui.painter().rect_stroke(
+                        response.rect.expand(2.),
+                        7.,
+                        ui.visuals().selection.stroke,
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if response.clicked() {
+                    app.queue_render_command(RenderCommand::TabBar(
+                        RenderTabBarCommand::SetTabAccent { tab_id, accent },
+                    ));
+                    ui.close();
+                }
             }
-            if ui.add(baseline_button(button)).clicked() {
-                app.queue_render_command(RenderCommand::TabBar(
-                    RenderTabBarCommand::SetTabAccent { index, accent },
-                ));
-                ui.close();
-            }
-        }
-    });
+        });
+    }
 }
 
 pub(super) fn tab_drop_index(tab_rects: &[egui::Rect], pointer_pos: egui::Pos2) -> Option<usize> {

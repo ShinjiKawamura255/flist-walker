@@ -156,6 +156,7 @@ macOS では次の「主要ショートカット」を `Ctrl` から `Cmd` に�
 
 CLI の `--check-update` と `--update` も保存済みの `disable_self_update=true` を尊重します。これらのコマンドだけでは設定ファイルを作成・書き換えしません。更新後に画面が戻らない場合や復旧状態が不明な場合は、[復旧手順](docs/UPDATER_RECOVERY.md)に従ってください。
 
+- タブを右クリックすると「Tab Color」で8色から選べます。現在の選択にはチェックと太枠が付きます。「No color」で色だけを解除でき、タブの保護は変わりません。
 - タブを右クリックして「Protect tab」を選ぶと、× が鍵に変わり、中クリックや Ctrl+W（macOS は Cmd+W）でも閉じなくなります。解除は同じメニューの「Unprotect tab」です。再起動後も保護したタブを使うには、設定の「Restore previous tabs」をオンにしてください。
 - 「Restore previous tabs」の子設定「Restore search queries」（`restore_queries_enabled`、既定オン）をオフにすると、検索欄を空にしてタブを復元します。テーマは「System / Dark / Light」（`theme`: `system` / `dark` / `light`、既定 `system`）から選べます。テーマは保存後すぐに反映し、クエリ復元設定は次回のタブ復元に使います。
 - GUI ではタブバーの歯車から主な設定を編集できます。保存した変更は再起動せず反映され、キャンセルでは JSON を変更しません。設定画面から従来どおり JSON を開け、外部で編集した後は明示的に再読み込みできます。直接編集だけの場合は再起動後に反映します。
