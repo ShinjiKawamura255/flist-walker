@@ -292,6 +292,11 @@
 
 ### 入力順と保存対象の境界
 
+- TC-010・174・200 — [GUI 入力](../../rust/src/app/tests/ux_contracts.rs) の `input_ownership_extra_modifiers_never_launch_pins`、`input_ownership_update_prompt_blocks_result_keys`、`input_ownership_focused_launch_button_rejects_modified_enter`、`input_ownership_update_choice_owns_first_frame`、`input_ownership_update_cancel_requires_release`、`input_ownership_mixed_tab_commands_follow_event_order`、`input_ownership_picker_commits_filter_before_accept`、`update_recovery_warns_against_replacing_unverified_binary` で確定先、入力順、更新時の保護を確認する。
+- TC-155・174 — [検索](../../rust/src/query.rs) の `anchored_fuzzy_term_requires_one_matching_field` と [引数](../../rust/src/cli/args.rs) の `preset_rejects_even_explicit_empty_query` で一致範囲と省略条件を確認する。
+- TC-180・238 — [深さ判定](../../rust/src/indexer/depth.rs) の `unlimited_filelist_excludes_only_root_itself`、[リンク経由のルート](../../rust/src/app/index_worker/root_projection.rs) の `linked_root_filelist_results_use_relative_display`、[設定メニュー](../../rust/src/app/filelist/shared.rs) の `cancelled_worker_explains_wait_until_settings_return` でルート行の除外と旧処理の終了待ちを確認する。
+- TC-219 — [復号](../../rust/src/ui_model/paged_preview.rs) の `incomplete_utf8_after_ascii_page_does_not_switch_to_legacy` と [色分け](../../rust/src/ui_model/syntax_preview.rs) の `yaml_plain_apostrophe_preserves_following_keys` と `yaml_doubled_quote_keeps_the_whole_value_across_pages` で未完文字と引用符の扱いを確認する。
+
 - TC-010・200 — [画面入力](../../rust/src/app/tests/ux_contracts.rs) の `input_ownership_pointer_release_precedes_enter`、`input_ownership_toolbar_checks_pinned_targets`、`input_ownership_deferred_tab_cannot_retarget_open`、`input_ownership_multiple_tab_switches`、`input_ownership_update_details_copy_is_confined_to_the_modal` で押下順・PIN の入替・連続切替・更新失敗 3 画面のコピーを確認する。
 - TC-238・180 — [許可先のリンク変更](../../rust/src/app/filelist/shared.rs) `tc_238_permission_must_stay_bound_to_inspected_root` と [階層一覧の深さと種類](../../rust/src/indexer/tests/mod.rs) `tc_180_nested_filters_do_not_retarget_entries` で別の対象に切り替わらないことを確認する。
 - TC-155・240 — [強調位置](../../rust/src/ui_model/highlight.rs)、[事前絞り込み](../../rust/src/japanese_bitmap.rs)、[Walker と一覧の出力](../../rust/tests/cli_contract.rs) の `kana` 試験で濁点・半濁点と実パスの一致を確認する。
