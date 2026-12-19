@@ -945,7 +945,11 @@ fn read_stream(
         batch_query.and_then(required_subsequence)
     };
     if both || (selection.required.is_some() && max_depth.is_unlimited()) {
-        let projection = if both {
+        // The projected count spans all depths. A limited scan needs every
+        // cached row to count in-scope candidates before applying the query.
+        let projection = if !max_depth.is_unlimited() {
+            None
+        } else if both {
             batch_query
         } else {
             selection.required.as_deref()
