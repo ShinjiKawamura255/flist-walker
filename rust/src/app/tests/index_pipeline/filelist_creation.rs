@@ -647,6 +647,17 @@ fn filelist_finished_triggers_reindex_when_enabled() {
 
 #[test]
 fn regression_filelist_completion_notice_survives_reindex_settlement() {
+    use crate::indexer::CacheSkip;
+    for (skip, reason) in [
+        (CacheSkip::TooSmall, "under 256 KiB"),
+        (CacheSkip::TooLarge, "over 512 MiB"),
+        (CacheSkip::TooManyRows, "over 5 million rows"),
+    ] {
+        check_completion_notice(skip, reason);
+    }
+}
+
+fn check_completion_notice(skip: crate::indexer::CacheSkip, reason: &str) {
     let root = test_root("filelist-completion-notice-after-reindex");
     fs::create_dir_all(&root).expect("create dir");
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
@@ -667,7 +678,7 @@ fn regression_filelist_completion_notice_survives_reindex_settlement() {
     filelist_tx
         .send(FileListResponse::Finished {
             warning: String::new(),
-            cache_skip: Some(crate::indexer::CacheSkip::TooSmall),
+            cache_skip: Some(skip),
             request_id: 13,
             root: root.clone(),
             path: filelist.clone(),
@@ -693,7 +704,7 @@ fn regression_filelist_completion_notice_survives_reindex_settlement() {
         .shell
         .runtime
         .notice
-        .contains("Cache skipped: under 256 KiB"));
+        .contains(&format!("Cache skipped: {reason}")));
     assert!(app.shell.runtime.notice.contains("Created"));
     assert!(app.shell.runtime.notice.contains("5 entries"));
     assert!(app

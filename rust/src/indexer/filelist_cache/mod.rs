@@ -32,12 +32,13 @@ const INLINE_INDEXED: &[u8; 8] = b"FWLIST06";
 const INLINE_CONTENT: &[u8; 8] = b"FWLIST07";
 
 // Bound each section before allocation, independently of compression ratio.
-// 256 MiB + at most 7 extra bytes per path, and 18 + 8 bitmap bytes
-// per row rounded to 64-row groups, plus block and checksum overhead.
+// Distinct directories cost three u32 fields per path in dictionary mode,
+// minus the newline. Allow two kind bits, 18 + 8 bitmap bytes per row
+// rounded to 64-row groups, plus block and checksum overhead.
 const MAX_DIRECTORY: usize = 1024 * 1024;
-const MAX_PATHS: usize = MAX + 32 * 1024 * 1024;
-const MAX_ASCII: usize = 64 * 1024 * 1024;
-const MAX_JAPANESE: usize = 32 * 1024 * 1024;
+const MAX_PATHS: usize = MAX + 56 * 1024 * 1024;
+const MAX_ASCII: usize = 112 * 1024 * 1024;
+const MAX_JAPANESE: usize = 56 * 1024 * 1024;
 const MAX_IMAGE: usize = MAX_DIRECTORY + MAX_PATHS + MAX_ASCII + MAX_JAPANESE;
 const SECTION_HEADER: usize = 4 + 2 * (4 + 32);
 const MAGIC: &[u8] = b"FWLIST04";
@@ -52,8 +53,8 @@ enum Stamp {
 }
 
 const MIN: usize = 256 * 1024;
-pub(super) const MAX: usize = 256 * 1024 * 1024;
-pub(super) const MAX_ROWS: usize = 3_000_000;
+pub(super) const MAX: usize = 512 * 1024 * 1024;
+pub(super) const MAX_ROWS: usize = 5_000_000;
 const CHUNK: usize = 64 * 1024;
 const BLOCK_BYTES: usize = 40 * 1024;
 
@@ -631,6 +632,14 @@ pub(in crate::indexer) mod server_probe;
 #[cfg(test)]
 #[test]
 fn tc_241_cache_scale() {
-    assert!(std::hint::black_box(MAX_ROWS) >= 3_000_000);
-    assert!(std::hint::black_box(MAX) == 256 * 1024 * 1024);
+    assert_eq!(MAX_ROWS, 5_000_000);
+    assert_eq!(MAX, 512 * 1024 * 1024);
+    // Even raw frames with per-block padding, envelopes and kind hints fit.
+    let blocks = block_limit(MAX);
+    let padded = MAX_ROWS + 63 * blocks;
+    assert!(4096 + 256 + 53 * blocks <= MAX_DIRECTORY);
+    // Dictionary count, pack header and kind rounding cost up to 4 + 12 + 1 per block.
+    assert!(MAX + 11 * MAX_ROWS + MAX_ROWS.div_ceil(4) + 17 * blocks <= MAX_PATHS);
+    assert!(18 * padded + 12 * blocks <= MAX_ASCII);
+    assert!(8 * padded + (12 + crate::japanese_bitmap::SUMMARY_BYTES) * blocks <= MAX_JAPANESE);
 }

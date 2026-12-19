@@ -1034,7 +1034,7 @@ fn tc_241_oversize_list_cannot_be_enabled() -> Result<()> {
     let tmp = TempDir::new("oversize-list");
     let root = tmp.path().canonicalize()?;
     let list = root.join("FileList.txt");
-    let size = 256 * 1024 * 1024 + 1;
+    let size = LIMIT as u64 + 1;
     fs::File::create(&list)?.set_len(size)?;
     assert!(run(&list, &root, Action::Review, &|| false).is_err());
     assert_eq!(list.metadata()?.len(), size);
@@ -1042,8 +1042,34 @@ fn tc_241_oversize_list_cannot_be_enabled() -> Result<()> {
 }
 
 #[test]
-fn tc_241_large_refresh_limits() {
-    assert!(std::hint::black_box(LIMIT) == 256 * 1024 * 1024);
+fn tc_241_large_refresh_limits() -> Result<()> {
+    let tmp = TempDir::new("limit-header");
+    for partial in [false, true] {
+        let mut policy = Policy::parse(b"");
+        policy.partial = partial;
+        let header = |len| policy.header(tmp.path(), true, b"", len, Some("0".repeat(64)));
+        let remaining = LIMIT - header(0)?.len();
+        assert_eq!(header(remaining)?.len() + remaining, LIMIT);
+        assert!(header(remaining + 1).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_241_cannot_enable_above_row_limit() -> Result<()> {
+    let tmp = TempDir::new("oversize-rows");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    let body = "p\n".repeat(filelist_cache::MAX_ROWS + 1);
+    fs::write(&list, &body)?;
+    let action = Action::Configure {
+        enable: true,
+        reviewed: Some(Sha256::digest(body.as_bytes()).into()),
+    };
+    let result = run(&list, &root, action, &|| false);
+    assert!(matches!(result, Err(e) if e.to_string().contains("row limit")));
+    assert_eq!(fs::read(&list)?, body.as_bytes());
+    Ok(())
 }
 
 #[test]
@@ -1313,7 +1339,7 @@ fn tc_241_refresh_cancellation_and_legacy_separators() -> Result<()> {
 }
 
 #[test]
-#[ignore = "full managed replacement, cache publication and second no-op at the 3M limit"]
+#[ignore = "full managed replacement, cache publication and second no-op at 3M rows"]
 fn perf_production_managed_three_million() -> Result<()> {
     let tmp = TempDir::new("large-managed");
     let base = tmp.path().canonicalize()?;

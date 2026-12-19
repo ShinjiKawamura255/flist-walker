@@ -204,12 +204,19 @@ fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -
     let mut body = Vec::with_capacity(target.content.len());
     let mut entry_count = 0;
     for (i, line) in std::str::from_utf8(&target.content)?.lines().enumerate() {
+        if i % 1024 == 0 {
+            ensure!(!cancel(), "Canceled");
+        }
         if excluded(&target.path, line) {
             continue;
         }
         ensure!(
             policy::directive(line).is_none(),
             "Reserved directive in path"
+        );
+        ensure!(
+            entry_count < filelist_cache::MAX_ROWS,
+            "Managed FileList exceeds row limit"
         );
         body.extend_from_slice(line.as_bytes());
         body.push(b'\n');
@@ -467,10 +474,30 @@ fn run_checked(
         &original[p.offset..]
     };
     let body_text = std::str::from_utf8(body)?;
+    let enabling = matches!(action, Action::Configure { enable: true, .. });
+    let mut paths = 0;
     ensure!(
-        !body_text.contains('\0') && !body_text.lines().any(|s| policy::directive(s).is_some()),
+        !body_text.contains('\0'),
         "Invalid or misplaced FileList directive"
     );
+    for (i, line) in body_text.lines().enumerate() {
+        if i % 1024 == 0 {
+            ensure!(!cancel(), "Canceled");
+        }
+        ensure!(
+            policy::directive(line).is_none(),
+            "Invalid or misplaced FileList directive"
+        );
+        // Count only actual paths on opt-in. The merge checks its final count
+        // after deletions, additions and any unreadable subtrees.
+        if enabling && crate::indexer::filelist_reader::entry_line(line).is_some() {
+            paths += 1;
+            ensure!(
+                paths <= filelist_cache::MAX_ROWS,
+                "Managed FileList exceeds row limit"
+            );
+        }
+    }
     let mut scan_check = None;
     let message: String;
     let mut warnings = Vec::new();
@@ -811,7 +838,7 @@ fn scan(root: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<String>> {
             };
             size += line.len() + 1;
             if size > LIMIT
-                || entries.len() >= 1_200_000
+                || entries.len() >= filelist_cache::MAX_ROWS
                 || line.contains(['\r', '\n'])
                 || line.trim() != line
                 || line.starts_with(['#', '\'', '"', '\u{feff}'])
