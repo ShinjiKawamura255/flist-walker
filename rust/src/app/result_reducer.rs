@@ -1,5 +1,5 @@
 use super::{
-    AppTabState, FlistWalkerApp, PreviewResponse, ResultSortMode, SearchResponse,
+    AppTabState, FlistWalkerApp, PreviewResponse, ResultSortMode, SearchResponse, SortMetadata,
     SortMetadataRequest, SortMetadataResponse,
 };
 use crate::indexer::IndexSource;
@@ -162,6 +162,7 @@ pub(super) fn apply_background_search_response(
     let previous_path = selected_tab_path(tab)
         .cloned()
         .or_else(|| tab.result_state.evicted_selected_path.clone());
+    let previous_sort = tab.result_state.pending_sort_request_id;
     tab.clear_search_request_state();
     let update = super::result_policy::SearchResultUpdate::prepare(
         &tab.query_state.query,
@@ -221,6 +222,9 @@ pub(super) fn apply_background_search_response(
             .tabs
             .clear_preview_response_routing_for_tab(tab_id);
     }
+    if let Some(id) = previous_sort {
+        app.take_sort_request_tab(id);
+    }
     if !missing_paths.is_empty() {
         request_background_sort_metadata(
             app,
@@ -272,7 +276,7 @@ pub(super) fn apply_active_search_response(
         app.shell
             .runtime
             .set_total_match_count(response_total_match_count);
-        app.shell.worker_bus.sort.clear_request();
+        app.clear_active_sort_request();
         apply_results_with_selection_policy(app, results, false, false);
     }
     if preserve_visible_until_local_sort {
@@ -335,7 +339,7 @@ fn replace_results_snapshot_with_ranking(
     keep_scroll_position: bool,
     base_results_are_score_ranked: bool,
 ) {
-    app.shell.worker_bus.sort.clear_request();
+    app.clear_active_sort_request();
     app.shell
         .runtime
         .replace_base_results(results.clone(), base_results_are_score_ranked);
@@ -351,7 +355,7 @@ pub(super) fn invalidate_result_sort(app: &mut FlistWalkerApp, keep_scroll_posit
         clear_unrestored_evicted_selection(app);
     }
     let had_non_score_sort = app.shell.runtime.result_sort_mode != ResultSortMode::Score;
-    app.shell.worker_bus.sort.clear_request();
+    app.clear_active_sort_request();
     app.shell.runtime.result_sort_mode = ResultSortMode::Score;
     app.shell.runtime.result_sort_scope = super::ResultSortScope::ShownResults;
     if had_non_score_sort
@@ -372,13 +376,66 @@ pub(super) fn invalidate_result_sort(app: &mut FlistWalkerApp, keep_scroll_posit
 pub(super) const SORT_UNAVAILABLE: &str = "Sort worker is unavailable";
 
 pub(super) fn fail_active_sort(app: &mut FlistWalkerApp) {
-    if let Some(id) = app.shell.worker_bus.sort.pending_request_id {
-        app.take_sort_request_tab(id);
-        app.shell.worker_bus.sort.clear_request();
+    if app.shell.worker_bus.sort.pending_request_id.is_some() {
+        app.clear_active_sort_request();
         app.shell.runtime.query_state.sort_failed = true;
         app.set_notice(SORT_UNAVAILABLE);
         app.refresh_status_line();
     }
+}
+
+// Another tab can clear or evict shared cache entries during I/O.
+// Keep only this request's hits, and only for a partially warm result set.
+fn bind_sort_inputs(
+    app: &mut FlistWalkerApp,
+    request_id: u64,
+    tab_index: usize,
+    missing: usize,
+) -> std::sync::Weak<()> {
+    let tab = app.shell.tabs.get(tab_index).expect("live sort owner");
+    let tab_id = tab.id;
+    let base = if tab_index == app.shell.tabs.active_tab_index() {
+        &app.shell.runtime.base_results
+    } else {
+        &tab.result_state.committed.base_results
+    };
+    let cache = app.shell.cache.sort_metadata.get_map();
+    let hits = if missing < base.len() {
+        base.iter()
+            .filter_map(|(path, _)| cache.get(path).map(|metadata| (path.clone(), *metadata)))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let route = app.bind_sort_request_to_tab(request_id, tab_id);
+    *app.shell
+        .tabs
+        .sort_cached_inputs(request_id)
+        .expect("just bound") = hits;
+    route
+}
+
+// Complete cold requests normally sort directly from the shared cache.
+// Partial or oversized requests must survive eviction, even by their own reply.
+fn sort_snapshot(
+    app: &mut FlistWalkerApp,
+    response: &SortMetadataResponse,
+) -> Option<std::collections::HashMap<PathBuf, SortMetadata>> {
+    let hits = app.shell.tabs.sort_cached_inputs(response.request_id)?;
+    let cache = app.shell.cache.sort_metadata.get_map();
+    if hits.is_empty()
+        && (cache.len() < FlistWalkerApp::SORT_METADATA_CACHE_MAX
+            || (response.entries.len() <= cache.len()
+                && response
+                    .entries
+                    .iter()
+                    .all(|(path, _)| cache.contains_key(path))))
+    {
+        return None;
+    }
+    let mut snapshot = std::mem::take(hits);
+    snapshot.extend(response.entries.iter().cloned());
+    Some(snapshot)
 }
 
 fn request_sort_metadata(
@@ -387,7 +444,12 @@ fn request_sort_metadata(
     missing_paths: Vec<PathBuf>,
 ) -> bool {
     let request_id = app.shell.worker_bus.sort.begin_request();
-    app.bind_sort_request_to_current_tab(request_id);
+    let index = app.shell.tabs.active_tab_index();
+    if app.shell.tabs.get(index).is_none() {
+        fail_active_sort(app);
+        return false;
+    }
+    let route = bind_sort_inputs(app, request_id, index, missing_paths.len());
     #[cfg(test)]
     app.shell.indexing.perf_aux_dispatch(
         "sort",
@@ -405,6 +467,7 @@ fn request_sort_metadata(
         .tx
         .send(SortMetadataRequest {
             request_id,
+            route,
             paths: missing_paths,
             mode,
         })
@@ -428,6 +491,7 @@ pub(super) fn request_background_sort_metadata(
     let Some(index) = app.find_tab_index_by_id(tab_id) else {
         return false;
     };
+    let route = bind_sort_inputs(app, request_id, index, paths.len());
     if app
         .shell
         .worker_bus
@@ -435,12 +499,15 @@ pub(super) fn request_background_sort_metadata(
         .tx
         .send(SortMetadataRequest {
             request_id,
+            route,
             paths,
             mode,
         })
         .is_err()
     {
+        app.take_sort_request_tab(request_id);
         if let Some(tab) = app.shell.tabs.get_mut(index) {
+            tab.result_state.clear_sort_request_state();
             tab.query_state.sort_failed = true;
             tab.notice = SORT_UNAVAILABLE.into();
         }
@@ -451,7 +518,6 @@ pub(super) fn request_background_sort_metadata(
     tab.result_state.pending_sort_request_id = Some(request_id);
     tab.result_state.sort_in_progress = true;
     tab.result_state.pending_sorted_total_match_count = pending_total_match_count;
-    app.bind_sort_request_to_tab(request_id, tab_id);
     true
 }
 
@@ -471,25 +537,25 @@ pub(super) fn apply_result_sort(
     {
         // AllMatches may have removed Score's best candidates before applying limit.
         // Sorting that subset cannot restore them; rebuild from current entries.
-        app.shell.worker_bus.sort.clear_request();
+        app.clear_active_sort_request();
         app.update_results();
         return ResultSortApplyOutcome::Pending;
     }
     if app.shell.runtime.result_sort_scope == super::ResultSortScope::AllMatches
         && app.shell.runtime.result_sort_mode != ResultSortMode::Score
     {
-        app.shell.worker_bus.sort.clear_request();
+        app.clear_active_sort_request();
         app.enqueue_search_request();
         return ResultSortApplyOutcome::Pending;
     }
     if app.shell.runtime.base_results.is_empty() {
-        app.shell.worker_bus.sort.clear_request();
+        app.clear_active_sort_request();
         apply_results_with_selection_policy(app, Vec::new(), keep_scroll_position, false);
         return ResultSortApplyOutcome::Applied;
     }
     if !app.shell.runtime.result_sort_mode.uses_metadata() {
         let sorted = app.build_sorted_results(app.shell.runtime.result_sort_mode);
-        app.shell.worker_bus.sort.clear_request();
+        app.clear_active_sort_request();
         apply_results_with_selection_policy(app, sorted, keep_scroll_position, false);
         return ResultSortApplyOutcome::Applied;
     }
@@ -499,12 +565,12 @@ pub(super) fn apply_result_sort(
         .runtime
         .base_results
         .iter()
+        .filter(|(path, _)| !app.shell.cache.sort_metadata.contains(path))
         .map(|(path, _)| path.clone())
-        .filter(|path| !app.shell.cache.sort_metadata.contains(path))
         .collect::<Vec<_>>();
     if missing_paths.is_empty() {
         let sorted = app.build_sorted_results(app.shell.runtime.result_sort_mode);
-        app.shell.worker_bus.sort.clear_request();
+        app.clear_active_sort_request();
         apply_results_with_selection_policy(app, sorted, keep_scroll_position, false);
         return ResultSortApplyOutcome::Applied;
     }
@@ -535,7 +601,7 @@ pub(super) fn set_result_sort_mode(app: &mut FlistWalkerApp, mode: ResultSortMod
     app.shell.tabs.mark_active_tab_meaningfully_engaged();
     let pending_search = app.shell.search.in_progress();
     app.shell.search.clear_active_request_state();
-    app.shell.worker_bus.sort.clear_request();
+    app.clear_active_sort_request();
     app.shell.runtime.result_sort_mode = mode;
     apply_changed_sort(app, pending_search);
 }
@@ -547,7 +613,7 @@ pub(super) fn set_result_sort_scope(app: &mut FlistWalkerApp, scope: super::Resu
     app.shell.tabs.mark_active_tab_meaningfully_engaged();
     let pending_search = app.shell.search.in_progress();
     app.shell.search.clear_active_request_state();
-    app.shell.worker_bus.sort.clear_request();
+    app.clear_active_sort_request();
     app.shell.runtime.result_sort_scope = scope;
     apply_changed_sort(app, pending_search);
 }
@@ -706,6 +772,7 @@ pub(super) fn apply_background_sort_response(
     app: &mut FlistWalkerApp,
     response: SortMetadataResponse,
 ) {
+    let snapshot = sort_snapshot(app, &response);
     let Some(tab_id) = app.take_sort_request_tab(response.request_id) else {
         return;
     };
@@ -715,7 +782,9 @@ pub(super) fn apply_background_sort_response(
     if tab_index == app.shell.tabs.active_tab_index() {
         return;
     }
-    let sort_metadata = app.shell.cache.sort_metadata.get_map().clone();
+    let sort_metadata = snapshot
+        .as_ref()
+        .unwrap_or(app.shell.cache.sort_metadata.get_map());
     let Some(tab) = app.shell.tabs.get_mut(tab_index) else {
         return;
     };
@@ -732,7 +801,7 @@ pub(super) fn apply_background_sort_response(
         tab.result_state.committed.results = FlistWalkerApp::build_sorted_results_from(
             &tab.result_state.committed.base_results,
             tab.result_state.result_sort_mode,
-            &sort_metadata,
+            sort_metadata,
         );
         let total_match_count = pending_total_match_count
             .unwrap_or(tab.result_state.committed.total_match_count)
@@ -767,14 +836,20 @@ pub(super) fn apply_active_sort_response(
         None,
         response.mode == app.shell.runtime.result_sort_mode && !response.entries.is_empty(),
     );
-    app.take_sort_request_tab(response.request_id);
     let pending_total_match_count = app.shell.worker_bus.sort.pending_total_match_count.take();
-    app.shell.worker_bus.sort.clear_request();
+    let snapshot = sort_snapshot(app, response);
+    app.clear_active_sort_request();
     if response.mode == app.shell.runtime.result_sort_mode {
         let restoring = app.shell.runtime.evicted_selected_path.is_some();
-        if apply_result_sort(app, restoring) == ResultSortApplyOutcome::Applied
-            && !app.shell.indexing.in_progress
-        {
+        let sorted = FlistWalkerApp::build_sorted_results_from(
+            &app.shell.runtime.base_results,
+            response.mode,
+            snapshot
+                .as_ref()
+                .unwrap_or(app.shell.cache.sort_metadata.get_map()),
+        );
+        apply_results_with_selection_policy(app, sorted, restoring, false);
+        if !app.shell.indexing.in_progress {
             clear_unrestored_evicted_selection(app);
         }
         let total_match_count = pending_total_match_count

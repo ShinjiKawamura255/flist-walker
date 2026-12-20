@@ -705,11 +705,17 @@ pub(super) enum PendingNamedRootOperation {
     },
 }
 
+struct SortRoute {
+    tab_id: u64,
+    cached: HashMap<PathBuf, SortMetadata>,
+    live: Arc<()>,
+}
+
 #[derive(Default)]
 pub(super) struct RequestTabRoutingState {
     pub(super) preview: HashMap<u64, u64>,
     pub(super) action: HashMap<u64, u64>,
-    pub(super) sort: HashMap<u64, u64>,
+    sort: HashMap<u64, SortRoute>,
 }
 
 impl RequestTabRoutingState {
@@ -721,8 +727,16 @@ impl RequestTabRoutingState {
         self.action.insert(request_id, tab_id);
     }
 
-    pub(super) fn bind_sort(&mut self, request_id: u64, tab_id: u64) {
-        self.sort.insert(request_id, tab_id);
+    pub(super) fn bind_sort(&mut self, request_id: u64, tab_id: u64) -> std::sync::Weak<()> {
+        self.clear_sort_for_tab(tab_id);
+        let route = SortRoute {
+            tab_id,
+            cached: HashMap::new(),
+            live: Arc::new(()),
+        };
+        let live = Arc::downgrade(&route.live);
+        self.sort.insert(request_id, route);
+        live
     }
 
     pub(super) fn take_preview(&mut self, request_id: u64) -> Option<u64> {
@@ -734,7 +748,7 @@ impl RequestTabRoutingState {
     }
 
     pub(super) fn take_sort(&mut self, request_id: u64) -> Option<u64> {
-        self.sort.remove(&request_id)
+        self.sort.remove(&request_id).map(|route| route.tab_id)
     }
 
     pub(super) fn clear_preview_for_tab(&mut self, tab_id: u64) {
@@ -756,7 +770,7 @@ impl RequestTabRoutingState {
     }
 
     pub(super) fn clear_sort_for_tab(&mut self, tab_id: u64) {
-        self.sort.retain(|_, id| *id != tab_id);
+        self.sort.retain(|_, route| route.tab_id != tab_id);
     }
 
     pub(super) fn clear_for_tab(&mut self, tab_id: u64) -> Vec<u64> {
@@ -1619,17 +1633,33 @@ impl TabSessionState {
         self.request_tab_routing.action.get(&request_id).copied()
     }
 
-    pub(super) fn bind_sort_request(&mut self, request_id: u64, tab_id: u64) {
-        self.request_tab_routing.bind_sort(request_id, tab_id);
+    pub(super) fn bind_sort_request(
+        &mut self,
+        request_id: u64,
+        tab_id: u64,
+    ) -> std::sync::Weak<()> {
+        self.request_tab_routing.bind_sort(request_id, tab_id)
+    }
+
+    pub(super) fn sort_cached_inputs(
+        &mut self,
+        request_id: u64,
+    ) -> Option<&mut HashMap<PathBuf, SortMetadata>> {
+        self.request_tab_routing
+            .sort
+            .get_mut(&request_id)
+            .map(|route| &mut route.cached)
     }
 
     pub(super) fn take_sort_request_tab(&mut self, request_id: u64) -> Option<u64> {
         self.request_tab_routing.take_sort(request_id)
     }
 
-    #[cfg(test)]
     pub(super) fn sort_request_tab(&self, request_id: u64) -> Option<u64> {
-        self.request_tab_routing.sort.get(&request_id).copied()
+        self.request_tab_routing
+            .sort
+            .get(&request_id)
+            .map(|route| route.tab_id)
     }
 
     pub(super) fn clear_response_routing_for_tab(&mut self, tab_id: u64) -> Vec<u64> {
@@ -1638,6 +1668,10 @@ impl TabSessionState {
 
     pub(super) fn clear_preview_response_routing_for_tab(&mut self, tab_id: u64) {
         self.request_tab_routing.clear_preview_for_tab(tab_id);
+    }
+
+    pub(super) fn clear_sort_for_tab(&mut self, tab_id: u64) {
+        self.request_tab_routing.clear_sort_for_tab(tab_id);
     }
 
     pub(super) fn fail_background_sorts(&mut self) {
@@ -1670,7 +1704,12 @@ impl TabSessionState {
             .preview
             .values()
             .chain(self.request_tab_routing.action.values())
-            .chain(self.request_tab_routing.sort.values())
+            .chain(
+                self.request_tab_routing
+                    .sort
+                    .values()
+                    .map(|route| &route.tab_id),
+            )
             .copied()
             .collect::<Vec<_>>();
         tab_ids.sort_unstable();
@@ -1694,7 +1733,7 @@ impl TabSessionState {
                 self.request_tab_routing
                     .sort
                     .iter()
-                    .map(|(request_id, tab_id)| (2, *request_id, *tab_id)),
+                    .map(|(request_id, route)| (2, *request_id, route.tab_id)),
             )
             .collect::<Vec<_>>();
         routes.sort_unstable();

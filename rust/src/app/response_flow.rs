@@ -151,15 +151,19 @@ impl FlistWalkerApp {
         }
     }
 
-    pub(super) fn bind_sort_request_to_tab(&mut self, request_id: u64, tab_id: u64) {
-        self.shell.tabs.bind_sort_request(request_id, tab_id);
+    pub(super) fn bind_sort_request_to_tab(
+        &mut self,
+        request_id: u64,
+        tab_id: u64,
+    ) -> std::sync::Weak<()> {
+        self.shell.tabs.bind_sort_request(request_id, tab_id)
     }
 
-    pub(super) fn bind_sort_request_to_current_tab(&mut self, request_id: u64) {
-        let Some(tab_id) = self.current_tab_id() else {
-            return;
-        };
-        self.bind_sort_request_to_tab(request_id, tab_id);
+    pub(super) fn clear_active_sort_request(&mut self) {
+        if let Some(id) = self.shell.worker_bus.sort.pending_request_id {
+            self.take_sort_request_tab(id);
+        }
+        self.shell.worker_bus.sort.clear_request();
     }
 
     pub(super) fn take_sort_request_tab(&mut self, request_id: u64) -> Option<u64> {
@@ -171,7 +175,6 @@ impl FlistWalkerApp {
         self.shell.tabs.action_request_tab(request_id)
     }
 
-    #[cfg(test)]
     pub(super) fn sort_request_tab(&self, request_id: u64) -> Option<u64> {
         self.shell.tabs.sort_request_tab(request_id)
     }
@@ -235,7 +238,14 @@ impl FlistWalkerApp {
 
     /// sort worker の応答を cache と tab state へ適用する。
     pub(super) fn poll_sort_response(&mut self) {
-        loop {
+        // Yield between completed tabs. The frame timer also covers background work.
+        let started = std::time::Instant::now();
+        const MAX_REPLIES: usize = 8;
+        const BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+        for index in 0..MAX_REPLIES {
+            if index > 0 && started.elapsed() >= BUDGET {
+                break;
+            }
             let response = match self.shell.worker_bus.sort.rx.try_recv() {
                 Ok(response) => response,
                 Err(TryRecvError::Empty) => break,
@@ -245,6 +255,11 @@ impl FlistWalkerApp {
                     break;
                 }
             };
+            // A reply may already have been sent when the route was revoked.
+            // Do not let obsolete metadata repopulate the shared cache.
+            if self.sort_request_tab(response.request_id).is_none() {
+                continue;
+            }
             for (path, metadata) in &response.entries {
                 self.cache_sort_metadata(path.clone(), *metadata);
             }

@@ -223,17 +223,19 @@ impl SortMetadataCacheState {
         metadata: SortMetadata,
         max_entries: usize,
     ) {
-        if !self.entries.contains_key(&path) {
-            self.order.push_back(path.clone());
+        match self.entries.entry(path) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.insert(metadata);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.order.push_back(entry.key().clone());
+                entry.insert(metadata);
+            }
         }
-        self.entries.insert(path.clone(), metadata);
         while self.order.len() > max_entries {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
             }
-        }
-        if !self.entries.contains_key(&path) {
-            self.order.retain(|entry| entry != &path);
         }
     }
 
