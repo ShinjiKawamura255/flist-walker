@@ -1630,3 +1630,62 @@ fn tc_155_expired_drain_does_not_prepare_ignore_matcher() {
     assert_eq!(crate::query::ignore_compile_count(), 1);
     assert_eq!(app.shell.indexing.build.filtered_len(), 1);
 }
+
+#[test]
+fn tc_237_cached_kind_only_filter_finishes_without_gui_scanning() {
+    for enabled in [false, true] {
+        let (mut app, root, _) = restored_index_app(2);
+        reset_index_request_state_for_test(&mut app);
+        app.clear_query_and_selection();
+        app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+        app.shell.runtime.use_filelist = true;
+        app.shell.ui.ignore_list_enabled = enabled;
+        if enabled {
+            app.shell.runtime.ignore_list_terms = Arc::default();
+        }
+        let all = Arc::new(
+            (0..60_000)
+                .map(|i| {
+                    Entry::new(
+                        root.join(format!("hidden-{i}")),
+                        EntryKind::filelist_hint((i % 6) as u8),
+                    )
+                })
+                .collect(),
+        );
+        app.shell
+            .runtime
+            .install_entry_snapshots(Arc::clone(&all), Arc::clone(&all));
+        app.shell.runtime.set_cached_filelist_filters(true);
+        let epoch = app.shell.indexing.next_request_id;
+        app.shell.runtime.include_dirs = false;
+        app.maybe_reindex_from_filter_toggles(false, false, true, false);
+        assert!(app.active_entry_filter_pending());
+        assert!(Arc::ptr_eq(&all, &app.shell.runtime.entries));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.active_entry_filter_pending() {
+            app.poll_active_entry_filter_with_budget(Duration::ZERO);
+            assert!(
+                Instant::now() < deadline,
+                "GUI still has to scan cached kinds"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(app.shell.runtime.total_match_count, 20_000);
+        assert_eq!(app.shell.indexing.next_request_id, epoch);
+        assert!(app.shell.runtime.entries.iter().eq(all
+            .iter()
+            .filter(|e| e.matches_filelist_filter(true, false))));
+        if !enabled {
+            app.shell.ui.ignore_list_enabled = true;
+            app.apply_entry_filters(false);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while app.active_entry_filter_pending() {
+                app.poll_active_entry_filter();
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert_eq!(app.shell.runtime.total_match_count, 0);
+        }
+    }
+}

@@ -918,8 +918,10 @@ fn tc_237_cached_filters_coalesce_and_search_the_last_snapshot() {
         app.maybe_reindex_from_filter_toggles(false, true, true, false);
     };
     toggle(&mut app, true, false);
-    app.poll_active_entry_filter();
+    // The first poll may already have a complete worker result.
     assert!(app.active_entry_filter_pending());
+    app.poll_active_entry_filter();
+    assert!(app.active_entry_filter_pending() || app.shell.runtime.entries.len() == 33_333);
     for (files, dirs, n) in [
         (false, true, 33_333),
         (true, false, 33_333),
