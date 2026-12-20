@@ -241,6 +241,23 @@ impl FlistWalkerApp {
         self.shell.ui.tab_drag_state = None;
     }
 
+    // Stopping an index or superseding a Warm request retires its scratch
+    // filter too. Restore membership from committed rows without restarting I/O.
+    pub(super) fn restore_interrupted_candidates(&mut self) -> bool {
+        if !self.shell.runtime.provisional_entries
+            || !self.shell.indexing.committed_snapshot_present()
+            || self.shell.indexing.pending_request_id.is_some()
+            || self.shell.indexing.pending_finish.is_some()
+            || self.shell.indexing.build_reclaim_pending
+        {
+            return false;
+        }
+        if !self.active_entry_filter_pending() {
+            self.apply_entry_filters(true);
+        }
+        true
+    }
+
     fn trigger_lifecycle_activation_refresh(&mut self) {
         if self
             .current_tab_id()
@@ -248,7 +265,9 @@ impl FlistWalkerApp {
         {
             // A tab stopped while inactive may have displayed a partial live
             // search before deactivation. Restore from its committed all_entries.
-            self.update_results();
+            if !self.restore_interrupted_candidates() {
+                self.update_results();
+            }
             return;
         }
         if self.shell.indexing.pending_request_id.is_none()
@@ -260,6 +279,9 @@ impl FlistWalkerApp {
             }
             if let Some(mode) = self.shell.indexing.refresh_after_pending_finish.take() {
                 self.resume_index_refresh(mode);
+                return;
+            }
+            if self.restore_interrupted_candidates() {
                 return;
             }
         }
@@ -931,6 +953,7 @@ impl FlistWalkerApp {
             Arc::new(std::mem::take(&mut finalization.completed_entries));
         tab.index_state
             .apply_resource_transition(TabResourceTransition::Success);
+        tab.result_state.committed.provisional_entries = false;
         tab.result_state.committed.entries = finalization
             .filtered_entries
             .take()
@@ -1619,7 +1642,12 @@ impl FlistWalkerApp {
         }
         let default_ignore_changed =
             self.shell.ui.ignore_default() != self.shell.ui.ignore_list_enabled;
-        let requires_default_walk_reindex = !self.shell.runtime.max_depth.is_unlimited()
+        let id = self.shell.tabs.take_next_tab_id();
+        let mut tab = AppTabState::new_tab_from_shell(self, id);
+        let rebuild_candidates = tab.result_state.committed.provisional_entries;
+        let requires_default_walk_reindex = (rebuild_candidates
+            && !self.shell.indexing.committed_snapshot_present())
+            || !self.shell.runtime.max_depth.is_unlimited()
             || self.shell.runtime.follow_links
             || self.shell.runtime.query_state.activation_index_floor
                 > self
@@ -1628,8 +1656,6 @@ impl FlistWalkerApp {
                     .freshness
                     .as_ref()
                     .map_or(0, |snapshot| snapshot.request_id);
-        let id = self.shell.tabs.take_next_tab_id();
-        let mut tab = AppTabState::new_tab_from_shell(self, id);
         // A new tab gets its own snapshot. Switching back must keep the
         // original tab's rules, even when both tabs share a search root.
         let reload_ignore = tab.ignore_rules.root.is_some();
@@ -1675,11 +1701,19 @@ impl FlistWalkerApp {
             true,
             false,
         );
-        if default_ignore_changed {
+        // Never treat a different tab's live search prefix as the
+        // complete catalog. Reuse the committed Arc or refilter it with
+        // the normal bounded continuation, including after a rapid switch.
+        if default_ignore_changed || (rebuild_candidates && !requires_default_walk_reindex) {
             self.apply_entry_filters(false);
         }
         if requires_default_walk_reindex {
             self.request_filter_refresh(false);
+            // Global Stop covers newly created tabs too. Keep the action
+            // guard established above, but allow searches on retained rows.
+            if !self.shell.indexing.index_admitted(id) {
+                self.restore_interrupted_candidates();
+            }
         } else if reload_ignore {
             self.check_inherited_ignore_list();
         }

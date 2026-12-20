@@ -5303,3 +5303,125 @@ fn tc_207_new_tab_retires_superseded_warm_finish_without_committing_it() {
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tc_207_new_tab_does_not_inherit_live_search_prefix_as_complete() {
+    let (_settings, root, mut app, id, _mailbox) = handoff_test_app(true);
+    let complete = Arc::new(
+        (0..10)
+            .map(|i| file_entry(root.join(format!("e{i}.txt"))))
+            .collect::<Vec<_>>(),
+    );
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&complete), Arc::clone(&complete));
+    app.shell.ui.ignore_list_enabled = app.shell.ui.ignore_default();
+    app.shell.runtime.ignore_list_terms = Arc::default();
+    app.shell
+        .indexing
+        .set_committed_snapshot_present_for_test(true);
+    app.shell.runtime.query_state.query = "e".into();
+    assert!(app.drain_queued_index_entries(id, 7));
+    app.apply_entry_filters(false);
+    handoff_assert_paths(&app.shell.runtime.entries, &root, 7);
+    let first = app.current_tab_id();
+    app.create_new_tab();
+    assert_ne!(app.current_tab_id(), first);
+    assert!(Arc::ptr_eq(&app.shell.runtime.all_entries, &complete));
+    handoff_assert_paths(&app.shell.runtime.entries, &root, 10);
+    assert_eq!(app.shell.runtime.total_match_count, 10);
+    app.switch_to_tab_index(0);
+    assert_eq!(app.shell.indexing.pending_request_id, Some(id));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_207_inherited_filter_after_live_search_survives_tab_round_trip() {
+    inherited_filter_after_live_search(FilterInterruption::Switch);
+}
+
+#[test]
+fn tc_207_inherited_filter_survives_stop() {
+    inherited_filter_after_live_search(FilterInterruption::Stop);
+}
+
+#[test]
+fn tc_207_inherited_filter_new_tab_after_global_stop() {
+    inherited_filter_after_live_search(FilterInterruption::StopAll);
+}
+
+#[test]
+fn tc_207_inherited_filter_survives_warm_replacement() {
+    inherited_filter_after_live_search(FilterInterruption::ReplaceWarm);
+}
+
+#[derive(PartialEq)]
+enum FilterInterruption {
+    Switch,
+    Stop,
+    ReplaceWarm,
+    StopAll,
+}
+
+fn inherited_filter_after_live_search(interruption: FilterInterruption) {
+    let (_settings, root, mut app, id, _mailbox) = handoff_test_app(true);
+    let mut rows = vec![file_entry(root.join("hidden.txt")); 4096];
+    rows.push(file_entry(root.join("tail.txt")));
+    app.shell.runtime.replace_all_entries(Arc::new(rows));
+    app.shell.ui.ignore_list_enabled = true;
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["hidden".to_owned()].into());
+    app.shell
+        .indexing
+        .set_committed_snapshot_present_for_test(true);
+    app.shell.runtime.query_state.query = "e".into();
+    assert!(app.drain_queued_index_entries(id, 7));
+    app.apply_entry_filters(false);
+    handoff_assert_paths(&app.shell.runtime.entries, &root, 7);
+    app.create_new_tab();
+    let new_index = app.shell.tabs.active_tab_index();
+    assert!(app.active_entry_filter_pending());
+    assert!(app.shell.runtime.entries.is_empty());
+    if interruption == FilterInterruption::StopAll {
+        app.stop_all_indexing();
+        assert!(app.active_entry_filter_pending());
+        app.create_new_tab();
+        assert_ne!(app.shell.tabs.active_tab_index(), new_index);
+        assert!(!app
+            .shell
+            .indexing
+            .index_admitted(app.current_tab_id().unwrap()));
+        assert!(app.shell.runtime.query_state.activation_index_floor > 0);
+    } else if interruption == FilterInterruption::Stop {
+        app.stop_current_indexing();
+    } else {
+        if interruption == FilterInterruption::ReplaceWarm {
+            // A rule check owns a request, but reads the inherited catalog.
+            let check = app.shell.indexing.allocate_request_id(app.current_tab_id());
+            app.shell.indexing.pending_request_id = Some(check);
+            app.shell.indexing.in_progress = true;
+        }
+        app.switch_to_tab_index(0);
+        if interruption == FilterInterruption::ReplaceWarm {
+            assert!(app.shell.indexing.pending_request_id.is_some());
+            app.create_new_tab();
+        }
+        app.switch_to_tab_index(new_index);
+    }
+    if interruption != FilterInterruption::StopAll {
+        assert_eq!(app.shell.tabs.active_tab_index(), new_index);
+    }
+    assert!(app.shell.indexing.pending_request_id.is_none());
+    let start = Instant::now();
+    while app.active_entry_filter_pending() {
+        app.poll_active_entry_filter();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.entries.len(), 1);
+    assert_eq!(app.shell.runtime.entries[0].path, root.join("tail.txt"));
+    assert_eq!(app.shell.runtime.total_match_count, 1);
+    assert!(!app.shell.runtime.provisional_entries);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}

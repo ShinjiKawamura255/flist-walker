@@ -199,6 +199,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
     };
     let result_state = TabResultState {
         committed: TabCommittedPayload {
+            provisional_entries: true,
             cached_filelist_filters: false,
             ignore_probes: None,
             snapshot_rules: None,
@@ -383,6 +384,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
         restored.result_state.result_sort_scope,
         snapshot.result_state.result_sort_scope
     );
+    assert!(restored.result_state.committed.provisional_entries);
     assert_eq!(
         restored.result_state.committed.total_match_count,
         snapshot.result_state.committed.total_match_count

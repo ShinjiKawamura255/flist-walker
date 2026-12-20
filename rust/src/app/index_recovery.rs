@@ -166,7 +166,7 @@ impl FlistWalkerApp {
                     if let Some(mode) = self.shell.indexing.refresh_after_pending_finish.take() {
                         self.resume_index_refresh(mode);
                     }
-                } else {
+                } else if !self.restore_interrupted_candidates() {
                     self.update_results();
                 }
             }
