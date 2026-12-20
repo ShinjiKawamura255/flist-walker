@@ -244,8 +244,12 @@ impl FlistWalkerApp {
         worker_runtime.finalizer = Some(finalizer);
         worker_runtime.push("snapshot-finalizer", handle);
         let preview_freshness = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (preview_tx, preview_rx, preview_handle) =
-            spawn_preview_worker(Arc::clone(&worker_shutdown), Arc::clone(&preview_freshness));
+        let preview_repaint = Arc::default();
+        let (preview_tx, preview_rx, preview_handle) = spawn_preview_worker(
+            Arc::clone(&worker_shutdown),
+            Arc::clone(&preview_freshness),
+            Arc::downgrade(&preview_repaint),
+        );
         worker_runtime.push("preview", preview_handle);
         let (action_tx, action_rx, action_handles, action_freshness) =
             spawn_action_worker(Arc::clone(&worker_shutdown));
@@ -294,6 +298,7 @@ impl FlistWalkerApp {
                 config_open,
                 config_settings,
                 preview: PreviewWorkerBus {
+                    repaint: preview_repaint,
                     offers,
                     offer: None,
                     tx: preview_tx,

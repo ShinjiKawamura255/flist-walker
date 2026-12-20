@@ -371,6 +371,7 @@ impl FlistWalkerApp {
         if let Some(request) = self.deferred_latest_preview_request.take() {
             self.retire_superseded_preview_request(request);
         }
+        self.shell.worker_bus.preview.repaint.watch(None);
         self.shell.worker_bus.preview.worker_inflight_request_id = None;
         self.shell.worker_bus.preview.worker_input_document_bytes = 0;
         self.shell.worker_bus.preview.clear_request();

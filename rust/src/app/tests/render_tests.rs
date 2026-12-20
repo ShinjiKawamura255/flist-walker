@@ -3283,3 +3283,125 @@ fn result_repaint_background_sort_wait_keeps_fallback_and_yield_reschedules() {
     assert!(!app.shell.tabs.get(0).unwrap().result_state.sort_in_progress);
     assert_eq!(app.sort_request_tab(req.request_id), None);
 }
+
+#[test]
+fn result_repaint_preview_wakes_for_known_handoff_and_more() {
+    for (known, more) in [(true, false), (false, false), (true, true)] {
+        let (mut app, ctx, wake) = result_repaint_fixture("preview-result-wake");
+        let root = app.shell.runtime.root.clone();
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.txt");
+        fs::write(&path, "sample\n".repeat(601)).unwrap();
+        app.shell.ui.show_preview = true;
+        app.shell.runtime.committed_for_test_mut().results = vec![(path.clone(), 0.)];
+        app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+        if known {
+            app.set_entry_kind(&path, EntryKind::file());
+        }
+        if more {
+            app.request_preview_for_current();
+            assert_eq!(
+                wake.recv_timeout(Duration::from_secs(2))
+                    .expect("initial preview wake"),
+                egui::ViewportId::ROOT
+            );
+            app.poll_preview_response();
+            assert_eq!(app.paged_preview_for_current().unwrap().line_count(), 100);
+            for _ in 0..4 {
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.schedule_frame_repaint(ui.ctx())
+                });
+            }
+            while wake.try_recv().is_ok() {}
+            app.request_paged_preview_more();
+        } else {
+            app.request_preview_for_current();
+        }
+        assert_eq!(
+            wake.recv_timeout(Duration::from_secs(2))
+                .expect("preview completed without repaint"),
+            egui::ViewportId::ROOT
+        );
+        app.poll_preview_response();
+        assert_eq!(
+            app.paged_preview_for_current().unwrap().line_count(),
+            if more { 600 } else { 100 }
+        );
+    }
+}
+
+#[test]
+fn result_repaint_preview_keeps_fallback_without_spinning() {
+    let (mut app, ctx, wake) = result_repaint_fixture("preview-fallback");
+    app.shell.worker_bus.preview.begin_request();
+    app.paged_preview_view.busy = true;
+    let output = ctx.run_ui(
+        egui::RawInput {
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        },
+        |ui| app.schedule_frame_repaint(ui.ctx()),
+    );
+    assert_eq!(
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::from_millis(16)
+    );
+    assert!(wake.try_recv().is_err());
+}
+
+#[test]
+fn result_repaint_canceled_preview_wakes_to_release_next_slot() {
+    let (mut app, ctx, wake) = result_repaint_fixture("preview-cancel-wake");
+    let bus = &mut app.shell.worker_bus.preview;
+    let (tx, rx) = mpsc::channel();
+    let worker = std::mem::replace(&mut bus.tx, tx);
+    let request = |id| PreviewRequest {
+        request_id: id,
+        revalidate: false,
+        path: app.shell.runtime.root.join("missing.txt"),
+        is_dir: false,
+        document: None,
+    };
+    let first = bus.begin_request();
+    assert!(bus.queue_request(request(first)).is_ok());
+    let next = bus.begin_request();
+    assert!(bus.queue_request(request(next)).is_ok());
+    worker.send(rx.try_recv().unwrap()).unwrap();
+    assert_eq!(
+        wake.recv_timeout(Duration::from_secs(2)).unwrap(),
+        egui::ViewportId::ROOT
+    );
+    let response = bus.rx.try_recv().unwrap();
+    assert!(response.canceled);
+    assert_eq!(response.request_id, first);
+    assert!(bus.settle_response(first).is_ok());
+    assert_eq!(rx.try_recv().unwrap().request_id, next);
+    for _ in 0..4 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    }
+    while wake.try_recv().is_ok() {}
+    bus.repaint.published(first);
+    assert!(wake.try_recv().is_err());
+    bus.repaint.published(next);
+    assert_eq!(wake.try_recv().unwrap(), egui::ViewportId::ROOT);
+}
+
+#[test]
+fn result_repaint_background_preview_alone_preserves_fallback() {
+    let (mut app, ctx, wake) = result_repaint_fixture("background-preview-fallback");
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    app.shell.tabs.get_mut(0).unwrap().preview_in_progress = true;
+    let output = ctx.run_ui(
+        egui::RawInput {
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        },
+        |ui| app.schedule_frame_repaint(ui.ctx()),
+    );
+    assert_eq!(
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::from_millis(16)
+    );
+    assert!(wake.try_recv().is_err());
+}

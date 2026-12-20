@@ -377,12 +377,13 @@ fn run_search_requests(
 pub(in crate::app) fn spawn_preview_worker(
     shutdown: Arc<AtomicBool>,
     freshness: Arc<AtomicU64>,
+    repaint: std::sync::Weak<super::bus::ResultRepaint>,
 ) -> (
     Sender<PreviewRequest>,
     Receiver<PreviewResponse>,
     thread::JoinHandle<()>,
 ) {
-    spawn_preview_worker_core(shutdown, Some(freshness), |request, canceled| {
+    spawn_preview_worker_core(shutdown, Some(freshness), repaint, |request, canceled| {
         if canceled() {
             return None;
         }
@@ -486,14 +487,20 @@ fn spawn_preview_worker_with(
     Receiver<PreviewResponse>,
     thread::JoinHandle<()>,
 ) {
-    spawn_preview_worker_core(shutdown, None, move |request, canceled| {
-        build(&request.path, request.is_dir, canceled).map(PreviewBuild::text)
-    })
+    spawn_preview_worker_core(
+        shutdown,
+        None,
+        std::sync::Weak::new(),
+        move |request, canceled| {
+            build(&request.path, request.is_dir, canceled).map(PreviewBuild::text)
+        },
+    )
 }
 
 fn spawn_preview_worker_core(
     shutdown: Arc<AtomicBool>,
     freshness: Option<Arc<AtomicU64>>,
+    repaint: std::sync::Weak<super::bus::ResultRepaint>,
     build: impl Fn(&PreviewRequest, &dyn Fn() -> bool) -> Option<PreviewBuild> + Send + 'static,
 ) -> (
     Sender<PreviewRequest>,
@@ -503,6 +510,16 @@ fn spawn_preview_worker_core(
     let (tx_req, rx_req) = mpsc::channel::<PreviewRequest>();
     let (tx_res, rx_res) = mpsc::channel::<PreviewResponse>();
     let handle = thread::spawn(move || {
+        let publish = |response: PreviewResponse| {
+            let id = response.request_id;
+            tx_res.send(response)?;
+            if !shutdown.load(Ordering::Acquire) {
+                if let Some(wake) = repaint.upgrade() {
+                    wake.published(id);
+                }
+            }
+            Ok::<_, mpsc::SendError<PreviewResponse>>(())
+        };
         let mut next = None;
         while let Some(mut req) = next.take().or_else(|| rx_req.recv().ok()) {
             if shutdown.load(Ordering::Acquire) {
@@ -513,7 +530,7 @@ fn spawn_preview_worker_core(
                 match rx_req.try_recv() {
                     Ok(newer) => {
                         let old = std::mem::replace(&mut req, newer);
-                        if tx_res.send(canceled_preview_response(old)).is_err() {
+                        if publish(canceled_preview_response(old)).is_err() {
                             return;
                         }
                     }
@@ -551,7 +568,7 @@ fn spawn_preview_worker_core(
                     request_id = req.request_id,
                     "worker request canceled"
                 );
-                if tx_res.send(canceled_preview_response(req)).is_err() {
+                if publish(canceled_preview_response(req)).is_err() {
                     break;
                 }
                 continue;
@@ -565,17 +582,16 @@ fn spawn_preview_worker_core(
             // Release the continuation input on the worker before its response
             // can be observed and the next request dispatched by the UI.
             drop(req.document);
-            if tx_res
-                .send(PreviewResponse {
-                    canceled: false,
-                    request_id,
-                    path,
-                    preview: preview.preview,
-                    document: preview.document,
-                    page_error: preview.page_error,
-                    is_more: preview.is_more,
-                })
-                .is_err()
+            if publish(PreviewResponse {
+                canceled: false,
+                request_id,
+                path,
+                preview: preview.preview,
+                document: preview.document,
+                page_error: preview.page_error,
+                is_more: preview.is_more,
+            })
+            .is_err()
             {
                 trace_worker_receiver_closed("preview", request_id);
                 break;
