@@ -1610,3 +1610,23 @@ fn tc_151_stopping_deferred_search_keeps_previous_rows_guarded() {
         app.shell.tabs.resume_resource_reclaimer();
     }
 }
+
+#[test]
+fn tc_155_expired_drain_does_not_prepare_ignore_matcher() {
+    let (mut app, root, id) = restored_index_app(2);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".into()]);
+    app.queue_index_batch(
+        id,
+        vec![IndexEntry {
+            path: root.join("visible"),
+            kind: EntryKind::file(),
+            kind_known: true,
+        }],
+    );
+    crate::query::reset_compile_counts();
+    assert!(!app.drain_queued_index_entries_with_budget(id, Instant::now(), Duration::ZERO, 1));
+    assert_eq!(crate::query::ignore_compile_count(), 0);
+    assert!(app.drain_queued_index_entries(id, 1));
+    assert_eq!(crate::query::ignore_compile_count(), 1);
+    assert_eq!(app.shell.indexing.build.filtered_len(), 1);
+}
