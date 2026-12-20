@@ -329,25 +329,20 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 app.mark_ui_state_dirty();
                 app.persist_ui_state_now();
             }
-            let (files_changed, dirs_changed) = if app.use_filelist_requires_locked_filters() {
-                ui.add_enabled_ui(false, |ui| {
-                    centered_checkbox(ui, &mut app.shell.runtime.include_files, "Files");
-                });
-                ui.add_enabled_ui(false, |ui| {
-                    centered_checkbox(ui, &mut app.shell.runtime.include_dirs, "Folders");
-                });
-                (false, false)
-            } else {
-                let files=centered_checkbox(ui, &mut app.shell.runtime.include_files, "Files");
-                let dirs=centered_checkbox(ui, &mut app.shell.runtime.include_dirs, "Folders");
-                let changed=(files.changed(),dirs.changed());
-                if app.cached_filelist_filters_available(){
-                    let help="Filter by saved types. Links follow their saved target type. Select both to include unknown types.";
-                    files.on_hover_text(help);
-                    dirs.on_hover_text(help);
-                }
-                changed
-            };
+            // Keep the same widget IDs while loading or refreshing a cache.
+            let enabled = !app.use_filelist_requires_locked_filters();
+            let files = ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+                centered_checkbox(ui, &mut app.shell.runtime.include_files, "Files")
+            });
+            let dirs = ui.add_enabled(enabled, |ui: &mut egui::Ui| {
+                centered_checkbox(ui, &mut app.shell.runtime.include_dirs, "Folders")
+            });
+            let (files_changed, dirs_changed) = (files.changed(), dirs.changed());
+            if app.cached_filelist_filters_available() {
+                let help = "Filter by saved types. Links follow their saved target type. Select both to include unknown types.";
+                files.on_hover_text(help);
+                dirs.on_hover_text(help);
+            }
             if centered_checkbox(ui, &mut app.shell.runtime.follow_links, "Follow links").changed()
             {
                 app.shell.tabs.mark_active_tab_meaningfully_engaged();
