@@ -1716,6 +1716,12 @@ fn tab_activation_without_background_selection_change_does_not_request_preview_r
 
 #[test]
 fn sizedesc_inactive_completed_preview_roundtrips_via_explicit_reload_regression() {
+    for dispatched in [false, true] {
+        check_sizedesc_activation_preview(dispatched);
+    }
+}
+
+fn check_sizedesc_activation_preview(dispatched: bool) {
     let root = test_root("sizedesc-preview-roundtrip");
     fs::create_dir_all(&root).expect("create dir");
     let selected = root.join("selected.txt");
@@ -1735,21 +1741,61 @@ fn sizedesc_inactive_completed_preview_roundtrips_via_explicit_reload_regression
     app.shell.worker_bus.preview.tx = preview_tx;
     app.shell.worker_bus.preview.worker_inflight_request_id = None;
 
+    // Hold kind resolution for the idle case. Otherwise let the new tab
+    // acquire the single preview slot before we switch back.
+    let (kind_tx, _held) = bounded_request_channel(2);
+    if !dispatched {
+        app.shell.worker_bus.kind.tx = kind_tx;
+    }
     app.create_new_tab();
     let background = app.shell.tabs.get(0).expect("background tab");
     assert!(!background.result_state.results_compacted);
     assert!(background.result_state.committed.preview.is_empty());
     assert!(background.preview_reload_pending);
-    while preview_rx.try_recv().is_ok() {}
+    let first = dispatched.then(|| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let first = loop {
+            app.poll_kind_response();
+            if let Ok(request) = preview_rx.try_recv() {
+                break request;
+            }
+            assert!(Instant::now() < deadline, "new tab preview dispatch");
+            thread::yield_now();
+        };
+        assert_eq!(
+            app.shell.worker_bus.preview.worker_inflight_request_id,
+            Some(first.request_id)
+        );
+
+        first
+    });
 
     app.switch_to_tab_index(0);
+    if let Some(first) = first {
+        // A consumed mock request still owns its slot until the reply.
+        assert!(preview_rx.try_recv().is_err());
+        assert_ne!(
+            app.shell.worker_bus.preview.pending_request_id,
+            Some(first.request_id)
+        );
+        app.apply_background_preview_response(PreviewResponse {
+            canceled: true,
+            request_id: first.request_id,
+            path: first.path,
+            preview: String::new(),
+            document: None,
+            page_error: None,
+            is_more: false,
+        });
+    }
+    let reload = preview_rx.try_recv().expect("activation preview reload");
+    assert_eq!(reload.path, selected);
+    assert!(reload.revalidate);
     assert_eq!(
-        preview_rx
-            .try_recv()
-            .expect("activation preview reload")
-            .path,
-        selected
+        Some(reload.request_id),
+        app.shell.worker_bus.preview.pending_request_id
     );
+    assert!(preview_rx.try_recv().is_err());
     assert!(
         !app.shell
             .tabs
