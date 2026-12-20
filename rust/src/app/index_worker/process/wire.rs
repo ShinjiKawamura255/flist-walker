@@ -4,6 +4,8 @@ use crate::entry::EntryDisplayKind;
 use crate::runtime_config::RuntimeConfig;
 use serde::{Deserialize, Serialize};
 
+mod binary;
+
 pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_PATH_UNITS: usize = 65_536;
 pub(super) const MAX_ENTRIES: usize = 1024;
@@ -35,14 +37,32 @@ impl NativePath {
         }
         Ok(Self(units))
     }
+    fn from_path_buf(path: PathBuf) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = path.into_os_string().into_vec();
+            if bytes.len() > MAX_PATH_UNITS {
+                return Err("index IPC path exceeds native-unit limit".into());
+            }
+            Ok(Self(bytes))
+        }
+        #[cfg(windows)]
+        Self::encode(&path)
+    }
+
     pub(super) fn decode(&self) -> Result<PathBuf, String> {
+        self.clone().into_path()
+    }
+
+    fn into_path(self) -> Result<PathBuf, String> {
         if self.0.len() > MAX_PATH_UNITS || self.0.contains(&0) {
             return Err("invalid native IPC path".into());
         }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
-            Ok(std::ffi::OsString::from_vec(self.0.clone()).into())
+            Ok(std::ffi::OsString::from_vec(self.0).into())
         }
         #[cfg(windows)]
         {
@@ -123,6 +143,9 @@ pub(super) struct Request {
     pub(super) require_filelist: bool,
     #[serde(default)]
     pub(super) snapshot_filter: bool,
+    // Requests without this extension retain the original JSON byte stream.
+    #[serde(default)]
+    pub(super) binary_entries: bool,
     include_files: bool,
     include_dirs: bool,
     max_depth: crate::indexer::MaxDepth,
@@ -145,6 +168,7 @@ impl Request {
             use_filelist: r.use_filelist,
             require_filelist: mailbox.require_filelist,
             snapshot_filter: mailbox.snapshot_filter,
+            binary_entries: true,
             include_files: r.include_files,
             include_dirs: r.include_dirs,
             max_depth: r.max_depth,
@@ -218,7 +242,7 @@ impl Entry {
             EntryDisplayKind::Other => 5,
         };
         Ok(Self {
-            path: NativePath::encode(&e.path)?,
+            path: NativePath::from_path_buf(e.path)?,
             kind,
             kind_known: e.kind_known,
         })
@@ -243,7 +267,7 @@ impl Entry {
             _ => return Err("invalid index IPC entry kind".into()),
         };
         Ok(IndexEntry {
-            path: self.path.decode()?,
+            path: self.path.into_path()?,
             kind,
             kind_known: self.kind_known,
         })
@@ -330,8 +354,12 @@ impl Decoder {
         if self.bytes.len() < len + 4 {
             return Ok(None);
         }
-        let frame = serde_json::from_slice(&self.bytes[4..len + 4])
-            .map_err(|e| format!("invalid index IPC frame: {e}"))?;
+        let payload = &self.bytes[4..len + 4];
+        let frame = if let Some(body) = payload.strip_prefix(binary::MAGIC) {
+            binary::decode(body)?
+        } else {
+            serde_json::from_slice(payload).map_err(|e| format!("invalid index IPC frame: {e}"))?
+        };
         self.bytes.drain(..len + 4);
         self.expected = None;
         Ok(Some(frame))

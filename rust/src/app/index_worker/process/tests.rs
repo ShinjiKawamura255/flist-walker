@@ -31,7 +31,9 @@ fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
     req.use_filelist = true;
     let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
     Arc::get_mut(&mut sink.mailbox).unwrap().require_filelist = true;
-    let snapshot = serde_json::to_string(&Request::capture(&req, &sink.mailbox)).unwrap();
+    let captured = Request::capture(&req, &sink.mailbox);
+    assert!(captured.binary_entries);
+    let snapshot = serde_json::to_string(&captured).unwrap();
     assert!(
         serde_json::from_str::<Request>(&snapshot)
             .unwrap()
