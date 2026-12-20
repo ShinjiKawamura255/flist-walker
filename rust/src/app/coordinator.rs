@@ -146,9 +146,7 @@ impl FlistWalkerApp {
                 .shell
                 .indexing
                 .build
-                .index
-                .entries
-                .len()
+                .live_len()
                 .saturating_add(self.shell.indexing.build.pending_entries.len());
             if active_indexed_count == 0 {
                 self.shell.runtime.all_entries.len()

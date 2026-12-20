@@ -537,6 +537,15 @@ impl FlistWalkerApp {
             .background_finalizations
             .contains_key(&request_id);
         if !finalization_staged {
+            let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
+            if !tab.index_state.build.try_join_search_prefix() {
+                // The prefix stays with the same tab through demotion. Keep
+                // the remaining input and terminal until its reader releases it.
+                tab.index_state.pending_index_finish =
+                    Some(super::PendingActiveIndexFinish { request_id, source });
+                tab.index_state.index_in_progress = false;
+                return effect;
+            }
             if !self
                 .shell
                 .indexing

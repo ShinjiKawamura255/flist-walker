@@ -33,17 +33,39 @@ impl<'a> PipelineOwner<'a> {
         if self.app.active_entry_filter_pending() {
             return;
         }
-        if self.app.shell.indexing.in_progress
-            && self.app.shell.indexing.build.live_results_only
+        let mut live_entries = None;
+        let index = &self.app.shell.indexing;
+        let runtime = &self.app.shell.runtime;
+        let filtered = !runtime.include_files
+            || !runtime.include_dirs
+            || (self.app.shell.ui.ignore_list_enabled && !runtime.ignore_list_terms.is_empty());
+        // An explicit edit must include arrivals since the previous search,
+        // independently of the timer used for automatic refresh.
+        if index.in_progress
+            && !self.app.collecting_filelist_only()
+            && index.build.live_len() != 0
+            && (index.build.live_results_only
+                || !self.app.incremental_entry_filter_current()
+                || index.build.incremental_filtered_entries.len() != index.last_search_snapshot_len)
             && super::result_policy::needs_search_worker(
-                &self.app.shell.runtime.query_state.query,
-                self.app.shell.runtime.result_sort_mode,
-                self.app.shell.runtime.result_sort_scope,
+                &runtime.query_state.query,
+                runtime.result_sort_mode,
+                runtime.result_sort_scope,
             )
         {
-            // Sort controls also dispatch directly through this entry point.
-            self.app.request_active_entry_filter(false);
-            return;
+            if !filtered {
+                live_entries = self.app.shell.indexing.build.lend_search_entries();
+            }
+            let Some(entries) = &live_entries else {
+                self.app.request_active_entry_filter(false);
+                return;
+            };
+            let index = &mut self.app.shell.indexing;
+            index.build.live_results_only = true;
+            index.last_search_snapshot_len = entries.len();
+            index.last_incremental_results_refresh = std::time::Instant::now();
+            index.search_resume_pending = false;
+            index.search_rerun_pending = false;
         }
         self.app.shell.runtime.query_state.search_error = None;
         self.app.commit_query_history_if_needed(false);
@@ -51,7 +73,7 @@ impl<'a> PipelineOwner<'a> {
         let (request_id, cancel) = self.app.shell.search.begin_active_request(current_tab_id);
         self.app.refresh_status_line();
 
-        let req = self.build_active_search_request(request_id, cancel);
+        let req = self.build_active_search_request(request_id, cancel, live_entries);
         #[cfg(test)]
         self.app.shell.search.observe_perf_dispatch(
             request_id,
@@ -295,7 +317,11 @@ impl<'a> PipelineOwner<'a> {
                 self.app.shell.indexing.search_rerun_pending = true;
                 return;
             }
-            self.app.request_active_entry_filter(true);
+            if self.app.shell.indexing.build.live_results_only {
+                self.enqueue_search_request();
+            } else {
+                self.app.request_active_entry_filter(true);
+            }
         }
     }
 
@@ -326,11 +352,12 @@ impl<'a> PipelineOwner<'a> {
         &self,
         request_id: u64,
         cancel: Arc<std::sync::atomic::AtomicBool>,
+        live_entries: Option<Arc<Vec<super::Entry>>>,
     ) -> SearchRequest {
         SearchRequest {
             request_id,
             query: self.app.shell.runtime.query_state.query.clone(),
-            entries: Arc::clone(&self.app.shell.runtime.entries),
+            entries: live_entries.unwrap_or_else(|| Arc::clone(&self.app.shell.runtime.entries)),
             limit: self.app.shell.runtime.limit,
             use_regex: self.app.shell.runtime.use_regex,
             ignore_case: self.app.shell.runtime.ignore_case,

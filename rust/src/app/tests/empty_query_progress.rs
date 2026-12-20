@@ -969,3 +969,291 @@ fn tc_151_incremental_reuse_kind_revision_restarts_with_new_membership() {
     assert!(!request.entries.iter().any(|entry| entry.path == changed));
     assert!(rx.try_recv().is_err());
 }
+#[test]
+fn tc_151_live_dispatch_lends_prefix_and_includes_new_rows_on_reentry() {
+    let (mut app, root, id) = restored_index_app(0);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 100_000);
+    app.apply_incremental_empty_query_results();
+    let ptr = app.shell.indexing.build.index.entries.as_ptr();
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "file".into();
+    app.update_results();
+    let first = rx.try_recv().expect("dispatch without a full UI copy");
+    assert_eq!(first.entries.as_ptr(), ptr);
+    assert_eq!(first.entries.len(), 100_000);
+    assert!(app
+        .shell
+        .indexing
+        .build
+        .incremental_filtered_entries
+        .is_empty());
+    app.queue_index_batch(
+        id,
+        vec![IndexEntry {
+            path: root.join("needle.txt"),
+            kind: EntryKind::file(),
+            kind_known: true,
+        }],
+    );
+    assert!(app.drain_queued_index_entries(id, 1));
+    assert_eq!(first.entries.len(), 100_000);
+    let cancel = Arc::clone(&first.cancel);
+    drop(first);
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    let next = rx.try_recv().expect("dispatch includes the appended row");
+    assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(next.entries.len(), 100_001);
+    assert_eq!(next.entries[100_000].path(), root.join("needle.txt"));
+    assert_eq!(next.entries[99_999].path(), root.join("file-99999.txt"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn tc_151_filtered_reentry_uses_latest_ingested_candidates() {
+    let (mut app, root, id) = restored_index_app(2);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 2048);
+    app.apply_incremental_empty_query_results();
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    for expected in [2048, 2049] {
+        app.shell.runtime.query_state.query = format!("file-{expected}");
+        app.update_results();
+        for _ in 0..20 {
+            if !app.active_entry_filter_pending() {
+                break;
+            }
+            app.poll_active_entry_filter();
+        }
+        let req = rx.try_recv().unwrap();
+        assert_eq!(req.entries.len(), expected);
+        app.queue_index_batch(
+            id,
+            ["hidden-2049", "file-2049"]
+                .map(|s| IndexEntry {
+                    path: root.join(s),
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                })
+                .to_vec(),
+        );
+        assert!(app.drain_queued_index_entries(id, 2));
+    }
+}
+#[test]
+fn tc_151_busy_search_prefix_keeps_order_through_edits_and_clear() {
+    let (mut app, root, id) = restored_index_app(0);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 4096);
+    app.apply_incremental_empty_query_results();
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "file".into();
+    app.update_results();
+    let held = rx.try_recv().unwrap();
+    app.shell.runtime.query_state.query = "other".into();
+    app.update_results();
+    let second = rx.try_recv().unwrap();
+    assert!(Arc::ptr_eq(&held.entries, &second.entries));
+    assert!(held.cancel.load(std::sync::atomic::Ordering::Acquire));
+    app.queue_index_batch(
+        id,
+        ["last", "last"]
+            .map(|name| IndexEntry {
+                path: root.join(name),
+                kind: EntryKind::filelist_hint(1).unwrap(),
+                kind_known: false,
+            })
+            .to_vec(),
+    );
+    assert!(app.drain_queued_index_entries(id, 2));
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.live_len(), 4098);
+    assert_eq!(
+        build.entry_kind_cache.hints.get_split(
+            &root.join("last"),
+            build.prefix(),
+            &build.index.entries
+        ),
+        EntryKind::filelist_hint(1)
+    );
+    app.shell.runtime.query_state.query = "last".into();
+    app.update_results();
+    assert!(second.cancel.load(std::sync::atomic::Ordering::Acquire));
+    for _ in 0..100 {
+        if !app.active_entry_filter_pending() {
+            break;
+        }
+        app.poll_active_entry_filter();
+    }
+    let third = rx.try_recv().unwrap();
+    assert_eq!(third.entries.len(), 4098);
+    assert_eq!(&third.entries[..4096], held.entries.as_slice());
+    assert!(third.entries[4096..]
+        .iter()
+        .all(|e| e.path() == root.join("last")));
+    app.clear_query_and_selection();
+    assert_eq!(app.shell.runtime.total_match_count, 4098);
+    assert_eq!(app.shell.runtime.results[0].0, root.join("file-0.txt"));
+    assert!(third.cancel.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+fn tc_151_terminal_and_tab_switch_keep_the_whole_borrowed_index() {
+    for demote in [false, true] {
+        let (mut app, root, id) = restored_index_app(0);
+        app.clear_query_and_selection();
+        ingest_files(&mut app, &root, id, 4096);
+        app.apply_incremental_empty_query_results();
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "file".into();
+        app.update_results();
+        let held = rx.try_recv().unwrap();
+        app.queue_index_batch(
+            id,
+            vec![IndexEntry {
+                path: root.join("final"),
+                kind: EntryKind::file(),
+                kind_known: true,
+            }],
+        );
+        assert!(app.drain_queued_index_entries(id, 1));
+        let source = IndexSource::FileList(root.join("FileList.txt"));
+        if demote {
+            app.create_new_tab();
+            app.handle_background_index_response(
+                0,
+                IndexResponse::Finished {
+                    request_id: id,
+                    source,
+                },
+            );
+            assert!(app
+                .shell
+                .tabs
+                .get(0)
+                .unwrap()
+                .index_state
+                .pending_index_finish
+                .is_some());
+        } else {
+            app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+                request_id: id,
+                source,
+            });
+            app.shell.indexing.in_progress = false;
+            assert!(!app.try_finish_active_index_after_pending_drain());
+        }
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.shell.indexing.request_tabs.contains_key(&id) {
+            assert!(Instant::now() < deadline);
+            app.poll_index_response();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let entries = if demote {
+            &app.shell
+                .tabs
+                .get(0)
+                .unwrap()
+                .result_state
+                .committed
+                .all_entries
+        } else {
+            &app.shell.runtime.all_entries
+        };
+        assert_eq!(entries.len(), 4097);
+        assert_eq!(entries[4095].path(), root.join("file-4095.txt"));
+        assert_eq!(entries[4096].path(), root.join("final"));
+    }
+}
+
+#[test]
+fn tc_151_lent_prefix_limits_new_rows_and_stop_revokes_the_reader() {
+    let (mut app, root, id) = restored_index_app(0);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 1024);
+    app.apply_incremental_empty_query_results();
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "file".into();
+    app.update_results();
+    let held = rx.try_recv().unwrap();
+    ingest_files(&mut app, &root, id, 40_000);
+    assert_eq!(app.shell.indexing.build.live_len(), 1024 + 32_768);
+    assert!(!app.drain_queued_index_entries(id, 1));
+    app.stop_current_indexing();
+    assert!(held.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(app.shell.indexing.build.live_len(), 0);
+    assert!(!app.shell.indexing.request_tabs.contains_key(&id));
+}
+
+#[test]
+fn tc_151_reentry_after_case_change_cannot_search_an_outdated_prefix() {
+    let (mut app, root, id) = restored_index_app(1);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 2048);
+    app.apply_incremental_empty_query_results();
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "file".into();
+    app.update_results();
+    for _ in 0..20 {
+        if !app.active_entry_filter_pending() {
+            break;
+        }
+        app.poll_active_entry_filter();
+    }
+    assert_eq!(rx.try_recv().unwrap().entries.len(), 2048);
+    app.queue_index_batch(
+        id,
+        vec![IndexEntry {
+            path: root.join("Latest"),
+            kind: EntryKind::file(),
+            kind_known: true,
+        }],
+    );
+    assert!(app.drain_queued_index_entries(id, 1));
+    app.set_ignore_case(false);
+    app.shell.runtime.query_state.query = "Latest".into();
+    app.update_results();
+    for _ in 0..20 {
+        if !app.active_entry_filter_pending() {
+            break;
+        }
+        app.poll_active_entry_filter();
+    }
+    let req = rx.try_iter().last().unwrap();
+    assert_eq!(req.query, "Latest");
+    assert!(!req.ignore_case);
+    assert_eq!(req.entries.len(), 2049);
+    assert_eq!(req.entries.last().unwrap().path(), root.join("Latest"));
+}
+
+#[test]
+fn tc_151_clear_while_terminal_waits_for_search_uses_the_live_prefix() {
+    let (mut app, root, id) = restored_index_app(0);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 2048);
+    app.apply_incremental_empty_query_results();
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "file".into();
+    app.update_results();
+    let held = rx.try_recv().unwrap();
+    ingest_files(&mut app, &root, id, 2);
+    app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+        request_id: id,
+        source: IndexSource::Walker,
+    });
+    app.shell.indexing.in_progress = false;
+    assert!(!app.try_finish_active_index_after_pending_drain());
+    app.clear_query_and_selection();
+    assert!(held.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(app.shell.runtime.total_match_count, 2050);
+    assert_eq!(app.shell.runtime.results[0].0, root.join("file-0.txt"));
+}
