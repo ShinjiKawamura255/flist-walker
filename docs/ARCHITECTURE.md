@@ -132,6 +132,8 @@ FlistWalker は Rust 製の GUI/CLI ハイブリッド検索ツールで、FileL
   - search worker channel、request_id、tab routing に加え、active/background search request lifecycle helper を保持する。
 - [index_coordinator.rs](../rust/src/app/index_coordinator.rs)
   - index worker channel、queue/inflight、incremental state、background tab state に加え、request id 採番、active/background refresh 開始、terminal cleanup など index request lifecycle の owner API を保持する。
+- [index_finalization.rs](../rust/src/app/index_finalization.rs), [index_finalization/worker.rs](../rust/src/app/index_finalization/worker.rs)
+  - バックグラウンドタブの索引確定を要求ごとに管理し、GUI の処理上限を超える組み立てと絞り込みを専用 worker が引き継ぐ。
 - [index_worker.rs](../rust/src/app/index_worker.rs)
   - FileList / Walker streaming、kind classification、index worker thread 実装を担当する。
 - [walker_runtime/mod.rs](../rust/src/walker_runtime/mod.rs), [walker_runtime/adaptive.rs](../rust/src/walker_runtime/adaptive.rs)

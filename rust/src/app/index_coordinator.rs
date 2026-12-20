@@ -101,6 +101,18 @@ impl BackgroundIndexFinalizationSlots {
         slot.take().map(|(_, state)| state)
     }
 
+    pub(super) fn reclaim_on_shutdown_thread(&mut self) {
+        for (_, state) in self.slots.iter_mut().flatten() {
+            state.reclaim_on_background_thread();
+        }
+    }
+
+    pub(super) fn offload_pending(&mut self, worker: &super::index_finalization::Finalizer) {
+        for (_, state) in self.slots.iter_mut().flatten() {
+            worker.submit(state);
+        }
+    }
+
     pub(super) fn keys(&self) -> impl Iterator<Item = &u64> {
         self.slots
             .iter()
