@@ -1,0 +1,184 @@
+{
+  "version": "v0.39.0",
+  "source": "2d4b035700e8d95b77bf7542c3fc2eae724879a6",
+  "operator": "Codex release operator",
+  "reassess": "Release operator must reassess on every run. Review any change in pin, runtime, inputs, callsite, frequency or impact. Each decision is limited to the identified attempt.",
+  "runs": [
+    {
+      "run": 50652656537,
+      "attempt": 1,
+      "mode": "candidate",
+      "latest_checked": "2026-12-21T02:27:13+09:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24, runner >= 2.327.1 (https://github.com/actions/runner/releases/tag/v2.327.1)",
+      "hosted": [
+        {
+          "job_id": 156308084781,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 156297551343,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        },
+        {
+          "job": 156301421133,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 156308084781,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-20T17:21:36.1788326Z (node:2158) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "pattern release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        }
+      ],
+      "bundle": {
+        "name": "validated-release-bundle-v0.39.0-2d4b035700e8d95b77bf7542c3fc2eae724879a6",
+        "id": 17378590284,
+        "digest": "sha256:a11bef91deebc9f649652569953960feec3ea54d6d85a56ddac36c0a3fec69f8",
+        "expires_at": "2027-01-03T17:23:23Z"
+      },
+      "producers": [
+        {
+          "name": "release-macos-x86_64",
+          "id": 17378031968,
+          "digest": "sha256:246167b2c66e72b2704c14b01859392b47257d079bad55c6612671de0b2d6b5f",
+          "expires_at": "2027-03-20T16:49:32Z"
+        },
+        {
+          "name": "release-windows-x86_64",
+          "id": 17377946119,
+          "digest": "sha256:9ac6ec13fca95a36001f644d6479cec2943cf8052ea5f14f68f46fe36adfd82b",
+          "expires_at": "2027-03-20T16:49:32Z"
+        },
+        {
+          "name": "release-macos-arm64",
+          "id": 17377572873,
+          "digest": "sha256:61d602753e46dba1223f0718b588364b86da51e89a2dc8e3a24f0b785c6e9683",
+          "expires_at": "2027-03-20T16:49:32Z"
+        },
+        {
+          "name": "release-linux-x86_64",
+          "id": 17376783752,
+          "digest": "sha256:55a686ca223241d9f52d1bd75462c9475938a58bdd9beab5c18e2d75445cfd2e",
+          "expires_at": "2027-03-20T16:49:32Z"
+        }
+      ],
+      "classification": "Minor external Action warning. Admission applies only to the listed extraction steps in this attempt.",
+      "evidence": "The hosted run used the verified release pin and extraction inputs. A loopback execution of the unmodified entry point on these exact artifacts emitted DEP0005 once per extraction process at UnzipStream 67720:17 via 126654:33. The constructor takes a constant empty string. All extracted bytes matched, and raw ZIP controls produced no warning. Hosted callsite inferred from this reproduction. No impact on security, integrity or operation identified.",
+      "gates": "Full logs and check annotations reviewed. No product, test, Clippy or audit warnings. Producer and bundle digests, inventory, six archives, licenses, notices, PE, eight embedded keys, signature, modified-manifest rejection and v0.38.0 updater compatibility passed.",
+      "reviewer": "Independent read-only release reviewer"
+    },
+    {
+      "run": 50656928897,
+      "attempt": 1,
+      "mode": "tagged",
+      "latest_checked": "2026-12-21T03:06:41+09:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24, runner >= 2.327.1 (https://github.com/actions/runner/releases/tag/v2.327.1)",
+      "hosted": [
+        {
+          "job_id": 156321061928,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        },
+        {
+          "job_id": 156321977096,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 156310912805,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        },
+        {
+          "job": 156314334754,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 156321061928,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-20T18:00:50.4667683Z (node:2579) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "pattern release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        },
+        {
+          "job_id": 156321977096,
+          "job": "Create Draft Release",
+          "step": "Download validated candidate bundle",
+          "emission": "2026-12-20T18:03:19.3596625Z (node:2001) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "name validated-release-bundle-v0.39.0-2d4b035700e8d95b77bf7542c3fc2eae724879a6",
+          "extracted_files_matched": 28,
+          "raw_downloads_matched": 1,
+          "raw_control_warnings": 0
+        }
+      ],
+      "bundle": {
+        "name": "validated-release-bundle-v0.39.0-2d4b035700e8d95b77bf7542c3fc2eae724879a6",
+        "id": 17379547453,
+        "digest": "sha256:0ba455d76faefbb223f28d61491a13b91fc91823c45be281568d28c2f2279da3",
+        "expires_at": "2027-01-03T18:03:00Z"
+      },
+      "producers": [
+        {
+          "name": "release-windows-x86_64",
+          "id": 17379530842,
+          "digest": "sha256:0c4ba4d4dda3e2353641a07b84c107e4875c2eb0a6c8def802b2189f47bf74d5",
+          "expires_at": "2027-03-20T17:29:32Z"
+        },
+        {
+          "name": "release-macos-arm64",
+          "id": 17379208689,
+          "digest": "sha256:35767bceb2930f4a9b89cc876c8b9d9ecd48c3b6457fedcbf0b3d9db93684389",
+          "expires_at": "2027-03-20T17:29:32Z"
+        },
+        {
+          "name": "release-macos-x86_64",
+          "id": 17379063615,
+          "digest": "sha256:b193f4e639f5359120cdc1963ec2d9929ca47cd37a85a89c09d455dd0c3d278b",
+          "expires_at": "2027-03-20T17:29:32Z"
+        },
+        {
+          "name": "release-linux-x86_64",
+          "id": 17378689616,
+          "digest": "sha256:3b7b6056e7cce69d17c1eb43d94e9e9c2b0acd7a7f5b97e2cd3511ec98fa794c",
+          "expires_at": "2027-03-20T17:29:32Z"
+        }
+      ],
+      "classification": "Minor external Action warning. Admission applies only to the listed extraction steps in this attempt.",
+      "evidence": "The hosted run used the verified release pin and extraction inputs. A loopback execution of the unmodified entry point on these exact artifacts emitted DEP0005 once per extraction process at UnzipStream 67720:17 via 126654:33. The constructor takes a constant empty string. All extracted bytes matched, and raw ZIP controls produced no warning. Hosted callsite inferred from this reproduction. No impact on security, integrity or operation identified.",
+      "gates": "Full logs and check annotations reviewed. No product, test, Clippy or audit warnings. Producer and bundle digests, inventory, six archives, licenses, notices, PE, eight embedded keys, signature, modified-manifest rejection and v0.38.0 updater compatibility passed.",
+      "reviewer": "Independent read-only release reviewer"
+    }
+  ]
+}

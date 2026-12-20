@@ -1,0 +1,157 @@
+{
+  "previous": "ac9f4548433506b90c802f966ea6d0fa2fc74b97",
+  "source": "2d4b035700e8d95b77bf7542c3fc2eae724879a6",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/v0.38.0...v0.39.0",
+  "commits": [
+    {
+      "sha": "24c3cf354a0ac7fe3ade70cbc10a858850ad0e97",
+      "subject": "Record v0.38.0 publication and verified downloads",
+      "classification": "Internal release evidence"
+    },
+    {
+      "sha": "334c14701c9958d91a65ad0af484c03af3e3b630",
+      "subject": "Speed up FileList discovery and disjoint child overrides",
+      "classification": "FileList discovery"
+    },
+    {
+      "sha": "168b7171c3abe5dfd2ee16e3252f6ce81772464f",
+      "subject": "Preserve Windows component boundaries during subtree classification",
+      "classification": "Windows path classification"
+    },
+    {
+      "sha": "7f41e8ff114d5af2336142d80ad9a728287e9ed1",
+      "subject": "Support root-scoped .flistwalkerignore rules while preserving legacy lists",
+      "classification": "Root ignore rules"
+    },
+    {
+      "sha": "daef230ec9523f62f3fe5394e0323b22ab970151",
+      "subject": "Release unsent TUI index requests on worker disconnect",
+      "classification": "TUI cleanup"
+    },
+    {
+      "sha": "47c8ab7b85cbb280e271d4a4654529335f65a8f3",
+      "subject": "Show update progress and complete restart handoff while minimized",
+      "classification": "Update progress and restart"
+    },
+    {
+      "sha": "b0eb19b2eec7272ee654aeceb0ac3eb741863c77",
+      "subject": "Keep search results usable during automatic FileList reloads",
+      "classification": "Automatic reload"
+    },
+    {
+      "sha": "fb3adb6fbd68346cb1ed286f9d8aab21dc6fec4b",
+      "subject": "Wake index supervisors when child pipe data arrives",
+      "classification": "Index worker wakeup"
+    },
+    {
+      "sha": "811dc4f389ec69966eff045273e2d000047af820",
+      "subject": "Transfer GUI index entry batches in bounded native binary frames",
+      "classification": "Binary path batches"
+    },
+    {
+      "sha": "36d41272b0e386b9cd7d7ce09cf52a4968931f70",
+      "subject": "Drain refilled GUI index mailboxes within the existing frame budget",
+      "classification": "GUI ingestion"
+    },
+    {
+      "sha": "4755d7dbd4cf88b75cc79473747c43d94aaaccde",
+      "subject": "Finalize background tab indexes off the GUI thread with bounded ownership",
+      "classification": "Tab completion"
+    },
+    {
+      "sha": "66bd9d5daad1aa83253a1b651f77a9e4a77c6643",
+      "subject": "Share live index candidates with search and include arrivals on explicit edits",
+      "classification": "Live search"
+    },
+    {
+      "sha": "e12e0ff345bb6e33e4b6d1a0fddb73310f01a39e",
+      "subject": "Refilter committed snapshots off the GUI thread and reuse unchanged ignore results",
+      "classification": "Asynchronous filtering"
+    },
+    {
+      "sha": "0dee11ff8768ef7c45c018ebac71f20ddc04a598",
+      "subject": "Hand selected regular files directly from kind resolution to the idle preview worker",
+      "classification": "File preview"
+    },
+    {
+      "sha": "17f569a242b5f0561f21ce5e53cc5f34b1399888",
+      "subject": "Wake the GUI when the visible search or sort result is ready",
+      "classification": "Search and sort delivery"
+    },
+    {
+      "sha": "8dd7450dfb8576f3b77bbbe6f5024ee2dd4a8c1b",
+      "subject": "Keep pending metadata sorts independent across tabs",
+      "classification": "Per-tab sorting"
+    },
+    {
+      "sha": "fc5c4edcb337651754ba591317a07e0d1e81c573",
+      "subject": "Wake the GUI for live background sort results and resume budgeted polling",
+      "classification": "Background sort delivery"
+    },
+    {
+      "sha": "beb62a44d29ad089cc076f6f541490e30137e6c2",
+      "subject": "Share live filtered search candidates and retry after reader cancellation",
+      "classification": "Live filtered search"
+    },
+    {
+      "sha": "21fa3298e85c8783d669a3f2a202ab608dc2bf3e",
+      "subject": "Reuse ignore policy per drain and borrow ordinary display paths",
+      "classification": "Filtering and path allocation"
+    },
+    {
+      "sha": "447778626d9f92ccea11c7bb52d59dbc241d738d",
+      "subject": "Filter cached FileList kinds on the bounded snapshot worker",
+      "classification": "Cached kind filtering"
+    },
+    {
+      "sha": "650ba8168e615348e870cdbda92f5fd18fbb9d60",
+      "subject": "Keep foreground searches responsive during background tab ranking",
+      "classification": "Search responsiveness"
+    },
+    {
+      "sha": "994af22077d7c31337df9f740df6c715b9a8d057",
+      "subject": "Wake the GUI when preview work completes or releases its slot",
+      "classification": "Preview delivery"
+    },
+    {
+      "sha": "093d57fa620fafc5ab1e1b6b968b41fcee71f595",
+      "subject": "Keep committed filters and their root rules across index retirement",
+      "classification": "Filter retention"
+    },
+    {
+      "sha": "26948784ecbdd802d326b1018c268948feac03ed",
+      "subject": "Prepare v0.39.0 and verify the v0.38.0 updater inventory",
+      "classification": "Release metadata and updater compatibility"
+    },
+    {
+      "sha": "dd733e5fcf859d1940b35a45435fdf839c7f0f89",
+      "subject": "Exercise both preview handoff orders when reactivating a size-sorted tab",
+      "classification": "Preview regression test"
+    },
+    {
+      "sha": "d147a3a585a8b3ac1a97ea37d63b21c3e654bb2a",
+      "subject": "Reload root ignore rules on explicit FileList notification refresh",
+      "classification": "Explicit ignore rule reload"
+    },
+    {
+      "sha": "f8a99288f87954c46f3d1c1a1595ca87aa18f4dd",
+      "subject": "Smooth FileList progress with sharded kind hints and one-shot repaint notifications",
+      "classification": "Progress rendering and ingestion"
+    },
+    {
+      "sha": "0f98e149846126962d770d26b780bc9ab92103d2",
+      "subject": "Reserve active FileList storage once from the validated cache row count",
+      "classification": "Cache allocation"
+    },
+    {
+      "sha": "f02f89071992fcfaadb51661b3d906c5b3fe7ea3",
+      "subject": "Keep the indexing tab warm on tab creation and reject superseded finishes",
+      "classification": "Tab index retention"
+    },
+    {
+      "sha": "2d4b035700e8d95b77bf7542c3fc2eae724879a6",
+      "subject": "Rebuild new tab search candidates from committed rows across refresh and interruption",
+      "classification": "Inherited search candidates"
+    }
+  ]
+}
