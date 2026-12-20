@@ -1039,6 +1039,16 @@ impl FlistWalkerApp {
                 tab.index_state
                     .pending_index_finish
                     .as_ref()
+                    // A borrowed, unstaged terminal is already owned by this
+                    // tab. Let admitted slots progress instead of requeuing it.
+                    .filter(|pending| {
+                        !tab.index_state.build.search_prefix_in_use()
+                            && self
+                                .shell
+                                .indexing
+                                .background_finalizations
+                                .has_capacity_for(pending.request_id)
+                    })
                     .map(|pending| (index, pending.request_id, pending.source.clone()))
             });
         if let Some((tab_index, request_id, source)) = pending {
@@ -1601,7 +1611,7 @@ impl FlistWalkerApp {
                 build
                     .entry_kind_cache
                     .hints
-                    .observe(entry.path(), build.index.entries.len(), kind);
+                    .observe(entry.path(), build.live_len(), kind);
             }
             if !kind.needs_resolution() || !matches!(build.index.source, IndexSource::FileList(_)) {
                 build.entry_kind_cache.set(entry.path.clone(), kind);
@@ -1697,8 +1707,18 @@ impl FlistWalkerApp {
                 self.shell.indexing.build.index.source = source.clone();
             }
         }
+        // The existing mailbox/pending high-water marks also bound the
+        // separately stored suffix while a search reads a shared prefix.
+        let max_entries = if self.shell.indexing.build.try_join_search_prefix() {
+            max_entries
+        } else {
+            max_entries.min(
+                MAX_PENDING_INDEX_ENTRIES
+                    .saturating_sub(self.shell.indexing.build.index.entries.len()),
+            )
+        };
         let incremental_current = self.incremental_entry_filter_current()
-            || (self.shell.indexing.build.index.entries.is_empty()
+            || (self.shell.indexing.build.live_len() == 0
                 && self
                     .shell
                     .indexing
@@ -1774,7 +1794,8 @@ impl FlistWalkerApp {
     }
 
     fn should_track_incremental_filtered_entries(&self) -> bool {
-        !self.shell.runtime.query_state.query.trim().is_empty()
+        (!self.shell.indexing.build.live_results_only
+            && !self.shell.runtime.query_state.query.trim().is_empty())
             || !self.shell.runtime.include_files
             || !self.shell.runtime.include_dirs
             || (self.shell.ui.ignore_list_enabled
@@ -1799,6 +1820,7 @@ impl FlistWalkerApp {
             .indexing
             .background_finalizations
             .has_capacity_for(request_id)
+            || !self.shell.indexing.build.try_join_search_prefix()
         {
             let requeued = self
                 .shell
@@ -1915,6 +1937,9 @@ impl FlistWalkerApp {
         if self.shell.indexing.pending_entries_request_id == Some(pending_finish.request_id)
             && !self.shell.indexing.build.pending_entries.is_empty()
         {
+            return false;
+        }
+        if !self.shell.indexing.build.try_join_search_prefix() {
             return false;
         }
         if !self.stage_active_filelist_finalization_if_needed(&pending_finish) {
@@ -2478,7 +2503,13 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn should_refresh_incremental_search(&self) -> bool {
-        let current_len = self.shell.indexing.build.incremental_filtered_entries.len();
+        let build = &self.shell.indexing.build;
+        let current_len =
+            if build.live_results_only && !self.should_track_incremental_filtered_entries() {
+                build.live_len()
+            } else {
+                build.incremental_filtered_entries.len()
+            };
         let delta = current_len.saturating_sub(self.shell.indexing.last_search_snapshot_len);
         if delta == 0 {
             return false;

@@ -363,12 +363,7 @@ impl Driver {
         let mut marks = vec![((request, 0, 0, 0), self.ingested())];
         if let Some(filter) = &i.build.active_filter {
             marks.push((
-                (
-                    request,
-                    1,
-                    i.build.index.entries.len(),
-                    self.input_events.len(),
-                ),
+                (request, 1, i.build.live_len(), self.input_events.len()),
                 filter.cursor,
             ));
         }
@@ -421,7 +416,7 @@ impl Driver {
         if i.pending_request_id.is_none() {
             self.app.shell.runtime.all_entries.len()
         } else {
-            i.build.index.entries.len()
+            i.build.live_len()
         }
     }
     pub(super) fn mailbox(&self, request: u64) -> Arc<IndexResponseMailbox> {

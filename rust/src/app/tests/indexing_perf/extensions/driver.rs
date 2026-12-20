@@ -2038,10 +2038,10 @@ fn owned_count(driver: &Driver, tab: u64, request: Option<u64>) -> usize {
             return f.completed_entries.len();
         }
         if let Some(s) = app.shell.indexing.background_states.get(&id) {
-            return s.entries.len() + t.index_state.build.index.entries.len();
+            return s.entries.len() + t.index_state.build.live_len();
         }
         if t.index_state.pending_index_request_id == Some(id) {
-            return t.index_state.build.index.entries.len();
+            return t.index_state.build.live_len();
         }
     }
     t.result_state.committed.all_entries.len()

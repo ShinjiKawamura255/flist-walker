@@ -1207,12 +1207,17 @@ fn render_result_row(
     let kind = app.find_entry_kind(path).or_else(|| {
         let indexing = &app.shell.indexing;
         let build = &indexing.build;
-        let entries = if indexing.in_progress && !build.filelist_reload {
-            build.index.entries.as_slice()
+        let hint = if !build.filelist_reload && (indexing.in_progress || indexing.pending_finish.is_some()) {
+            build
+                .entry_kind_cache
+                .hints
+                .get_split(path, build.prefix(), &build.index.entries)
         } else {
-            app.shell.runtime.all_entries.as_slice()
+            build
+                .entry_kind_cache
+                .hints
+                .get(path, &app.shell.runtime.all_entries)
         };
-        let hint = build.entry_kind_cache.hints.get(path, entries);
         if build.pending_kind_paths.len() < super::index_coordinator::VISIBLE_KIND_BACKLOG
             && (hint.is_some()
                 || matches!(build.index.source, crate::indexer::IndexSource::FileList(_)))

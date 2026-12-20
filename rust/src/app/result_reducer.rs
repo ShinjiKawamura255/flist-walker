@@ -315,7 +315,7 @@ pub(super) fn apply_active_search_response(
         app.shell.indexing.search_rerun_pending = false;
         app.shell.indexing.search_resume_pending = false;
         if !app.active_entry_filter_pending() {
-            app.request_active_entry_filter(true);
+            app.maybe_refresh_incremental_search();
         }
     }
     true

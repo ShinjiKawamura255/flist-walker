@@ -40,7 +40,7 @@ impl IncrementalFilterIdentity {
             tab_id: app.current_tab_id(),
             root: app.shell.runtime.root.clone(),
             request_id: app.shell.indexing.pending_request_id,
-            source_len: app.shell.indexing.build.index.entries.len(),
+            source_len: app.shell.indexing.build.live_len(),
             filtered_len: app.shell.indexing.build.incremental_filtered_entries.len(),
             include_files: app.shell.runtime.include_files,
             include_dirs: app.shell.runtime.include_dirs,
@@ -57,7 +57,7 @@ impl IncrementalFilterIdentity {
         self.tab_id == app.current_tab_id()
             && self.root == app.shell.runtime.root
             && self.request_id == app.shell.indexing.pending_request_id
-            && self.source_len == app.shell.indexing.build.index.entries.len()
+            && self.source_len == app.shell.indexing.build.live_len()
             && self.filtered_len == app.shell.indexing.build.incremental_filtered_entries.len()
             && self.include_files == app.shell.runtime.include_files
             && self.include_dirs == app.shell.runtime.include_dirs
@@ -142,7 +142,7 @@ impl ActiveFilterContinuation {
             && match &self.source {
                 Some(source) => Arc::ptr_eq(source, &app.shell.runtime.all_entries),
                 None => {
-                    self.captured_live_prefix_len == app.shell.indexing.build.index.entries.len()
+                    self.captured_live_prefix_len == app.shell.indexing.build.live_len()
                         && (!self.reuse_incremental
                             || (self.source_len
                                 == app.shell.indexing.build.incremental_filtered_entries.len()
@@ -168,9 +168,12 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn try_publish_live_empty_query_results(&mut self, keep_scroll: bool) -> bool {
-        if !self.shell.indexing.in_progress
+        let index = &self.shell.indexing;
+        let waiting_for_live_snapshot =
+            index.pending_finish.is_some() && index.build.live_results_only;
+        if !(index.in_progress || waiting_for_live_snapshot)
             || self.collecting_filelist_only()
-            || self.shell.indexing.build.index.entries.is_empty()
+            || self.shell.indexing.build.live_len() == 0
             || !self.shell.runtime.query_state.query.trim().is_empty()
             || self.shell.runtime.result_sort_mode != super::ResultSortMode::Score
         {
@@ -217,14 +220,16 @@ impl FlistWalkerApp {
         if !needs_filter {
             self.shell.indexing.build.incremental_filter_identity = None;
         }
-        let source = if needs_filter {
-            &self.shell.indexing.build.incremental_filtered_entries
+        let build = &self.shell.indexing.build;
+        let (prefix, tail) = if needs_filter {
+            (&[][..], build.incremental_filtered_entries.as_slice())
         } else {
-            &self.shell.indexing.build.index.entries
+            (build.prefix(), build.index.entries.as_slice())
         };
-        let count = source.len();
-        let results = source
+        let count = prefix.len() + tail.len();
+        let results = prefix
             .iter()
+            .chain(tail)
             .take(self.shell.runtime.limit)
             .map(|entry| (entry.path.clone(), 0.0))
             .collect();
@@ -293,13 +298,13 @@ impl FlistWalkerApp {
             };
         let live = self.shell.indexing.in_progress
             && !self.collecting_filelist_only()
-            && !self.shell.indexing.build.index.entries.is_empty();
+            && self.shell.indexing.build.live_len() != 0;
         let source = (!live).then(|| Arc::clone(&self.shell.runtime.all_entries));
         let rules = self.shell.runtime.rules_for_entries(!live);
         let needs_filter = !self.shell.runtime.include_files
             || !self.shell.runtime.include_dirs
             || (self.shell.ui.ignore_list_enabled && !rules.is_empty());
-        let captured_live_prefix_len = self.shell.indexing.build.index.entries.len();
+        let captured_live_prefix_len = self.shell.indexing.build.live_len();
         let reuse_incremental = live && needs_filter && self.incremental_entry_filter_current();
         let source_len = if reuse_incremental {
             self.shell.indexing.build.incremental_filtered_entries.len()
@@ -421,7 +426,7 @@ impl FlistWalkerApp {
                     None if pending.reuse_incremental => {
                         &self.shell.indexing.build.incremental_filtered_entries[pending.cursor]
                     }
-                    None => &self.shell.indexing.build.index.entries[pending.cursor],
+                    None => self.shell.indexing.build.live_entry(pending.cursor),
                 };
                 let unknown = !pending.reuse_incremental
                     && self.kind_resolution_needed_for_filters()
@@ -538,10 +543,12 @@ impl FlistWalkerApp {
         self.shell.indexing.search_resume_pending = false;
         self.shell.indexing.last_incremental_results_refresh = std::time::Instant::now();
         if results_only {
-            let source = &self.shell.indexing.build.index.entries;
-            let count = source.len();
-            let results = source
+            let build = &self.shell.indexing.build;
+            let count = build.live_len();
+            let results = build
+                .prefix()
                 .iter()
+                .chain(&build.index.entries)
                 .take(self.shell.runtime.limit)
                 .map(|entry| (entry.path.clone(), 0.0))
                 .collect();

@@ -353,3 +353,65 @@ fn tc_207_poll_loop_delegates_response_mutation_to_typed_owner() {
         );
     }
 }
+
+#[test]
+fn tc_207_borrowed_terminal_waits_without_republishing_when_slots_fill() {
+    let root = test_root("tc-207-borrowed-terminal");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    for _ in 0..3 {
+        app.create_new_tab();
+    }
+    reset_index_request_state_for_test(&mut app);
+    let id = register_background_request(&mut app, 0);
+    let mailbox = install_mailbox(&mut app, id, 8);
+    let build = &mut app.shell.tabs.get_mut(0).unwrap().index_state.build;
+    build.index.entries.push(file_entry(root.join("prefix")));
+    let held = build.lend_search_entries().unwrap();
+    build.index.entries.push(file_entry(root.join("suffix")));
+    app.handle_background_index_response(
+        0,
+        IndexResponse::Finished {
+            request_id: id,
+            source: IndexSource::Walker,
+        },
+    );
+    let mut slots = vec![];
+    for i in 1..=2 {
+        let other = register_background_request(&mut app, i);
+        let tab = app.shell.tabs.get(i).unwrap().id;
+        app.shell
+            .indexing
+            .background_finalizations
+            .insert(other, empty_finalizer(tab, other, &root));
+        slots.push(other);
+    }
+    drop(held);
+    for _ in 0..3 {
+        app.retry_pending_background_index_finish();
+        assert!(
+            !mailbox.has_terminal_response(),
+            "pending tab must stay sole terminal owner"
+        );
+        assert!(app
+            .shell
+            .tabs
+            .get(0)
+            .unwrap()
+            .index_state
+            .pending_index_finish
+            .is_some());
+    }
+    for id in slots {
+        app.shell.indexing.background_finalizations.remove(&id);
+    }
+    app.retry_pending_background_index_finish();
+    let tab = app.shell.tabs.get(0).unwrap();
+    assert_eq!(
+        tab.result_state.committed.all_entries.as_slice(),
+        &[
+            file_entry(root.join("prefix")),
+            file_entry(root.join("suffix"))
+        ]
+    );
+    assert!(!app.shell.indexing.request_tabs.contains_key(&id));
+}

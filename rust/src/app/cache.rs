@@ -284,9 +284,21 @@ impl KindHints {
         }
     }
     pub(super) fn get(&self, path: &Path, entries: &[crate::entry::Entry]) -> Option<EntryKind> {
+        self.get_split(path, &[], entries)
+    }
+    pub(super) fn get_split(
+        &self,
+        path: &Path,
+        prefix: &[crate::entry::Entry],
+        entries: &[crate::entry::Entry],
+    ) -> Option<EntryKind> {
         use std::hash::BuildHasher;
-        let i = *self.rows.get(&self.hash.hash_one(path))?;
-        let entry = entries.get(i as usize)?;
+        let i = *self.rows.get(&self.hash.hash_one(path))? as usize;
+        let entry = if i < prefix.len() {
+            &prefix[i]
+        } else {
+            entries.get(i - prefix.len())?
+        };
         (entry.path() == path)
             .then_some(entry.kind)
             .flatten()
