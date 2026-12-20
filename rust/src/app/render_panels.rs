@@ -337,6 +337,35 @@ pub(super) fn preview_line_job(
     job
 }
 
+fn render_preview_line(
+    ui: &mut egui::Ui,
+    document: &PagedTextPreview,
+    index: usize,
+    color_enabled: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(format!("{:>5}", index + 1))
+                    .weak()
+                    .monospace(),
+            )
+            .selectable(false),
+        );
+        ui.add(
+            egui::Label::new(preview_line_job(document, index, color_enabled, ui))
+                .selectable(true)
+                .wrap_mode(egui::TextWrapMode::Extend),
+        );
+        if document
+            .line(index)
+            .is_some_and(|line| preview_visible_prefix(line).1)
+        {
+            ui.add(egui::Label::new("... [line truncated]").selectable(false));
+        }
+    });
+}
+
 fn render_paged_preview(
     ui: &mut egui::Ui,
     document: &PagedTextPreview,
@@ -368,33 +397,21 @@ fn render_paged_preview(
         .max_height(body_height)
         .auto_shrink([false, false])
         .show_rows(ui, row_height, document.line_count(), |ui, rows| {
-            for index in rows {
+            for (slot, index) in rows.enumerate() {
                 #[cfg(test)]
                 PREVIEW_RENDER_ROWS.with(|count| {
                     if let Some(value) = count.borrow_mut().as_mut() {
                         *value += 1;
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("{:>5}", index + 1))
-                                .weak()
-                                .monospace(),
-                        )
-                        .selectable(false),
-                    );
-                    ui.add(
-                        egui::Label::new(preview_line_job(document, index, color_enabled, ui))
-                            .selectable(true)
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                    );
-                    if document
-                        .line(index)
-                        .is_some_and(|line| preview_visible_prefix(line).1)
-                    {
-                        ui.add(egui::Label::new("... [line truncated]").selectable(false));
-                    }
+                // The viewport reuses a slot for different lines. Keep its layout ID
+                // fixed, but let selectable text follow the document line across slots.
+                let slot_id = ui.make_persistent_id(("preview-slot", slot));
+                let line_id = ui.make_persistent_id(("preview-line", index));
+                ui.scope_builder(egui::UiBuilder::new().id(slot_id), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().id(line_id), |ui| {
+                        render_preview_line(ui, document, index, color_enabled);
+                    });
                 });
             }
         });
@@ -1589,6 +1606,66 @@ mod preview_render_tests {
                 assert!(!frame.stroke.is_empty(), "{label} needs a visible outline");
                 assert!((1.3..2.0).contains(&text_contrast(frame.stroke.color, background)));
             }
+        }
+    }
+
+    #[test]
+    fn tc_219_scrolling_equal_width_preview_rows_keeps_widget_identity() {
+        let path = crate::app::tests::test_root("preview-row-ids").with_extension("txt");
+        fs::write(&path, "same width\n".repeat(100)).unwrap();
+        let document = PagedTextPreview::initial(&path, &|| false).unwrap();
+        fs::remove_file(path).unwrap();
+        let ctx = egui::Context::default();
+        let mut view = PagedPreviewView::default();
+        let mut frame = |delta: f32| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 480.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(80., 230.))],
+                    ..Default::default()
+                },
+                |ui| {
+                    let stride = preview_paged_row_height(ui) + ui.spacing().item_spacing.y;
+                    // Match a display with a whole-point row stride so the rects coincide exactly.
+                    ui.spacing_mut().item_spacing.y += stride.ceil() - stride;
+                    ui.input_mut(|input| input.smooth_scroll_delta.y = -delta * stride.ceil());
+                    render_paged_preview(ui, &document, &mut view);
+                },
+            )
+        };
+        let line_top = |out: &egui::FullOutput, n: usize| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == format!("{n:>5}") => Some(t.pos.y),
+                    _ => None,
+                })
+                .expect("visible line number")
+        };
+        frame(0.);
+        let top = line_top(&frame(0.), 1);
+        for (delta, first) in [(1., 2), (30., 32), (-31., 1)] {
+            frame(delta);
+            let out = frame(0.);
+            assert_eq!(line_top(&out, first), top);
+            // egui's debug ID diagnostic emits an unclipped red outline for each warning.
+            let warnings: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if s.clip_rect == egui::Rect::EVERYTHING
+                            && r.stroke == egui::Stroke::new(2., egui::Color32::RED) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(warnings.is_empty(), "line {first}: {warnings:?}");
         }
     }
 

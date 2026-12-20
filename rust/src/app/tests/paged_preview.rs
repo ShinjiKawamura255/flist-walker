@@ -3238,6 +3238,47 @@ fn select_preview_text(ctx: &egui::Context, app: &mut FlistWalkerApp, header: bo
 }
 
 #[test]
+fn tc_219_preview_selection_follows_text_across_visible_slots() {
+    use super::support::copied;
+    use egui::{Event, Modifiers as M};
+
+    let settings = test_settings_scope("preview-copy-scroll");
+    let (mut app, root) = comparison_preview_fixture(&settings);
+    let ctx = egui::Context::default();
+    select_preview_text(&ctx, &mut app, false);
+    let copy = |app: &mut FlistWalkerApp| {
+        copied(preview_copy_frame(
+            &ctx,
+            app,
+            vec![Event::Copy],
+            M {
+                command: true,
+                ..gui_shortcut_modifiers(false)
+            },
+        ))
+    };
+    let selected = copy(&mut app);
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0].contains("b-line-3"));
+
+    // The pointer is still over line 6. Move line 2 to the first visible slot.
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let stride =
+            crate::app::render_panels::preview_paged_row_height(ui) + ui.spacing().item_spacing.y;
+        ui.input_mut(|input| input.smooth_scroll_delta.y = -stride);
+        app.run_ui_frame(ui);
+    });
+    let out = preview_copy_frame(&ctx, &mut app, vec![], M::NONE);
+    let first = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text().starts_with("b-line-") => Some(t.galley.text()),
+        _ => None,
+    });
+    assert_eq!(first, Some("b-line-2"));
+    assert_eq!(copy(&mut app), selected);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn input_ownership_preview_path_copy_preserves_body_selection_and_focus() {
     use super::support::{copied, key_event};
     use egui::{Event, Key, Modifiers as M};
