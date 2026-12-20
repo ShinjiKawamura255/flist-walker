@@ -96,6 +96,7 @@
 - MUST: `Finished` 応答後の内部後処理 drain は、探索中の表示更新より小さい件数上限を用い、完了速度より入力応答性を優先しなければならない。
 - MUST: Walker が上限打ち切り（`Truncated`）に到達した場合でも、GUI は終端直前の大きな batch backlog を過小な固定件数で長時間 drain し続けてはならない。frame budget を応答性の上限として維持しつつ、`Indexing...` の終端尾を短く保てる件数を 1 frame 内で吸収しなければならない。
 - MUST: index worker が GUI の反映速度を上回る場合、request mailbox の 8 batch 上限で producer に backpressure を掛けなければならない。GUI は mailbox 外へ未反映 batch を無制限に移さず、active pending entry の 32,768 entry high-water mark と frame budget を併用する。FileList hierarchy replacement も 1 batch 1,024 entry 以下へ分割する。
+- MUST: 前面の FileList を読み込む間、`Entries` には GUI が受け取った実件数（取り込み待ちを含む）を表示する。次の取り込みが可能なら未処理分または新着通知で次の描画を要求し、種別ヒントの追加で全件をまとめて再ハッシュしない。バックグラウンド再読み込み中は確定済みの件数を保つ（[受信と再描画](../../rust/src/app/tests/render_tests.rs)、[種別ヒント](../../rust/src/app/cache.rs) の `tc_151_filelist_progress_`）。
 - MUST: indexing 中の空クエリ・フィルタなし表示では、表示更新のたびに全候補の表示用スナップショットを複製してはならない。表示に必要な上位件数だけを更新し、全件 snapshot は terminal state で確定させなければならない。
 - MUST: Results描画はviewport内の行だけをwidget化し、offscreen pathのclone、highlight/layout、widget allocationを行ってはならない。offscreen current rowへのscroll、click/double-clickの絶対index、横方向layout、highlight、preview要求は維持する。描画回帰計測はprocess-global stateを使わずthread-localかつ1描画呼出し単位で隔離し、外部actionを起動せず絶対indexだけを記録する。
 - MUST: active indexing 中に空クエリ・フィルタなし状態へ戻す場合、表示更新のために蓄積済み index entries を `runtime.entries` へ全件 clone してはならない。

@@ -544,6 +544,22 @@ fn tc_207_promoted_handoff_deferred_all_categories_wait_before_terminal_mutation
     }
 }
 
+fn handoff_repaint_delay(app: &mut FlistWalkerApp) -> Duration {
+    let ctx = eframe::egui::Context::default();
+    for _ in 0..4 {
+        let _ = ctx.run_ui(Default::default(), |_| {});
+    }
+    ctx.run_ui(
+        eframe::egui::RawInput {
+            predicted_dt: 1.0 / 120.0,
+            ..Default::default()
+        },
+        |ui| app.schedule_frame_repaint(ui.ctx()),
+    )
+    .viewport_output[&eframe::egui::ViewportId::ROOT]
+        .repaint_delay
+}
+
 #[test]
 fn tc_207_promoted_handoff_combines_pending_and_remainder_in_fallback_budget() {
     let (_settings, root, mut app, id, mailbox) = handoff_test_app(true);
@@ -565,6 +581,10 @@ fn tc_207_promoted_handoff_combines_pending_and_remainder_in_fallback_budget() {
     assert!(app.shell.indexing.build.pending_entries.is_empty());
     assert_eq!(app.shell.indexing.background_states[&id].entries.len(), 66);
     handoff_assert_paths(&app.shell.indexing.build.index.entries, &root, 34);
+    assert!(
+        handoff_repaint_delay(&mut app).is_zero(),
+        "promoted tail is ready"
+    );
     app.poll_index_response_with_budget_for_test(Duration::ZERO);
     assert_eq!(app.shell.indexing.build.index.entries.len(), 66);
     assert_eq!(app.shell.indexing.background_states[&id].entries.len(), 34);
@@ -625,6 +645,10 @@ fn tc_207_promoted_handoff_full_preserves_real_warm_quota_and_stale_cleanup() {
     assert!(active_mailbox.has_payload());
     assert_eq!(app.shell.indexing.build.index.entries.len(), 7);
     assert_eq!(app.shell.indexing.pending_request_id, Some(id));
+    assert!(
+        !handoff_repaint_delay(&mut app).is_zero(),
+        "release blocked on reclaimer"
+    );
     // An actual superseded request is selected independently of both active
     // and Warm owners; its terminal must retain cleanup ownership on Full.
     app.shell.indexing.superseded_request_ids.insert(stale_id);
