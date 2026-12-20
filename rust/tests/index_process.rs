@@ -205,3 +205,63 @@ fn required_filelist_worker_never_emits_walker_rows() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tc_235_binary_request_streams_native_path_with_control_sequence() {
+    let root = fixture("binary").canonicalize().unwrap();
+    let path = root.join("資料.bin");
+    std::fs::write(&path, []).unwrap();
+    let mut req = request(10);
+    req["binary_entries"] = true.into();
+    let output = Command::new(env!("CARGO_BIN_EXE_flistwalker"))
+        .arg("--internal-index-worker-v1")
+        .arg(&root)
+        .arg(req.to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let mut bytes = output.stdout.as_slice();
+    let mut sequence = 0u64;
+    let mut batches = 0;
+    let mut finished = false;
+    while !bytes.is_empty() {
+        assert!(!finished);
+        let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let frame = &bytes[4..4 + len];
+        bytes = &bytes[4 + len..];
+        if frame.starts_with(b"FWB1") {
+            #[cfg(unix)]
+            let native = {
+                use std::os::unix::ffi::OsStrExt;
+                path.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(windows)]
+            let native = {
+                use std::os::windows::ffi::OsStrExt;
+                path.as_os_str()
+                    .encode_wide()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            };
+            // Independent golden frame for one Walker file.
+            let mut expected = b"FWB1\0".to_vec();
+            expected.extend(41u64.to_le_bytes());
+            expected.extend(7u64.to_le_bytes());
+            expected.extend(sequence.to_le_bytes());
+            expected.extend(1u16.to_le_bytes());
+            expected.extend((native.len() as u32).to_le_bytes());
+            expected.extend([0, 1]);
+            expected.extend(native);
+            assert_eq!(frame, expected);
+            batches += 1;
+        } else {
+            let control: Value = serde_json::from_slice(frame).unwrap();
+            assert_eq!(control["sequence"], sequence);
+            finished = control["event"]["type"] == "finished";
+        }
+        sequence += 1;
+    }
+    assert_eq!(batches, 1);
+    assert!(finished);
+    std::fs::remove_dir_all(root).unwrap();
+}

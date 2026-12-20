@@ -436,6 +436,7 @@ const DATA_FRAME_TRAILER: &[u8] = b"]}}";
 struct ChildSink {
     root: PathBuf,
     patterns: OnceLock<Arc<crate::ignore_list::Patterns>>,
+    binary_entries: bool,
     walked_root: OnceLock<(crate::indexer::WalkedRoot, bool)>,
     writer: Mutex<ChildWriter<std::io::Stdout>>,
 }
@@ -521,10 +522,12 @@ impl ChildSink {
         if let Some(patterns) = self.patterns.get() {
             super::resolve_ignore_dirs(&self.root, patterns, &mut entries, || false);
         }
-        self.writer
-            .lock()
-            .map_err(|_| ())?
-            .write_entries(entries, replace)
+        let mut writer = self.writer.lock().map_err(|_| ())?;
+        if self.binary_entries {
+            writer.write_binary_entries(entries, replace)
+        } else {
+            writer.write_entries(entries, replace)
+        }
     }
 }
 impl IndexResponseSink for ChildSink {
@@ -587,12 +590,14 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
     } else {
         None
     };
+    let binary_entries = request.binary_entries;
     let require_filelist = request.require_filelist;
     let snapshot_filter = request.snapshot_filter;
     let req = request.into_request(root).map_err(anyhow::Error::msg)?;
     let sink = ChildSink {
         root: req.root.clone(),
         patterns: OnceLock::new(),
+        binary_entries,
         walked_root: OnceLock::new(),
         writer: Mutex::new(ChildWriter::new(
             std::io::stdout(),

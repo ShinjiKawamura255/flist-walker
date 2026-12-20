@@ -125,6 +125,8 @@ See the [contract map](../requirements/traceability.md) for the requirements and
 ## DES-029 Index process supervision and recovery controls
 - `index_worker` の既存 source/stream algorithm を自己 executable の内部子 entrypoint で共有する。公開 CLI/TUI、FileList root-only/encoding/hierarchy、Walker 上限、root projection は維持する。内部 entrypoint は tracing/updater/bootstrap より前に分岐し、stdout を versioned IPC 専用とする。有効設定の snapshot と native root 引数を引き継ぎ、Unix bytes / Windows UTF-16 の path を損失なく転送する。
 - 親の固定 supervisor 2件が request-scoped mailbox へ順序付き応答を渡す。子 stdout は pollable に読み、frame byte/entry/identity/order を検証する。取得時点の FileList observation も子から転送し、親 sink はファイルへ再アクセスしない。mailbox Full 時も latest/shutdown を確認し、受信の背圧を filesystem 停滞と同一視しない。
+- GUI は内部 v1 要求で `binary_entries: true` を指定する。候補を渡す `Batch` / `ReplaceAll` だけを [バイナリ形式](../../rust/src/app/index_worker/process/wire/binary.rs) で送り、制御応答と要求は JSON を使う。指定のない要求は従来の JSON 応答を保つ。どちらもフレーム長、要求 ID、タブ ID、連番を検証してから同じ mailbox に渡す。
+- 候補フレームは `FWB1`、置換フラグ、要求 ID、タブ ID、連番、件数に続けて、各行のパスのバイト長、種類、種類の確定フラグ、パス本体を送る。整数と Windows の UTF-16 はリトルエンディアン、Unix のパスは元のバイト列を保つ。1 フレームの候補は最大 1,024 件かつ行データ合計 1 MiB まで。置換を分割したときは先頭だけが置換で、残りは追加とする。行の途中で切れたデータや不正な種類を含むフレームは全体を拒否する。
 - 子の出力は macOS / Linux では非ブロッキングのパイプを `poll` で、Windows ではローカル専用の名前付きパイプを使い `ReadFile` の完了イベントで待つ。データ到着時はすぐに読み、無通信時は待機のタイムアウトを 5 ms に設定して要求世代・終了を再確認する。タイムアウトは EOF と区別し、切断時も残りのデータを読み切る。EOF 後に子の終了だけを待つ場合は短い間隔で終了を確認する。
 - Windows は未完了の読み取りを 1 件に限り、タイムアウトをまたいで同じ操作を監視する。取消時は `CancelIoEx` を要求し、完了通知と子の終了を両方確認するまで回収側がバッファ、ハンドル、physical lease を保持する。
 - physical lease は spawn 前に予約し、exit 確認後だけ解放する。稼働中と回収待ちを含む子の合計上限4、同時 indexing は2とし、固定 reaper へ終了待ち ownership を移す。キャンセルは論理終端を先行し、kill/try_wait と bounded polling で回収する。空き枯渇は明示失敗とし、要求ごとの reader/join/reaper thread を追加しない。
