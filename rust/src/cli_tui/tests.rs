@@ -1307,6 +1307,17 @@ fn tc_162_candidate_batches_append_without_cloning_existing_paths() {
 }
 
 #[test]
+fn tc_162_disconnected_index_dispatch_releases_the_ignored_rules() {
+    let mut state = TuiState::new("");
+    state.ignore_source = Some(crate::ignore_list::IgnoreSource::Auto);
+    let (tx, rx) = latest_request();
+    drop(rx);
+    let result = state.dispatch_current_index(&tx, &TuiIndexFreshness::new());
+    assert!(result.is_err());
+    assert_eq!(Arc::strong_count(&state.ignore_terms), 1);
+}
+
+#[test]
 fn tc_162_superseded_requests_release_the_waiting_snapshot_before_worker_wakes() {
     let (tx, rx) = latest_request();
     let old = Arc::new(1);

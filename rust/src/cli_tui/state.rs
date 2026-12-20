@@ -228,10 +228,12 @@ impl TuiState {
         &mut self,
         index_tx: &LatestSender<IndexRequest>,
         freshness: &TuiIndexFreshness,
-    ) -> Result<(), mpsc::SendError<IndexRequest>> {
+    ) -> Result<(), mpsc::SendError<()>> {
         let request = self.next_index_request(self.root.clone());
         freshness.activate(request.request_id);
-        index_tx.send(request)
+        // Callers only need to know the worker disconnected. Release the
+        // unsent request and its rule snapshot here.
+        index_tx.send(request).map_err(|_| mpsc::SendError(()))
     }
 
     pub(super) fn prepare_root_switch(
