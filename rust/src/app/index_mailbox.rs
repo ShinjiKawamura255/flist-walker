@@ -1,7 +1,7 @@
 use super::IndexResponse;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 pub(super) const INDEX_MAILBOX_DATA_CAPACITY: usize = 8;
 
@@ -86,6 +86,9 @@ impl fmt::Debug for IndexMailboxPublishError {
     }
 }
 
+#[cfg(test)]
+type RefillHook = Box<dyn Fn(&IndexResponseMailbox) + Send + Sync>;
+
 pub(super) struct IndexResponseMailbox {
     probes: std::sync::OnceLock<std::sync::Arc<crate::ignore_list::DirectoryProbes>>,
     pub(super) ignore_plan: std::sync::OnceLock<IgnorePlan>,
@@ -97,12 +100,15 @@ pub(super) struct IndexResponseMailbox {
     pub(super) snapshot_filter: bool,
     data_capacity: usize,
     state: Mutex<MailboxState>,
+    space_available: Condvar,
     #[cfg(test)]
     perf_enabled: std::sync::atomic::AtomicBool,
     #[cfg(all(test, unix))]
     full_observed: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     perf_state: std::sync::OnceLock<IndexPerfHandle>,
+    #[cfg(test)]
+    pub(super) after_empty: std::sync::OnceLock<RefillHook>,
     #[cfg(test)]
     pub(super) after_close: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
@@ -149,12 +155,15 @@ impl IndexResponseMailbox {
             snapshot_filter: false,
             data_capacity: data_capacity.max(1),
             state: Mutex::new(MailboxState::default()),
+            space_available: Condvar::new(),
             #[cfg(test)]
             perf_enabled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, unix))]
             full_observed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             perf_state: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_empty: std::sync::OnceLock::new(),
             #[cfg(test)]
             after_close: std::sync::OnceLock::new(),
         }
@@ -345,6 +354,22 @@ impl IndexResponseMailbox {
         self.state.lock().ok()?.snapshot.clone()
     }
 
+    // Only the producer waits. Recheck under the same mutex as pop_front so
+    // a slot freed between Full and this call cannot lose the wakeup.
+    pub(super) fn wait_for_space(&self) {
+        if let Ok(state) = self.state.lock() {
+            let _ = self.space_available.wait_timeout_while(
+                state,
+                std::time::Duration::from_millis(1),
+                |state| {
+                    !state.closed
+                        && state.terminal.is_none()
+                        && state.data.len() >= self.data_capacity
+                },
+            );
+        }
+    }
+
     pub(super) fn try_publish(
         &self,
         response: IndexResponse,
@@ -474,9 +499,25 @@ impl IndexResponseMailbox {
                 next_kind = Some(3);
             }
         }
+        #[cfg(test)]
+        if next_kind.is_none() {
+            drop(state);
+            if let Some(refill) = self.after_empty.get() {
+                refill(self);
+            }
+            return None;
+        }
         match next_kind? {
             0 => state.started.take().map(|response| response.response),
-            1 => state.data.pop_front().map(|response| response.response),
+            1 => {
+                let was_full = state.data.len() == self.data_capacity;
+                let data = state.data.pop_front();
+                drop(state);
+                if was_full {
+                    self.space_available.notify_one();
+                }
+                data.map(|response| response.response)
+            }
             2 => state.truncated.take().map(|response| response.response),
             3 if allow_terminal => state.terminal.take().map(|response| response.response),
             3 => None,
@@ -496,6 +537,7 @@ impl IndexResponseMailbox {
                 });
             }
         }
+        self.space_available.notify_all();
         // Replay a producer at the close boundary without holding the mailbox lock.
         #[cfg(test)]
         if let Some(probe) = self.after_close.get() {

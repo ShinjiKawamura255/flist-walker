@@ -1452,6 +1452,7 @@ impl FlistWalkerApp {
         #[cfg(test)]
         let mut priority_routed = 0usize;
         let mut mailbox_arbitrator = FrameMailboxArbitrator::default();
+        let mut entries_left = MAX_INDEX_ENTRIES_PER_FRAME;
         let mut has_index_progress = false;
         loop {
             let active_mailbox_blocked = self
@@ -1462,6 +1463,23 @@ impl FlistWalkerApp {
             let Some(arbitrated) =
                 mailbox_arbitrator.try_next(&mut self.shell.indexing, active_mailbox_blocked)
             else {
+                // While the UI ingests the current batch the producer can refill
+                // freed slots. Never wait for it or restart the frame quotas.
+                if !active_mailbox_blocked {
+                    let drained = IndexResponseApplicationOwner::new(self).drain_before_refill(
+                        frame_start,
+                        frame_budget,
+                        entries_left,
+                    );
+                    if drained > 0 {
+                        has_index_progress = true;
+                        entries_left -= drained;
+                        if entries_left > 0 && frame_start.elapsed() < frame_budget {
+                            continue;
+                        }
+                        entries_left = 0;
+                    }
+                }
                 break;
             };
             let request_id = IndexCoordinator::response_request_id(&arbitrated.response);
@@ -1509,7 +1527,7 @@ impl FlistWalkerApp {
             frame_start,
             frame_budget,
             has_index_progress,
-            MAX_INDEX_ENTRIES_PER_FRAME,
+            entries_left,
             MAX_POST_FINISH_INDEX_ENTRIES_PER_FRAME,
         );
         match completion {

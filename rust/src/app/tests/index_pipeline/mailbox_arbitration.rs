@@ -134,6 +134,51 @@ fn tc_229_background_retirement_revokes_only_its_own_request_before_close() {
 }
 
 #[test]
+fn tc_206_active_refills_share_one_frame_budget_without_waiting() {
+    let root = test_root("tc-206-active-refill");
+    let mut app = FlistWalkerApp::new(root, 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    let tab = app.current_tab_id();
+    let id = app.shell.indexing.allocate_request_id(tab);
+    app.shell.indexing.pending_request_id = Some(id);
+    app.shell.indexing.in_progress = true;
+    let mailbox = install_mailbox(&mut app, id, 8);
+    mailbox.enable_perf_observation();
+
+    // Simulate a producer refilling immediately after the GUI saw an empty
+    // mailbox. Each refill must respect both the mailbox and the frame cap.
+    let refill = move |mailbox: &IndexResponseMailbox| {
+        let start = mailbox.perf_observation().entries_emitted;
+        for batch in 0..8 {
+            let entries = (0..1024)
+                .map(|i| IndexEntry {
+                    path: PathBuf::from((start + batch * 1024 + i).to_string()),
+                    kind: EntryKind::filelist_hint(1).unwrap(),
+                    kind_known: false,
+                })
+                .collect();
+            mailbox
+                .try_publish(IndexResponse::Batch {
+                    request_id: id,
+                    entries,
+                })
+                .unwrap();
+        }
+    };
+    refill(&mailbox);
+    mailbox.after_empty.set(Box::new(refill)).ok().unwrap();
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(5));
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.index.entries.len(), 32_768);
+    assert!(build.pending_entries.is_empty());
+    assert_eq!(app.shell.indexing.mailbox_selection_trace, vec![id; 32]);
+    for (i, entry) in build.index.entries.iter().enumerate() {
+        assert_eq!(entry.path(), Path::new(&i.to_string()));
+    }
+    assert!(mailbox.has_payload());
+}
+
+#[test]
 fn tc_207_one_frame_mailbox_arbitration_is_active_then_warm_then_sorted_and_retains_tail() {
     let root = test_root("tc-207-one-frame-mailbox-order");
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());

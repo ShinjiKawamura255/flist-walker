@@ -353,6 +353,32 @@ impl<'a> IndexResponseApplicationOwner<'a> {
         Ok(response)
     }
 
+    pub(super) fn drain_before_refill(
+        &mut self,
+        frame_start: Instant,
+        frame_budget: Duration,
+        entries_left: usize,
+    ) -> usize {
+        let indexing = &self.app.shell.indexing;
+        let Some(id) = indexing.pending_request_id else {
+            return 0;
+        };
+        let before = indexing.build.pending_entries.len();
+        if before == 0
+            || indexing.pending_finish.is_some()
+            || indexing.pending_entries_request_id != Some(id)
+        {
+            return 0;
+        }
+        self.app.drain_queued_index_entries_with_budget(
+            id,
+            frame_start,
+            frame_budget,
+            entries_left,
+        );
+        before - self.app.shell.indexing.build.pending_entries.len()
+    }
+
     pub(super) fn complete_frame(
         &mut self,
         frame_start: Instant,
@@ -363,14 +389,15 @@ impl<'a> IndexResponseApplicationOwner<'a> {
     ) -> IndexFrameCompletionEffect {
         if let Some(request_id) = self.app.shell.indexing.pending_request_id {
             let remaining_budget = frame_budget.saturating_sub(frame_start.elapsed());
-            let consumed = if self.app.shell.indexing.build.filelist_reload {
+            let consumed = if max_index_entries == 0 || self.app.shell.indexing.build.filelist_reload {
                 // Even after tab promotion the replacement stays private until Finished.
                 false
             } else if remaining_budget.is_zero() {
-                self.app.drain_queued_index_entries(request_id, 32)
+                self.app
+                    .drain_queued_index_entries(request_id, max_index_entries.min(32))
             } else {
                 let max_entries = if self.app.shell.indexing.pending_finish.is_some() {
-                    max_post_finish_entries
+                    max_post_finish_entries.min(max_index_entries)
                 } else {
                     max_index_entries
                 };

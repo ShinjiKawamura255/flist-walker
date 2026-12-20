@@ -332,7 +332,7 @@ impl MailboxResponseSink {
                         }
                         return Err(());
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    self.mailbox.wait_for_space();
                 }
                 Err(_) => {
                     #[cfg(test)]
