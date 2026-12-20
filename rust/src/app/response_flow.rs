@@ -238,7 +238,7 @@ impl FlistWalkerApp {
 
     /// sort worker の応答を cache と tab state へ適用する。
     pub(super) fn poll_sort_response(&mut self) {
-        // Yield between completed tabs. The frame timer also covers background work.
+        // Yield between completed tabs, even if egui coalesced several wakes.
         let started = std::time::Instant::now();
         const MAX_REPLIES: usize = 8;
         const BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
@@ -248,11 +248,11 @@ impl FlistWalkerApp {
             }
             let response = match self.shell.worker_bus.sort.rx.try_recv() {
                 Ok(response) => response,
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     result_reducer::fail_active_sort(self);
                     self.shell.tabs.fail_background_sorts();
-                    break;
+                    return;
                 }
             };
             // A reply may already have been sent when the route was revoked.
@@ -268,6 +268,11 @@ impl FlistWalkerApp {
                 continue;
             }
             self.apply_background_sort_response(response);
+        }
+        // A budget stop may leave already signalled replies in the channel.
+        // An empty poll above always returns without scheduling another frame.
+        if self.shell.tabs.has_pending_sort_routes() {
+            self.shell.worker_bus.sort.repaint.request_frame();
         }
     }
 

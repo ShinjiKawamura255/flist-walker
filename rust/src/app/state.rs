@@ -1674,6 +1674,10 @@ impl TabSessionState {
         self.request_tab_routing.clear_sort_for_tab(tab_id);
     }
 
+    pub(super) fn has_pending_sort_routes(&self) -> bool {
+        !self.request_tab_routing.sort.is_empty()
+    }
+
     pub(super) fn fail_background_sorts(&mut self) {
         if self.request_tab_routing.sort.is_empty() {
             return;
