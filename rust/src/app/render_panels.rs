@@ -1191,7 +1191,7 @@ fn render_result_row(
             app.shell.runtime.all_entries.as_slice()
         };
         let hint = build.entry_kind_cache.hints.get(path, entries);
-        if build.pending_kind_paths.len() < 512
+        if build.pending_kind_paths.len() < super::index_coordinator::VISIBLE_KIND_BACKLOG
             && (hint.is_some()
                 || matches!(build.index.source, crate::indexer::IndexSource::FileList(_)))
         {
@@ -1646,4 +1646,92 @@ fn tc_237_visible_text_only_rows_queue_live_kind_checks() {
         render_result_row(&mut app, ui, rect, &path, false, true, rect.center().y);
     });
     assert!(app.shell.indexing.build.pending_kind_paths.contains(&path));
+}
+
+#[cfg(test)]
+#[test]
+fn tc_229_filelist_row_checks_follow_the_visible_tab() {
+    use crate::app::tab_state::TabResourceState;
+    use crate::app::tests::{
+        bounded_request_channel, reset_index_request_state_for_test, test_root,
+        test_settings_scope, IndexSource, KindResolveResponse, TabResourceLifecycle,
+    };
+
+    let scope = test_settings_scope("filelist-row-switch");
+    let root = test_root("filelist-row-switch");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    app.shell.ui.show_preview = false;
+    reset_index_request_state_for_test(&mut app);
+    app.shell
+        .indexing
+        .set_resource_state_for_test(TabResourceState::new(TabResourceLifecycle::Ready, true));
+    app.create_new_tab();
+    app.create_new_tab();
+    app.switch_to_tab_index(0);
+    app.switch_to_tab_index(1);
+    let owner = app.current_tab_id().unwrap();
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    let (tx, requests) = bounded_request_channel(1);
+    app.shell.worker_bus.kind.tx = tx;
+    let (responses, rx) = std::sync::mpsc::channel();
+    app.shell.worker_bus.kind.rx = rx;
+    let paths = (0..33)
+        .map(|i| root.join(format!("row-{i}")))
+        .collect::<Vec<_>>();
+    let paint = |app: &mut FlistWalkerApp, rows: &[std::path::PathBuf]| {
+        let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+            let rect = ui.max_rect();
+            for path in rows {
+                render_result_row(app, ui, rect, path, false, true, rect.center().y);
+            }
+        });
+    };
+
+    // A -> B -> C -> A between painting B and the next worker pump.
+    paint(&mut app, &paths);
+    assert_eq!(app.shell.indexing.build.pending_kind_paths.len(), 33);
+    app.switch_to_tab_index(2);
+    app.switch_to_tab_index(0);
+    let hidden = &app.shell.tabs.get(1).unwrap().index_state;
+    assert_eq!(hidden.build.pending_kind_paths.len(), 0);
+    assert!(hidden.build.pending_kind_paths_set.is_empty());
+    assert!(!hidden.kind_resolution_in_progress);
+    assert!(requests.try_recv().is_err());
+
+    // Returning redraws only the current viewport. A full channel leaves
+    // the second row pending until the tab is hidden again.
+    app.switch_to_tab_index(1);
+    paint(&mut app, &paths[7..9]);
+    app.pump_kind_resolution_requests();
+    assert_eq!(app.shell.indexing.build.pending_kind_paths.len(), 1);
+    app.switch_to_tab_index(0);
+    let accepted = requests.try_recv().unwrap();
+    assert_eq!((accepted.tab_id, &accepted.path), (owner, &paths[7]));
+    let hidden = &app.shell.tabs.get(1).unwrap().index_state;
+    assert!(hidden.build.pending_kind_paths.is_empty());
+    assert!(hidden.build.in_flight_kind_paths.contains(&accepted.path));
+    assert!(hidden.kind_resolution_in_progress);
+    responses
+        .send(KindResolveResponse {
+            tab_id: owner,
+            epoch: accepted.epoch,
+            path: accepted.path,
+            kind: Some(EntryKind::file()),
+        })
+        .unwrap();
+    app.poll_kind_response();
+    assert!(
+        !app.shell
+            .tabs
+            .get(1)
+            .unwrap()
+            .index_state
+            .kind_resolution_in_progress
+    );
+    assert!(app.find_entry_kind(&paths[7]).is_none());
+    app.switch_to_tab_index(1);
+    assert_eq!(app.find_entry_kind(&paths[7]), Some(EntryKind::file()));
+    paint(&mut app, &paths[7..9]);
+    app.pump_kind_resolution_requests();
+    assert_eq!(requests.try_recv().unwrap().path, paths[8]);
 }

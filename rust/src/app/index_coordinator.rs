@@ -14,6 +14,17 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+pub(super) const VISIBLE_KIND_BACKLOG: usize = 512;
+
+impl TabBuildPayload {
+    // A mixed list with resolved entries can still require live kind checks
+    // for filtering. Never evict those or apply a viewport limit to them.
+    pub(super) fn filelist_display_checks_only(&self, files: bool, dirs: bool) -> bool {
+        matches!(self.index.source, IndexSource::FileList(_))
+            && ((files && dirs) || !self.entry_kind_cache.hints.has_resolved)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IndexResponseRoute {
     Active,
@@ -943,6 +954,36 @@ impl FlistWalkerApp {
             && !self.uses_filelist_snapshot()
     }
 
+    fn filelist_display_checks_only(&self) -> bool {
+        self.shell.indexing.build.filelist_display_checks_only(
+            self.shell.runtime.include_files,
+            self.shell.runtime.include_dirs,
+        )
+    }
+
+    /// A selected row can be outside the initial viewport. Prefer its
+    /// preview over the last unsent label, which a later paint can retry.
+    pub(super) fn queue_preview_kind(&mut self, path: PathBuf) {
+        if !self.filelist_display_checks_only() {
+            self.queue_kind_resolution(path);
+            return;
+        }
+        let build = &mut self.shell.indexing.build;
+        if build.in_flight_kind_paths.contains(&path) {
+            return;
+        }
+        if build.pending_kind_paths_set.insert(path.clone()) {
+            if build.pending_kind_paths.len() == VISIBLE_KIND_BACKLOG {
+                if let Some(last) = build.pending_kind_paths.pop_back() {
+                    build.pending_kind_paths_set.remove(&last);
+                }
+            }
+        } else if let Some(at) = build.pending_kind_paths.iter().position(|p| *p == path) {
+            build.pending_kind_paths.remove(at);
+        }
+        build.pending_kind_paths.push_front(path);
+    }
+
     /// kind 解決キューと epoch を初期化し直す。
     pub(super) fn reset_kind_resolution_state(&mut self) {
         self.shell.indexing.build.pending_kind_paths.clear();
@@ -997,13 +1038,21 @@ impl FlistWalkerApp {
         }
     }
 
-    /// walker 完了後の表示中結果だけから kind 未解決 path を拾う。
+    /// Walker 完了時または新規タブへの引き継ぎ時に表示行の種類を確認する。
     pub(super) fn queue_unknown_kind_paths_for_visible_results(&mut self) {
+        // Inherited FileList results can be much larger than the viewport.
+        // Subsequent paints request any additional rows as they come into view.
+        let limit = if self.filelist_display_checks_only() {
+            VISIBLE_KIND_BACKLOG
+        } else {
+            self.shell.runtime.results.len()
+        };
         let visible_paths = self
             .shell
             .runtime
             .results
             .iter()
+            .take(limit)
             .map(|(path, _)| path.clone())
             .collect::<Vec<_>>();
         self.queue_unknown_kind_paths(&visible_paths);
@@ -1023,27 +1072,19 @@ impl FlistWalkerApp {
 
     /// kind 解決キューへ重複なしで path を追加する。
     pub(super) fn queue_kind_resolution(&mut self, path: PathBuf) {
-        if self
-            .shell
-            .indexing
-            .build
-            .pending_kind_paths_set
-            .contains(&path)
-            || self
-                .shell
-                .indexing
-                .build
-                .in_flight_kind_paths
-                .contains(&path)
+        if self.shell.indexing.build.pending_kind_paths.len() >= VISIBLE_KIND_BACKLOG
+            && self.filelist_display_checks_only()
         {
             return;
         }
-        self.shell
-            .indexing
-            .build
-            .pending_kind_paths_set
-            .insert(path.clone());
-        self.shell.indexing.build.pending_kind_paths.push_back(path);
+        let build = &mut self.shell.indexing.build;
+        if build.pending_kind_paths_set.contains(&path)
+            || build.in_flight_kind_paths.contains(&path)
+        {
+            return;
+        }
+        build.pending_kind_paths_set.insert(path.clone());
+        build.pending_kind_paths.push_back(path);
     }
 
     /// kind resolver worker へ frame 予算内で request を流す。
