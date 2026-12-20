@@ -56,11 +56,15 @@ impl FlistWalkerApp {
         self.set_notice("All indexing stopped; previous completed results retained. Refresh Index resumes this tab only");
     }
 
-    pub(super) fn restart_current_index(&mut self) {
+    pub(super) fn mark_ignore_rules_for_reload(&mut self) {
         let active = self.shell.tabs.active_tab_index();
         if let Some(tab) = self.shell.tabs.get_mut(active) {
             tab.reload_ignore = true;
         }
+    }
+
+    pub(super) fn restart_current_index(&mut self) {
+        self.mark_ignore_rules_for_reload();
         self.restart_current_index_with_mode(PendingIndexRefreshMode::Normal);
     }
 

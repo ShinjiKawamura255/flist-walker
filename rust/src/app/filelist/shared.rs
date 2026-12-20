@@ -571,7 +571,7 @@ impl FlistWalkerApp {
                         if p.scheduled || (changed && !out.refresh) {
                             self.reload_filelist_in_background();
                         } else {
-                            self.refresh_changed_filelist();
+                            self.reload_written_filelist();
                         }
                         if !notice.is_empty() {
                             self.set_notice(notice);

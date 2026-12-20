@@ -149,7 +149,15 @@ impl FlistWalkerApp {
         self.refresh_status_line();
     }
 
+    // Both explicit Refresh Index buttons keep sort and selection but read
+    // the current root rules, just like the Index menu. A completed list
+    // write alone must not change the filter policy.
     pub(super) fn refresh_changed_filelist(&mut self) {
+        self.mark_ignore_rules_for_reload();
+        self.reload_written_filelist();
+    }
+
+    pub(super) fn reload_written_filelist(&mut self) {
         self.shell.runtime.evicted_selected_path = self
             .shell
             .runtime
