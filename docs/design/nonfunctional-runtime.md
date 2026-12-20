@@ -75,6 +75,8 @@
 - preview/highlight/sort metadata cache は app coordinator 直下の flat field ではなく専用 state struct へ束ね、root 変更や index refresh 開始時にまとめて破棄できるようにする。
 - 結果ソートは `base_results` に検索エンジンの元順位を保持し、表示用 `results` だけを並び替えることで `Score` 復帰を O(n) で実現する。
 - `Name` / `Path` ソートは UI スレッド上で `base_results` の clone を即時ソートし、追加 I/O を行わない。`Name` は最終componentを主キー、正規化済みfull pathを副キーとし、`Path` は正規化済みfull pathを主キーとする。
+- 表示範囲の並べ替えではタブごとに最新の要求IDを1件だけ有効にし、1つのワーカーが有効な要求を受信順に処理する。別タブの要求は互いを取り消さない。GUIが同じタブの要求を置き換えたときやタブを閉じたとき、ルート変更が確定したときは、旧要求への参照を解放する。ワーカーは属性取得の合間にも弱参照で有効性を確認する。GUIは失効後の応答をキャッシュに入れず、1回の確認で最大8件を処理し、応答間で2msを過ぎていれば次回に回す。
+- 属性取得の待機中に別タブが共有キャッシュを消去・更新しても、要求時に取得済みだった対象行の属性はその要求内で保持する。応答の登録中に必要な属性が追い出された場合も応答自体から表示順を確定し、同じ属性を再要求しない。
 - `Modified` / `Created` / `Size` は結果スナップショット中の未キャッシュ path だけを sort worker へ送り、属性解決後に表示リストを更新する。`Size` は通常ファイルの `metadata.len()` だけを使い、フォルダは再帰計算せず `None` として末尾へ送る。
 - 検索 worker は `results` とは別に limit 前の `total_match_count` を返し、GUI は `results.len()` と全マッチ件数を区別して status / result header に表示する。
 - 結果ソートは `Shown results` / `All matches` の scope を持つ。`Shown results` は既存の `base_results` だけを並び替える既定動作とし、`All matches` の非 `Score` ソートは検索 worker で現在条件を満たす全マッチ集合を再評価して、選択 sort key の上位 `limit` 件だけを materialize する。

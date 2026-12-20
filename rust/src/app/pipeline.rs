@@ -245,7 +245,7 @@ impl FlistWalkerApp {
             return;
         }
         self.ensure_entry_filters();
-        self.shell.worker_bus.sort.clear_request();
+        self.clear_active_sort_request();
         self.clear_sort_metadata_cache();
         self.cancel_stale_pending_filelist_confirmations_for_active_root();
         self.cancel_stale_pending_after_index_for_active_root();
@@ -2139,10 +2139,7 @@ impl FlistWalkerApp {
             self.clear_sort_metadata_cache();
         }
         if preserve_last_good_results {
-            if let Some(request_id) = self.shell.worker_bus.sort.pending_request_id {
-                self.take_sort_request_tab(request_id);
-            }
-            self.shell.worker_bus.sort.clear_request();
+            self.clear_active_sort_request();
         }
         let refresh_after_finish = self.shell.indexing.refresh_after_pending_finish.take();
         let root_after_finish = self.shell.indexing.root_after_pending_finish.take();

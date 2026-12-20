@@ -1279,3 +1279,297 @@ fn tc_155_highlight_cache_tracks_directory_resolution() {
         .highlight_positions_for_path_cached(&path, true)
         .is_empty());
 }
+
+#[test]
+fn shown_sort_collision_completes_both_tabs_in_either_order() {
+    use crate::app::worker::tasks::spawn_sort_metadata_worker_with;
+    let root = test_root("shown-sort-collision");
+    fs::create_dir_all(&root).unwrap();
+    let small = root.join("small");
+    let large = root.join("large");
+    fs::write(&small, "a").unwrap();
+    fs::write(&large, "longer").unwrap();
+    for active_first in [true, false] {
+        let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+        reset_index_request_state_for_test(&mut app);
+        app.shell.ui.show_preview = false;
+        let background = app.current_tab_id().unwrap();
+        app.create_new_tab();
+        let active = app.current_tab_id().unwrap();
+        let base = vec![(small.clone(), 2.0), (large.clone(), 1.0)];
+        app.replace_results_snapshot(base.clone(), false);
+        let state = &mut app.shell.tabs.get_mut(0).unwrap().result_state;
+        state.committed.base_results = base;
+        state.result_sort_mode = ResultSortMode::SizeDesc;
+        state.result_sort_scope = ResultSortScope::ShownResults;
+
+        // Hold the actual worker until both tabs have queued their requests.
+        let (start, gate) = mpsc::channel();
+        let (tx, rx, worker) = spawn_sort_metadata_worker_with(
+            Arc::new(AtomicBool::new(false)),
+            Arc::downgrade(&app.shell.worker_bus.sort.repaint),
+            move || {
+                let _ = gate.recv();
+            },
+        );
+        app.shell.worker_bus.sort.tx = tx;
+        app.shell.worker_bus.sort.rx = rx;
+        for foreground in [active_first, !active_first] {
+            if foreground {
+                app.set_result_sort_mode(ResultSortMode::SizeDesc);
+            } else {
+                assert!(
+                    crate::app::result_reducer::request_background_sort_metadata(
+                        &mut app,
+                        background,
+                        ResultSortMode::SizeDesc,
+                        vec![small.clone(), large.clone()],
+                        Some(91)
+                    )
+                );
+            }
+        }
+        let a = app.shell.worker_bus.sort.pending_request_id.unwrap();
+        let b = app
+            .shell
+            .tabs
+            .get(0)
+            .unwrap()
+            .result_state
+            .pending_sort_request_id
+            .unwrap();
+        start.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.shell.worker_bus.sort.in_progress
+            || app.shell.tabs.get(0).unwrap().result_state.sort_in_progress
+        {
+            app.poll_sort_response();
+            assert!(
+                Instant::now() < deadline,
+                "sort lost a tab, active_first={active_first}"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(app.current_tab_id(), Some(active));
+        assert_eq!(app.shell.runtime.results[0].0, large);
+        let bg = &app.shell.tabs.get(0).unwrap().result_state;
+        assert_eq!(bg.committed.results[0].0, large);
+        assert_eq!(bg.committed.total_match_count, 91);
+        assert_eq!(app.sort_request_tab(a), None);
+        assert_eq!(app.sort_request_tab(b), None);
+        drop(app);
+        worker.join().unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shown_sort_collision_supersession_and_close_only_cancel_their_owner() {
+    let root = test_root("shown-sort-replace");
+    let mut app = FlistWalkerApp::new(root.clone(), 10, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    let bg = app.current_tab_id().unwrap();
+    app.create_new_tab();
+    let path = root.join("row");
+    app.replace_results_snapshot(vec![(path.clone(), 1.0)], false);
+    let (tx, requests) = mpsc::channel();
+    let (responses, rx) = mpsc::channel();
+    app.shell.worker_bus.sort.tx = tx;
+    app.shell.worker_bus.sort.rx = rx;
+    app.set_result_sort_mode(ResultSortMode::SizeDesc);
+    let old = requests.try_recv().unwrap();
+    assert!(
+        crate::app::result_reducer::request_background_sort_metadata(
+            &mut app,
+            bg,
+            ResultSortMode::SizeAsc,
+            vec![root.join("other")],
+            None
+        )
+    );
+    let other = requests.try_recv().unwrap();
+    app.set_result_sort_mode(ResultSortMode::SizeAsc);
+    let latest = requests.try_recv().unwrap();
+    assert_eq!(old.route.strong_count(), 0);
+    assert_eq!(app.sort_request_tab(old.request_id), None);
+    assert_eq!(other.route.strong_count(), 1);
+    app.close_tab_index(0);
+    assert_eq!(other.route.strong_count(), 0);
+    assert_eq!(latest.route.strong_count(), 1);
+
+    for stale in [old, other] {
+        responses
+            .send(SortMetadataResponse {
+                request_id: stale.request_id,
+                mode: stale.mode,
+                entries: vec![(path.clone(), SortMetadata::default())],
+            })
+            .unwrap();
+    }
+    app.poll_sort_response();
+    assert!(!app.shell.cache.sort_metadata.contains(&path));
+    assert_eq!(
+        app.shell.worker_bus.sort.pending_request_id,
+        Some(latest.request_id)
+    );
+    app.set_result_sort_mode(ResultSortMode::Score);
+    assert_eq!(latest.route.strong_count(), 0);
+    assert_eq!(app.sort_request_tab(latest.request_id), None);
+}
+
+#[test]
+fn shown_sort_collision_root_replacement_revokes_old_metadata() {
+    let root = test_root("shown-sort-root");
+    let mut app = FlistWalkerApp::new(root.clone(), 10, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    app.replace_results_snapshot(vec![(root.join("row"), 1.0)], false);
+    let (tx, requests) = mpsc::channel();
+    app.shell.worker_bus.sort.tx = tx;
+    app.set_result_sort_mode(ResultSortMode::SizeAsc);
+    let old = requests.try_recv().unwrap();
+    assert!(app.try_retire_active_root_resources(root.join("next")));
+    assert_eq!(app.sort_request_tab(old.request_id), None);
+    assert_eq!(old.route.strong_count(), 0);
+}
+
+#[test]
+fn shown_sort_collision_cache_clear_does_not_change_pending_order() {
+    let root = test_root("shown-sort-cache-clear");
+    let mut app = FlistWalkerApp::new(root.clone(), 10, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    let large = root.join("large");
+    let small = root.join("small");
+    app.replace_results_snapshot(vec![(small.clone(), 2.0), (large.clone(), 1.0)], false);
+    let (tx, requests) = mpsc::channel();
+    let (responses, rx) = mpsc::channel();
+    app.shell.worker_bus.sort.tx = tx;
+    app.shell.worker_bus.sort.rx = rx;
+    app.cache_sort_metadata(
+        large.clone(),
+        SortMetadata {
+            size_bytes: Some(99),
+            ..Default::default()
+        },
+    );
+    app.set_result_sort_mode(ResultSortMode::SizeDesc);
+    let req = requests.try_recv().unwrap();
+    assert_eq!(req.paths, vec![small.clone()]);
+    app.shell.worker_bus.sort.pending_total_match_count = Some(51);
+    app.create_new_tab();
+    app.clear_sort_metadata_cache();
+    responses
+        .send(SortMetadataResponse {
+            request_id: req.request_id,
+            mode: req.mode,
+            entries: vec![(
+                small,
+                SortMetadata {
+                    size_bytes: Some(1),
+                    ..Default::default()
+                },
+            )],
+        })
+        .unwrap();
+    app.poll_sort_response();
+    let state = &app.shell.tabs.get(0).unwrap().result_state;
+    assert!(!state.sort_in_progress);
+    assert_eq!(state.committed.results[0].0, large);
+    assert_eq!(state.committed.total_match_count, 51);
+    assert!(!app.shell.cache.sort_metadata.contains(&large));
+    app.switch_to_tab_index(0);
+    assert_eq!(app.shell.runtime.results[0].0, large);
+    assert_eq!(app.shell.runtime.total_match_count, 51);
+}
+
+#[test]
+fn shown_sort_collision_yields_after_eight_stale_replies() {
+    let root = test_root("shown-sort-batch");
+    let mut app = FlistWalkerApp::new(root.clone(), 10, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    let path = root.join("row");
+    app.replace_results_snapshot(vec![(path.clone(), 1.0)], false);
+    let (tx, requests) = mpsc::channel();
+    let (responses, rx) = mpsc::channel();
+    app.shell.worker_bus.sort.tx = tx;
+    app.shell.worker_bus.sort.rx = rx;
+    app.set_result_sort_mode(ResultSortMode::SizeAsc);
+    let req = requests.try_recv().unwrap();
+    for offset in (0..=8).rev() {
+        responses
+            .send(SortMetadataResponse {
+                request_id: req.request_id + offset,
+                mode: req.mode,
+                entries: vec![(path.clone(), SortMetadata::default())],
+            })
+            .unwrap();
+    }
+    app.poll_sort_response();
+    assert!(app.shell.worker_bus.sort.in_progress);
+    assert!(!app.shell.cache.sort_metadata.contains(&path));
+    for _ in 0..8 {
+        app.poll_sort_response();
+    }
+    assert!(!app.shell.worker_bus.sort.in_progress);
+    assert!(app.shell.cache.sort_metadata.contains(&path));
+}
+
+#[test]
+fn shown_sort_collision_eviction_during_reply_finishes_without_retry() {
+    for overlap in [false, true] {
+        let root = test_root("shown-sort-too-many");
+        let capacity = FlistWalkerApp::SORT_METADATA_CACHE_MAX;
+        let n = if overlap { 2 } else { capacity + 1 };
+        let mut app = FlistWalkerApp::new(root.clone(), n, String::new());
+        reset_index_request_state_for_test(&mut app);
+        app.shell.ui.show_preview = false;
+        let rows = (0..n).map(|i| (root.join(i.to_string()), 1.0)).collect();
+        app.replace_results_snapshot(rows, false);
+        let (tx, requests) = mpsc::channel();
+        let (responses, rx) = mpsc::channel();
+        app.shell.worker_bus.sort.tx = tx;
+        app.shell.worker_bus.sort.rx = rx;
+        app.set_result_sort_mode(ResultSortMode::SizeDesc);
+        let req = requests.try_recv().unwrap();
+        if overlap {
+            // Another tab fills the cache while the request is in flight. The
+            // first returned path already exists and is now the oldest entry.
+            for i in 0..capacity {
+                let path = if i == 0 {
+                    root.join("0")
+                } else {
+                    root.join(format!("other-{i}"))
+                };
+                app.cache_sort_metadata(path, SortMetadata::default());
+            }
+        }
+        responses
+            .send(SortMetadataResponse {
+                request_id: req.request_id,
+                mode: req.mode,
+                entries: req
+                    .paths
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, path)| {
+                        (
+                            path,
+                            SortMetadata {
+                                size_bytes: Some((n - i) as u64),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+            .unwrap();
+        app.poll_sort_response();
+        assert!(!app.shell.worker_bus.sort.in_progress);
+        assert!(requests.try_recv().is_err());
+        assert_eq!(app.shell.runtime.results[0].0, root.join("0"));
+        assert_eq!(app.shell.cache.sort_metadata.len(), capacity);
+    }
+}

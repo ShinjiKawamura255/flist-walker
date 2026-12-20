@@ -262,7 +262,7 @@ impl FlistWalkerApp {
 
     pub(super) fn request_active_entry_filter(&mut self, keep_scroll: bool) {
         self.shell.search.clear_active_request_state();
-        self.shell.worker_bus.sort.clear_request();
+        self.clear_active_sort_request();
         if let Some(pending) = self.shell.indexing.build.active_filter.as_ref() {
             let reuse = pending.snapshot.is_some() && pending.matches(self);
             let pending = self.shell.indexing.build.active_filter.as_mut().unwrap();

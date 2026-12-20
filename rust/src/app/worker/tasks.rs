@@ -1506,16 +1506,31 @@ pub(in crate::app) fn spawn_sort_metadata_worker(
     Receiver<SortMetadataResponse>,
     thread::JoinHandle<()>,
 ) {
+    spawn_sort_metadata_worker_with(shutdown, repaint, || {})
+}
+
+pub(in crate::app) fn spawn_sort_metadata_worker_with(
+    shutdown: Arc<AtomicBool>,
+    repaint: std::sync::Weak<super::bus::ResultRepaint>,
+    before_receive: impl FnOnce() + Send + 'static,
+) -> (
+    Sender<SortMetadataRequest>,
+    Receiver<SortMetadataResponse>,
+    thread::JoinHandle<()>,
+) {
     let (tx_req, rx_req) = mpsc::channel::<SortMetadataRequest>();
     let (tx_res, rx_res) = mpsc::channel::<SortMetadataResponse>();
 
     let handle = thread::spawn(move || {
-        while let Ok(mut req) = rx_req.recv() {
+        before_receive();
+        // FIFO across tabs. Only a replacement for the same owner may
+        // invalidate a request, including while its metadata is being read.
+        'requests: while let Ok(req) = rx_req.recv() {
             if shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            while let Ok(newer) = rx_req.try_recv() {
-                req = newer;
+            if req.route.strong_count() == 0 {
+                continue;
             }
             trace_worker_started("sort_metadata", req.request_id);
 
@@ -1523,6 +1538,9 @@ pub(in crate::app) fn spawn_sort_metadata_worker(
             for path in req.paths {
                 if shutdown.load(Ordering::Relaxed) {
                     return;
+                }
+                if req.route.strong_count() == 0 {
+                    continue 'requests;
                 }
                 let metadata = std::fs::metadata(&path)
                     .ok()
@@ -1536,6 +1554,9 @@ pub(in crate::app) fn spawn_sort_metadata_worker(
                     })
                     .unwrap_or_default();
                 entries.push((path, metadata));
+            }
+            if req.route.strong_count() == 0 || shutdown.load(Ordering::Acquire) {
+                continue;
             }
             info!(
                 flow = "sort_metadata",

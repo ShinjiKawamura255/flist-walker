@@ -189,6 +189,9 @@ pub(in crate::app) enum UpdateResponse {
 }
 
 pub(in crate::app) struct SortMetadataRequest {
+    // Only the GUI route owns a strong reference. Replacing or closing that
+    // tab cancels its work without invalidating requests from other tabs.
+    pub(in crate::app) route: std::sync::Weak<()>,
     pub(in crate::app) request_id: u64,
     pub(in crate::app) paths: Vec<PathBuf>,
     pub(in crate::app) mode: ResultSortMode,

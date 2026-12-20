@@ -401,6 +401,7 @@ impl FlistWalkerApp {
         slot.index_state.refresh_after_pending_finish = None;
         slot.index_state.root_after_pending_finish = None;
         slot.index_state.clear_kind_resolution_state();
+        self.shell.tabs.clear_sort_for_tab(slot.id);
         slot.result_state.clear_sort_request_state();
         slot.result_state.pinned_paths.clear();
         slot.result_state.evicted_selected_path = None;
@@ -479,6 +480,8 @@ impl FlistWalkerApp {
         tab.clear_search_request_state();
         tab.clear_preview_request_state();
         tab.clear_action_request_state();
+        let id = tab.id;
+        self.shell.tabs.clear_sort_for_tab(id);
         true
     }
 
@@ -796,6 +799,7 @@ impl FlistWalkerApp {
                 tab.notice = "Root change queued for background indexing".to_string();
                 tab.id
             };
+            self.shell.tabs.clear_sort_for_tab(tab_id);
             if self
                 .shell
                 .features
@@ -882,7 +886,6 @@ impl FlistWalkerApp {
             }
         }
         let limit = self.shell.runtime.limit;
-        let sort_metadata = self.shell.cache.sort_metadata.get_map().clone();
         let mut background_sort_request = None;
         let mut finalization = self
             .shell
@@ -903,6 +906,7 @@ impl FlistWalkerApp {
             self.acquired_index_snapshot(request_id, source, tab.root.clone())
         };
         let shell = &mut self.shell;
+        let sort_metadata = shell.cache.sort_metadata.get_map();
         let (tabs, features) = (&mut shell.tabs, &mut shell.features);
         let tab = tabs.get_mut(tab_index).expect("validated tab");
         let follow_up = tab.index_state.refresh_after_pending_finish;
@@ -996,7 +1000,7 @@ impl FlistWalkerApp {
                         tab.result_state.committed.results = Self::build_sorted_results_from(
                             &tab.result_state.committed.base_results,
                             tab.result_state.result_sort_mode,
-                            &sort_metadata,
+                            sort_metadata,
                         );
                         tab.result_state.committed.total_match_count = total_match_count;
                         true
@@ -1013,7 +1017,7 @@ impl FlistWalkerApp {
                     tab.result_state.committed.results = Self::build_sorted_results_from(
                         &tab.result_state.committed.base_results,
                         tab.result_state.result_sort_mode,
-                        &sort_metadata,
+                        sort_metadata,
                     );
                     tab.result_state.committed.total_match_count = total_match_count;
                     true

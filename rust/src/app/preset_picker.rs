@@ -846,7 +846,7 @@ impl FlistWalkerApp {
         } else if requires_reindex {
             self.request_filter_refresh(false);
         } else {
-            self.shell.worker_bus.sort.clear_request();
+            self.clear_active_sort_request();
             self.shell.runtime.result_sort_mode = sort_mode;
             self.shell.runtime.result_sort_scope = sort_scope;
             self.apply_entry_filters(false);
