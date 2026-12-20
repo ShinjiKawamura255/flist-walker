@@ -891,3 +891,40 @@ fn tc_238_automatic_reload_honors_navigation_while_results_are_pending() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn explicit_changed_filelist_refresh_rereads_root_rules_and_keeps_sort() {
+    let (mut app, root) =
+        indexed_filelist_app_with_rows("changed-list-rules", "alpha.txt\nbeta.txt\n");
+    app.shell.ui.ignore_list_enabled = true;
+    app.shell.runtime.result_sort_mode = ResultSortMode::NameAsc;
+    fs::write(root.join(".flistwalkerignore"), "beta.txt\n").unwrap();
+    fs::write(
+        root.join("FileList.txt"),
+        "alpha.txt\nbeta.txt\ngamma.txt\n",
+    )
+    .unwrap();
+    app.refresh_changed_filelist();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.indexing.pending_request_id.is_some()
+        || app.shell.indexing.pending_finish.is_some()
+    {
+        app.poll_index_response();
+        app.poll_search_response();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.result_sort_mode, ResultSortMode::NameAsc);
+    assert_eq!(app.shell.runtime.all_entries.len(), 3);
+    assert_eq!(
+        app.shell
+            .runtime
+            .entries
+            .iter()
+            .map(|e| e.path().file_name().unwrap())
+            .collect::<Vec<_>>(),
+        ["alpha.txt", "gamma.txt"]
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}

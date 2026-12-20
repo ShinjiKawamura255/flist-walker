@@ -792,6 +792,17 @@ fn tc_235_real_process_gui_recovery() {
     app.request_filter_refresh(true);
     finish(&mut app);
     assert_eq!(app.shell.runtime.entries.len(), 1999);
+    app.reload_written_filelist();
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 1999);
+    app.refresh_changed_filelist();
+    finish(&mut app);
+    assert!(app.shell.runtime.entries.is_empty());
+    fs::write(&ignore, "item-1.txt").unwrap();
+    app.refresh_changed_filelist();
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 1999);
+    fs::write(&ignore, "item-*.txt").unwrap();
     app.restart_current_index();
     finish(&mut app);
     assert!(app.shell.runtime.entries.is_empty());
