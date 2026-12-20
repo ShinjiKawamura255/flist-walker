@@ -739,6 +739,8 @@ impl FlistWalkerApp {
     pub(super) fn schedule_frame_repaint(&mut self, ctx: &egui::Context) {
         self.shell.search.repaint.attach(ctx);
         self.shell.worker_bus.sort.repaint.attach(ctx);
+        self.shell.worker_bus.preview.repaint.attach(ctx);
+        let (background_poll, background_preview) = self.background_tab_polling();
         let memory_elapsed = self.shell.ui.last_memory_sample.elapsed();
         if memory_elapsed >= Self::MEMORY_SAMPLE_INTERVAL {
             self.refresh_status_line_with_memory_sample();
@@ -747,7 +749,6 @@ impl FlistWalkerApp {
         }
         if self.shell.indexing.in_progress
             || self.shell.indexing.pending_finish.is_some()
-            || self.shell.worker_bus.preview.in_progress
             || self.shell.worker_bus.action.in_progress
             || self.shell.indexing.kind_resolution_in_progress
             || self.shell.features.filelist.workflow.in_progress
@@ -763,14 +764,16 @@ impl FlistWalkerApp {
                 .service
                 .as_ref()
                 .is_some_and(|service| service.in_progress())
-            || self.paged_preview_view.busy
+            || (self.paged_preview_view.busy && !self.shell.worker_bus.preview.in_progress)
             || self.settings_commit_in_progress()
             || (self.shell.ui.persistence.saving() && self.shell.ui.persistence.error().is_none())
             || self.active_entry_filter_pending()
-            || self.background_tab_needs_polling()
+            || background_poll
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else if self.shell.search.in_progress()
+            || background_preview
+            || self.shell.worker_bus.preview.in_progress
             || self.shell.worker_bus.sort.in_progress
             || self.shell.tabs.has_pending_sort_routes()
         {

@@ -77,6 +77,7 @@ impl PreviewWorkerBus {
             taken: AtomicBool::new(false),
         });
         self.freshness.store(id, Ordering::Release);
+        self.repaint.watch(Some(id));
         *slot = Arc::downgrade(&offer);
         self.worker_inflight_request_id = Some(id);
         self.offer = Some(offer);
@@ -91,6 +92,7 @@ impl PreviewWorkerBus {
             return None;
         }
         if !sent {
+            self.repaint.watch(None);
             self.worker_inflight_request_id = None;
             return None;
         }

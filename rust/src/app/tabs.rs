@@ -2060,15 +2060,23 @@ impl FlistWalkerApp {
         Self::tab_root_label(&tab.root)
     }
 
-    pub(super) fn background_tab_needs_polling(&self) -> bool {
-        self.shell.tabs.iter().enumerate().any(|(index, tab)| {
-            index != self.shell.tabs.active_tab_index()
-                && (tab.search_in_progress
-                    || tab.preview_in_progress
-                    || tab.action_in_progress
-                    || tab.index_state.index_in_progress
-                    || tab.index_state.pending_index_finish.is_some())
-        })
+    // Other work keeps its normal cadence even when a preview is pending.
+    pub(super) fn background_tab_polling(&self) -> (bool, bool) {
+        let mut preview = false;
+        for (index, tab) in self.shell.tabs.iter().enumerate() {
+            if index == self.shell.tabs.active_tab_index() {
+                continue;
+            }
+            if tab.search_in_progress
+                || tab.action_in_progress
+                || tab.index_state.index_in_progress
+                || tab.index_state.pending_index_finish.is_some()
+            {
+                return (true, false);
+            }
+            preview |= tab.preview_in_progress;
+        }
+        (false, preview)
     }
 
     pub(super) fn saved_tab_state_from_app(&self) -> SavedTabState {

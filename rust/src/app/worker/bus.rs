@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// Search watches the visible request. Shown sorts already have a live route
+/// Search watches the visible request and preview the occupied worker slot.
+/// Shown sorts already have a live route
 /// per tab. Repaints carry no payload; the GUI still validates each reply.
 #[derive(Default)]
 pub(in crate::app) struct ResultRepaint {
@@ -114,6 +115,7 @@ fn clear_request(pending_request_id: &mut Option<u64>, in_progress: &mut bool) {
 }
 
 pub(in crate::app) struct PreviewWorkerBus {
+    pub(in crate::app) repaint: Arc<ResultRepaint>,
     pub(in crate::app) offers: super::preview_handoff::Offers,
     pub(in crate::app) offer: Option<Arc<super::preview_handoff::Offer>>,
     pub(in crate::app) tx: Sender<PreviewRequest>,
@@ -150,15 +152,26 @@ impl PreviewWorkerBus {
         if self.worker_inflight_request_id.is_some() {
             return Ok(self.latest_request.replace(request));
         }
+        self.send_to_worker(request)?;
+        Ok(None)
+    }
+
+    fn send_to_worker(&mut self, request: PreviewRequest) -> Result<(), PreviewRequest> {
         let request_id = request.request_id;
         let input_bytes = request
             .document
             .as_ref()
             .map_or(0, |document| document.capacity_bytes());
-        self.tx.send(request).map_err(|error| error.0)?;
+        // A canceled response still frees the single slot for the next page.
+        // Watch it before send, even if the builder finishes immediately.
+        self.repaint.watch(Some(request_id));
+        if let Err(error) = self.tx.send(request) {
+            self.repaint.watch(None);
+            return Err(error.0);
+        }
         self.worker_inflight_request_id = Some(request_id);
         self.worker_input_document_bytes = input_bytes;
-        Ok(None)
+        Ok(())
     }
 
     pub(in crate::app) fn settle_response(
@@ -168,17 +181,11 @@ impl PreviewWorkerBus {
         if self.worker_inflight_request_id != Some(request_id) {
             return Ok(());
         }
+        self.repaint.watch(None);
         self.worker_inflight_request_id = None;
         self.worker_input_document_bytes = 0;
         if let Some(request) = self.latest_request.take() {
-            let next_id = request.request_id;
-            let input_bytes = request
-                .document
-                .as_ref()
-                .map_or(0, |document| document.capacity_bytes());
-            self.tx.send(request).map_err(|error| error.0)?;
-            self.worker_inflight_request_id = Some(next_id);
-            self.worker_input_document_bytes = input_bytes;
+            self.send_to_worker(request)?;
         }
         Ok(())
     }
