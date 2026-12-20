@@ -26,7 +26,7 @@ fn restored_index_app(mode: usize) -> (FlistWalkerApp, PathBuf, u64) {
     let request = rx.try_recv().expect("restored tab index request");
     app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
     app.shell.ui.ignore_list_enabled = mode == 2;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["hidden".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["hidden".into()].into());
     // Keep the real index worker's response lane out of this deterministic fixture.
     let (_response_tx, response_rx) = mpsc::channel();
     app.shell.indexing.rx = response_rx;
@@ -191,7 +191,7 @@ fn tc_151_empty_query_filter_change_never_reuses_old_membership() {
     let (mut app, root, request_id) = restored_index_app(1);
     ingest_files(&mut app, &root, request_id, 2048);
     app.clear_query_and_selection();
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["file-1".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["file-1".into()].into());
     app.shell.ui.ignore_list_enabled = true;
     app.apply_entry_filters(true);
     assert!(app.active_entry_filter_pending());
@@ -367,7 +367,7 @@ fn tc_151_empty_query_replace_all_discards_old_filtered_prefix() {
 #[test]
 fn tc_151_empty_query_all_filtered_terminal_uses_complete_empty_snapshot() {
     let (mut app, root, request_id) = restored_index_app(2);
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["file".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["file".into()].into());
     app.clear_query_and_selection();
     ingest_files(&mut app, &root, request_id, 20_000);
     app.apply_incremental_empty_query_results();
@@ -424,7 +424,7 @@ fn tc_151_empty_query_kind_change_refilters_membership_before_reuse() {
 #[test]
 fn tc_151_empty_query_case_change_rechecks_ignore_membership() {
     let (mut app, root, request_id) = restored_index_app(2);
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["FILE-".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["FILE-".into()].into());
     app.clear_query_and_selection();
     ingest_files(&mut app, &root, request_id, 2048);
     app.apply_incremental_empty_query_results();
@@ -525,7 +525,7 @@ fn click_ignore_case(app: &mut FlistWalkerApp) {
 fn tc_151_rendered_case_toggle_refreshes_ignore_membership() {
     for (live, query) in [(true, ""), (false, ""), (true, "file"), (false, "file")] {
         let (mut app, root, request_id) = restored_index_app(2);
-        app.shell.runtime.ignore_list_terms = Arc::new(vec!["FILE-".into()]);
+        app.shell.runtime.ignore_list_terms = Arc::new(vec!["FILE-".into()].into());
         app.clear_query_and_selection();
         ingest_files(&mut app, &root, request_id, 2048);
         app.apply_incremental_empty_query_results();

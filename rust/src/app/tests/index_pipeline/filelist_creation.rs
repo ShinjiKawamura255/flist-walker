@@ -1216,7 +1216,7 @@ fn create_filelist_reuses_complete_walker_without_index_request() {
     let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
     app.shell.indexing.tx = tx;
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".into()].into());
     fs::write(root.join("added-after-walk.txt"), "later").unwrap();
     app.create_filelist();
     assert!(rx.try_recv().is_err(), "unexpected second walk");
@@ -1449,7 +1449,7 @@ fn tc_165_gui_partial_rebuild_preserves_old_rows_and_updates_siblings() {
     };
     settle(&mut app);
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".into()].into());
     app.create_filelist();
     app.confirm_pending_filelist_use_walker();
     settle(&mut app);

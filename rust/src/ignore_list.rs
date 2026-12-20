@@ -141,3 +141,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+mod rules;
+pub(crate) use rules::{DirectoryProbes, IgnoreRules, IgnoreSource, Patterns};

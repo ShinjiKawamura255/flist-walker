@@ -192,6 +192,11 @@ pub(super) fn render_status_panel(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     version_width + ui.spacing().item_spacing.x + ui.spacing().icon_width;
                 let status_width = (ui.available_width() - reserved_width).max(0.0);
                 let mut status_line = app.status_line_text();
+                if app.shell.ui.ignore_list_enabled {
+                    if let Some(error) = &app.shell.runtime.ignore_list_terms.error {
+                        status_line = format!("{error} · {status_line}");
+                    }
+                }
                 if let Some(activity) = app.shell.features.filelist.shared.activity() {
                     status_line = format!("{activity} · {status_line}");
                 }

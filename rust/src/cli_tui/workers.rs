@@ -464,6 +464,17 @@ pub(super) fn process_index_request_with_config<C, S>(
             return;
         }
     }
+    if let Some((source, previous)) = &request.reload_ignore {
+        let rules = source.load_for_tui(&request.root, previous).map(Arc::new);
+        if should_cancel() {
+            return;
+        }
+        send(WorkerResponse::IgnoreLoaded {
+            request_id: request.request_id,
+            root: request.root.clone(),
+            rules,
+        });
+    }
     request.filelist_root.observe(&request.root);
     let discovered_filelist = match request.source {
         TuiSource::Walker => None,
@@ -665,7 +676,7 @@ pub(super) struct TuiSearchSnapshotCache {
     root: PathBuf,
     ignore_case: bool,
     ignore_enabled: bool,
-    ignore_terms: Arc<Vec<String>>,
+    ignore_terms: Arc<crate::ignore_list::IgnoreRules>,
     projected_entries: Option<Arc<Vec<Entry>>>,
     #[cfg(test)]
     build_count: usize,
@@ -685,7 +696,8 @@ impl TuiSearchSnapshotCache {
             && self.root == request.root
             && self.ignore_case == request.options.ignore_case
             && self.ignore_enabled == request.options.ignore_enabled
-            && self.ignore_terms.as_ref() == request.ignore_terms.as_ref();
+            && (!request.options.ignore_enabled
+                || Arc::ptr_eq(&self.ignore_terms, &request.ignore_terms));
         if reusable {
             if let Some(entries) = &self.projected_entries {
                 return Some(Arc::clone(entries));
@@ -697,7 +709,7 @@ impl TuiSearchSnapshotCache {
         }
 
         let compiled_ignore = request.options.ignore_enabled.then(|| {
-            CompiledIgnoreTerms::compile(&request.ignore_terms, request.options.ignore_case)
+            CompiledIgnoreTerms::from_rules(&request.ignore_terms, request.options.ignore_case)
         });
         let mut projected = Vec::new();
         for (ordinal, entry) in request
@@ -710,12 +722,18 @@ impl TuiSearchSnapshotCache {
                 return None;
             }
             let ignored = compiled_ignore.as_ref().is_some_and(|compiled| {
-                compiled.matches_path(
+                compiled.matches_entry(
                     entry.path(),
                     QueryScope {
                         root: Some(&request.root),
                         prefer_relative: true,
                         ignore_case: request.options.ignore_case,
+                    },
+                    || {
+                        entry
+                            .kind
+                            .and_then(|k| k.snapshot_is_dir())
+                            .unwrap_or_else(|| entry.path().is_dir())
                     },
                 )
             });

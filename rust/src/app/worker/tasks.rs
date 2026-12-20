@@ -697,7 +697,7 @@ impl FileListInput {
                 let Some(terms) = ignore_terms.as_ref().filter(|t| !t.is_empty()) else {
                     return Box::new(paths);
                 };
-                let matcher = crate::query::CompiledIgnoreTerms::compile(terms, *ignore_case);
+                let matcher = crate::query::CompiledIgnoreTerms::from_rules(terms, *ignore_case);
                 let scope = crate::query::QueryScope {
                     root: Some(root),
                     prefer_relative: true,
@@ -705,9 +705,9 @@ impl FileListInput {
                 };
                 // Return control to the cancellable serializer even if all
                 // remaining rows match the ignore list.
-                Box::new(
-                    paths.filter(move |(path, _)| canceled() || !matcher.matches_path(path, scope)),
-                )
+                Box::new(paths.filter(move |(path, _)| {
+                    canceled() || !matcher.matches_entry(path, scope, || path.is_dir())
+                }))
             }
         }
     }
@@ -800,6 +800,25 @@ pub(in crate::app) fn spawn_filelist_worker(
                         }
                         continue;
                     };
+                    // A dedicated walk can finish the very first rules load.
+                    // Never interpret a failed load as an empty write plan.
+                    if matches!(&entries,
+                        FileListInput::Dedicated { ignore_terms: Some(rules), .. }
+                        | FileListInput::Walker { ignore_terms: Some(rules), .. } if rules.unavailable
+                    ) {
+                        if tx_res
+                            .send(FileListResponse::Failed {
+                                request_id: req.request_id,
+                                root: req.root.clone(),
+                                error: "Refresh or disable Ignore List before creating FileList"
+                                    .into(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     let paths = entries.paths(&req.root, &cancellation_requested);
                     // The normal entries were filtered during finalization. Apply
                     // that same selection to rows recovered from the old list.
@@ -815,7 +834,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                             && !terms.is_empty() =>
                         {
                             Some((
-                                crate::query::CompiledIgnoreTerms::compile(terms, *ignore_case),
+                                crate::query::CompiledIgnoreTerms::from_rules(terms, *ignore_case),
                                 *ignore_case,
                             ))
                         }
@@ -833,13 +852,14 @@ pub(in crate::app) fn spawn_filelist_worker(
                             retained_filter
                                 .as_ref()
                                 .is_none_or(|(matcher, ignore_case)| {
-                                    !matcher.matches_path(
+                                    !matcher.matches_entry(
                                         path,
                                         crate::query::QueryScope {
                                             root: Some(&req.root),
                                             prefer_relative: true,
                                             ignore_case: *ignore_case,
                                         },
+                                        || path.is_dir(),
                                     )
                                 })
                         },

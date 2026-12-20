@@ -848,7 +848,8 @@ fn regression_same_root_preset_applies_filters_and_sort_before_fresh_search() {
     app.shell.runtime.committed_for_test_mut().all_entries =
         Arc::new(vec![file_entry(ignored.clone()), file_entry(kept.clone())]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::clone(&app.shell.runtime.all_entries);
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["preset-ignore-sentinel".to_string()]);
+    app.shell.runtime.ignore_list_terms =
+        Arc::new(vec!["preset-ignore-sentinel".to_string()].into());
     app.shell.ui.ignore_list_enabled = false;
     app.shell.runtime.result_sort_mode = ResultSortMode::ModifiedDesc;
     app.shell.runtime.result_sort_scope = ResultSortScope::AllMatches;
@@ -936,7 +937,7 @@ fn tc_151_large_same_root_preset_keeps_sorted_last_good_rows_until_filter_finish
     reset_index_request_state_for_test(&mut app);
     app.shell.runtime.use_filelist = false;
     app.shell.runtime.include_dirs = false;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignore-sentinel".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignore-sentinel".to_string()].into());
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(
         (0..4096)
             .map(|i| file_entry(root.join(format!("file-{i:05}"))))
@@ -1075,7 +1076,8 @@ fn regression_same_root_preset_disabling_ignore_restores_all_search_entries() {
     app.shell.runtime.committed_for_test_mut().all_entries =
         Arc::new(vec![file_entry(ignored.clone()), file_entry(kept.clone())]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![file_entry(kept)]);
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["preset-ignore-sentinel".to_string()]);
+    app.shell.runtime.ignore_list_terms =
+        Arc::new(vec!["preset-ignore-sentinel".to_string()].into());
     app.shell.ui.ignore_list_enabled = true;
 
     let mut selected = preset("Show ignored", &root, "result");
@@ -2547,7 +2549,7 @@ fn preset_ignore_is_tab_local_through_creation_and_session_save() {
         let mut app = scope.app(root.clone(), 50, String::new());
         app.shell.runtime.use_filelist = false;
         app.shell.ui.ignore_list_enabled = true;
-        app.shell.runtime.ignore_list_terms = Arc::new(vec!["prototype".into()]);
+        app.shell.runtime.ignore_list_terms = Arc::new(vec!["prototype".into()].into());
         app.request_index_refresh();
         settle_preset(&mut app);
         assert_eq!(app.shell.runtime.results.len(), 1);

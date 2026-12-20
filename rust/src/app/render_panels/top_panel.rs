@@ -314,7 +314,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             }
             let ignore_list_response =
                 centered_checkbox(ui, &mut app.shell.ui.ignore_list_enabled, "Use Ignore List")
-                    .on_hover_text("Apply executable-relative rules from flistwalker.ignore.txt");
+                    .on_hover_text(app.shell.runtime.ignore_list_terms.summary());
             let ignore_list_changed = ignore_list_response.changed();
             #[cfg(test)]
             let ignore_list_changed = if super::take_forced_ignore_list_checkbox_click() {

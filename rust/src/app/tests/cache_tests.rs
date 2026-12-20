@@ -448,7 +448,7 @@ fn tc_155_search_prefix_cache_isolates_semantic_scope_and_snapshot_lifetime() {
 fn tc_155_ignore_matcher_cache_compiles_once_per_terms_and_case_scope() {
     crate::query::reset_compile_counts();
     let mut cache = IgnoreMatcherCacheState::default();
-    let terms = vec!["target".to_string()];
+    let terms = Arc::new(vec!["target".to_string()].into());
 
     let first = cache.compiled(&terms, true);
     let second = cache.compiled(&terms, true);

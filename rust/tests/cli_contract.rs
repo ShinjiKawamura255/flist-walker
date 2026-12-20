@@ -2872,3 +2872,129 @@ fn tc_163_saved_roots_read_error_is_not_empty_or_unconfigured() {
         .unwrap();
     assert!(output.status.success() && output.stdout.is_empty());
 }
+
+#[test]
+fn root_ignore_v2_scopes_paths_and_preserves_legacy_override() {
+    let root = test_root("ignore-v2");
+    let candidates = [
+        ".git/config",
+        "a/.git/HEAD",
+        "worktree/.git",
+        ".github/ci",
+        ".gitignore",
+        "project.git/config",
+        "src/generated/out",
+        "a/src/generated/out",
+        "a/mysrc/generated/out",
+        "target/file",
+        "a/target/file",
+        "a/file.tmp",
+        "My Build/data",
+        "My Documents/data",
+        "ログ1.txt",
+        "ログ12.txt",
+        "a/keep",
+    ];
+    for name in candidates {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    fs::write(root.join("a/.flistwalkerignore"), "keep").unwrap();
+    fs::write(
+        root.join("FileList.txt"),
+        format!("{}\n.git\na/.git\n", candidates.join("\n")),
+    )
+    .unwrap();
+    let rules = root.join(".flistwalkerignore");
+    fs::write(
+        &rules,
+        "\u{feff}# ignored\r\n.git/\r\nsrc/generated/\n/target/\n*.tmp\nMy Build/\nログ?.txt\n",
+    )
+    .unwrap();
+    let run = |source: &str, args: &[&str]| {
+        let output = cli_command("v2")
+            .args(["--cli", "--source", source, "--root"])
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .replace('\\', "/")
+            .lines()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    for source in ["walker", "filelist"] {
+        let rows = run(source, &[]);
+        for hidden in [
+            ".git",
+            "a/.git",
+            ".git/config",
+            "a/.git/HEAD",
+            "src/generated/out",
+            "a/src/generated/out",
+            "target/file",
+            "a/file.tmp",
+            "My Build/data",
+            "ログ1.txt",
+        ] {
+            assert!(
+                !rows.iter().any(|r| r == hidden),
+                "{source}: {hidden} in {rows:?}"
+            );
+        }
+        for kept in [
+            "worktree/.git",
+            ".github/ci",
+            ".gitignore",
+            "project.git/config",
+            "a/mysrc/generated/out",
+            "a/target/file",
+            "My Documents/data",
+            "ログ12.txt",
+            "a/keep",
+        ] {
+            assert!(
+                rows.iter().any(|r| r == kept),
+                "{source}: {kept} missing from {rows:?}"
+            );
+        }
+        assert!(run(source, &["--no-ignore"]).contains(&"a/.git/HEAD".into()));
+    }
+    fs::write(&rules, "/src/generated/\n*.tmp\n").unwrap();
+    let path = rules.to_str().unwrap();
+    let rows = run(
+        "filelist",
+        &["--ignore-file", path, "--ignore-format", "v2"],
+    );
+    assert!(rows.contains(&"a/src/generated/out".into()));
+    assert!(!rows.contains(&"src/generated/out".into()));
+    assert!(!rows.contains(&"a/file.tmp".into()));
+    assert!(run("filelist", &["--ignore-file", path]).contains(&"a/file.tmp".into()));
+    fs::write(&rules, "# comment\n**\n").unwrap();
+    let error = cli_command("v2-invalid")
+        .args(["--cli", "--root"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!error.status.success());
+    let diagnostic = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        diagnostic.contains(".flistwalkerignore") && diagnostic.contains("line 2"),
+        "{diagnostic}"
+    );
+    assert!(run("walker", &["--no-ignore"]).contains(&".git/config".into()));
+    fs::remove_file(&rules).unwrap();
+    let error = cli_command("v2-option")
+        .args(["--cli", "--root"])
+        .arg(&root)
+        .args(["--ignore-format", "v2"])
+        .output()
+        .unwrap();
+    assert!(!error.status.success());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("--ignore-file"));
+    fs::remove_dir_all(root).unwrap();
+}

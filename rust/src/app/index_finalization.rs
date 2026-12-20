@@ -20,7 +20,7 @@ pub(super) struct BackgroundIndexFinalizePolicy {
     pub(super) prefer_relative: bool,
     pub(super) ignore_case: bool,
     pub(super) ignore_list_enabled: bool,
-    pub(super) ignore_terms_source: Arc<Vec<String>>,
+    pub(super) ignore_terms_source: Arc<crate::ignore_list::IgnoreRules>,
 }
 
 #[derive(Debug)]
@@ -44,7 +44,7 @@ pub(super) struct PendingBackgroundIndexFinalize {
     pub(super) prefer_relative: bool,
     pub(super) ignore_case: bool,
     pub(super) ignore_list_enabled: bool,
-    pub(super) ignore_terms_source: Arc<Vec<String>>,
+    pub(super) ignore_terms_source: Arc<crate::ignore_list::IgnoreRules>,
     pub(super) ignore_terms: Option<Arc<crate::query::CompiledIgnoreTerms>>,
     pub(super) initial_entries: VecDeque<Entry>,
     pub(super) pending_entries: VecDeque<IndexEntry>,
@@ -138,8 +138,8 @@ impl PendingBackgroundIndexFinalize {
             .saturating_add(continuation_entries.len());
         let ignore_list_enabled = ignore_list_enabled && !ignore_terms_source.is_empty();
         let ignore_terms = ignore_list_enabled.then(|| {
-            Arc::new(crate::query::CompiledIgnoreTerms::compile(
-                ignore_terms_source.as_slice(),
+            Arc::new(crate::query::CompiledIgnoreTerms::from_rules(
+                &ignore_terms_source,
                 ignore_case,
             ))
         });
@@ -221,7 +221,7 @@ impl PendingBackgroundIndexFinalize {
         include_dirs: bool,
         ignore_case: bool,
         enabled: bool,
-        terms: &Arc<Vec<String>>,
+        terms: &Arc<crate::ignore_list::IgnoreRules>,
     ) -> bool {
         let enabled = enabled && !terms.is_empty();
         self.include_files == include_files
@@ -257,7 +257,7 @@ impl PendingBackgroundIndexFinalize {
         include_dirs: bool,
         ignore_case: bool,
         enabled: bool,
-        terms: Arc<Vec<String>>,
+        terms: Arc<crate::ignore_list::IgnoreRules>,
     ) {
         let enabled = enabled && !terms.is_empty();
         self.include_files = include_files;
@@ -266,8 +266,8 @@ impl PendingBackgroundIndexFinalize {
         self.ignore_list_enabled = enabled;
         self.ignore_terms_source = Arc::clone(&terms);
         self.ignore_terms = enabled.then(|| {
-            Arc::new(crate::query::CompiledIgnoreTerms::compile(
-                terms.as_slice(),
+            Arc::new(crate::query::CompiledIgnoreTerms::from_rules(
+                &terms,
                 self.ignore_case,
             ))
         });
@@ -383,13 +383,14 @@ impl PendingBackgroundIndexFinalize {
         {
             let entry = &self.completed_entries[self.filter_cursor];
             let ignored = self.ignore_terms.as_ref().is_some_and(|compiled| {
-                compiled.matches_path(
+                compiled.matches_entry(
                     entry.path(),
                     crate::query::QueryScope {
                         root: Some(&self.root),
                         prefer_relative: self.prefer_relative,
                         ignore_case: self.ignore_case,
                     },
+                    || self.ignore_terms_source.is_directory(entry),
                 )
             });
             let visible = if matches!(self.source, IndexSource::FileList(_)) {
@@ -421,8 +422,8 @@ mod tests {
     fn filelist_paths_restart_from_empty_when_filter_policy_changes() {
         let root = PathBuf::from("root");
         let names = ["kept-0.txt", "ignored-1.txt", "kept-2.txt", "ignored-3.txt"];
-        let terms = Arc::new(vec!["ignored".to_string()]);
-        let empty = Arc::new(Vec::new());
+        let terms = Arc::new(vec!["ignored".to_string()].into());
+        let empty = Arc::new(crate::ignore_list::IgnoreRules::default());
         for (before, after, initial_terms, next_terms) in [
             (false, true, &empty, &terms),
             (false, false, &terms, &terms),

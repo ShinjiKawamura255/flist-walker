@@ -590,7 +590,7 @@ mod tests {
         app.shell.indexing.in_progress = false;
         app.shell.runtime.ignore_case = false;
         app.shell.ui.ignore_list_enabled = true;
-        app.shell.runtime.ignore_list_terms = Arc::new(vec!["FILE-".into()]);
+        app.shell.runtime.ignore_list_terms = Arc::new(vec!["FILE-".into()].into());
         app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![Entry::new(
             root.join("file-visible.txt"),
             Some(crate::entry::EntryKind::file()),

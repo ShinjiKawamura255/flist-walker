@@ -35,11 +35,27 @@ pub(in crate::app) struct SearchResponse {
 pub(in crate::app) struct IndexEntry {
     pub(in crate::app) path: PathBuf,
     pub(in crate::app) kind: EntryKind,
+    // With kind_known=false, a positive is_dir bit is only a V2
+    // directory probe. Preserve the original untyped vs LINK distinction.
     pub(in crate::app) kind_known: bool,
+}
+
+impl IndexEntry {
+    pub(in crate::app) fn record_ignore_directory(&self, rules: &crate::ignore_list::IgnoreRules) {
+        if !self.kind_known && self.kind.is_dir == Some(true) {
+            rules.record_dir(self.path.clone());
+        }
+    }
 }
 
 impl From<IndexEntry> for Entry {
     fn from(value: IndexEntry) -> Self {
+        if !value.kind_known && value.kind.is_dir == Some(true) {
+            return Self::new(
+                value.path,
+                value.kind.is_link().then(EntryKind::link_unknown),
+            );
+        }
         let kind = if value.kind_known || value.kind.is_link() || value.kind.needs_resolution() {
             Some(value.kind)
         } else {
@@ -201,12 +217,12 @@ pub(in crate::app) enum FileListInput {
     Paths(crate::indexer::WalkSnapshot),
     Dedicated {
         entries: Vec<Entry>,
-        ignore_terms: Option<Arc<Vec<String>>>,
+        ignore_terms: Option<Arc<crate::ignore_list::IgnoreRules>>,
         ignore_case: bool,
     },
     Walker {
         entries: Arc<Vec<Entry>>,
-        ignore_terms: Option<Arc<Vec<String>>>,
+        ignore_terms: Option<Arc<crate::ignore_list::IgnoreRules>>,
         ignore_case: bool,
     },
 }

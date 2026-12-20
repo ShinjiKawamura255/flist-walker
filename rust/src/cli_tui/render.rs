@@ -330,7 +330,7 @@ pub(super) fn render_at<W: Rows>(
             terminal_output.text(1, &query_line_for_width(state, list_width as usize))?;
         }
         if height > 2 {
-            let status = clip_to_width(&state.status_line(), list_width as usize);
+            let status = state.status_for_width(list_width as usize);
             terminal_output.hint(2, &status, color_enabled)?;
         }
         if height > 3 {

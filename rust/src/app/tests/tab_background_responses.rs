@@ -3318,7 +3318,7 @@ fn tc_207_background_finished_file_filter_settles_incrementally() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     app.create_new_tab();
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()]);
+    app.shell.tabs.get_mut(0).unwrap().ignore_rules = Arc::new(vec!["ignored".to_string()].into());
     let tab_id = app.shell.tabs.get(0).expect("background tab").id;
     let request_id = app.shell.indexing.allocate_request_id(Some(tab_id));
     {
@@ -3388,7 +3388,8 @@ fn tc_207_background_finalization_tracks_ignore_policy_changes_both_directions()
         let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
         app.create_new_tab();
         app.shell.ui.ignore_list_enabled = starts_enabled;
-        app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()]);
+        app.shell.tabs.get_mut(0).unwrap().ignore_rules =
+            Arc::new(vec!["ignored".to_string()].into());
         let tab_id = app.shell.tabs.get(0).expect("background tab").id;
         let request_id = app.shell.indexing.allocate_request_id(Some(tab_id));
         {
@@ -3460,7 +3461,7 @@ fn tc_207_late_filter_policy_change_reclaims_old_output_off_ui() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     app.create_new_tab();
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()]);
+    app.shell.tabs.get_mut(0).unwrap().ignore_rules = Arc::new(vec!["ignored".to_string()].into());
     let tab_id = app.shell.tabs.get(0).expect("background tab").id;
     let request_id = app.shell.indexing.allocate_request_id(Some(tab_id));
     {
@@ -3574,7 +3575,7 @@ fn tc_207_late_filter_policy_change_rolls_back_while_reclaimer_is_full() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     app.create_new_tab();
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()]);
+    app.shell.tabs.get_mut(0).unwrap().ignore_rules = Arc::new(vec!["ignored".to_string()].into());
     let tab_id = app.shell.tabs.get(0).expect("background tab").id;
     let request_id = app.shell.indexing.allocate_request_id(Some(tab_id));
     {
@@ -3804,7 +3805,7 @@ fn tc_207_background_finalization_survives_promotion_to_active() {
     app.shell.runtime.include_files = false;
     app.shell.runtime.include_dirs = true;
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()].into());
     let mut settled = false;
     for _ in 0..2_000 {
         let started = Instant::now();

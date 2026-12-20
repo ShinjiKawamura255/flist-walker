@@ -13,7 +13,6 @@ use super::{
 use crate::app::state::{UpdateManager, UpdateState};
 use crate::app::tab_resources::TabResourceReclaimer;
 use crate::app::worker::channel::BoundedSender;
-use crate::ignore_list::load_ignore_terms_from_current_exe;
 use crate::path_utils::normalize_windows_path_buf;
 use crate::runtime_config::current_runtime_config;
 use std::collections::{HashMap, VecDeque};
@@ -46,7 +45,7 @@ type LaunchSeedParts = (
     bool,
     bool,
     f32,
-    Arc<Vec<String>>,
+    Arc<crate::ignore_list::IgnoreRules>,
     UpdateState,
 );
 
@@ -74,7 +73,7 @@ pub(super) struct AppLaunchSeed {
     show_preview: bool,
     ignore_list_enabled: bool,
     preview_panel_width: f32,
-    ignore_list_terms: Arc<Vec<String>>,
+    ignore_list_terms: Arc<crate::ignore_list::IgnoreRules>,
     update_state: UpdateState,
 }
 
@@ -377,7 +376,7 @@ impl FlistWalkerApp {
             preview_panel_width: launch
                 .preview_panel_width
                 .max(Self::MIN_PREVIEW_PANEL_WIDTH),
-            ignore_list_terms: Arc::new(load_ignore_terms_from_current_exe()),
+            ignore_list_terms: Arc::default(),
             update_state: UpdateState {
                 skipped_target_version: launch.skipped_update_target_version.clone(),
                 suppress_check_failure_dialog: launch.suppress_update_check_failure_dialog,

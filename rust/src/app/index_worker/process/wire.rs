@@ -128,6 +128,10 @@ pub(super) struct Request {
     max_depth: crate::indexer::MaxDepth,
     follow_links: bool,
     complete_walker_snapshot: bool,
+    #[serde(default)]
+    pub(super) reload_ignore: bool,
+    #[serde(default)]
+    pub(super) cached_patterns: bool,
     pub(super) settings: Settings,
 }
 impl Request {
@@ -146,6 +150,13 @@ impl Request {
             max_depth: r.max_depth,
             follow_links: r.follow_links,
             complete_walker_snapshot: r.complete_walker_snapshot,
+            reload_ignore: mailbox.ignore_plan.get().is_some_and(|p| p.reload),
+            cached_patterns: mailbox.ignore_plan.get().is_some_and(|p| {
+                p.previous
+                    .patterns
+                    .as_ref()
+                    .is_some_and(|p| p.has_directories())
+            }),
             settings: Settings::capture(),
         }
     }
@@ -241,6 +252,9 @@ impl Entry {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Event {
+    Ignore {
+        rules: Result<crate::ignore_list::IgnoreRules, String>,
+    },
     Phase {
         phase: String,
     },
@@ -391,6 +405,18 @@ impl Protocol {
             return Err("incomplete Walker warning stream".into());
         }
         let response = match frame.event {
+            Event::Ignore { rules } => {
+                let plan = sink
+                    .mailbox
+                    .ignore_plan
+                    .get()
+                    .filter(|plan| plan.reload && self.source.is_none())
+                    .ok_or("unexpected Ignore List response")?;
+                let mut rules =
+                    rules.unwrap_or_else(|error| plan.previous.failed(&req.root, error));
+                rules.root = Some(req.root.clone());
+                return sink.mailbox.accept_rules(rules);
+            }
             Event::ScanWarnings { total, rows } => {
                 use crate::indexer::auto::{MAX_WARNINGS, MAX_WARNING_BYTES};
                 if !req.complete_walker_snapshot
@@ -423,6 +449,11 @@ impl Protocol {
                 return Ok(());
             }
             Event::Started { source } => {
+                if sink.mailbox.ignore_plan.get().is_some_and(|p| p.reload)
+                    && sink.mailbox.loaded_rules.get().is_none()
+                {
+                    return Err("missing Ignore List response".into());
+                }
                 if self.source.is_some() {
                     return Err("duplicate index IPC start".into());
                 }
@@ -624,5 +655,31 @@ fn tc_237_filelist_hints_round_trip_without_live_authority() {
             entry.matches_filelist_filter(false, true),
             dir == Some(true)
         );
+    }
+}
+
+#[test]
+fn root_ignore_v2_directory_probe_does_not_classify_unknown_rows() {
+    use crate::entry::EntryKind;
+    for (kind, expected) in [
+        (EntryKind::dir(), None),
+        (EntryKind::link(true), Some(EntryKind::link_unknown())),
+    ] {
+        let wire = Entry::encode(IndexEntry {
+            path: ".git".into(),
+            kind,
+            kind_known: false,
+        })
+        .unwrap();
+        let decoded = wire.decode().unwrap();
+        let mut rules = crate::ignore_list::IgnoreRules::default();
+        let probes = Arc::default();
+        rules.probed_dirs = Arc::downgrade(&probes);
+        decoded.record_ignore_directory(&rules);
+        let row = crate::entry::Entry::from(decoded);
+        assert_eq!(row.kind, expected);
+        assert!(rules.is_directory(&row));
+        assert!(!rules.for_new_index().is_directory(&row));
+        assert!(!row.matches_filelist_filter(false, true));
     }
 }

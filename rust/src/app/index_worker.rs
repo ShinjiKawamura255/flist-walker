@@ -163,6 +163,46 @@ pub(super) fn mailbox_response_sink_for_test(
     move |response| sink.send(response)
 }
 
+// Resolve only potential directory rules, inside the same cancellable worker
+// that reads the index. A bare FileList row can have no stored type at all.
+fn resolve_ignore_dirs(
+    root: &Path,
+    patterns: &crate::ignore_list::Patterns,
+    entries: &mut [IndexEntry],
+    canceled: impl Fn() -> bool,
+) {
+    if !patterns.has_directories() {
+        return;
+    }
+    for entry in entries {
+        // An untyped row has a placeholder file kind. Cached hints, on
+        // the other hand, already describe the snapshot. Never promote
+        // them to live resolutions or invalidate the Files/Folders cache.
+        if (entry.kind_known || entry.kind.needs_resolution())
+            && entry.kind.snapshot_is_dir().is_some()
+        {
+            continue;
+        }
+        let path = crate::path_utils::display_path_with_mode(&entry.path, root, true);
+        if patterns.needs_kind(&path.replace('\\', "/")) {
+            if canceled() {
+                break;
+            }
+            if crate::walker_runtime::resolve_entry_kind(&entry.path)
+                .is_some_and(|kind| kind.is_dir == Some(true))
+            {
+                // The worker protocol carries a positive probe with
+                // kind_known=false. Do not grant live kind authority.
+                entry.kind = if entry.kind.is_link() {
+                    EntryKind::link(true)
+                } else {
+                    EntryKind::dir()
+                };
+            }
+        }
+    }
+}
+
 impl IndexResponseSink for MailboxResponseSink {
     fn record_walked_root(
         &self,
@@ -179,13 +219,53 @@ impl IndexResponseSink for MailboxResponseSink {
     fn observe_nested_input(&self, reused: bool) {
         self.mailbox.record_nested_input_reused(reused);
     }
-    fn send(&self, response: IndexResponse) -> Result<(), ()> {
+    fn send(&self, mut response: IndexResponse) -> Result<(), ()> {
+        if let IndexResponse::Batch { entries, .. } | IndexResponse::ReplaceAll { entries, .. } =
+            &mut response
+        {
+            if let Some(patterns) = self
+                .mailbox
+                .loaded_rules
+                .get()
+                .or_else(|| self.mailbox.ignore_plan.get().map(|p| &p.previous))
+                .and_then(|r| r.patterns.as_deref())
+            {
+                resolve_ignore_dirs(&self.root, patterns, entries, || !self.request_is_current());
+            }
+        }
         self.publish(response, true)
     }
 }
 
 impl MailboxResponseSink {
     fn publish(&self, mut response: IndexResponse, capture_snapshot: bool) -> Result<(), ()> {
+        // Both isolated IPC and in-process workers pass here. Publish the
+        // probe before its row, never into a previous tab's rule snapshot.
+        if let Some(plan) = self.mailbox.ignore_plan.get() {
+            if matches!(response, IndexResponse::Started { .. })
+                && !plan.reload
+                && plan
+                    .previous
+                    .patterns
+                    .as_ref()
+                    .is_some_and(|p| p.has_directories())
+            {
+                self.mailbox
+                    .accept_rules(plan.previous.for_new_index())
+                    .map_err(|_| ())?;
+            }
+            if let (
+                Some(rules),
+                IndexResponse::Batch { entries, .. } | IndexResponse::ReplaceAll { entries, .. },
+            ) = (self.mailbox.loaded_rules.get(), &response)
+            {
+                if rules.patterns.as_ref().is_some_and(|p| p.has_directories()) {
+                    for row in entries {
+                        row.record_ignore_directory(rules);
+                    }
+                }
+            }
+        }
         #[cfg(test)]
         if matches!(&response, IndexResponse::Finished { .. }) {
             // All data sends have succeeded. Includes producer Full waits and
@@ -1259,6 +1339,20 @@ fn spawn_index_workers_with_pool(
                         Err(error) => Err(error),
                     }
                 } else {
+                    if let Some(plan) = tx_res_worker.mailbox.ignore_plan.get().filter(|p| p.reload)
+                    {
+                        let rules = plan.previous.refresh(
+                            &crate::ignore_list::IgnoreSource::Auto,
+                            &req.root,
+                            true,
+                        );
+                        if tx_res_worker.mailbox.accept_rules(rules).is_err() {
+                            let _ = tx_res_worker.send(IndexResponse::Canceled {
+                                request_id: req.request_id,
+                            });
+                            continue;
+                        }
+                    }
                     build_index_request(
                         &tx_res_worker,
                         &req,

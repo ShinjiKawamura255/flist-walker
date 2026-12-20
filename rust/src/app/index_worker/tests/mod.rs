@@ -2787,3 +2787,75 @@ fn tc_237_nested_cache_hints_survive_replacement() {
     });
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn root_ignore_v2_keeps_cached_filelist_filters() {
+    use crate::entry::Entry;
+    let root = test_root("ignore-hints");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    std::fs::write(root.join("nested/.git"), "worktree").unwrap();
+    std::fs::write(root.join(".flistwalkerignore"), ".git/").unwrap();
+    let mut rules = crate::ignore_list::IgnoreSource::Auto
+        .load(&root, true)
+        .unwrap();
+    std::fs::create_dir_all(root.join("unknown/.git")).unwrap();
+    std::fs::create_dir_all(root.join("link")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join(".git"), root.join("link/.git")).unwrap();
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(root.join("link/.git")).unwrap();
+    let mut rows = [
+        IndexEntry::from_filelist(root.join(".git"), EntryKind::filelist_hint(2)),
+        IndexEntry::from_filelist(root.join("nested/.git"), EntryKind::filelist_hint(1)),
+        IndexEntry::from_filelist(root.join("unknown/.git"), None),
+        IndexEntry::from_filelist(root.join("link/.git"), EntryKind::filelist_hint(3)),
+    ];
+    resolve_ignore_dirs(&root, rules.patterns.as_ref().unwrap(), &mut rows, || false);
+    let mut hints = crate::app::cache::KindHints::default();
+    let probes = Arc::default();
+    rules.probed_dirs = Arc::downgrade(&probes);
+    for row in &rows {
+        row.record_ignore_directory(&rules);
+    }
+    let entries = rows.map(Entry::from);
+    for (i, row) in entries.iter().enumerate() {
+        if let Some(kind) = row.kind {
+            hints.observe(&row.path, i, kind);
+        }
+    }
+    assert!(hints.can_filter());
+    let mut app = crate::app::FlistWalkerApp::new(root.clone(), 10, String::new());
+    app.shell.runtime.ignore_list_terms = Arc::new(rules);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    let [dir, file, unknown, link] = entries;
+    assert_eq!(unknown.kind, None);
+    assert_eq!(link.kind, EntryKind::filelist_hint(3));
+    for enabled in [true, false] {
+        app.shell.ui.ignore_list_enabled = enabled;
+        let matcher = app.compiled_ignore_terms(false);
+        app.shell.runtime.include_files = true;
+        app.shell.runtime.include_dirs = true;
+        for entry in [&unknown, &link] {
+            assert_eq!(
+                app.is_entry_visible_for_current_filter(entry, matcher.as_deref()),
+                !enabled
+            );
+        }
+        for files in [true, false] {
+            assert!(!unknown.matches_filelist_filter(files, !files));
+            assert!(!link.matches_filelist_filter(files, !files));
+            app.shell.runtime.include_files = files;
+            app.shell.runtime.include_dirs = !files;
+            assert_eq!(
+                app.is_entry_visible_for_current_filter(&dir, matcher.as_deref()),
+                !files && !enabled
+            );
+            assert_eq!(
+                app.is_entry_visible_for_current_filter(&file, matcher.as_deref()),
+                files
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

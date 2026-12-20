@@ -101,14 +101,14 @@ fn force_tui_color_output(color_enabled: bool) {
 }
 
 pub fn run_cli_tui(root: &Path, options: &CliTuiOptions) -> Result<CliTuiOutcome> {
-    run_cli_tui_with_ignore_source(root, options, false)
+    run_cli_tui_with_ignore_source(root, options, None)
 }
 
 /// An explicit ignore file cannot be represented by the preset's on/off flag.
 pub(crate) fn run_cli_tui_with_ignore_source(
     root: &Path,
     options: &CliTuiOptions,
-    custom_ignore_file: bool,
+    ignore_source: Option<crate::ignore_list::IgnoreSource>,
 ) -> Result<CliTuiOutcome> {
     let initial_source = TuiRuntimeOptions::from_startup(options).source;
     let initial_filelist_root = Arc::new(protocol::FileListRoot::default());
@@ -163,7 +163,7 @@ pub(crate) fn run_cli_tui_with_ignore_source(
                 action_freshness: workers.action_freshness(),
                 cancellation: workers.cancellation(),
             },
-            custom_ignore_file,
+            ignore_source,
         )
     });
     workers.shutdown();
@@ -210,7 +210,7 @@ where
 fn run_event_loop<W: Write>(
     terminal_output: &mut W,
     context: EventLoopContext<'_>,
-    custom_ignore_file: bool,
+    ignore_source: Option<crate::ignore_list::IgnoreSource>,
 ) -> Result<TuiExit> {
     let EventLoopContext {
         preset_worker,
@@ -243,8 +243,12 @@ fn run_event_loop<W: Write>(
     state.max_depth = options.max_depth;
     state.follow_links = options.follow_links;
     state.sort_mode = options.sort_mode;
-    state.ignore_terms = Arc::new(options.ignore_terms.clone());
-    state.custom_ignore_file = custom_ignore_file;
+    state.ignore_terms = Arc::new(options.ignore_terms.clone().into());
+    state.custom_ignore_file = matches!(
+        ignore_source,
+        Some(crate::ignore_list::IgnoreSource::Explicit { .. })
+    );
+    state.ignore_source = ignore_source;
     state.history_enabled = history_enabled;
     state.history_entries = history_entries;
     let update_rx = spawn_tui_update_check();
@@ -637,6 +641,17 @@ fn mark_incremental_index_ready(state: &mut TuiState) {
 
 fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Result<()> {
     match response {
+        WorkerResponse::IgnoreLoaded {
+            request_id,
+            root,
+            rules,
+        } => {
+            if state.active_index_request.as_ref() == Some(&(request_id, root)) {
+                state.ignore_terms = rules?;
+                state.refresh_rules = false;
+                state.dirty = true;
+            }
+        }
         WorkerResponse::IndexedSharedBatch {
             request_id,
             root,

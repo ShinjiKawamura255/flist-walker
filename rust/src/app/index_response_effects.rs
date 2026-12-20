@@ -128,6 +128,9 @@ impl<'a> IndexResponseApplicationOwner<'a> {
             };
         }
 
+        if matches!(response, IndexResponse::Started { .. }) && route != IndexResponseRoute::Stale {
+            self.apply_ignore_rules(request_id, route);
+        }
         match route {
             IndexResponseRoute::Background(tab_id) => {
                 if let Some(tab_index) = self.app.find_tab_index_by_id(tab_id) {
@@ -142,6 +145,43 @@ impl<'a> IndexResponseApplicationOwner<'a> {
             }
             IndexResponseRoute::Stale => self.apply_stale(request_id, response),
             IndexResponseRoute::Active => self.apply_active(response),
+        }
+    }
+
+    fn apply_ignore_rules(&mut self, request_id: u64, route: IndexResponseRoute) {
+        let shell = &mut self.app.shell;
+        let Some(rules) = shell
+            .indexing
+            .response_mailboxes
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&request_id)?.loaded_rules.get().cloned())
+        else {
+            return;
+        };
+        let active = shell.tabs.active_tab_index();
+        let index = match route {
+            IndexResponseRoute::Active if rules.root.as_ref() == Some(&shell.runtime.root) => {
+                active
+            }
+            IndexResponseRoute::Background(id) => {
+                let Some(i) = shell.tabs.iter().position(|t| {
+                    t.id == id
+                        && t.index_state.pending_index_request_id == Some(request_id)
+                        && rules.root.as_ref() == Some(&t.root)
+                }) else {
+                    return;
+                };
+                i
+            }
+            _ => return,
+        };
+        if let Some(tab) = shell.tabs.get_mut(index) {
+            tab.reload_ignore = false;
+            tab.ignore_rules = rules.clone();
+            if index == active {
+                shell.runtime.ignore_list_terms = rules;
+            }
         }
     }
 

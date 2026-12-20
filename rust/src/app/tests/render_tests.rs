@@ -663,7 +663,7 @@ fn tc_110_ignore_list_checkbox_click_requests_refresh_without_replacing_visible_
     reset_index_request_state_for_test(&mut app);
     app.shell.runtime.use_filelist = false;
     app.shell.ui.ignore_list_enabled = false;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()].into());
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![
         file_entry(root.join("keep.txt")),
         file_entry(root.join("ignored.txt")),

@@ -174,6 +174,10 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn create_filelist(&mut self) {
+        if self.shell.ui.ignore_list_enabled && self.shell.runtime.ignore_list_terms.unavailable {
+            self.set_notice("Refresh or disable Ignore List before creating FileList");
+            return;
+        }
         if self.shell.features.filelist.workflow.in_progress {
             self.set_notice("Create File List is already running");
             return;

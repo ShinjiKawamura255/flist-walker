@@ -26,7 +26,7 @@ Language docs:
 - Saved roots and default root support
 - Shared search history across tabs
 - `File List...` → `Create File List` to generate a list from the current root
-- Ignore list support via `flistwalker.ignore.txt` next to the executable
+- Global and per-root ignore lists
 - Runtime config and session file support under `%LocalAppData%\flistwalker\` on Windows, or under `~/.flistwalker/` on Linux/macOS
 
 The GUI source label shows when its index snapshot was loaded (FileList) or indexed (Walker). Hover it for the source path, UTC acquisition time, and scope. With `filelist_auto_check_enabled=true` (default), only the loaded root FileList is checked about every five seconds while the tab and app are active. Changes or an unavailable check show a notice; its `Refresh Index` preserves the query, filters, sort, and selected path when it still exists. Child FileLists, new FileLists, and filesystem tree changes are outside this check. Disable it in Settings → Search; saved settings apply immediately.
@@ -243,9 +243,9 @@ In CLI mode:
 - Compatibility: query output is now the same script-safe path-only format as empty-query output. Consumers of the former `[score] absolute-path` rows should use `--absolute`; score text is no longer emitted.
 - `--type all|file|folder`, `--regex`, and `--case-sensitive` control matching.
 - `--source auto|filelist|walker` controls indexing. `filelist` fails if no root FileList exists; `auto` prefers it and falls back to the walker.
-- `--ignore-file PATH` replaces the executable-side ignore list; `--no-ignore` disables ignore filtering. These options conflict.
+- `--ignore-file PATH` uses only PATH (V1 by default, or add `--ignore-format v2`). `--no-ignore` disables ignore filtering. These options conflict.
 - Presets cannot store a custom ignore file. Pass `--ignore-file` directly on each search. You cannot combine it with `--save-preset` or save from the TUI while custom exclusions are active.
-- Ignore files are UTF-8 and may start with a UTF-8 BOM or use CRLF. `/` and `\\` path separators are equivalent in ignore rules. A missing default sidecar means no rules; a present unreadable or invalid UTF-8 file is an explicit CLI/TUI error.
+- Ignore files are UTF-8 and may start with a UTF-8 BOM or use CRLF. `/` and `\\` path separators are equivalent in ignore rules. Missing automatic lists contribute no rules. An unreadable or invalid UTF-8 file produces a CLI/TUI error.
 - In batch mode, `--progress` writes indexing start, indexed candidate count/time, and match/return count/time only to stderr. When `--limit` truncates matches, this progress output explicitly warns with the returned and total counts; without `--progress`, batch output remains quiet. Batch-only `--fail-no-match` returns exit 1 for an empty result after limiting. With `--limit 0` this includes searches with matches. Use `--limit 1` to test for a match. Interactive mode rejects both options. Cancellation exits 130.
 - If saved roots cannot be read, check access to the reported file and repair its UTF-8 contents, then restart. The root manager blocks saving after a failed read to protect the existing list.
 - `--sort score|name-asc|name-desc|path-asc|path-desc|modified-desc|modified-asc|created-desc|created-asc|size-desc|size-asc` sorts before `--limit`. Name modes sort by the final filename; path modes sort by the complete normalized path. `--type` accepts `file|files|f` and `folder|folders|directory|directories|dir|d` in addition to `all`. `--use-default-root`, `--saved-root INDEX`, and `--list-saved-roots` provide explicit access to persisted roots; listing supports `--print0`.
@@ -372,18 +372,33 @@ Results in relative mode remain relative when Root itself is a symlink or juncti
 
 - `Regex`: enable regular-expression search
 - `Preview`: show or hide the preview pane
-- `Use Ignore List`: enable or disable executable-relative ignore rules. It is on by default.
+- `Use Ignore List`: enable or disable global and root ignore rules. It is on by default.
 
 ### Ignore List
 
-- Put `flistwalker.ignore.txt` in the same folder as `flistwalker` or `FlistWalker.exe`.
-- One rule per line is the simplest form. Blank lines and lines starting with `#` are ignored.
-- Each token is applied like a literal search exclusion, without fuzzy matching. For example, `old` and `~` behave like typing `!old !~`.
-- You can also place multiple terms on one line, separated by spaces.
-- The `Use Ignore List` checkbox controls whether these rules are applied. It is enabled by default.
-- A sample file is available at [flistwalker.ignore.txt.example](flistwalker.ignore.txt.example).
-- If the sample is missing, FlistWalker recreates it beside the executable at startup.
-- Rename `flistwalker.ignore.txt.example` to `flistwalker.ignore.txt` if you want it to act as the live ignore list.
+Place a UTF-8 `.flistwalkerignore` (V2) in the search root. Its rules apply only when you open that root. FlistWalker skips lists in parents and subdirectories. Put shared rules beside the executable.
+
+```text
+# Directories and everything below them
+.git/
+src/generated/
+/target/
+My Build/
+
+# Exact names and wildcards
+.DS_Store
+*.tmp
+log?.txt
+```
+
+- Only a leading `/` anchors a path to the search root. `src/generated/` also matches `a/src/generated/`. Use `/src/generated/` to restrict it to the root.
+- A trailing `/` matches a directory and its descendants. `.git/` keeps `.github`, `.gitignore`, and regular files named `.git`. Without a trailing slash, only the item itself matches. `old` keeps both `folder` and `old/data.txt`.
+- Write one rule per line, up to 1 MiB and 4,096 rules per V2 file. Blank lines and lines beginning with `#` are ignored. Outer whitespace is trimmed and internal spaces are preserved. `*` matches zero or more characters and `?` matches one character within a path component. Ignore Case applies. Both `/` and `\` separate components.
+- `**` and leading `!` are unsupported. Double-quote a whole rule such as `"#notes"` or `"file?"` to match reserved characters and wildcards literally.
+- Matches from the executable-side legacy `flistwalker.ignore.txt` (V1), global V2 and root V2 lists are combined. Put `@inherit off` before the first rule of a root list to use just that list. A legacy `.git` rule will still hide `.github` while inherited.
+- After editing, use `Refresh Index` in the GUI or `F5` in the TUI. Hover over `Use Ignore List` for rule counts. Items omitted when you manually create a FileList in the GUI remain absent after disabling filtering. Switch to Walker or rebuild the list to recover them.
+
+**Legacy V1** keeps whitespace-separated literal substrings and `^`, `$`, and `|`. For example, `old ~` behaves like `!old !~` in search. FlistWalker creates the [V1 sample](flistwalker.ignore.txt.example) beside the executable at startup if missing. Rename it to `flistwalker.ignore.txt` to activate it.
 
 ### Root Actions
 

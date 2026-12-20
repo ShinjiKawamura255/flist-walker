@@ -577,7 +577,44 @@ impl FlistWalkerApp {
         }
     }
 
+    pub(super) fn check_inherited_ignore_list(&mut self) {
+        let Some(tab_id) = self.current_tab_id() else {
+            return;
+        };
+        if !self.shell.indexing.index_start_admitted(tab_id)
+            || self.shell.indexing.pending_request_id.is_some()
+        {
+            return;
+        }
+        // Preserve the inherited catalog, preview and filter controls while
+        // the normal isolated worker checks for changes. Only changed lists
+        // proceed to Started and a replacement snapshot.
+        let runtime = &self.shell.runtime;
+        let request_id =
+            self.shell
+                .indexing
+                .allocate_index_request(Some(tab_id), false, runtime.use_filelist);
+        self.shell.indexing.begin_active_refresh(request_id, false);
+        let req = IndexRequest {
+            request_id,
+            tab_id,
+            root: runtime.root.clone(),
+            use_filelist: runtime.use_filelist,
+            include_files: runtime.include_files,
+            include_dirs: runtime.include_dirs,
+            max_depth: runtime.max_depth,
+            follow_links: runtime.follow_links,
+            complete_walker_snapshot: false,
+        };
+        self.enqueue_index_request_inner(req, true);
+        self.dispatch_index_queue();
+    }
+
     pub(super) fn enqueue_index_request(&mut self, req: IndexRequest) {
+        self.enqueue_index_request_inner(req, false);
+    }
+
+    fn enqueue_index_request_inner(&mut self, req: IndexRequest, inherited: bool) {
         if !self.shell.indexing.index_start_admitted(req.tab_id) {
             return;
         }
@@ -606,6 +643,33 @@ impl FlistWalkerApp {
         for request_id in stale_queued {
             self.discard_filelist_index_completion_notice(request_id);
             self.shell.indexing.cleanup_request(request_id);
+        }
+        // Freeze the input with the request, including when a tab is demoted.
+        if let Some(tab) = self.shell.tabs.iter().find(|t| t.id == req.tab_id) {
+            let previous = if active_tab_id == req.tab_id {
+                &self.shell.runtime.ignore_list_terms
+            } else {
+                &tab.ignore_rules
+            };
+            let reload = (tab.reload_ignore && !req.complete_walker_snapshot)
+                || previous
+                    .root
+                    .as_ref()
+                    .map_or(previous.is_empty(), |root| root != &req.root);
+            if let Some(mailbox) = self
+                .shell
+                .indexing
+                .response_mailboxes
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&req.request_id).cloned())
+            {
+                let _ = mailbox.ignore_plan.set(super::index_mailbox::IgnorePlan {
+                    previous: Arc::clone(previous),
+                    reload: inherited || reload,
+                    inherited,
+                });
+            }
         }
         self.shell.indexing.pending_queue.push_back(req);
 
@@ -1445,7 +1509,7 @@ impl FlistWalkerApp {
         {
             self.queue_kind_resolution(entry.path.clone());
         }
-        let compiled_ignore_terms = self.compiled_ignore_terms();
+        let compiled_ignore_terms = self.compiled_ignore_terms(false);
         if self.should_track_incremental_filtered_entries()
             && self.is_entry_visible_for_current_filter(&entry, compiled_ignore_terms.as_deref())
         {

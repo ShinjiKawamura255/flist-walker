@@ -239,7 +239,7 @@ pub struct Args {
     #[arg(long, value_enum, default_value_t = CliIndexSource::Auto, requires = "cli")]
     pub(super) source: CliIndexSource,
 
-    /// Read ignore terms from PATH instead of the executable-side ignore file.
+    /// Read only PATH instead of global and root Ignore Lists.
     #[arg(
         long,
         value_name = "PATH",
@@ -247,6 +247,10 @@ pub struct Args {
         conflicts_with = "no_ignore"
     )]
     pub(super) ignore_file: Option<PathBuf>,
+
+    /// Format of --ignore-file (default: v1).
+    #[arg(long, requires = "ignore_file", value_parser = ["v1", "v2"])]
+    pub(super) ignore_format: Option<String>,
 
     /// Disable ignore-list filtering.
     #[arg(long, default_value_t = false, requires = "cli")]

@@ -87,6 +87,9 @@ impl fmt::Debug for IndexMailboxPublishError {
 }
 
 pub(super) struct IndexResponseMailbox {
+    probes: std::sync::OnceLock<std::sync::Arc<crate::ignore_list::DirectoryProbes>>,
+    pub(super) ignore_plan: std::sync::OnceLock<IgnorePlan>,
+    pub(super) loaded_rules: std::sync::OnceLock<std::sync::Arc<crate::ignore_list::IgnoreRules>>,
     // Frozen with the request identity, including while its tab is inactive.
     pub(super) require_filelist: bool,
     // Manual narrowing is applied to the complete FileList after discovery.
@@ -104,13 +107,44 @@ pub(super) struct IndexResponseMailbox {
     pub(super) after_close: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
+pub(super) struct IgnorePlan {
+    pub(super) previous: std::sync::Arc<crate::ignore_list::IgnoreRules>,
+    pub(super) reload: bool,
+    pub(super) inherited: bool,
+}
+
 impl IndexResponseMailbox {
+    // An unchanged inherited snapshot needs no index stream. Reuse the
+    // ordinary cancellation path to release the worker and its request ID.
+    pub(super) fn accept_rules(
+        &self,
+        mut rules: crate::ignore_list::IgnoreRules,
+    ) -> Result<(), String> {
+        if self
+            .ignore_plan
+            .get()
+            .is_some_and(|plan| plan.inherited && plan.previous.equivalent(&rules))
+        {
+            return Err("superseded".into());
+        }
+        if rules.patterns.as_ref().is_some_and(|p| p.has_directories()) {
+            rules.probed_dirs =
+                std::sync::Arc::downgrade(self.probes.get_or_init(Default::default));
+        }
+        self.loaded_rules
+            .set(std::sync::Arc::new(rules))
+            .map_err(|_| "duplicate Ignore List response".into())
+    }
+
     pub(super) fn new() -> Self {
         Self::with_data_capacity(INDEX_MAILBOX_DATA_CAPACITY)
     }
 
     pub(super) fn with_data_capacity(data_capacity: usize) -> Self {
         Self {
+            probes: Default::default(),
+            ignore_plan: Default::default(),
+            loaded_rules: Default::default(),
             require_filelist: false,
             snapshot_filter: false,
             data_capacity: data_capacity.max(1),
