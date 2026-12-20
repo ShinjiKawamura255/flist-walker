@@ -266,12 +266,6 @@ where
     type PendingFileList = (Reverse<usize>, u64, PathBuf);
 
     let mut changed = false;
-    let mut active_filelist_modified = ActiveLists::new();
-    active_filelist_modified.insert(
-        folded_components(root),
-        vec![(root.to_path_buf(), root_modified)],
-    );
-
     let mut discovered = HashSet::new();
     let mut pending: std::collections::BinaryHeap<PendingFileList> =
         std::collections::BinaryHeap::new();
@@ -289,6 +283,12 @@ where
         return Ok(false);
     }
 
+    let root_times = ActiveList::read(root_filelist, root_modified, selection);
+    let mut active_lists = ActiveLists::new();
+    active_lists.insert(
+        folded_components(root),
+        vec![(root.to_path_buf(), root_times)],
+    );
     let mut indexed_entries = None;
     let processing_result = (|| -> Result<()> {
         while let Some((_depth, _seq, child_filelist)) = pending.pop() {
@@ -298,25 +298,48 @@ where
             let Some(child_root) = child_filelist.parent().map(Path::to_path_buf) else {
                 continue;
             };
-            let active_modified = nearest_active_modified(
-                &child_root,
-                root,
-                &active_filelist_modified,
-                should_cancel,
-            );
+            let (active_modified, managed) =
+                nearest_active_list(&child_root, root, &active_lists, should_cancel);
             let child_modified = filelist_modified_time(&child_filelist);
             if !is_filelist_newer(child_modified, active_modified) {
                 continue;
             }
+            if managed
+                && (!regular_descendant(root, &child_filelist, should_cancel)
+                    || preferred_peer_exists(&child_filelist, child_modified, &discovered))
+            {
+                continue;
+            }
             let mut child_entries = Vec::new();
-            let child_selection = FileListSelection::stream_hierarchy_level(
+            let mut child_selection = FileListSelection::hierarchy(selection.kinds);
+            child_selection.managed_child = managed;
+            let canceled = std::cell::Cell::new(false);
+            let child_result = super::filelist_reader::read_stream(
                 &child_filelist,
                 root,
-                selection.kinds,
+                &mut child_selection,
                 max_depth,
-                should_cancel,
+                None,
+                || {
+                    if should_cancel() {
+                        canceled.set(true);
+                    }
+                    canceled.get()
+                },
                 |row| row.collect_into(&mut child_entries),
-            )?;
+            );
+            if canceled.get() || should_cancel() {
+                anyhow::bail!("superseded");
+            }
+            if let Err(error) = child_result {
+                if managed {
+                    continue;
+                }
+                return Err(error);
+            }
+            let mut child_times =
+                ActiveList::read(&child_filelist, child_modified, &child_selection);
+            child_times.managed |= managed;
             enqueue_nested_filelists_from_entries(
                 child_selection.discovery_paths(&child_entries),
                 &child_filelist,
@@ -344,10 +367,10 @@ where
                 .as_mut()
                 .expect("accepted child initializes the index")
                 .replace_subtree(&child_root, child_entries, should_cancel)?;
-            active_filelist_modified
+            active_lists
                 .entry(folded_components(&child_root))
                 .or_default()
-                .push((child_root, child_modified));
+                .push((child_root, child_times));
         }
         Ok(())
     })();
@@ -406,22 +429,95 @@ fn path_depth_from_root(path: &Path, root: &Path) -> Option<usize> {
         .map(|rel| rel.components().count())
 }
 
-type ActiveLists = HashMap<Vec<OsString>, Vec<(PathBuf, Option<SystemTime>)>>;
+// Only explicitly discovered peers compete. On a tie prefer FileList.txt,
+// matching the refresh scan even on case-sensitive volumes.
+fn preferred_peer_exists(
+    path: &Path,
+    modified: Option<SystemTime>,
+    discovered: &HashSet<PathBuf>,
+) -> bool {
+    let lower = path.file_name().is_some_and(|name| name == "filelist.txt");
+    let peer = path.with_file_name(if lower {
+        "FileList.txt"
+    } else {
+        "filelist.txt"
+    });
+    discovered.contains(&peer)
+        && filelist_modified_time(&peer)
+            .is_some_and(|time| Some(time) > modified || (Some(time) == modified && lower))
+}
 
-fn nearest_active_modified(
+fn regular_descendant(root: &Path, path: &Path, cancel: &impl Fn() -> bool) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_owned();
+    for component in relative.components() {
+        if cancel() {
+            return false;
+        }
+        current.push(component);
+        let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0 {
+            return false;
+        }
+        if metadata.is_symlink() || (current == path && !metadata.is_file()) {
+            return false;
+        }
+    }
+    true
+}
+
+struct ActiveList {
+    managed: bool,
+    saved: Option<SystemTime>,
+    children: Option<SystemTime>,
+}
+
+impl ActiveList {
+    fn read(path: &Path, saved: Option<SystemTime>, selection: &FileListSelection) -> Self {
+        let (children, managed) = match &selection.header {
+            Some(header) => super::auto::hierarchy_policy(header.as_slice(), saved),
+            // Public apply-only callers supply paths instead of a reader.
+            None => std::fs::File::open(path)
+                .and_then(|file| super::auto::hierarchy_policy(file, saved)),
+        }
+        .unwrap_or((saved, false));
+        Self {
+            saved,
+            children,
+            managed,
+        }
+    }
+}
+
+type ActiveLists = HashMap<Vec<OsString>, Vec<(PathBuf, ActiveList)>>;
+
+fn nearest_active_list(
     subtree_root: &Path,
     root: &Path,
-    active_filelist_modified: &ActiveLists,
+    active_lists: &ActiveLists,
     should_cancel: &impl Fn() -> bool,
-) -> Option<SystemTime> {
+) -> (Option<SystemTime>, bool) {
     let mut key = folded_components(subtree_root);
     for path in subtree_root.ancestors() {
-        if let Some(found) = active_filelist_modified.get(&key) {
+        if let Some(found) = active_lists.get(&key) {
             // A differently cased grandchild must not bypass the timestamp
             // of a newer parent loaded through another spelling.
             for (active, modified) in found.iter().rev() {
                 if path == active || same_directory_spelling(path, active, should_cancel) {
-                    return *modified;
+                    // Two spellings in one folder compete by actual save time.
+                    return (
+                        if path == subtree_root {
+                            modified.saved
+                        } else {
+                            modified.children
+                        },
+                        modified.managed,
+                    );
                 }
             }
         }
@@ -430,7 +526,7 @@ fn nearest_active_modified(
         }
         key.pop();
     }
-    None
+    (None, false)
 }
 
 fn is_filelist_newer(candidate: Option<SystemTime>, baseline: Option<SystemTime>) -> bool {

@@ -529,6 +529,7 @@ fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<
 // A single compact allocation, rather than keeping an extra PathBuf for
 // every entry while streaming to the GUI. Ranges are checked UTF-8 lines.
 pub(super) struct Hit {
+    pub(super) header: Vec<u8>,
     portable: bool,
     kinds: Vec<u8>,
     text: String,
