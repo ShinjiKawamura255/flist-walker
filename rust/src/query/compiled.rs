@@ -312,13 +312,29 @@ impl CompiledIgnoreTerms {
     }
 
     pub fn matches(&self, candidate: &PreparedCandidate) -> bool {
+        self.matches_name_and_path(&candidate.name, &candidate.path)
+    }
+
+    fn matches_name_and_path(&self, name: &str, path: &str) -> bool {
         self.terms
             .iter()
-            .any(|term| matches_alternative_set(term, &candidate.name, &candidate.path))
+            .any(|term| matches_alternative_set(term, name, path))
     }
 
     pub fn matches_path(&self, path: &Path, scope: QueryScope<'_>) -> bool {
-        self.matches(&PreparedCandidate::from_path(path, scope, None, false))
+        // Ignore expressions only inspect the basename and slash-normalized
+        // display path. No ranking, highlight offsets or field projections.
+        let normalized = normalize_windows_path(path);
+        let (filename, mut visible) = filename_and_visible(&normalized, scope);
+        if visible.contains('\\') {
+            visible = visible.replace('\\', "/");
+        }
+        if scope.ignore_case {
+            visible.make_ascii_lowercase();
+            self.matches_name_and_path(&filename.to_ascii_lowercase(), &visible)
+        } else {
+            self.matches_name_and_path(filename, &visible)
+        }
     }
 }
 
@@ -1259,4 +1275,49 @@ fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec
         return mapped;
     }
     spans.into_iter().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_ignore_path_skips_unrelated_search_fields() {
+    let root = Path::new("root");
+    for ignore_case in [false, true] {
+        for prefer_relative in [false, true] {
+            let scope = QueryScope {
+                root: Some(root),
+                prefer_relative,
+                ignore_case,
+            };
+            for term in [
+                "hidden",
+                "日本語/Dir",
+                "^Name",
+                "END$",
+                "a|b",
+                "'quote",
+                "root",
+            ] {
+                let compiled = CompiledIgnoreTerms::compile(&[term.to_owned()], ignore_case);
+                for path in [
+                    "Hidden/Name",
+                    "日本語/Dir/abc",
+                    "Name",
+                    "abc\\END",
+                    "'quote",
+                    "no-match",
+                ] {
+                    let path = root.join(path);
+                    let expected =
+                        compiled.matches(&PreparedCandidate::from_path(&path, scope, None, false));
+                    let before = PreparedCandidate::full_preparation_count();
+                    assert_eq!(
+                        compiled.matches_path(&path, scope),
+                        expected,
+                        "{path:?} {term}"
+                    );
+                    assert_eq!(PreparedCandidate::full_preparation_count(), before);
+                }
+            }
+        }
+    }
 }

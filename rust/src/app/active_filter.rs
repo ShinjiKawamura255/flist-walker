@@ -1,5 +1,6 @@
 //! Tab-owned, budgeted candidate preparation. Publication and retirement are one
 //! transaction: a full reclaimer never makes the UI destroy the previous owner.
+pub(super) mod ignore;
 use super::tab_resources::RetiredIndexBuildResources;
 use super::{Entry, FlistWalkerApp};
 use std::collections::{HashSet, VecDeque};
@@ -92,6 +93,8 @@ pub(super) struct ActiveFilterContinuation {
     entries: Vec<Entry>,
     incremental: Vec<Entry>,
     ready_entries: Option<Arc<Vec<Entry>>>,
+    snapshot: Option<Arc<ignore::Snapshot>>,
+    job: Option<ignore::Output>,
     retired_visible: Option<Arc<Vec<Entry>>>,
     retired_incremental: Vec<Entry>,
     keep_scroll: bool,
@@ -107,9 +110,14 @@ impl ActiveFilterContinuation {
         self.entries
             .capacity()
             .saturating_add(self.incremental.capacity())
-            .saturating_add(self.source.as_ref().map_or(0, |v| v.len()))
-            .saturating_add(self.ready_entries.as_ref().map_or(0, |v| v.len()))
-            .saturating_add(self.retired_visible.as_ref().map_or(0, |v| v.len()))
+            .saturating_add(self.source.as_ref().map_or(0, |v| v.capacity()))
+            .saturating_add(if self.job.is_some() {
+                self.source_len
+            } else {
+                0
+            })
+            .saturating_add(self.ready_entries.as_ref().map_or(0, |v| v.capacity()))
+            .saturating_add(self.retired_visible.as_ref().map_or(0, |v| v.capacity()))
             .saturating_add(self.retired_incremental.capacity())
             .saturating_add(self.discarded_kind_paths.len())
             .saturating_add(self.discarded_kind_set.len())
@@ -118,6 +126,7 @@ impl ActiveFilterContinuation {
 
     fn matches(&self, app: &FlistWalkerApp) -> bool {
         !self.restart
+            && self.snapshot.as_ref().is_none_or(|s| s.matches(app))
             && self.tab_id == app.current_tab_id()
             && self.root == app.shell.runtime.root
             && self.request_id == app.shell.indexing.pending_request_id
@@ -254,8 +263,10 @@ impl FlistWalkerApp {
     pub(super) fn request_active_entry_filter(&mut self, keep_scroll: bool) {
         self.shell.search.clear_active_request_state();
         self.shell.worker_bus.sort.clear_request();
-        if let Some(pending) = self.shell.indexing.build.active_filter.as_mut() {
-            pending.restart = true;
+        if let Some(pending) = self.shell.indexing.build.active_filter.as_ref() {
+            let reuse = pending.snapshot.is_some() && pending.matches(self);
+            let pending = self.shell.indexing.build.active_filter.as_mut().unwrap();
+            pending.restart = !reuse;
             pending.keep_scroll = keep_scroll;
             return;
         }
@@ -320,14 +331,36 @@ impl FlistWalkerApp {
                 self.shell.runtime.result_sort_mode,
                 self.shell.runtime.result_sort_scope,
             );
-        let ready_entries = if !needs_filter && !live {
+        let snapshot = if !live && source_len > ACTIVE_FILTER_SYNC_THRESHOLD {
+            ignore::Snapshot::capture(self).map(Arc::new)
+        } else {
+            None
+        };
+        let ready_entries = if snapshot.is_some()
+            && self
+                .shell
+                .cache
+                .ignore_matcher
+                .published
+                .as_ref()
+                .is_some_and(|prior| prior.matches(self))
+        {
+            Some(Arc::clone(&self.shell.runtime.entries))
+        } else if !needs_filter && !live {
             source.as_ref().map(Arc::clone)
         } else if results_only {
             Some(Arc::new(Vec::new()))
         } else {
             None
         };
-        let capacity = if ready_entries.is_some() {
+        let job = if ready_entries.is_none() {
+            snapshot
+                .as_ref()
+                .and_then(|policy| ignore::Task::submit(self, policy))
+        } else {
+            None
+        };
+        let capacity = if ready_entries.is_some() || job.is_some() {
             0
         } else {
             source_len
@@ -355,6 +388,8 @@ impl FlistWalkerApp {
                 0
             }),
             ready_entries,
+            snapshot,
+            job,
             retired_visible: None,
             retired_incremental: Vec::new(),
             keep_scroll,
@@ -412,6 +447,23 @@ impl FlistWalkerApp {
                 Err(pending) => self.shell.indexing.build.active_filter = Some(*pending),
             }
             return;
+        }
+        if let Some(job) = pending.job.take() {
+            match Arc::try_unwrap(job) {
+                Err(job) => {
+                    pending.job = Some(job);
+                    self.shell.indexing.build.active_filter = Some(pending);
+                    return;
+                }
+                // A lost worker leaves the slot empty. Resume the bounded
+                // continuation from row zero, never publish partial output.
+                Ok(slot) => {
+                    if let Some(rows) = slot.into_inner() {
+                        pending.cursor = pending.source_len;
+                        pending.ready_entries = Some(Arc::new(rows));
+                    }
+                }
+            }
         }
         if pending.ready_entries.is_none() {
             let compiled = self.compiled_ignore_terms(pending.source.is_some());
@@ -509,6 +561,7 @@ impl FlistWalkerApp {
                 ),
             );
         }
+        let snapshot = pending.snapshot.clone();
         let reuse_incremental = pending.reuse_incremental;
         if !reuse_incremental {
             std::mem::swap(
@@ -532,6 +585,12 @@ impl FlistWalkerApp {
                 self.shell.indexing.build.active_filter = Some(*pending);
                 return;
             }
+        }
+        if let Some(snapshot) = snapshot {
+            self.shell.cache.ignore_matcher.published = Some(ignore::Published::new(
+                snapshot,
+                &self.shell.runtime.entries,
+            ));
         }
         if live_filtered {
             self.mark_incremental_entry_filter_current();

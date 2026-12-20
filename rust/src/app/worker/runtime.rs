@@ -16,6 +16,8 @@ use tracing::{info, warn};
 pub(in crate::app) struct WorkerRuntime {
     shutdown: Arc<AtomicBool>,
     handles: Vec<NamedWorkerHandle>,
+    pub(in crate::app) ignore_filter:
+        Option<mpsc::SyncSender<crate::app::active_filter::ignore::Task>>,
     pub(in crate::app) finalizer: Option<crate::app::index_finalization::Finalizer>,
 }
 
@@ -37,6 +39,7 @@ impl WorkerRuntime {
         Self {
             shutdown,
             handles: Vec::new(),
+            ignore_filter: None,
             finalizer: None,
         }
     }
@@ -65,6 +68,7 @@ impl WorkerRuntime {
     }
 
     pub(in crate::app) fn join_all_with_timeout(mut self, timeout: Duration) -> WorkerJoinSummary {
+        drop(self.ignore_filter.take());
         drop(self.finalizer.take());
         let total = self.handles.len();
         if total == 0 {

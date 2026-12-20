@@ -1257,3 +1257,218 @@ fn tc_151_clear_while_terminal_waits_for_search_uses_the_live_prefix() {
     assert_eq!(app.shell.runtime.total_match_count, 2050);
     assert_eq!(app.shell.runtime.results[0].0, root.join("file-0.txt"));
 }
+
+#[test]
+fn tc_151_committed_ignore_reuses_only_the_same_policy_and_source() {
+    let (mut app, root, _) = restored_index_app(2);
+    reset_index_request_state_for_test(&mut app);
+    app.clear_query_and_selection();
+    let entries = Arc::new(
+        (0..4096)
+            .map(|i| {
+                file_entry(
+                    root.join(["Hidden.txt", "visible.txt", "hidden.txt", "visible.txt"][i % 4]),
+                )
+            })
+            .collect(),
+    );
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&entries), entries);
+    let finish = |app: &mut FlistWalkerApp| {
+        let start = Instant::now();
+        while app.active_entry_filter_pending() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            app.poll_active_entry_filter();
+            thread::yield_now();
+        }
+    };
+    app.apply_entry_filters(true);
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 2048);
+    let previous = Arc::clone(&app.shell.runtime.entries);
+    app.apply_entry_filters(true);
+    finish(&mut app);
+    assert!(Arc::ptr_eq(&previous, &app.shell.runtime.entries));
+    app.set_ignore_case(false);
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 3072);
+    assert_eq!(app.shell.runtime.entries[0].path, root.join("Hidden.txt"));
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["visible".into()]);
+    app.apply_entry_filters(true);
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 2048);
+    assert_eq!(app.shell.runtime.entries[1].path, root.join("hidden.txt"));
+    let other = Arc::new(vec![file_entry(root.join("changed.txt")); 4096]);
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&other), other);
+    app.apply_entry_filters(true);
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 4096);
+}
+
+#[test]
+fn tc_151_committed_ignore_completes_without_gui_scanning() {
+    let (mut app, root, _) = restored_index_app(2);
+    reset_index_request_state_for_test(&mut app);
+    app.clear_query_and_selection();
+    let entries = Arc::new(vec![file_entry(root.join("hidden.txt")); 40_000]);
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&entries), entries);
+    app.apply_entry_filters(true);
+    assert_eq!(app.shell.runtime.entries.len(), 40_000);
+    let start = Instant::now();
+    while app.active_entry_filter_pending() {
+        // No candidate scanning budget on this thread. Only accept a finished snapshot.
+        app.poll_active_entry_filter_with_budget(Duration::ZERO);
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "GUI still has to scan candidates"
+        );
+        thread::yield_now();
+    }
+    assert!(app.shell.runtime.entries.is_empty());
+    assert_eq!(app.shell.runtime.total_match_count, 0);
+}
+
+#[test]
+fn tc_151_committed_ignore_supersession_and_worker_loss_keep_last_good() {
+    for full in [true, false] {
+        let (mut app, root, _) = restored_index_app(2);
+        reset_index_request_state_for_test(&mut app);
+        app.clear_query_and_selection();
+        let rows = Arc::new(
+            (0..4096)
+                .map(|i| {
+                    file_entry(root.join(if i % 2 == 0 {
+                        "Hidden.txt"
+                    } else {
+                        "hidden.txt"
+                    }))
+                })
+                .collect(),
+        );
+        app.shell
+            .runtime
+            .install_entry_snapshots(Arc::clone(&rows), Arc::clone(&rows));
+        let (tx, rx) = mpsc::sync_channel(1);
+        app.shell.worker_runtime.as_mut().unwrap().ignore_filter = Some(tx);
+        app.apply_entry_filters(true);
+        // Repeating a request must keep the original slot. Losing its
+        // consumer must not make an empty result look like completion.
+        app.apply_entry_filters(false);
+        app.poll_active_entry_filter_with_budget(Duration::MAX);
+        assert!(Arc::ptr_eq(&rows, &app.shell.runtime.entries));
+        if full {
+            app.set_ignore_case(false);
+            // The old queued request still occupies the only slot.
+            app.poll_active_entry_filter();
+        }
+        drop(rx);
+        let start = Instant::now();
+        while app.active_entry_filter_pending() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            assert!(Arc::ptr_eq(&rows, &app.shell.runtime.entries));
+            app.poll_active_entry_filter();
+        }
+        assert_eq!(app.shell.runtime.entries.len(), if full { 2048 } else { 0 });
+        if full {
+            assert!(app
+                .shell
+                .runtime
+                .entries
+                .iter()
+                .all(|row| row.path.ends_with("Hidden.txt")));
+        }
+        // The channel is now disconnected. A new rule must still take effect.
+        app.shell.runtime.ignore_list_terms = Arc::new(vec!["unrelated".into()]);
+        app.apply_entry_filters(true);
+        while app.active_entry_filter_pending() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            app.poll_active_entry_filter();
+        }
+        assert_eq!(app.shell.runtime.entries.len(), 4096);
+    }
+}
+
+#[test]
+fn tc_153_committed_ignore_shutdown_joins_filter_and_rejects_late_work() {
+    let (mut app, root, _) = restored_index_app(2);
+    reset_index_request_state_for_test(&mut app);
+    app.clear_query_and_selection();
+    let rows = Arc::new(vec![file_entry(root.join("hidden.txt")); 40_000]);
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&rows), Arc::clone(&rows));
+    app.apply_entry_filters(true);
+    assert!(app
+        .shell
+        .worker_runtime
+        .as_ref()
+        .unwrap()
+        .worker_names()
+        .iter()
+        .any(|name| name == "ignore-filter"));
+    app.set_ignore_case(false);
+    let summary = app
+        .shutdown_workers_with_timeout(FlistWalkerApp::worker_join_timeout(), "ignore-filter")
+        .unwrap();
+    assert!(summary.pending.is_empty());
+    assert!(summary.panicked.is_empty());
+    assert_eq!(summary.joined, summary.total);
+}
+
+#[test]
+fn tc_151_committed_ignore_preserves_allocation_weight_until_retirement() {
+    let (mut app, root, _) = restored_index_app(2);
+    reset_index_request_state_for_test(&mut app);
+    app.clear_query_and_selection();
+    let rows = Arc::new(vec![file_entry(root.join("hidden.txt")); 4096]);
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&rows), Arc::clone(&rows));
+    app.shell.tabs.pause_resource_reclaimer();
+    for _ in 0..TAB_RESOURCE_RECLAIMER_CAPACITY {
+        let mut retired = RetiredIndexBuildResources::empty();
+        retired.set_stale_index_entries(vec![IndexEntry {
+            path: root.join("retired"),
+            kind: EntryKind::file(),
+            kind_known: true,
+        }]);
+        assert!(app
+            .shell
+            .tabs
+            .try_retire_index_build_resources(retired)
+            .is_ok());
+    }
+
+    app.apply_entry_filters(true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < deadline);
+        app.poll_active_entry_filter();
+        let pending = app.shell.indexing.build.active_filter.as_ref().unwrap();
+        if pending.cursor == rows.len() {
+            break;
+        }
+        thread::yield_now();
+    }
+    assert!(Arc::ptr_eq(&rows, &app.shell.runtime.entries));
+    let held = app.shell.indexing.build.take_reclaimable();
+    let weight = held.heavy_resource_weight();
+    app.shell.indexing.build.restore_reclaimable(held);
+    app.shell.tabs.resume_resource_reclaimer();
+    assert!(
+        weight >= 2 * rows.len(),
+        "source and empty result allocation: {weight}"
+    );
+    assert_eq!(app.shell.indexing.build.heavy_resource_weight(), weight);
+    while app.active_entry_filter_pending() {
+        assert!(Instant::now() < deadline);
+        app.poll_active_entry_filter();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.total_match_count, 0);
+}

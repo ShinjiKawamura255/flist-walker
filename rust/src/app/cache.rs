@@ -26,6 +26,7 @@ pub(super) struct HighlightCacheState {
 
 #[derive(Default)]
 pub(super) struct IgnoreMatcherCacheState {
+    pub(super) published: Option<super::active_filter::ignore::Published>,
     scope_terms: std::sync::Weak<crate::ignore_list::IgnoreRules>,
     scope_ignore_case: bool,
     compiled: Option<Arc<CompiledIgnoreTerms>>,
