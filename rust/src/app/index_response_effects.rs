@@ -208,7 +208,10 @@ impl<'a> IndexResponseApplicationOwner<'a> {
         }
     }
 
-    fn apply_active(&mut self, response: IndexResponse) -> IndexResponseApplicationEffect {
+    pub(super) fn apply_active(
+        &mut self,
+        response: IndexResponse,
+    ) -> IndexResponseApplicationEffect {
         match response {
             IndexResponse::Started { source, .. } => {
                 if !self.app.collecting_filelist_only() {

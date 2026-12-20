@@ -483,7 +483,12 @@ fn reclaim_received(
         ReclaimPayload::Tab(resources) => drop(resources),
         ReclaimPayload::TabBatch(resources) => drop(resources),
         ReclaimPayload::Active(resources) => drop(resources),
-        ReclaimPayload::IndexBuild(resources) => drop(resources),
+        ReclaimPayload::IndexBuild(mut resources) => {
+            for (_, state) in &mut resources.routing.background_finalizations {
+                state.reclaim_on_background_thread();
+            }
+            drop(resources);
+        }
         ReclaimPayload::Preview(document) => drop(document),
     }
     preview_ledger.release(&preview_allocations);

@@ -266,7 +266,8 @@
   - closed intent 25件はroot/query/history/filter/source/depth/accent/index/sort/PIN/selectionを保持し、Evicted restoreは新tab ID/generationでLoadingする。
   - named reclaimer queue 4、Full/error/cancel/shutdownでfinal dropがUI thread外となり、反復refresh/close/switchでもcache+eviction-pending+reclaimer+fixed terminal slotのowner式を超えない。
 - **[バックグラウンドでの確定処理](../../rust/src/app/tests/tab_background_responses.rs)**
-  - background Finished は default、mixed partial+continuation、file/dir filter、Walker unknown-kind の10万件 fixtureを初回 pending・1 frame 最大2,048件・複数 frame・各frame 100ms未満で増分settleする。
+  - background Finished のGUI分割処理は default、mixed partial+continuation、file/dir filter、Walker unknown-kind の10万件 fixtureを初回 pending・1 frame 最大2,048件・複数 frame・各frame 100ms未満で増分settleする。
+  - [実際の応答処理](../../rust/src/app/tests/tab_background_responses.rs) で10万件の確定を開始後、次の GUI 更新までに worker が組み立てを完了し、次の1回で順序を保って反映する。タブ復帰時は最新の Ignore List を使い、close 保留中は所有権を保ち、root 変更を伴う close 後は古い結果を反映しない。[worker 単体](../../rust/src/app/index_finalization/worker.rs) でキュー満杯・切断・中断・退役・panic 時の配列の保持と回収を確認する。
   - Ignore List のOFF→ON/ON→OFF、late filter phaseのoff-UI reclaimとFull rollback、Active promotion中のFiles/Folders変更を最新policyへ反映する。
 - **[FileList 作成と取り消し](../../rust/src/app/tests/index_pipeline/filelist_lifecycle.rs)**
   - Create File List は既存 Walker snapshot を UI frame 内で全件 clone せず、通常 request を supersede する `walker_max_entries` 非適用の専用 Walker request を開始し、active/background のどちらでも同じ paced finalization から完全 path snapshot を取得する。

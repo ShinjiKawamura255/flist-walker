@@ -81,6 +81,17 @@ impl FlistWalkerApp {
             ignore_list_enabled,
             &ignore_terms,
         );
+        match self
+            .shell
+            .indexing
+            .background_finalizations
+            .get_mut(&request_id)?
+            .resume_work(policy_changed)
+        {
+            Ok(true) => {}
+            Ok(false) => return Some(false),
+            Err(()) => return None,
+        }
         if policy_changed {
             let scratch = self
                 .shell
@@ -204,6 +215,9 @@ impl FlistWalkerApp {
             TabResourceTransition::Cancel
         };
         tab.index_state.apply_resource_transition(transition);
+        // A failed finalizer may still own buffers while the reclaimer is
+        // full. Retry only retirement, never the previous Finished event.
+        tab.index_state.pending_index_finish = None;
         tab.index_state.index_in_progress = false;
         tab.index_state.search_resume_pending = false;
         tab.index_state.search_rerun_pending = false;
@@ -659,10 +673,16 @@ impl FlistWalkerApp {
                 .insert(request_id, finalization);
         }
 
-        if !self
-            .advance_request_owned_index_finalization(request_id)
-            .unwrap_or(false)
-        {
+        let Some(ready) = self.advance_request_owned_index_finalization(request_id) else {
+            return self.apply_background_index_response(
+                tab_index,
+                IndexResponse::Failed {
+                    request_id,
+                    error: "Index finalization failed".into(),
+                },
+            );
+        };
+        if !ready {
             if let Some(tab) = self.shell.tabs.get_mut(tab_index) {
                 tab.notice = "Waiting for background tab resource finalization".to_string();
             }

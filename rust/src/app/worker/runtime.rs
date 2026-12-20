@@ -16,6 +16,7 @@ use tracing::{info, warn};
 pub(in crate::app) struct WorkerRuntime {
     shutdown: Arc<AtomicBool>,
     handles: Vec<NamedWorkerHandle>,
+    pub(in crate::app) finalizer: Option<crate::app::index_finalization::Finalizer>,
 }
 
 struct NamedWorkerHandle {
@@ -36,6 +37,7 @@ impl WorkerRuntime {
         Self {
             shutdown,
             handles: Vec::new(),
+            finalizer: None,
         }
     }
 
@@ -63,6 +65,7 @@ impl WorkerRuntime {
     }
 
     pub(in crate::app) fn join_all_with_timeout(mut self, timeout: Duration) -> WorkerJoinSummary {
+        drop(self.finalizer.take());
         let total = self.handles.len();
         if total == 0 {
             return WorkerJoinSummary {
@@ -128,7 +131,7 @@ impl FlistWalkerApp {
         let active_committed = self.take_active_committed_resources();
         let active_build = self.take_active_index_build_resources();
         let background_states = std::mem::take(&mut self.shell.indexing.background_states);
-        let background_finalizations =
+        let mut background_finalizations =
             std::mem::take(&mut self.shell.indexing.background_finalizations);
         let pending_stale_build_reclaim = self.shell.indexing.pending_stale_build_reclaim.take();
         let pending_replace_all = self.shell.indexing.pending_replace_all.take();
@@ -148,6 +151,7 @@ impl FlistWalkerApp {
         let handle = thread::Builder::new()
             .name("flistwalker-tab-shutdown-drain".to_string())
             .spawn(move || {
+                background_finalizations.reclaim_on_shutdown_thread();
                 drop((
                     active_committed,
                     active_build,

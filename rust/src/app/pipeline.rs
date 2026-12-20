@@ -1425,6 +1425,18 @@ impl FlistWalkerApp {
 
     pub(super) fn poll_index_response(&mut self) {
         self.poll_index_response_with_budget(Duration::from_millis(4));
+        // Small finishes already settled in the bounded admission slice.
+        if let Some(worker) = self
+            .shell
+            .worker_runtime
+            .as_ref()
+            .and_then(|rt| rt.finalizer.as_ref())
+        {
+            self.shell
+                .indexing
+                .background_finalizations
+                .offload_pending(worker);
+        }
     }
 
     #[cfg(test)]
@@ -1914,14 +1926,23 @@ impl FlistWalkerApp {
             .indexing
             .background_finalizations
             .contains_key(&pending_finish.request_id)
-            && !self
-                .advance_request_owned_index_finalization(pending_finish.request_id)
-                .unwrap_or(false)
         {
-            if !self.shell.indexing.build.filelist_reload {
-                self.set_notice("Finalizing background tab snapshot");
+            match self.advance_request_owned_index_finalization(pending_finish.request_id) {
+                Some(true) => {}
+                Some(false) => {
+                    if !self.shell.indexing.build.filelist_reload {
+                        self.set_notice("Finalizing background tab snapshot");
+                    }
+                    return false;
+                }
+                None => {
+                    IndexResponseApplicationOwner::new(self).apply_active(IndexResponse::Failed {
+                        request_id: pending_finish.request_id,
+                        error: "Index finalization failed".into(),
+                    });
+                    return false;
+                }
             }
-            return false;
         }
         if let Some(root) = self.shell.indexing.root_after_pending_finish.clone() {
             if crate::path_utils::path_key(&root)
@@ -2162,7 +2183,7 @@ impl FlistWalkerApp {
             return false;
         }
         let initial_entries = std::mem::take(&mut self.shell.indexing.build.index.entries).into();
-        let finalization = super::PendingBackgroundIndexFinalize::new(
+        let mut finalization = super::PendingBackgroundIndexFinalize::new(
             super::BackgroundIndexFinalizeIdentity {
                 tab_id,
                 request_id: pending_finish.request_id,
@@ -2186,6 +2207,7 @@ impl FlistWalkerApp {
                 capture_filelist_paths: !self.collecting_filelist_only(),
             },
         );
+        finalization.active_filelist_only = true;
         self.shell
             .indexing
             .background_finalizations

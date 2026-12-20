@@ -1,9 +1,11 @@
+mod worker;
 use super::IndexEntry;
 use crate::entry::Entry;
 use crate::indexer::IndexSource;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+pub(super) use worker::Finalizer;
 
 #[derive(Debug)]
 pub(super) struct BackgroundIndexFinalizeIdentity {
@@ -61,6 +63,8 @@ pub(super) struct PendingBackgroundIndexFinalize {
     pub(super) capture_filelist_paths: bool,
     pub(super) filelist_paths: Option<crate::indexer::WalkSnapshot>,
     pub(super) scratch_reclaimed: bool,
+    pub(super) active_filelist_only: bool,
+    job: Option<Arc<worker::Job>>,
 }
 
 #[derive(Debug, Default)]
@@ -182,10 +186,15 @@ impl PendingBackgroundIndexFinalize {
             filelist_paths: capture_filelist_paths
                 .then(|| crate::indexer::WalkSnapshot::with_capacity(selected_len)),
             scratch_reclaimed: false,
+            active_filelist_only: false,
+            job: None,
         }
     }
 
     pub(super) fn heavy_resource_weight(&self) -> usize {
+        if let Some(job) = &self.job {
+            return job.weight_at_submission;
+        }
         self.initial_entries
             .capacity()
             .saturating_add(self.pending_entries.capacity())
@@ -206,7 +215,8 @@ impl PendingBackgroundIndexFinalize {
             (None, Some(paths)) => paths.len() == self.completed_entries.len(),
             (None, None) => true,
         };
-        self.initial_entries.is_empty()
+        self.job.is_none()
+            && self.initial_entries.is_empty()
             && self.pending_entries.is_empty()
             && self.continuation_entries.is_empty()
             && output_complete

@@ -239,6 +239,10 @@ impl FlistWalkerApp {
         let (search_tx, search_rx, search_handle) =
             spawn_search_worker(Arc::clone(&worker_shutdown));
         worker_runtime.push("search", search_handle);
+        let (finalizer, handle) =
+            super::index_finalization::Finalizer::spawn(Arc::clone(&worker_shutdown));
+        worker_runtime.finalizer = Some(finalizer);
+        worker_runtime.push("snapshot-finalizer", handle);
         let preview_freshness = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (preview_tx, preview_rx, preview_handle) =
             spawn_preview_worker(Arc::clone(&worker_shutdown), Arc::clone(&preview_freshness));

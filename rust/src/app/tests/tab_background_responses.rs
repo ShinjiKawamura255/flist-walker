@@ -3161,6 +3161,171 @@ fn tc_207_background_finish_waits_for_reclaimer_without_dropping_old_snapshot() 
     let _ = fs::remove_dir_all(&root);
 }
 
+fn start_background_worker(case: &str) -> (FlistWalkerApp, PathBuf, u64) {
+    let root = test_root(case);
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    let tab_id = app.shell.tabs.get(0).unwrap().id;
+    let id = app.shell.indexing.allocate_request_id(Some(tab_id));
+    let tab = app.shell.tabs.get_mut(0).unwrap();
+    tab.index_state.pending_index_request_id = Some(id);
+    tab.index_state.index_in_progress = true;
+    let source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.indexing.background_states.insert(
+        id,
+        BackgroundIndexState {
+            source: Some(source.clone()),
+            entries: (0..100_000)
+                .map(|i| file_entry(root.join(format!("candidate-{i}"))))
+                .collect(),
+            replaced: true,
+        },
+    );
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&id].clone();
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id: id,
+            source,
+        })
+        .unwrap();
+    app.poll_index_response();
+    assert!(app
+        .shell
+        .indexing
+        .background_finalizations
+        .contains_key(&id));
+    (app, root, id)
+}
+
+#[test]
+fn tc_207_worker_result_rechecks_policy_after_promotion() {
+    let (mut app, _, id) = start_background_worker("tc-207-worker-promote");
+    app.switch_to_tab_index(0);
+    app.shell.ui.ignore_list_enabled = true;
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["candidate-1".to_owned()]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app
+        .shell
+        .indexing
+        .background_finalizations
+        .contains_key(&id)
+    {
+        assert!(Instant::now() < deadline);
+        app.poll_index_response();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(app.shell.runtime.all_entries.len(), 100_000);
+    assert_eq!(app.shell.runtime.entries.len(), 88_889);
+    assert!(app.shell.runtime.entries.iter().all(|e| !e
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("candidate-1")));
+    assert!(!app.shell.indexing.request_tabs.contains_key(&id));
+}
+
+#[test]
+fn tc_207_close_retires_worker_result_with_request() {
+    let (mut app, _, id) = start_background_worker("tc-207-worker-close");
+    let active = app.current_tab_id();
+    app.close_tab_index(0);
+    assert_eq!(
+        app.shell.tabs.len(),
+        2,
+        "terminal barrier keeps the tab open"
+    );
+    assert!(app
+        .shell
+        .indexing
+        .background_finalizations
+        .contains_key(&id));
+    app.shell
+        .tabs
+        .get_mut(0)
+        .unwrap()
+        .index_state
+        .root_after_pending_finish = Some(test_root("tc-207-worker-replace"));
+    app.close_tab_index(0);
+    assert_eq!(app.shell.tabs.len(), 1);
+    app.poll_index_response();
+    assert_eq!(app.current_tab_id(), active);
+    assert!(app.shell.runtime.all_entries.is_empty());
+    assert!(!app
+        .shell
+        .indexing
+        .background_finalizations
+        .contains_key(&id));
+    assert!(!app.shell.indexing.request_tabs.contains_key(&id));
+}
+
+fn wait_for_background_worker(app: &FlistWalkerApp, id: u64) {
+    // No GUI polling during assembly. Wait for a result owned by this request.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !app
+        .shell
+        .indexing
+        .background_finalizations
+        .get(&id)
+        .unwrap()
+        .worker_result_ready()
+    {
+        assert!(Instant::now() < deadline, "finalizer depended on GUI polls");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn tc_207_failed_worker_only_retries_reclamation_when_full() {
+    let (mut app, root, id) = start_background_worker("tc-207-failed-worker");
+    wait_for_background_worker(&app, id);
+    let good = Arc::new(vec![file_entry(root.join("last-good"))]);
+    let tab = app.shell.tabs.get_mut(0).unwrap();
+    tab.result_state.committed.all_entries = Arc::clone(&good);
+    tab.index_state
+        .set_committed_snapshot_present_for_test(true);
+    handoff_fill_reclaimer(&mut app, &root);
+    app.shell
+        .indexing
+        .background_finalizations
+        .get(&id)
+        .unwrap()
+        .poison_worker_result();
+    app.poll_index_response();
+    app.shell.tabs.resume_resource_reclaimer();
+    let tab = app.shell.tabs.get(0).unwrap();
+    assert!(tab.index_state.build_reclaim_pending);
+    assert!(tab.index_state.pending_index_finish.is_none());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.indexing.request_tabs.contains_key(&id) {
+        assert!(Instant::now() < deadline);
+        app.poll_index_response();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let tab = app.shell.tabs.get(0).unwrap();
+    assert!(Arc::ptr_eq(&good, &tab.result_state.committed.all_entries));
+    assert_eq!(tab.index_state.lifecycle(), TabResourceLifecycle::Failed);
+    assert!(!app
+        .shell
+        .indexing
+        .background_finalizations
+        .contains_key(&id));
+}
+
+#[test]
+fn tc_207_large_background_finish_progresses_between_gui_polls() {
+    let (mut app, root, id) = start_background_worker("tc-207-worker-finalize");
+    wait_for_background_worker(&app, id);
+    app.poll_index_response();
+    let tab = app.shell.tabs.get(0).unwrap();
+    assert!(tab.index_state.pending_index_finish.is_none());
+    assert_eq!(tab.result_state.committed.all_entries.len(), 100_000);
+    for (i, entry) in tab.result_state.committed.all_entries.iter().enumerate() {
+        assert_eq!(entry.path(), root.join(format!("candidate-{i}")));
+    }
+}
+
 #[test]
 fn tc_207_background_finished_commits_100k_default_snapshot_within_ui_budget() {
     let root = test_root("tc-207-background-finish-100k");
