@@ -405,7 +405,7 @@ fn cancellable_rank_search_stops_before_publishing_partial_results() {
     let cancel_after_first_check = || checks.fetch_add(1, Ordering::Relaxed) >= 1;
     let mut cache = SearchPrefixCache::default();
 
-    let outcome = rank_search_results_cancellable(
+    let outcome = rank_search_results_cancellable_with_cache(
         &entries,
         "module",
         Path::new("/tmp"),
@@ -413,10 +413,11 @@ fn cancellable_rank_search_stops_before_publishing_partial_results() {
         false,
         true,
         true,
-        &mut cache,
+        SearchWork::Cached(&mut cache),
         SearchSortMode::Score,
         SearchSortScope::ShownResults,
         &cancel_after_first_check,
+        None,
     );
 
     assert_eq!(outcome, SearchRunOutcome::Canceled);
@@ -434,7 +435,7 @@ fn cancellable_empty_query_checks_during_materialization_and_metadata_sort() {
     let cancel_during_metadata = || checks.fetch_add(1, Ordering::Relaxed) >= 45;
     let mut cache = SearchPrefixCache::default();
 
-    let outcome = rank_search_results_cancellable(
+    let outcome = rank_search_results_cancellable_with_cache(
         &entries,
         "",
         Path::new("/tmp"),
@@ -442,10 +443,11 @@ fn cancellable_empty_query_checks_during_materialization_and_metadata_sort() {
         false,
         true,
         true,
-        &mut cache,
+        SearchWork::Cached(&mut cache),
         SearchSortMode::SizeDesc,
         SearchSortScope::AllMatches,
         &cancel_during_metadata,
+        None,
     );
 
     assert_eq!(outcome, SearchRunOutcome::Canceled);
@@ -1723,5 +1725,49 @@ fn tc_240_invalid_native_bytes_do_not_discard_the_live_japanese_index() {
     for q in ["資料", "会議"] {
         let candidates = cache.bitmap_candidates(&entries, q, &|| false).unwrap();
         assert_eq!(candidates.as_slice(), [16384]);
+    }
+}
+
+#[test]
+fn tc_155_background_batch_boundaries_preserve_global_ranking_and_ties() {
+    let root = Path::new("root");
+    let entries = Arc::new(
+        (0..66_000)
+            .map(|i| Entry::new(root.join(format!("item-{:06}.txt", 66_000 - i)), None))
+            .collect(),
+    );
+    for (q, mode) in [
+        ("'item", SearchSortMode::Score),
+        ("'item", SearchSortMode::NameAsc),
+        ("item-000", SearchSortMode::Score),
+    ] {
+        let expected = rank_search_results_uncached(
+            &entries,
+            q,
+            root,
+            70,
+            false,
+            true,
+            true,
+            mode,
+            SearchSortScope::AllMatches,
+        );
+        crate::query::reset_compile_counts();
+        let result = rank_search_results_cancellable_with_cache(
+            &entries,
+            q,
+            root,
+            70,
+            false,
+            true,
+            true,
+            SearchWork::Background,
+            mode,
+            SearchSortScope::AllMatches,
+            &never_cancel,
+            None,
+        );
+        assert_eq!(result, SearchRunOutcome::Completed(expected.0, expected.1));
+        assert_eq!(crate::query::query_compile_count(), 1);
     }
 }

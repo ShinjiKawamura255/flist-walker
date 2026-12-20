@@ -23,7 +23,9 @@ use crate::indexer::{
     FileListWritePlan, FileListWriteStatus, FileListWriteTargetKind,
 };
 use crate::path_utils::{normalize_windows_path_buf, path_key};
-use crate::search::{rank_search_results_cancellable, SearchPrefixCache, SearchRunOutcome};
+use crate::search::{
+    rank_search_results_cancellable_with_cache, SearchPrefixCache, SearchRunOutcome, SearchWork,
+};
 use crate::search_catalog::{load_search_catalog, search_catalog_file_path, update_search_catalog};
 use crate::ui_model::{
     build_preview_text_with_kind_cancellable, normalize_path_for_display, PagedTextPreview,
@@ -145,6 +147,25 @@ fn trace_worker_receiver_closed(flow: &'static str, request_id: u64) {
     );
 }
 
+#[derive(Default)]
+struct SearchMailbox {
+    pending: std::collections::VecDeque<SearchRequest>,
+    responses: Option<Sender<SearchResponse>>,
+}
+
+// Either lane failing closes the single response channel. The GUI drains
+// completed replies, then runs its normal all-tab disconnect handling.
+struct SearchLane<'a>(&'a Mutex<SearchMailbox>);
+impl Drop for SearchLane<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let mut mailbox = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            mailbox.responses.take();
+            mailbox.pending.clear();
+        }
+    }
+}
+
 pub(in crate::app) fn spawn_search_worker(
     shutdown: Arc<AtomicBool>,
     repaint: std::sync::Weak<super::bus::ResultRepaint>,
@@ -157,31 +178,108 @@ pub(in crate::app) fn spawn_search_worker(
     let (tx_res, rx_res) = mpsc::channel::<SearchResponse>();
 
     let handle = thread::spawn(move || {
-        let mut prefix_cache = SearchPrefixCache::default();
-        while let Ok(req) = rx_req.recv() {
-            #[cfg(test)]
-            let perf_observation = super::search_perf::take(&req.cancel);
-            if shutdown.load(Ordering::Relaxed) {
-                #[cfg(test)]
-                if let Some(observation) = &perf_observation {
-                    observation
-                        .lock()
-                        .expect("search perf observation")
-                        .begin(req.entries.len(), true);
+        // Only the workers touch this queue. The GUI still posts to a single
+        // ingress; dropping it closes the wake channel and joins both lanes.
+        let pending = Mutex::new(SearchMailbox {
+            responses: Some(tx_res),
+            ..Default::default()
+        });
+        thread::scope(|scope| {
+            let mut background = None;
+            let foreground = rx_req.into_iter().filter_map(|req| {
+                if !req.background || shutdown.load(Ordering::Acquire) {
+                    return Some(req);
                 }
-                break;
-            }
-            trace_worker_started("search", req.request_id);
-            let cancellation_requested =
-                || shutdown.load(Ordering::Relaxed) || req.cancel.load(Ordering::Acquire);
+                let wake = background.get_or_insert_with(|| {
+                    let (tx, rx) = mpsc::sync_channel::<()>(1);
+                    let queue = &pending;
+                    let shutdown = &shutdown;
+                    let repaint = &repaint;
+
+                    thread::Builder::new()
+                        .name("flistwalker-background-search".into())
+                        .spawn_scoped(scope, move || {
+                            let requests = std::iter::from_fn(|| loop {
+                                if let Some(req) = queue
+                                    .lock()
+                                    .expect("background searches")
+                                    .pending
+                                    .pop_front()
+                                {
+                                    return Some(req);
+                                }
+                                rx.recv().ok()?;
+                            });
+                            run_search_requests(requests, shutdown, repaint, queue);
+                        })
+                        .ok()
+                        .map(|_| tx)
+                });
+                // Thread creation failure retains the serial worker.
+                let Some(wake) = wake else { return Some(req) };
+                let mut queue = pending.lock().expect("background searches");
+                // register_request cancels a tab's predecessor before send.
+                if queue.responses.is_none() {
+                    return Some(req);
+                }
+                queue
+                    .pending
+                    .retain(|queued| !queued.cancel.load(Ordering::Acquire));
+                queue.pending.push_back(req);
+                // Full means a wake is already pending. No request lives in it.
+                if let Err(mpsc::TrySendError::Disconnected(())) = wake.try_send(()) {
+                    queue.responses.take();
+                    queue.pending.clear();
+                }
+                None
+            });
+            run_search_requests(foreground, &shutdown, &repaint, &pending);
+        });
+    });
+    (tx_req, rx_res, handle)
+}
+
+fn run_search_requests(
+    requests: impl Iterator<Item = SearchRequest>,
+    shutdown: &AtomicBool,
+    repaint: &std::sync::Weak<super::bus::ResultRepaint>,
+    mailbox: &Mutex<SearchMailbox>,
+) {
+    let _lane = SearchLane(mailbox);
+    let mut prefix_cache = SearchPrefixCache::default();
+    for req in requests {
+        if mailbox.lock().expect("search mailbox").responses.is_none() {
+            break;
+        }
+        #[cfg(test)]
+        let perf_observation = super::search_perf::take(&req.cancel);
+        if shutdown.load(Ordering::Relaxed) {
             #[cfg(test)]
             if let Some(observation) = &perf_observation {
                 observation
                     .lock()
                     .expect("search perf observation")
-                    .begin(req.entries.len(), cancellation_requested());
+                    .begin(req.entries.len(), true);
             }
-            let SearchRunOutcome::Completed(result_set, error) = rank_search_results_cancellable(
+            break;
+        }
+        trace_worker_started("search", req.request_id);
+        let cancellation_requested =
+            || shutdown.load(Ordering::Relaxed) || req.cancel.load(Ordering::Acquire);
+        #[cfg(test)]
+        if let Some(observation) = &perf_observation {
+            observation
+                .lock()
+                .expect("search perf observation")
+                .begin(req.entries.len(), cancellation_requested());
+        }
+        let work = if req.background {
+            SearchWork::Background
+        } else {
+            SearchWork::Cached(&mut prefix_cache)
+        };
+        let SearchRunOutcome::Completed(result_set, error) =
+            rank_search_results_cancellable_with_cache(
                 &req.entries,
                 &req.query,
                 &req.root,
@@ -189,89 +287,91 @@ pub(in crate::app) fn spawn_search_worker(
                 req.use_regex,
                 req.ignore_case,
                 req.prefer_relative,
-                &mut prefix_cache,
+                work,
                 req.sort_mode,
                 req.sort_scope,
                 &cancellation_requested,
-            ) else {
-                #[cfg(test)]
-                if let Some(observation) = &perf_observation {
-                    observation
-                        .lock()
-                        .expect("search perf observation")
-                        .finish(true);
-                }
-                info!(
-                    flow = "search",
-                    event = "canceled",
-                    request_id = req.request_id,
-                    "worker request canceled"
-                );
-                continue;
-            };
+                None,
+            )
+        else {
             #[cfg(test)]
             if let Some(observation) = &perf_observation {
                 observation
                     .lock()
                     .expect("search perf observation")
-                    .evaluated(result_set.evaluated_candidate_count);
-            }
-            if cancellation_requested() {
-                #[cfg(test)]
-                if let Some(observation) = &perf_observation {
-                    observation
-                        .lock()
-                        .expect("search perf observation")
-                        .finish(true);
-                }
-                info!(
-                    flow = "search",
-                    event = "canceled",
-                    request_id = req.request_id,
-                    "worker request canceled before response publication"
-                );
-                continue;
-            }
-            #[cfg(test)]
-            if let Some(observation) = &perf_observation {
-                observation
-                    .lock()
-                    .expect("search perf observation")
-                    .finish(false);
+                    .finish(true);
             }
             info!(
                 flow = "search",
-                event = "finished",
+                event = "canceled",
                 request_id = req.request_id,
-                result_count = result_set.results.len(),
-                total_match_count = result_set.total_match_count,
-                has_error = error.is_some(),
-                "worker request finished"
+                "worker request canceled"
             );
-
-            if tx_res
-                .send(SearchResponse {
-                    request_id: req.request_id,
-                    results: result_set.results,
-                    total_match_count: result_set.total_match_count,
-                    sort_mode: req.sort_mode,
-                    sort_scope: req.sort_scope,
-                    error,
-                })
-                .is_err()
-            {
-                trace_worker_receiver_closed("search", req.request_id);
-                break;
+            continue;
+        };
+        #[cfg(test)]
+        if let Some(observation) = &perf_observation {
+            observation
+                .lock()
+                .expect("search perf observation")
+                .evaluated(result_set.evaluated_candidate_count);
+        }
+        if cancellation_requested() {
+            #[cfg(test)]
+            if let Some(observation) = &perf_observation {
+                observation
+                    .lock()
+                    .expect("search perf observation")
+                    .finish(true);
             }
-            if !shutdown.load(Ordering::Acquire) {
-                if let Some(wake) = repaint.upgrade() {
-                    wake.published(req.request_id);
-                }
+            info!(
+                flow = "search",
+                event = "canceled",
+                request_id = req.request_id,
+                "worker request canceled before response publication"
+            );
+            continue;
+        }
+        #[cfg(test)]
+        if let Some(observation) = &perf_observation {
+            observation
+                .lock()
+                .expect("search perf observation")
+                .finish(false);
+        }
+        info!(
+            flow = "search",
+            event = "finished",
+            request_id = req.request_id,
+            result_count = result_set.results.len(),
+            total_match_count = result_set.total_match_count,
+            has_error = error.is_some(),
+            "worker request finished"
+        );
+
+        let Some(tx_res) = mailbox.lock().expect("search mailbox").responses.clone() else {
+            break;
+        };
+        if tx_res
+            .send(SearchResponse {
+                request_id: req.request_id,
+                results: result_set.results,
+                total_match_count: result_set.total_match_count,
+                sort_mode: req.sort_mode,
+                sort_scope: req.sort_scope,
+                error,
+            })
+            .is_err()
+        {
+            trace_worker_receiver_closed("search", req.request_id);
+            break;
+        }
+        if !shutdown.load(Ordering::Acquire) {
+            if let Some(wake) = repaint.upgrade() {
+                wake.published(req.request_id);
             }
         }
-    });
-
-    (tx_req, rx_res, handle)
+    }
 }
 
 pub(in crate::app) fn spawn_preview_worker(

@@ -1689,3 +1689,57 @@ fn tc_237_cached_kind_only_filter_finishes_without_gui_scanning() {
         }
     }
 }
+
+#[test]
+fn tc_151_foreground_search_completes_while_background_is_blocked() {
+    use crate::app::pipeline_owner::PipelineOwner;
+    let (mut app, root, _) = restored_index_app(0);
+    reset_index_request_state_for_test(&mut app);
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    let tab = app.shell.tabs.get_mut(0).unwrap();
+    tab.result_state.committed.entries = Arc::new(vec![file_entry(root.join("background"))]);
+    tab.query_state.query = "background".into();
+    let active = Arc::new(vec![file_entry(root.join("active"))]);
+    app.shell
+        .runtime
+        .install_entry_snapshots(active.clone(), active);
+    // Hold the worker just before it evaluates the background request.
+    let (tx, rx) = mpsc::channel();
+    let real = std::mem::replace(&mut app.shell.search.tx, tx);
+    PipelineOwner::new(&mut app).enqueue_search_request_for_tab_index(0);
+    app.shell.search.tx = real;
+    let background = rx.try_recv().unwrap();
+    let observation = crate::app::worker::search_perf::register(&background.cancel);
+    let pause = observation.lock().unwrap();
+    app.shell.search.tx.send(background).unwrap();
+    app.shell.runtime.query_state.query = "active".into();
+    app.update_results();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.shell.search.in_progress() && Instant::now() < deadline {
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    let waiting = app.shell.search.in_progress();
+    assert!(app.shell.tabs.get(0).unwrap().search_in_progress);
+    drop(pause);
+    assert!(!waiting, "foreground request stuck behind a background tab");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.shell.tabs.get(0).unwrap().search_in_progress {
+        assert!(Instant::now() < deadline);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert_eq!(
+        app.shell
+            .tabs
+            .get(0)
+            .unwrap()
+            .result_state
+            .committed
+            .total_match_count,
+        1
+    );
+    assert_eq!(app.shell.runtime.results[0].0, root.join("active"));
+}

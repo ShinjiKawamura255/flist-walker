@@ -787,7 +787,7 @@ pub(super) fn search_with_stats_cancellable(
         request.options.regex,
         request.options.ignore_case,
         true,
-        Some(prefix_cache),
+        crate::search::SearchWork::Cached(prefix_cache),
         request.options.sort_mode,
         SearchSortScope::AllMatches,
         cancellation,
