@@ -51,7 +51,7 @@ impl ActionFreshnessRegistry {
     }
 }
 
-fn allocate_request_id(next_request_id: &mut u64) -> u64 {
+pub(super) fn allocate_request_id(next_request_id: &mut u64) -> u64 {
     let request_id = *next_request_id;
     *next_request_id = next_request_id.saturating_add(1);
     request_id
@@ -74,6 +74,8 @@ fn clear_request(pending_request_id: &mut Option<u64>, in_progress: &mut bool) {
 }
 
 pub(in crate::app) struct PreviewWorkerBus {
+    pub(in crate::app) offers: super::preview_handoff::Offers,
+    pub(in crate::app) offer: Option<Arc<super::preview_handoff::Offer>>,
     pub(in crate::app) tx: Sender<PreviewRequest>,
     pub(in crate::app) rx: Receiver<PreviewResponse>,
     pub(in crate::app) next_request_id: u64,
@@ -87,6 +89,7 @@ pub(in crate::app) struct PreviewWorkerBus {
 
 impl PreviewWorkerBus {
     pub(in crate::app) fn begin_request(&mut self) -> u64 {
+        self.finish_offer(false);
         begin_request(
             &mut self.next_request_id,
             &mut self.pending_request_id,
@@ -95,6 +98,7 @@ impl PreviewWorkerBus {
     }
 
     pub(in crate::app) fn clear_request(&mut self) {
+        self.finish_offer(false);
         clear_request(&mut self.pending_request_id, &mut self.in_progress);
     }
 

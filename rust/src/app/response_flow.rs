@@ -180,7 +180,11 @@ impl FlistWalkerApp {
     pub(super) fn poll_routed_worker_responses(&mut self) {
         self.poll_action_response();
         self.poll_sort_response();
+        let waiting_for_kind = self.shell.worker_bus.preview.offer.is_some();
         self.poll_preview_response();
+        if !waiting_for_kind {
+            self.poll_kind_response();
+        }
     }
 
     /// action worker の応答を現在 tab または背景 tab に反映する。
@@ -262,6 +266,20 @@ impl FlistWalkerApp {
 
     pub(super) fn poll_preview_response(&mut self) {
         self.shell.runtime.retire_stale_preview_document();
+        // The kind reply binds the reserved ID before we can consume a page.
+        if self.shell.worker_bus.preview.offer.is_some() {
+            self.poll_kind_response();
+            if self.shell.worker_bus.preview.offer.is_some() {
+                if self.current_preview_offer_path().is_some_and(|path| {
+                    let build = &self.shell.indexing.build;
+                    build.pending_kind_paths_set.contains(path)
+                        || build.in_flight_kind_paths.contains(path)
+                }) {
+                    return;
+                }
+                self.shell.worker_bus.preview.finish_offer(false);
+            }
+        }
         self.flush_parked_preview_requests();
         if self.parked_preview_request.is_none() && self.deferred_preview_response.is_none() {
             if let Some((tab_id, path)) = self.deferred_more_intent.take() {

@@ -256,7 +256,9 @@ impl FlistWalkerApp {
             spawn_sort_metadata_worker(Arc::clone(&worker_shutdown));
         worker_runtime.push("sort-metadata", sort_handle);
         let latest_kind_epochs = Arc::new(Mutex::new(HashMap::new()));
+        let offers = super::worker::preview_handoff::Offers::default();
         let (kind_tx, kind_rx, kind_handle) = spawn_kind_resolver_worker(
+            offers.clone(),
             Arc::clone(&worker_shutdown),
             Arc::clone(&latest_kind_epochs),
         );
@@ -292,6 +294,8 @@ impl FlistWalkerApp {
                 config_open,
                 config_settings,
                 preview: PreviewWorkerBus {
+                    offers,
+                    offer: None,
                     tx: preview_tx,
                     rx: preview_rx,
                     next_request_id: 1,

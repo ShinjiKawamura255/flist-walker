@@ -154,6 +154,72 @@ impl FlistWalkerApp {
         self.request_preview(true);
     }
 
+    fn request_preview_kind(&mut self, path: PathBuf) {
+        self.clear_paged_preview();
+        self.shell
+            .runtime
+            .set_preview("Resolving entry type...".to_string());
+        let tab = self.current_tab_id().unwrap_or_default();
+        let epoch = self.shell.indexing.kind_resolution_epoch;
+        if self.current_preview_offer_path().is_none() {
+            self.shell.worker_bus.preview.clear_request();
+            if self.parked_preview_request.is_none()
+                && self.deferred_preview_response.is_none()
+                && self.deferred_latest_preview_request.is_none()
+            {
+                self.shell
+                    .worker_bus
+                    .preview
+                    .offer_preview(tab, epoch, &path);
+                #[cfg(test)]
+                if let Some(offer) = self.shell.worker_bus.preview.offer.as_ref() {
+                    self.shell.indexing.perf_aux_dispatch(
+                        "preview",
+                        offer.id,
+                        tab,
+                        epoch,
+                        Some(path.clone()),
+                        1,
+                    );
+                }
+            }
+        }
+        self.queue_preview_kind(path);
+        self.pump_kind_resolution_requests();
+    }
+
+    pub(super) fn current_preview_offer_path(&self) -> Option<&Path> {
+        let offer = self.shell.worker_bus.preview.offer.as_ref()?;
+        let runtime = &self.shell.runtime;
+        let (path, _) = runtime.results.get(runtime.current_row?)?;
+        (self.shell.ui.show_preview
+            && offer.matches(
+                self.current_tab_id()?,
+                self.shell.indexing.kind_resolution_epoch,
+                path,
+            ))
+        .then_some(path.as_path())
+    }
+
+    pub(super) fn accept_resolved_preview(&mut self) -> bool {
+        let Some(path) = self.current_preview_offer_path() else {
+            return false;
+        };
+        if self.current_result_kind() != Some(EntryKind::file()) {
+            return false;
+        }
+        let path = path.to_owned();
+        let Some(id) = self.shell.worker_bus.preview.finish_offer(true) else {
+            return false;
+        };
+        self.bind_preview_request_to_current_tab(id);
+        self.shell
+            .runtime
+            .set_preview("Loading preview...".to_string());
+        self.prepare_paged_preview_initial(&path, id);
+        true
+    }
+
     fn request_preview(&mut self, revalidate: bool) {
         if !self.shell.ui.show_preview {
             self.clear_paged_preview();
@@ -190,13 +256,7 @@ impl FlistWalkerApp {
                     .current_result_kind()
                     .or_else(|| preserve.then_some(EntryKind::file()))
                 else {
-                    self.clear_paged_preview();
-                    self.shell
-                        .runtime
-                        .set_preview("Resolving entry type...".to_string());
-                    self.queue_preview_kind(path);
-                    self.pump_kind_resolution_requests();
-                    self.shell.worker_bus.preview.clear_request();
+                    self.request_preview_kind(path);
                     return;
                 };
                 // A dangling/inaccessible link still has useful link metadata.
@@ -204,19 +264,15 @@ impl FlistWalkerApp {
                     .is_dir
                     .or_else(|| (kind.is_link() || preserve).then_some(false))
                 else {
-                    self.clear_paged_preview();
                     if kind.needs_resolution() {
-                        self.shell
-                            .runtime
-                            .set_preview("Resolving entry type...".to_string());
-                        self.queue_preview_kind(path);
-                        self.pump_kind_resolution_requests();
+                        self.request_preview_kind(path);
                     } else {
+                        self.clear_paged_preview();
                         self.shell
                             .runtime
                             .set_preview("<preview unavailable>".to_string());
+                        self.shell.worker_bus.preview.clear_request();
                     }
-                    self.shell.worker_bus.preview.clear_request();
                     return;
                 };
 

@@ -999,6 +999,7 @@ impl FlistWalkerApp {
 
     /// kind 解決キューと epoch を初期化し直す。
     pub(super) fn reset_kind_resolution_state(&mut self) {
+        self.shell.worker_bus.preview.finish_offer(false);
         self.shell.indexing.build.pending_kind_paths.clear();
         self.shell.indexing.build.pending_kind_paths_set.clear();
         self.shell.indexing.build.in_flight_kind_paths.clear();
@@ -1187,14 +1188,7 @@ impl FlistWalkerApp {
                             outcome: "disconnected",
                         },
                     );
-                    self.shell.indexing.build.pending_kind_paths.clear();
-                    self.shell.indexing.build.pending_kind_paths_set.clear();
-                    self.shell.indexing.build.in_flight_kind_paths.clear();
-                    self.shell.indexing.kind_resolution_in_progress = false;
-                    for tab in &mut self.shell.tabs {
-                        tab.index_state.clear_kind_resolution_state();
-                    }
-                    self.set_notice("Kind resolver worker is unavailable");
+                    self.fail_kind_resolver();
                     break;
                 }
             }
@@ -1202,6 +1196,23 @@ impl FlistWalkerApp {
         self.shell.indexing.kind_resolution_in_progress =
             !self.shell.indexing.build.pending_kind_paths.is_empty()
                 || !self.shell.indexing.build.in_flight_kind_paths.is_empty();
+    }
+
+    fn fail_kind_resolver(&mut self) {
+        self.shell.indexing.build.pending_kind_paths.clear();
+        self.shell.indexing.build.pending_kind_paths_set.clear();
+        self.shell.indexing.build.in_flight_kind_paths.clear();
+        self.shell.indexing.kind_resolution_in_progress = false;
+        for tab in &mut self.shell.tabs {
+            tab.index_state.clear_kind_resolution_state();
+        }
+        if self.current_preview_offer_path().is_some() {
+            self.shell
+                .runtime
+                .set_preview("<preview unavailable>".to_string());
+        }
+        self.shell.worker_bus.preview.finish_offer(false);
+        self.set_notice("Kind resolver worker is unavailable");
     }
 
     /// kind resolver 応答を吸収し filter/preview を必要最小限で更新する。
@@ -1213,7 +1224,23 @@ impl FlistWalkerApp {
         let mut resolved_updates: Vec<(PathBuf, EntryKind)> = Vec::new();
         let active_tab_id = self.current_tab_id().unwrap_or_default();
 
-        while let Ok(response) = self.shell.worker_bus.kind.rx.try_recv() {
+        loop {
+            let response = match self.shell.worker_bus.kind.rx.try_recv() {
+                Ok(response) => response,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if !self.shell.indexing.build.in_flight_kind_paths.is_empty()
+                        || self
+                            .shell
+                            .tabs
+                            .iter()
+                            .any(|tab| tab.index_state.kind_resolution_in_progress)
+                    {
+                        self.fail_kind_resolver();
+                    }
+                    break;
+                }
+            };
             if response.tab_id != active_tab_id {
                 if let Some(tab_index) = self.find_tab_index_by_id(response.tab_id) {
                     if let Some(tab) = self.shell.tabs.get_mut(tab_index) {
@@ -1300,7 +1327,7 @@ impl FlistWalkerApp {
         if resolved_any && self.kind_resolution_needed_for_filters() {
             self.request_kind_entry_refilter();
         }
-        if resolved_current_row && self.shell.ui.show_preview {
+        if resolved_current_row && self.shell.ui.show_preview && !self.accept_resolved_preview() {
             self.refresh_preview_for_current();
         }
     }
