@@ -1291,7 +1291,7 @@ fn tc_151_committed_ignore_reuses_only_the_same_policy_and_source() {
     finish(&mut app);
     assert_eq!(app.shell.runtime.entries.len(), 3072);
     assert_eq!(app.shell.runtime.entries[0].path, root.join("Hidden.txt"));
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["visible".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["visible".into()].into());
     app.apply_entry_filters(true);
     finish(&mut app);
     assert_eq!(app.shell.runtime.entries.len(), 2048);
@@ -1380,7 +1380,7 @@ fn tc_151_committed_ignore_supersession_and_worker_loss_keep_last_good() {
                 .all(|row| row.path.ends_with("Hidden.txt")));
         }
         // The channel is now disconnected. A new rule must still take effect.
-        app.shell.runtime.ignore_list_terms = Arc::new(vec!["unrelated".into()]);
+        app.shell.runtime.ignore_list_terms = Arc::new(vec!["unrelated".into()].into());
         app.apply_entry_filters(true);
         while app.active_entry_filter_pending() {
             assert!(start.elapsed() < Duration::from_secs(5));
@@ -1614,7 +1614,7 @@ fn tc_151_stopping_deferred_search_keeps_previous_rows_guarded() {
 #[test]
 fn tc_155_expired_drain_does_not_prepare_ignore_matcher() {
     let (mut app, root, id) = restored_index_app(2);
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".into()].into());
     app.queue_index_batch(
         id,
         vec![IndexEntry {
@@ -1742,4 +1742,107 @@ fn tc_151_foreground_search_completes_while_background_is_blocked() {
         1
     );
     assert_eq!(app.shell.runtime.results[0].0, root.join("active"));
+}
+
+#[test]
+fn tc_151_committed_worker_uses_original_root_rules_during_reload() {
+    let (mut app, root, _) = restored_index_app(2);
+    reset_index_request_state_for_test(&mut app);
+    app.clear_query_and_selection();
+    let mut rules = crate::ignore_list::IgnoreRules::default();
+    rules.root = Some(root.clone());
+    rules.patterns =
+        crate::ignore_list::Patterns::compile(&[(r"^private\.txt$".into(), false)]).unwrap();
+    app.shell.runtime.ignore_list_terms = Arc::new(rules);
+    let entries = Arc::new(vec![file_entry(root.join("private.txt")); 4096]);
+    app.shell.runtime.replace_all_entries(Arc::clone(&entries));
+    app.shell.runtime.replace_visible_entries(entries);
+    let mut replacement = crate::ignore_list::IgnoreRules::from(vec!["other".into()]);
+    replacement.root = Some(root);
+    app.shell.runtime.ignore_list_terms = Arc::new(replacement);
+    app.shell.indexing.build.filelist_reload = true;
+    app.apply_entry_filters(true);
+    let start = Instant::now();
+    while app.active_entry_filter_pending() {
+        app.poll_active_entry_filter_with_budget(Duration::ZERO);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    assert!(app.shell.runtime.entries.is_empty());
+}
+
+fn finish_unrelated_index_during_committed_filter(background: bool, reload: bool) {
+    let (mut app, root, _) = restored_index_app(2);
+    reset_index_request_state_for_test(&mut app);
+    app.clear_query_and_selection();
+    let entries = Arc::new(vec![file_entry(root.join("hidden.txt")); 4096]);
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&entries), entries);
+    app.shell
+        .indexing
+        .apply_resource_transition(crate::app::tab_state::TabResourceTransition::Success);
+    let (requests, queued) = bounded_request_channel(2);
+    let (tx, rx) = mpsc::channel();
+    app.shell.indexing.tx = requests;
+    app.shell.indexing.rx = rx;
+    if reload {
+        app.reload_filelist_in_background();
+        app.apply_entry_filters(true);
+    } else {
+        app.apply_entry_filters(false);
+        app.check_inherited_ignore_list();
+    }
+    assert!(app.active_entry_filter_pending());
+    let request_id = queued.try_recv().unwrap().request_id;
+    if background {
+        app.create_new_tab();
+    }
+    let terminal = if reload {
+        IndexResponse::Failed {
+            request_id,
+            error: "reload failed".into(),
+        }
+    } else {
+        IndexResponse::Canceled { request_id }
+    };
+    if background {
+        app.handle_background_index_response(0, terminal);
+        app.switch_to_tab_index(0);
+    } else {
+        tx.send(terminal).unwrap();
+        app.poll_index_response();
+        // The active reader holds the mailbox until the filter settles.
+        assert_eq!(app.shell.indexing.pending_request_id, Some(request_id));
+    }
+    let start = Instant::now();
+    while app.active_entry_filter_pending()
+        || app.shell.indexing.pending_request_id == Some(request_id)
+    {
+        app.poll_index_response();
+        app.poll_active_entry_filter();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::yield_now();
+    }
+    assert!(app.shell.indexing.pending_request_id.is_none());
+    assert_eq!(app.shell.runtime.all_entries.len(), 4096);
+    assert_eq!(app.shell.runtime.entries.len(), 0);
+    assert!(app.shell.runtime.results.is_empty());
+}
+
+#[test]
+fn tc_151_active_filter_survives_unchanged_rules() {
+    finish_unrelated_index_during_committed_filter(false, false);
+}
+#[test]
+fn tc_151_background_filter_survives_unchanged_rules() {
+    finish_unrelated_index_during_committed_filter(true, false);
+}
+#[test]
+fn tc_151_active_filter_survives_failed_reload() {
+    finish_unrelated_index_during_committed_filter(false, true);
+}
+#[test]
+fn tc_151_background_filter_survives_failed_reload() {
+    finish_unrelated_index_during_committed_filter(true, true);
 }

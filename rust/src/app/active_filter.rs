@@ -108,6 +108,10 @@ pub(super) struct ActiveFilterContinuation {
 }
 
 impl ActiveFilterContinuation {
+    pub(super) fn reads_committed_entries(&self) -> bool {
+        self.source.is_some()
+    }
+
     pub(super) fn weight(&self) -> usize {
         self.entries
             .capacity()
@@ -322,7 +326,7 @@ impl FlistWalkerApp {
             && !self.collecting_filelist_only()
             && self.shell.indexing.build.live_len() != 0;
         let source = (!live).then(|| Arc::clone(&self.shell.runtime.all_entries));
-        let rules = self.shell.runtime.rules_for_entries(!live);
+        let rules = Arc::clone(self.shell.runtime.rules_for_entries(!live));
         let needs_filter = !self.shell.runtime.include_files
             || !self.shell.runtime.include_dirs
             || (self.shell.ui.ignore_list_enabled && !rules.is_empty());
@@ -388,7 +392,7 @@ impl FlistWalkerApp {
             include_dirs: self.shell.runtime.include_dirs,
             ignore_enabled: self.shell.ui.ignore_list_enabled,
             ignore_case: self.shell.runtime.ignore_case,
-            ignore_source: Arc::clone(rules),
+            ignore_source: rules,
             kind_epoch: self.shell.indexing.kind_resolution_epoch,
             kind_revision: self.shell.indexing.build.resolved_kind_updates.len(),
             cursor: 0,
@@ -455,9 +459,7 @@ impl FlistWalkerApp {
         if !pending.matches(self) || replacing {
             let keep_scroll = pending.keep_scroll;
             match self.retire_active_filter(pending) {
-                Ok(()) if !replacing && self.shell.indexing.pending_finish.is_none() => {
-                    self.start_active_entry_filter(keep_scroll, false)
-                }
+                Ok(()) if !replacing => self.start_active_entry_filter(keep_scroll, false),
                 Ok(()) => {}
                 Err(pending) => self.shell.indexing.build.active_filter = Some(*pending),
             }

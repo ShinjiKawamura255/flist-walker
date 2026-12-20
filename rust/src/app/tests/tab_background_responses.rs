@@ -3203,7 +3203,7 @@ fn tc_207_worker_result_rechecks_policy_after_promotion() {
     let (mut app, _, id) = start_background_worker("tc-207-worker-promote");
     app.switch_to_tab_index(0);
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["candidate-1".to_owned()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["candidate-1".to_owned()].into());
     let deadline = Instant::now() + Duration::from_secs(5);
     while app
         .shell

@@ -18,7 +18,7 @@ pub(super) struct Snapshot {
     ignore_case: bool,
     use_ignore: bool,
     source: Weak<Vec<Entry>>,
-    terms: Weak<Vec<String>>,
+    terms: Weak<crate::ignore_list::IgnoreRules>,
 }
 
 impl Snapshot {
@@ -27,7 +27,8 @@ impl Snapshot {
         // A mutable kind override or pending discovery must still be consulted
         // by the GUI's budgeted continuation, never copied into a worker.
         let filelist = app.uses_filelist_snapshot();
-        let use_ignore = app.shell.ui.ignore_list_enabled && !runtime.ignore_list_terms.is_empty();
+        let use_ignore =
+            app.shell.ui.ignore_list_enabled && !runtime.rules_for_entries(true).is_empty();
         let cached_kind_only = app.cached_filelist_filters_available()
             && (!runtime.include_files || !runtime.include_dirs);
         if !(use_ignore || cached_kind_only)
@@ -48,7 +49,7 @@ impl Snapshot {
             ignore_case: runtime.ignore_case,
             use_ignore,
             source: Arc::downgrade(&runtime.all_entries),
-            terms: Arc::downgrade(&runtime.ignore_list_terms),
+            terms: Arc::downgrade(runtime.rules_for_entries(true)),
         })
     }
 
@@ -64,10 +65,10 @@ impl Snapshot {
             && self.dirs == runtime.include_dirs
             && self.ignore_case == runtime.ignore_case
             && self.use_ignore
-                == (app.shell.ui.ignore_list_enabled && !runtime.ignore_list_terms.is_empty())
+                == (app.shell.ui.ignore_list_enabled && !runtime.rules_for_entries(true).is_empty())
             && (self.use_ignore || app.cached_filelist_filters_available())
             && self.source.as_ptr() == Arc::as_ptr(&runtime.all_entries)
-            && self.terms.as_ptr() == Arc::as_ptr(&runtime.ignore_list_terms)
+            && self.terms.as_ptr() == Arc::as_ptr(runtime.rules_for_entries(true))
     }
 }
 
@@ -96,7 +97,7 @@ pub(super) type Output = Arc<OnceLock<Vec<Entry>>>;
 pub(in crate::app) struct Task {
     snapshot: Arc<Snapshot>,
     entries: Arc<Vec<Entry>>,
-    terms: Option<Arc<Vec<String>>>,
+    terms: Option<Arc<crate::ignore_list::IgnoreRules>>,
     output: Output,
 }
 
@@ -108,7 +109,7 @@ impl Task {
             entries: Arc::clone(&app.shell.runtime.all_entries),
             terms: snapshot
                 .use_ignore
-                .then(|| Arc::clone(&app.shell.runtime.ignore_list_terms)),
+                .then(|| Arc::clone(app.shell.runtime.rules_for_entries(true))),
             output: Arc::clone(&output),
         };
         let runtime = app.shell.worker_runtime.as_mut()?;
@@ -147,7 +148,7 @@ impl Task {
         let compiled = self
             .terms
             .as_ref()
-            .map(|terms| CompiledIgnoreTerms::compile(terms, policy.ignore_case));
+            .map(|terms| CompiledIgnoreTerms::from_rules(terms, policy.ignore_case));
         // Keep the allocation within the weight charged to this continuation.
         let mut rows = Vec::with_capacity(self.entries.len());
         for chunk in self.entries.chunks(512) {
@@ -161,9 +162,11 @@ impl Task {
                     entry.is_visible_for_flags(policy.files, policy.dirs)
                 };
                 if visible
-                    && !compiled
-                        .as_ref()
-                        .is_some_and(|c| c.matches_path(entry.path(), scope))
+                    && !compiled.as_ref().zip(self.terms.as_ref()).is_some_and(
+                        |(matcher, rules)| {
+                            matcher.matches_entry(entry.path(), scope, || rules.is_directory(entry))
+                        },
+                    )
                 {
                     rows.push(entry.clone());
                 }
