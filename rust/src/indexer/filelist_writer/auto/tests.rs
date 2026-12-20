@@ -2829,3 +2829,43 @@ fn tc_238_manual_ancestor_keeps_managed_child_fallback() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn tc_238_windows_hides_only_current_management_files() -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    let tmp = TempDir::new("hidden-management");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    let hidden = |name: &str| -> Result<bool> {
+        Ok(fs::metadata(root.join(name))?.file_attributes() & 2 != 0)
+    };
+    assert!(hidden(GUARD)?);
+    let claim = Claim::take(root)?.unwrap();
+    assert!(hidden(LOCK)?);
+    drop(claim);
+    assert!(!root.join(LOCK).exists());
+    update_list(&list, &pc, true)?;
+    assert!(hidden(CHECK)?);
+    update_list(&list, &pc, true)?;
+    assert!(hidden(CHECK)?);
+    // Simulate upgrading an existing visible guard and check record.
+    fs::remove_file(root.join(GUARD))?;
+    fs::write(root.join(GUARD), [])?;
+    let record = fs::read(root.join(CHECK))?;
+    fs::remove_file(root.join(CHECK))?;
+    fs::write(root.join(CHECK), &record)?;
+    let checked = root.join(CHECK).metadata()?.modified()?;
+    fs::write(root.join(LEGACY_GUARD), [])?;
+    fs::write(root.join("two"), [])?;
+    run(&list, &pc, Action::Inspect, &|| false)?;
+    assert!(!hidden(GUARD)? && !hidden(CHECK)?);
+    assert!(update_list(&list, &pc, true)?.refresh);
+    assert!(hidden(GUARD)? && hidden(CHECK)?);
+    assert_eq!(fs::read(root.join(CHECK))?, record);
+    assert_eq!(root.join(CHECK).metadata()?.modified()?, checked);
+    for name in ["FileList.txt", "two", LEGACY_GUARD] {
+        assert!(!hidden(name)?);
+    }
+    Ok(())
+}
