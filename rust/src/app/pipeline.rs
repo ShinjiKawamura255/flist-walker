@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const MAX_PENDING_INDEX_ENTRIES: usize = 32_768;
+pub(super) const MAX_PENDING_INDEX_ENTRIES: usize = 32_768;
 
 impl FlistWalkerApp {
     fn pipeline_owner(&mut self) -> PipelineOwner<'_> {
@@ -708,6 +708,14 @@ impl FlistWalkerApp {
                 .and_then(|m| m.get(&req.request_id).cloned())
             {
                 let _ = mailbox.ignore_plan.set(super::index_mailbox::IgnorePlan {
+                    filelist_filter: (active_tab_id == req.tab_id
+                        && !self.shell.indexing.build.filelist_reload)
+                        .then_some(super::index_mailbox::FileListFilter {
+                            files: req.include_files,
+                            dirs: req.include_dirs,
+                            enabled: self.shell.ui.ignore_list_enabled,
+                            ignore_case: self.shell.runtime.ignore_case,
+                        }),
                     previous: Arc::clone(previous),
                     reload: inherited || reload,
                     inherited,
@@ -1211,7 +1219,12 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn stage_stale_data_reclaim(&mut self, entries: Vec<IndexEntry>) -> bool {
-        let mut resources = super::tab_resources::RetiredIndexBuildResources::empty();
+        self.retire_index_batch(entries, Vec::new())
+    }
+
+    fn retire_index_batch(&mut self, entries: Vec<IndexEntry>, visible: Vec<Entry>) -> bool {
+        let mut resources =
+            super::tab_resources::RetiredIndexBuildResources::from_incremental_filter(visible);
         resources.set_stale_index_entries(entries);
         match self.shell.tabs.try_retire_index_build_resources(resources) {
             Ok(()) => true,
@@ -1505,7 +1518,7 @@ impl FlistWalkerApp {
                 .indexing
                 .active_mailbox_blocked(MAX_PENDING_INDEX_ENTRIES)
                 || self.active_index_handoff_pending();
-            let Some(arbitrated) =
+            let Some(mut arbitrated) =
                 mailbox_arbitrator.try_next(&mut self.shell.indexing, active_mailbox_blocked)
             else {
                 // While the UI ingests the current batch the producer can refill
@@ -1538,16 +1551,51 @@ impl FlistWalkerApp {
                 self.shell.indexing.deferred_response = Some(arbitrated.response);
                 break;
             }
-            let effect = IndexResponseApplicationOwner::new(self).apply(RoutedIndexResponse {
-                route,
-                response: arbitrated.response,
-                #[cfg(test)]
-                active_mailbox_blocked,
-                #[cfg(test)]
-                from_shared_response_queue: arbitrated.from_shared_response_queue,
-            });
+            // Never let a prepared batch overtake a legacy backlog. If routing,
+            // filters or available budget changed, replay the original rows.
+            let mut rejected = Vec::new();
+            let effect = match (route, arbitrated.prepared, &mut arbitrated.response) {
+                (
+                    IndexResponseRoute::Active,
+                    Some(prepared),
+                    IndexResponse::Batch { entries, .. },
+                ) if entries.len() <= entries_left && prepared.applicable(self, entries.len()) => {
+                    self.shell.indexing.build.try_join_search_prefix();
+                    self.reserve_filelist_capacity(request_id);
+                    entries_left -= entries.len();
+                    prepared.append(self, std::mem::take(entries));
+                    super::index_response_effects::IndexResponseApplicationEffect::continue_after_message(true)
+                }
+                (
+                    IndexResponseRoute::Stale,
+                    Some(prepared),
+                    IndexResponse::Batch { entries, .. },
+                ) => {
+                    self.discard_filelist_index_completion_notice(request_id);
+                    if !self.retire_index_batch(std::mem::take(entries), prepared.visible) {
+                        break;
+                    }
+                    super::index_response_effects::IndexResponseApplicationEffect::continue_after_message(false)
+                }
+                (_, prepared, _) => {
+                    if let Some(batch) = prepared {
+                        rejected = batch.visible;
+                    }
+                    IndexResponseApplicationOwner::new(self).apply(RoutedIndexResponse {
+                        route,
+                        response: arbitrated.response,
+                        #[cfg(test)]
+                        active_mailbox_blocked,
+                        #[cfg(test)]
+                        from_shared_response_queue: arbitrated.from_shared_response_queue,
+                    })
+                }
+            };
             processed = processed.saturating_add(effect.processed_messages);
             has_index_progress |= effect.index_progress;
+            if !rejected.is_empty() && !self.retire_index_batch(Vec::new(), rejected) {
+                break;
+            }
 
             #[cfg(test)]
             if effect.priority_routed {
@@ -1561,6 +1609,7 @@ impl FlistWalkerApp {
             }
 
             if effect.control == IndexResponseLoopControl::Break
+                || entries_left == 0
                 || processed >= MAX_MESSAGES_PER_FRAME
                 || frame_start.elapsed() >= frame_budget
             {
@@ -1618,6 +1667,11 @@ impl FlistWalkerApp {
             self.shell.indexing.build.pending_entries.clear();
             self.shell.indexing.pending_entries_request_id = Some(request_id);
         }
+        self.reserve_filelist_capacity(request_id);
+        self.shell.indexing.build.pending_entries.extend(entries);
+    }
+
+    fn reserve_filelist_capacity(&mut self, request_id: u64) {
         // Only reserve uninitialized storage on the first active batch.
         // No path is copied and no estimated count enters status or results.
         let indexing = &mut self.shell.indexing;
@@ -1637,7 +1691,6 @@ impl FlistWalkerApp {
                 let _ = indexing.build.index.entries.try_reserve_exact(rows);
             }
         }
-        indexing.build.pending_entries.extend(entries);
     }
 
     fn ingest_ordered_index_entry(
@@ -1844,7 +1897,7 @@ impl FlistWalkerApp {
         processed > 0 || owner_retired
     }
 
-    fn should_track_incremental_filtered_entries(&self) -> bool {
+    pub(super) fn should_track_incremental_filtered_entries(&self) -> bool {
         (!self.shell.indexing.build.live_results_only
             && !self.shell.runtime.query_state.query.trim().is_empty())
             || !self.shell.runtime.include_files

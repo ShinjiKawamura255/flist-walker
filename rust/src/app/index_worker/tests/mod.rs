@@ -82,6 +82,7 @@ fn tc_206_full_mailbox_publish_stops_when_generation_is_superseded() {
         .expect("fill mailbox data lane");
     let latest_request_ids = Arc::new(Mutex::new(HashMap::from([(tab_id, request_id)])));
     let sink = MailboxResponseSink {
+        filelist: Default::default(),
         root: PathBuf::from("/tmp/mailbox-test"),
         request_id,
         tab_id,
@@ -2632,6 +2633,7 @@ fn tc_235_process_sink_keeps_child_freshness_without_parent_probe() {
         FileObservation::Unavailable,
     ));
     let sink = MailboxResponseSink {
+        filelist: Default::default(),
         request_id: 230,
         tab_id: 1,
         root,

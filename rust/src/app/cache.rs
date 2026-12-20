@@ -269,7 +269,6 @@ pub(super) struct KindHints {
     // Allocate the directory only for tabs that actually receive hints.
     rows: Vec<nohash_hasher::IntMap<u64, u32>>,
     count: usize,
-    hash: std::hash::RandomState,
 }
 impl KindHints {
     // Reuse the randomized digest directly in each map. Select the shard
@@ -286,17 +285,24 @@ impl KindHints {
         self.count
     }
     pub(super) fn observe(&mut self, path: &Path, row: usize, kind: EntryKind) {
-        use std::hash::BuildHasher;
         if !kind.needs_resolution() {
             self.has_resolved |= kind.is_dir.is_some();
             return;
         }
         self.filterable |= kind.snapshot_is_dir().is_some();
+        self.insert_key(Self::key(path), row);
+    }
+    pub(super) fn key(path: &Path) -> u64 {
+        use std::hash::BuildHasher;
+        static HASH: std::sync::LazyLock<std::hash::RandomState> =
+            std::sync::LazyLock::new(Default::default);
+        HASH.hash_one(path)
+    }
+    pub(super) fn insert_key(&mut self, key: u64, row: usize) {
         if let Ok(i) = u32::try_from(row) {
             if self.rows.is_empty() {
                 self.rows.resize_with(256, Default::default);
             }
-            let key = self.hash.hash_one(path);
             if self.rows[Self::shard(key)].insert(key, i).is_none() {
                 self.count += 1;
             }
@@ -311,8 +317,7 @@ impl KindHints {
         prefix: &[crate::entry::Entry],
         entries: &[crate::entry::Entry],
     ) -> Option<EntryKind> {
-        use std::hash::BuildHasher;
-        let key = self.hash.hash_one(path);
+        let key = Self::key(path);
         let i = *self.rows.get(Self::shard(key))?.get(&key)? as usize;
         let entry = if i < prefix.len() {
             &prefix[i]

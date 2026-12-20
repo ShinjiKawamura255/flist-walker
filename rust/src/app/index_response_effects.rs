@@ -28,7 +28,7 @@ pub(super) struct IndexResponseApplicationEffect {
 }
 
 impl IndexResponseApplicationEffect {
-    const fn continue_after_message(index_progress: bool) -> Self {
+    pub(super) const fn continue_after_message(index_progress: bool) -> Self {
         Self {
             processed_messages: 1,
             index_progress,

@@ -472,3 +472,310 @@ fn tc_206_cache_capacity_reserves_only_for_the_active_generation_without_countin
         "replacement inherited the parent allocation"
     );
 }
+
+fn prepared_request(name: &str) -> (FlistWalkerApp, IndexRequest, Arc<IndexResponseMailbox>) {
+    let root = test_root(name);
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    reset_index_request_state_for_test(&mut app);
+    app.shell.runtime.use_filelist = true;
+    app.shell.runtime.include_files = true;
+    app.shell.runtime.include_dirs = true;
+    app.shell.runtime.ignore_case = true;
+    app.shell.ui.ignore_list_enabled = true;
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["hidden".into()].into());
+    app.request_index_refresh();
+    let req = rx.try_recv().unwrap();
+    let request_id = req.request_id;
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&request_id].clone();
+    (app, req, mailbox)
+}
+
+// The worker must prepare candidates before the first UI poll. A successful
+// admission transfers the actual path buffers, not a second UI-built copy.
+#[test]
+fn tc_151_prepared_filelist_batches_follow_the_active_policy() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-prepared-candidates");
+    let request_id = req.request_id;
+    let root = req.root.clone();
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    let source = IndexSource::FileList(root.join("FileList.txt"));
+    send(IndexResponse::Started {
+        request_id,
+        source: source.clone(),
+    })
+    .unwrap();
+    mailbox.record_cache_rows(6).unwrap();
+    let batch = || IndexResponse::Batch {
+        request_id,
+        entries: [("first", 1), ("HIDDEN", 1), ("last", 2)]
+            .into_iter()
+            .map(|(s, k)| IndexEntry {
+                path: root.join(s),
+                kind: EntryKind::filelist_hint(k).unwrap(),
+                kind_known: false,
+            })
+            .collect(),
+    };
+    send(batch()).unwrap();
+    let path_ptr = mailbox
+        .first_prepared_path_for_test()
+        .expect("worker-built visible path");
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.live_len(), 3);
+    assert_eq!(build.filtered_len(), 2);
+    assert_eq!(
+        build
+            .filtered_entry(0)
+            .path
+            .as_os_str()
+            .as_encoded_bytes()
+            .as_ptr(),
+        path_ptr
+    );
+    assert_eq!(
+        build
+            .entry_kind_cache
+            .hints
+            .get(&root.join("last"), &build.index.entries),
+        EntryKind::filelist_hint(2)
+    );
+    assert!(app.incremental_entry_filter_current());
+    send(batch()).unwrap();
+    assert!(mailbox.first_prepared_path_for_test().is_some());
+    app.shell.runtime.ignore_case = false;
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.live_len(), 6);
+    assert_eq!(
+        build.filtered_entry(build.filtered_len() - 2).path,
+        root.join("HIDDEN")
+    );
+    assert_eq!(
+        build.filtered_entry(build.filtered_len() - 1).path,
+        root.join("last")
+    );
+    assert_eq!(build.entry_kind_cache.hints.len(), 3);
+    send(IndexResponse::Finished { request_id, source }).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.indexing.pending_request_id.is_some() || app.active_entry_filter_pending() {
+        assert!(Instant::now() < deadline, "final filter did not settle");
+        app.poll_active_entry_filter();
+        app.poll_index_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.all_entries.len(), 6);
+    assert_eq!(app.shell.runtime.entries.len(), 6);
+}
+
+#[test]
+fn tc_151_prepared_filelist_preserves_directory_probes_and_duplicate_order() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-link-probe");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    let path = req.root.join("link");
+    for kind in [EntryKind::filelist_hint(1).unwrap(), EntryKind::link(true)] {
+        send(IndexResponse::Batch {
+            request_id,
+            entries: vec![IndexEntry {
+                path: path.clone(),
+                kind,
+                kind_known: false,
+            }],
+        })
+        .unwrap();
+    }
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    let b = &app.shell.indexing.build;
+    assert_eq!(b.live_entry(1).kind, Some(EntryKind::link_unknown()));
+    assert_eq!(
+        b.entry_kind_cache.hints.get(&path, &b.index.entries),
+        Some(EntryKind::link_unknown())
+    );
+    assert_eq!(b.entry_kind_cache.get(&path), None);
+}
+
+#[test]
+fn tc_151_prepared_filelist_cannot_overtake_a_pending_batch_or_survive_refresh() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-prepared-order");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    let source = IndexSource::FileList(req.root.join("FileList.txt"));
+    send(IndexResponse::Started {
+        request_id,
+        source: source.clone(),
+    })
+    .unwrap();
+    let row = |s: &str| IndexEntry {
+        path: req.root.join(s),
+        kind: EntryKind::filelist_hint(1).unwrap(),
+        kind_known: false,
+    };
+    app.queue_index_batch(request_id, vec![row("pending")]);
+    send(IndexResponse::Batch {
+        request_id,
+        entries: vec![row("new")],
+    })
+    .unwrap();
+    assert!(mailbox.first_prepared_path_for_test().is_some());
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    let b = &app.shell.indexing.build;
+    assert_eq!(b.live_len(), 2);
+    assert_eq!(b.filtered_entry(0).path, req.root.join("pending"));
+    assert_eq!(b.filtered_entry(1).path, req.root.join("new"));
+    send(IndexResponse::Batch {
+        request_id,
+        entries: vec![row("superseded")],
+    })
+    .unwrap();
+    assert!(mailbox.first_prepared_path_for_test().is_some());
+    send(IndexResponse::Finished { request_id, source }).unwrap();
+    let (tx, _rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.request_index_refresh();
+    let current = app.shell.indexing.pending_request_id.unwrap();
+    assert_ne!(current, request_id);
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    assert_eq!(app.shell.indexing.pending_request_id, Some(current));
+    assert_eq!(app.shell.indexing.build.live_len(), 0);
+    assert_eq!(app.shell.indexing.build.filtered_len(), 0);
+}
+
+#[test]
+fn tc_151_prepared_filelist_retires_stale_candidates_with_original_rows_on_full() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-prepared-retirement");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    send(IndexResponse::Batch {
+        request_id,
+        entries: vec![IndexEntry {
+            path: req.root.join("candidate"),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        }],
+    })
+    .unwrap();
+    let ptr = mailbox.first_prepared_path_for_test().unwrap();
+    app.shell.indexing.superseded_request_ids.insert(request_id);
+    app.shell.tabs.pause_resource_reclaimer();
+    for i in 0..TAB_RESOURCE_RECLAIMER_CAPACITY {
+        let mut tab = app.capture_active_tab_state(4200 + i as u64);
+        tab.result_state.committed.all_entries = Arc::new(vec![file_entry(req.root.join("held"))]);
+        app.shell
+            .tabs
+            .retire_tab_resources_for_test(tab.take_heavy_resources())
+            .unwrap();
+    }
+    let _guard = lock_reclaim_drop_observer_for_test();
+    let (tx, rx) = mpsc::channel();
+    set_reclaim_drop_observer(Some(tx));
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    set_reclaim_drop_observer(None);
+    assert_eq!(app.shell.indexing.build.live_len(), 0);
+    let (_, held) = app
+        .shell
+        .indexing
+        .pending_stale_build_reclaim
+        .as_mut()
+        .expect("full reclaimer");
+    let (raw, visible) = held.rejected_rows_for_test();
+    assert_eq!(raw.len(), 1);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].path.as_os_str().as_encoded_bytes().as_ptr(), ptr);
+    assert!(rx.try_recv().is_err());
+    app.shell.tabs.resume_resource_reclaimer();
+    assert!(app.retry_pending_stale_build_reclaim());
+    assert!(app.shell.indexing.pending_stale_build_reclaim.is_none());
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "flistwalker-tab-reclaimer"
+    );
+}
+
+#[test]
+fn tc_151_prepared_filelist_cancels_before_filtering_a_superseded_batch() {
+    let (app, req, mailbox) = prepared_request("tc-151-prepared-cancel");
+    let request_id = req.request_id;
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        shutdown.clone(),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    shutdown.store(true, std::sync::atomic::Ordering::Release);
+    assert!(send(IndexResponse::Batch {
+        request_id,
+        entries: vec![IndexEntry {
+            path: req.root.join("candidate"),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false
+        }]
+    })
+    .is_err());
+    assert!(matches!(
+        mailbox.try_recv(),
+        Some(IndexResponse::Started { .. })
+    ));
+    assert!(mailbox.try_recv().is_none());
+}
+
+#[test]
+fn tc_151_prepared_filelist_discards_partial_candidates_on_mid_batch_cancel() {
+    let (_app, req, mailbox) = prepared_request("tc-151-prepared-partial");
+    let builder = crate::app::index_mailbox::FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let rows = vec![
+        IndexEntry {
+            path: req.root.join("candidate"),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        };
+        1024
+    ];
+    let checks = std::cell::Cell::new(0);
+    let result = builder.prepare(&rows, || {
+        checks.set(checks.get() + 1);
+        checks.get() == 1
+    });
+    assert!(result.is_err());
+    assert_eq!(checks.get(), 2);
+    let retry = builder.prepare(&rows, || true).unwrap().unwrap();
+    assert_eq!(retry.visible.len(), rows.len());
+}
