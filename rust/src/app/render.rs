@@ -767,10 +767,13 @@ impl FlistWalkerApp {
             || self.settings_commit_in_progress()
             || (self.shell.ui.persistence.saving() && self.shell.ui.persistence.error().is_none())
             || self.active_entry_filter_pending()
-            || self.background_tab_async_in_progress()
+            || self.background_tab_needs_polling()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else if self.shell.search.in_progress() || self.shell.worker_bus.sort.in_progress {
+        } else if self.shell.search.in_progress()
+            || self.shell.worker_bus.sort.in_progress
+            || self.shell.tabs.has_pending_sort_routes()
+        {
             // egui subtracts predicted_dt. Leave a real fallback timer so an
             // immediate completion can advance it, even on a 60 Hz display.
             let predicted = ctx.input(|i| {

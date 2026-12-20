@@ -1580,7 +1580,7 @@ pub(in crate::app) fn spawn_sort_metadata_worker_with(
             }
             if !shutdown.load(Ordering::Acquire) {
                 if let Some(wake) = repaint.upgrade() {
-                    wake.published(req.request_id);
+                    wake.sort_published(&req.route);
                 }
             }
         }

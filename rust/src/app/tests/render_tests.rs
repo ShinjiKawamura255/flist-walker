@@ -3144,14 +3144,17 @@ fn result_repaint_ignores_superseded_and_inactive_ids_and_coalesces_completions(
     let tab = app.current_tab_id();
     let (old, _) = app.shell.search.begin_active_request(tab);
     let (search, _) = app.shell.search.begin_active_request(tab);
+    let old_sort = app.shell.worker_bus.sort.begin_request();
+    let stale = app.bind_sort_request_to_tab(old_sort, tab.unwrap());
     let sort = app.shell.worker_bus.sort.begin_request();
+    let route = app.bind_sort_request_to_tab(sort, tab.unwrap());
     app.shell.search.repaint.published(old);
     assert!(wake.try_recv().is_err());
 
     app.create_new_tab();
     assert_ne!(app.current_tab_id(), tab);
     app.shell.search.repaint.published(search);
-    app.shell.worker_bus.sort.repaint.published(sort);
+    app.shell.worker_bus.sort.repaint.sort_published(&stale);
     assert!(wake.try_recv().is_err());
 
     app.switch_to_tab_index(0);
@@ -3159,7 +3162,7 @@ fn result_repaint_ignores_superseded_and_inactive_ids_and_coalesces_completions(
     assert_eq!(app.shell.search.pending_request_id(), Some(search));
     assert_eq!(app.shell.worker_bus.sort.pending_request_id, Some(sort));
     app.shell.search.repaint.published(search);
-    app.shell.worker_bus.sort.repaint.published(sort);
+    app.shell.worker_bus.sort.repaint.sort_published(&route);
     assert_eq!(wake.try_recv().unwrap(), egui::ViewportId::ROOT);
     assert!(wake.try_recv().is_err());
 }
@@ -3186,4 +3189,97 @@ fn result_repaint_keeps_a_fallback_timer_without_spinning_at_60_hz() {
     app.shell.search.clear_active_request_state();
     app.shell.search.repaint.published(id);
     assert!(wake.try_recv().is_err());
+}
+
+#[test]
+fn result_repaint_background_sort_wakes_root_and_keeps_active_selection() {
+    let (mut app, _ctx, wake) = result_repaint_fixture("background-sort-wake");
+    let bg = app.current_tab_id().unwrap();
+    app.create_new_tab();
+    let active = app.current_tab_id();
+    let path = app.shell.runtime.root.join("visible");
+    app.replace_results_snapshot(vec![(path.clone(), 1.0)], false);
+    let other = app.shell.runtime.root.join("other");
+    let state = &mut app.shell.tabs.get_mut(0).unwrap().result_state;
+    state.committed.base_results = vec![(other.clone(), 1.0)];
+    state.result_sort_mode = ResultSortMode::SizeDesc;
+    assert!(
+        crate::app::result_reducer::request_background_sort_metadata(
+            &mut app,
+            bg,
+            ResultSortMode::SizeDesc,
+            vec![other.clone()],
+            Some(51),
+        )
+    );
+    assert_eq!(
+        wake.recv_timeout(Duration::from_secs(2))
+            .expect("background sort did not wake GUI"),
+        egui::ViewportId::ROOT
+    );
+    app.poll_sort_response();
+    let bg = &app.shell.tabs.get(0).unwrap().result_state;
+    assert!(!bg.sort_in_progress);
+    assert_eq!(bg.committed.results[0].0, other);
+    assert_eq!(bg.committed.total_match_count, 51);
+    assert_eq!(app.current_tab_id(), active);
+    assert_eq!(app.shell.runtime.results[0].0, path);
+}
+
+#[test]
+fn result_repaint_background_sort_wait_keeps_fallback_and_yield_reschedules() {
+    let (mut app, ctx, wake) = result_repaint_fixture("background-sort-fallback");
+    let bg = app.current_tab_id().unwrap();
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    let path = app.shell.runtime.root.join("other");
+    let state = &mut app.shell.tabs.get_mut(0).unwrap().result_state;
+    state.committed.base_results = vec![(path.clone(), 1.0)];
+    state.result_sort_mode = ResultSortMode::SizeDesc;
+    let (tx, requests) = mpsc::channel();
+    let (replies, rx) = mpsc::channel();
+    app.shell.worker_bus.sort.tx = tx;
+    app.shell.worker_bus.sort.rx = rx;
+    assert!(
+        crate::app::result_reducer::request_background_sort_metadata(
+            &mut app,
+            bg,
+            ResultSortMode::SizeDesc,
+            vec![path.clone()],
+            Some(51),
+        )
+    );
+    let req = requests.try_recv().unwrap();
+    // An empty poll must not turn a slow filesystem into a busy loop.
+    app.poll_sort_response();
+    let output = ctx.run_ui(
+        egui::RawInput {
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        },
+        |ui| app.schedule_frame_repaint(ui.ctx()),
+    );
+    assert_eq!(
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::from_millis(16)
+    );
+    assert!(wake.try_recv().is_err());
+    // A coalesced notification can cover more than a single poll's budget.
+    for offset in (0..=8).rev() {
+        replies
+            .send(SortMetadataResponse {
+                request_id: req.request_id + offset,
+                mode: req.mode,
+                entries: vec![(path.clone(), SortMetadata::default())],
+            })
+            .unwrap();
+    }
+    app.poll_sort_response();
+    assert!(app.shell.tabs.get(0).unwrap().result_state.sort_in_progress);
+    assert_eq!(wake.try_recv().unwrap(), egui::ViewportId::ROOT);
+    for _ in 0..8 {
+        app.poll_sort_response();
+    }
+    assert!(!app.shell.tabs.get(0).unwrap().result_state.sort_in_progress);
+    assert_eq!(app.sort_request_tab(req.request_id), None);
 }

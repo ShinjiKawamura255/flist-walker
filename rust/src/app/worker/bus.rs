@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, OnceLock, RwLock};
 
-/// One visible request per worker. Repaints are hints only; response routing
-/// and selection validation stay on the GUI thread.
+/// Search watches the visible request. Shown sorts already have a live route
+/// per tab. Repaints carry no payload; the GUI still validates each reply.
 #[derive(Default)]
 pub(in crate::app) struct ResultRepaint {
     context: OnceLock<egui::Context>,
@@ -32,10 +32,21 @@ impl ResultRepaint {
 
     pub(in crate::app) fn published(&self, id: u64) {
         if self.visible.load(Ordering::Acquire) == id {
-            if let Some(ctx) = self.context.get() {
-                // egui coalesces immediate requests for the same viewport.
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
-            }
+            self.request_frame();
+        }
+    }
+
+    pub(in crate::app) fn sort_published(&self, route: &std::sync::Weak<()>) {
+        // Recheck after send: a tab can be closed, superseded or already settled.
+        if route.strong_count() != 0 {
+            self.request_frame();
+        }
+    }
+
+    pub(in crate::app) fn request_frame(&self) {
+        if let Some(ctx) = self.context.get() {
+            // egui coalesces immediate requests for the same viewport.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 }
@@ -235,17 +246,14 @@ pub(in crate::app) struct SortWorkerBus {
 impl SortWorkerBus {
     pub(in crate::app) fn begin_request(&mut self) -> u64 {
         self.pending_total_match_count = None;
-        let id = begin_request(
+        begin_request(
             &mut self.next_request_id,
             &mut self.pending_request_id,
             &mut self.in_progress,
-        );
-        self.repaint.watch(Some(id));
-        id
+        )
     }
 
     pub(in crate::app) fn clear_request(&mut self) {
-        self.repaint.watch(None);
         clear_request(&mut self.pending_request_id, &mut self.in_progress);
         self.pending_total_match_count = None;
     }

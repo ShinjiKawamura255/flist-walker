@@ -2060,15 +2060,14 @@ impl FlistWalkerApp {
         Self::tab_root_label(&tab.root)
     }
 
-    pub(super) fn background_tab_async_in_progress(&self) -> bool {
+    pub(super) fn background_tab_needs_polling(&self) -> bool {
         self.shell.tabs.iter().enumerate().any(|(index, tab)| {
             index != self.shell.tabs.active_tab_index()
                 && (tab.search_in_progress
                     || tab.preview_in_progress
                     || tab.action_in_progress
                     || tab.index_state.index_in_progress
-                    || tab.index_state.pending_index_finish.is_some()
-                    || tab.result_state.sort_in_progress)
+                    || tab.index_state.pending_index_finish.is_some())
         })
     }
 
