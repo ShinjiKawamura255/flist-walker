@@ -129,23 +129,14 @@ fn tc_151_query_after_live_empty_results_prepares_current_candidates() {
             .expect("search resumes without another index batch");
         assert_eq!(request.entries.len(), 2048, "mode={mode}");
         if mode != 0 {
+            let shared = app.shell.indexing.build.filtered_prefix.as_ref().unwrap();
+            assert!(Arc::ptr_eq(shared, &request.entries));
             assert_eq!(
-                app.shell
-                    .indexing
-                    .build
-                    .incremental_filtered_entries
-                    .as_ptr(),
+                shared.as_ptr(),
                 incremental_ptr,
                 "proven membership owner must be reused"
             );
-            assert_eq!(
-                app.shell
-                    .indexing
-                    .build
-                    .incremental_filtered_entries
-                    .capacity(),
-                incremental_capacity
-            );
+            assert_eq!(shared.capacity(), incremental_capacity);
         }
         assert_eq!(request.query, if all_matches { "" } else { "file" });
         assert_eq!(request.sort_scope, app.shell.runtime.result_sort_scope);
@@ -835,7 +826,9 @@ fn tc_151_partial_incremental_reuse_cancel_keeps_filtered_subset() {
         .incremental_filtered_entries
         .as_ptr();
     app.shell.runtime.query_state.query = "file".into();
-    app.update_results();
+    // Exercise the bounded preparation path explicitly. Query edits
+    // can now dispatch the original filtered allocation directly.
+    app.request_active_entry_filter(false);
     app.poll_active_entry_filter_with_budget(Duration::from_secs(1));
     assert!(app.active_entry_filter_pending());
     app.clear_query_and_selection();
@@ -895,7 +888,9 @@ fn tc_151_incremental_reuse_publication_backpressure_preserves_both_owners() {
         let (tx, rx) = mpsc::channel();
         app.shell.search.tx = tx;
         app.shell.runtime.query_state.query = "file".into();
-        app.update_results();
+        // Exercise the bounded preparation path explicitly. Query edits
+        // can now dispatch the original filtered allocation directly.
+        app.request_active_entry_filter(false);
         for _ in 0..3 {
             app.poll_active_entry_filter_with_budget(Duration::from_secs(1));
             assert!(app.active_entry_filter_pending());
@@ -943,7 +938,9 @@ fn tc_151_incremental_reuse_kind_revision_restarts_with_new_membership() {
     let (tx, rx) = mpsc::channel();
     app.shell.search.tx = tx;
     app.shell.runtime.query_state.query = "file".into();
-    app.update_results();
+    // Exercise the bounded preparation path explicitly. Query edits
+    // can now dispatch the original filtered allocation directly.
+    app.request_active_entry_filter(false);
     app.poll_active_entry_filter_with_budget(Duration::from_secs(1));
     assert!(app.active_entry_filter_pending());
     let changed = root.join("file-0.txt");
@@ -1471,4 +1468,145 @@ fn tc_151_committed_ignore_preserves_allocation_weight_until_retirement() {
         thread::yield_now();
     }
     assert_eq!(app.shell.runtime.total_match_count, 0);
+}
+
+#[test]
+fn tc_151_lend_current_membership_and_retry_after_reader_releases() {
+    for mode in [2, 1, 0] {
+        let (mut app, root, id) = restored_index_app(mode);
+        app.clear_query_and_selection();
+        ingest_files(&mut app, &root, id, 40_000);
+        app.apply_incremental_empty_query_results();
+        let build = &app.shell.indexing.build;
+        let ptr = if mode == 0 {
+            build.index.entries.as_ptr()
+        } else {
+            build.incremental_filtered_entries.as_ptr()
+        };
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "file".into();
+        app.update_results();
+        let held = rx.try_recv().expect("share filtered rows on the edit");
+        assert_eq!(held.entries.as_ptr(), ptr);
+        app.queue_index_batch(
+            id,
+            ["hidden", "needle"]
+                .map(|name| IndexEntry {
+                    path: root.join(name),
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                })
+                .to_vec(),
+        );
+        assert!(app.drain_queued_index_entries(id, 2));
+        app.shell.runtime.query_state.query = "needle".into();
+        app.update_results();
+        assert!(held.cancel.load(std::sync::atomic::Ordering::Acquire));
+        drop(held);
+        app.poll_active_entry_filter();
+        let current = rx
+            .try_recv()
+            .expect("retry before scanning a frame of rows");
+        let expected = if mode == 2 { 40_001 } else { 40_002 };
+        assert_eq!(current.entries.len(), expected);
+        assert_eq!(current.entries.last().unwrap().path(), root.join("needle"));
+        app.clear_query_and_selection();
+        assert_eq!(app.shell.runtime.total_match_count, expected);
+        assert_eq!(app.shell.runtime.results[0].0, root.join("file-0.txt"));
+    }
+}
+
+#[test]
+fn tc_151_edit_while_terminal_waits_for_reader_uses_final_membership() {
+    for mode in [0, 2] {
+        let (mut app, root, id) = restored_index_app(mode);
+        app.clear_query_and_selection();
+        ingest_files(&mut app, &root, id, 2048);
+        app.apply_incremental_empty_query_results();
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "file".into();
+        app.update_results();
+        let held = rx.try_recv().unwrap();
+        ingest_files(&mut app, &root, id, 2);
+        app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        });
+        app.shell.indexing.in_progress = false;
+        assert!(!app.try_finish_active_index_after_pending_drain());
+        app.shell.runtime.query_state.query = "latest".into();
+        app.update_results();
+        assert!(held.cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            rx.try_recv().is_err(),
+            "must not query the previous committed snapshot"
+        );
+        assert!(!app.row_activation_enabled());
+        assert!(!app.selection_activation_enabled());
+        drop(held);
+        assert!(app.try_finish_active_index_after_pending_drain());
+        let req = rx.try_recv().unwrap();
+        assert_eq!(req.entries.len(), 2050);
+        assert_eq!(req.query, "latest");
+        assert!(rx.try_recv().is_err());
+        assert!(!app.row_activation_enabled());
+        let (response_tx, response_rx) = mpsc::channel();
+        app.shell.search.rx = response_rx;
+        response_tx
+            .send(SearchResponse {
+                request_id: req.request_id,
+                results: vec![(root.join("latest"), 1.0)],
+                total_match_count: 1,
+                sort_mode: ResultSortMode::Score,
+                sort_scope: ResultSortScope::ShownResults,
+                error: None,
+            })
+            .unwrap();
+        app.poll_search_response();
+        assert_eq!(app.shell.runtime.results[0].0, root.join("latest"));
+        assert!(app.row_activation_enabled());
+        assert!(app.selection_activation_enabled());
+    }
+}
+
+#[test]
+fn tc_151_stopping_deferred_search_keeps_previous_rows_guarded() {
+    for background in [false, true] {
+        let (mut app, root, id) = restored_index_app(2);
+        app.clear_query_and_selection();
+        ingest_files(&mut app, &root, id, 2048);
+        app.apply_incremental_empty_query_results();
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "file".into();
+        app.update_results();
+        let _held = rx.try_recv().unwrap();
+        app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        });
+        app.shell.indexing.in_progress = false;
+        app.shell.runtime.query_state.query = "latest".into();
+        app.update_results();
+        assert!(!app.row_activation_enabled());
+        if background {
+            app.create_new_tab();
+            assert_eq!(app.shell.tabs.active_tab_index(), 1);
+        }
+        app.shell.tabs.disconnect_resource_reclaimer();
+        app.stop_all_indexing();
+        if background {
+            let tab = app.shell.tabs.get(0).unwrap();
+            assert!(tab.index_state.pending_index_finish.is_none());
+            assert!(tab.query_state.activation_index_floor > id);
+        } else {
+            assert!(app.shell.indexing.pending_finish.is_none());
+            assert!(!app.row_activation_enabled());
+            app.restart_current_index();
+            assert!(!app.row_activation_enabled());
+        }
+        app.shell.tabs.resume_resource_reclaimer();
+    }
 }

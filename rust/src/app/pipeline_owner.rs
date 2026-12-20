@@ -33,6 +33,18 @@ impl<'a> PipelineOwner<'a> {
         if self.app.active_entry_filter_pending() {
             return;
         }
+        // Finished can precede the last batch or return of a lent prefix.
+        // The terminal publisher will dispatch the latest query once the
+        // live membership is installed. runtime.entries is still last-good.
+        if self.app.shell.indexing.pending_finish.is_some()
+            && self.app.shell.indexing.build.live_results_only
+            && !self.app.collecting_filelist_only()
+        {
+            self.app.shell.search.clear_active_request_state();
+            self.app.clear_active_sort_request();
+            self.app.shell.indexing.search_resume_pending = true;
+            return;
+        }
         let mut live_entries = None;
         let index = &self.app.shell.indexing;
         let runtime = &self.app.shell.runtime;
@@ -46,18 +58,25 @@ impl<'a> PipelineOwner<'a> {
             && index.build.live_len() != 0
             && (index.build.live_results_only
                 || !self.app.incremental_entry_filter_current()
-                || index.build.incremental_filtered_entries.len() != index.last_search_snapshot_len)
+                || index.build.filtered_len() != index.last_search_snapshot_len)
             && super::result_policy::needs_search_worker(
                 &runtime.query_state.query,
                 runtime.result_sort_mode,
                 runtime.result_sort_scope,
             )
         {
-            if !filtered {
-                live_entries = self.app.shell.indexing.build.lend_search_entries();
-            }
-            let Some(entries) = &live_entries else {
+            if filtered && !self.app.incremental_entry_filter_current() {
                 self.app.request_active_entry_filter(false);
+                return;
+            }
+            let build = &mut self.app.shell.indexing.build;
+            live_entries = if filtered {
+                build.lend_filtered_entries()
+            } else {
+                build.lend_search_entries()
+            };
+            let Some(entries) = &live_entries else {
+                self.app.retry_live_search_after_cancel();
                 return;
             };
             let index = &mut self.app.shell.indexing;
