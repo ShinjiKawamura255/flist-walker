@@ -59,7 +59,7 @@ Each automatic update checks all folders in parallel. Creating or updating a lis
 
 Set `Interval (hours)` to 1–8760 and select `Apply` to save the interval locally. Until then, the list’s existing `UpdateInterval` applies. A new list defaults to **1 hour locally** or **24 hours on remote or unidentified storage**.
 
-The leading comments in `FileList.txt` identify a managed list and provide its default interval. They cannot enable scheduling on another PC by themselves. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Keep curated and nested lists manual.
+The leading comments in `FileList.txt` identify a managed list and provide its default interval. They cannot enable scheduling on another PC by themselves. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Leave automatic updates off for a list whose entries you select by hand.
 
 If another update holds the lock, the interval you entered stays in the editor while the list is unchanged. Press `Apply` again when the other update finishes.
 
@@ -74,7 +74,9 @@ Select `Check FileList settings` to check the settings without closing the menu.
 
 During a scan the writer renews `.filelist-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A complete check without changes records `.filelist-auto.checked`.
 
-Automatic updates check the parent folders for other FileLists. If a writer cannot list a parent folder or finds a FileList there, it leaves both the list and the check time unchanged. You can still search and recreate the list manually.
+Parent and child lists can update independently. Scheduled updates and `Update Now` write only the selected folder’s list. When a referenced child `FileList.txt` or `filelist.txt` is newer than the parent’s baseline, search uses the child’s entries for that folder. Updating the parent preserves that baseline. Recreating it with `Create File List` resets the baseline to the new save time.
+
+If a preferred child list cannot be read, scheduled and manual partial updates warn you and keep the parent’s previous rows for that folder. Other folders still update. The next scan checks the child again.
 
 Use the same version on all PCs that update a FileList. Older versions may include the new management files in the list. Existing legacy locks and check records are left in place.
 

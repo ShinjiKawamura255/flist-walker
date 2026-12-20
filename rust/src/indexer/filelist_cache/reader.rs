@@ -329,6 +329,7 @@ impl Cache {
             (ascii.is_some() || jp.is_some()) && (self.sections.is_none() || map.is_some());
         let (mut a_offset, mut j_offset) = (0, 0);
         let mut hit = Hit {
+            header: self.bytes[self.prefix.clone()].to_vec(),
             portable: self.external.is_some()
                 || (!self.prefix.is_empty() && self.sections.is_some()),
             text: String::with_capacity(if projected || matches!(mode, ReadMode::Kinds) {
@@ -683,6 +684,7 @@ fn read_frames(
             let portable = hit.portable;
             let parts = parallel::ordered(batch, |frame| {
                 let mut part = Hit {
+                    header: Vec::new(),
                     portable,
                     text: String::with_capacity(frame.block.len),
                     ranges: Vec::with_capacity(frame.block.count),
@@ -731,6 +733,7 @@ mod tests {
             r"parent\..\file.txt",
         ] {
             let mut hit = Hit {
+                header: Vec::new(),
                 portable: true,
                 text: String::new(),
                 ranges: Vec::new(),

@@ -151,7 +151,7 @@ Select the affected parts of the [use cases](testplan/validation-matrix.md#produ
 
 ### Scheduled FileList updates
 
-GSM-006 / UC-006. Use a dedicated writable root with no ancestor or nested FileList. Enable auto-update on this PC. Repeat with the root change check off. Keep one writer, the loaded tab selected and the machine awake. Record the saved or checked time, interval and due time. Document any clock acceleration and set a bounded observation window with room for the scan.
+GSM-006 / UC-006. Use a dedicated writable root. For a hierarchy check, put a list above the root and a newer child list below it. Include a child-only row and a disk-only sibling in that child folder. After a parent save and restart, verify that only the child-only row appears for that folder and that both other lists are untouched. Enable auto-update on this PC. Repeat with the root change check off. Keep one writer, the loaded tab selected and the machine awake. Record the saved or checked time, interval and due time. Document any clock acceleration and set a bounded observation window with room for the scan.
 
 1. Before the deadline, switch to another app and add a uniquely named matching file from outside the GUI. Leave the app idle through the deadline. Test obscured and minimized states separately where selected.
 2. **Before restoring focus**, use a read-only observer to verify the new row in the on-disk list. A scan that starts only on return fails this check. Then confirm the result is searchable without a manual refresh. On an unchanged cycle check that the verification record advances without replacing the list.

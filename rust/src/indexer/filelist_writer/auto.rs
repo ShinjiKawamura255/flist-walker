@@ -178,6 +178,8 @@ fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -
     let prior = target.prior.bytes.as_deref().unwrap_or_default();
     let mut policy = Policy::parse(prior);
     policy.partial = target.partial;
+    // Explicit recreation starts a fresh snapshot.
+    policy.hierarchy_base = None;
     ensure!(
         !policy.invalid,
         "Fix malformed FileList directives before enabling updates"
@@ -331,17 +333,25 @@ pub(crate) fn run(
     run_inspected(path, profile, action, Some(&root), cancel)
 }
 
-// Automatic refresh must not publish a new hierarchy or record a
-// successful check if an ancestor appeared while the share was scanned.
-fn check_ancestors(root: &Path) -> std::io::Result<()> {
-    for ancestor in root.ancestors().skip(1) {
-        if !find_all_filelists_in_directory(ancestor)?.is_empty() {
-            return Err(std::io::Error::other(
-                "Ancestor FileList detected. Use manual creation",
-            ));
-        }
+pub(in crate::indexer) fn is_directive(line: &str) -> bool {
+    policy::directive(line).is_some()
+}
+
+// Read only the bounded settings prefix, even when the rows came from a cache.
+pub(in crate::indexer) fn hierarchy_policy(
+    reader: impl Read,
+    modified: Option<SystemTime>,
+) -> std::io::Result<(Option<SystemTime>, bool)> {
+    let mut bytes = Vec::new();
+    reader.take(4100).read_to_end(&mut bytes)?;
+    let policy = Policy::parse(&bytes);
+    if policy.invalid {
+        return Ok((modified, false));
     }
-    Ok(())
+    Ok((
+        policy.baseline(modified),
+        policy.enabled || policy.hierarchy_base.is_some(),
+    ))
 }
 
 #[cfg(test)]
@@ -353,7 +363,14 @@ fn run_with(
     walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool) -> Result<refresh::Changes>,
 ) -> Result<Outcome> {
     let root = path.parent().context("Missing root")?.canonicalize()?;
-    run_checked(path, profile, action, Some(&root), cancel, walker)
+    run_checked(
+        path,
+        profile,
+        action,
+        Some(&root),
+        cancel,
+        |root, body, stop, _| walker(root, body, stop),
+    )
 }
 
 pub(crate) fn run_inspected(
@@ -370,7 +387,7 @@ pub(crate) fn run_inspected(
         action,
         inspected,
         cancel,
-        |root, body, stop| refresh::scan_mode(root, body, stop, full),
+        |root, body, stop, base| refresh::scan_mode(root, body, stop, full, base),
     )
 }
 
@@ -380,7 +397,7 @@ fn run_checked(
     action: Action,
     inspected: Option<&Path>,
     cancel: &impl Fn() -> bool,
-    walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool) -> Result<refresh::Changes>,
+    walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool, Option<SystemTime>) -> Result<refresh::Changes>,
 ) -> Result<Outcome> {
     ensure!(
         profile.is_absolute() && !cancel(),
@@ -493,6 +510,8 @@ fn run_checked(
     let body_text = std::str::from_utf8(body)?;
     let enabling = matches!(action, Action::Configure { enable: true, .. });
     let mut paths = 0;
+    let baseline = p.baseline(target.prior.modified);
+    let mut references_child = false;
     ensure!(
         !body_text.contains('\0'),
         "Invalid or misplaced FileList directive"
@@ -507,7 +526,17 @@ fn run_checked(
         );
         // Count only actual paths on opt-in. The merge checks its final count
         // after deletions, additions and any unreadable subtrees.
-        if enabling && crate::indexer::filelist_reader::entry_line(line).is_some() {
+        let Some(entry) = crate::indexer::filelist_reader::entry_line(line) else {
+            continue;
+        };
+        if !references_child {
+            let path = strip_wrapping_quotes(entry);
+            references_child = path.ends_with(".txt")
+                && path
+                    .rsplit_once(['/', '\\'])
+                    .is_some_and(|(_, name)| matches!(name, "FileList.txt" | "filelist.txt"));
+        }
+        if enabling {
             paths += 1;
             ensure!(
                 paths <= filelist_cache::MAX_ROWS,
@@ -550,6 +579,9 @@ fn run_checked(
             "Fix duplicate or malformed directives in the FileList"
         );
         activate = enable && !p.enabled;
+        if references_child {
+            p.hierarchy_base = baseline;
+        }
         target.content = p.render(&root, enable, original, body)?;
         message = if enable {
             "FileList auto-update enabled".into()
@@ -620,12 +652,11 @@ fn run_checked(
                     || (now && current.reviewed.is_some())),
             "Automatic update paused"
         );
-        check_ancestors(&root)?;
         ensure!(
             claim.current() && !cancel(),
             "FileList lease lost or canceled"
         );
-        let mut changes = walker(&root, body_text, &|| cancel() || claim.stopped())?;
+        let mut changes = walker(&root, body_text, &|| cancel() || claim.stopped(), baseline)?;
         ensure!(
             !cancel() && claim.current() && authorize(),
             "Update canceled or ownership changed"
@@ -653,7 +684,6 @@ fn run_checked(
                     format!("FWCHECK1{digest}").as_bytes(),
                     AtomicWriteMetadata::default(),
                     |_| {
-                        check_ancestors(&root)?;
                         check_root_selection(&target)?;
                         revalidate_filelist_target(&target)?;
                         if cancel()
@@ -669,7 +699,6 @@ fn run_checked(
                     },
                 )?;
             } else {
-                check_ancestors(&root)?;
                 check_root_selection(&target)?;
                 revalidate_filelist_target(&target)?;
                 ensure!(
@@ -718,13 +747,29 @@ fn run_checked(
             if let Some(report) = unsaved {
                 report.attach(&mut info);
             }
-            return finish(info, refreshed, &message);
+            // A child can change without changing a single parent row.
+            return finish(
+                info,
+                refreshed || changes.nested || references_child,
+                &message,
+            );
         }
         p.partial = !warnings.is_empty();
+        let add_base = p.hierarchy_base.is_none() && (changes.nested || references_child);
+        if add_base {
+            p.hierarchy_base = baseline;
+        }
         target.content = if p.enabled {
             p.render(&root, true, original, changes.body.as_bytes())?
         } else {
             let mut data = original[..original.len() - body.len()].to_vec();
+            if add_base {
+                p.append_base(&mut data)?;
+                ensure!(
+                    data.len() <= 4096 && data.len() + changes.body.len() <= LIMIT,
+                    "FileList hierarchy header exceeds update limit"
+                );
+            }
             data.extend_from_slice(changes.body.as_bytes());
             data
         };
@@ -766,7 +811,6 @@ fn run_checked(
                 |tmp| {
                     let committing = matches!(phase, FileListReplacementPhase::Commit);
                     if let Some((digest, checked)) = scan_check.as_ref().filter(|_| committing) {
-                        check_ancestors(&root)?;
                         // A replacement, like an unchanged scan, requires the
                         // same verified check record at publication time.
                         if last_check(&root, digest).ok() != Some(*checked) {
@@ -906,14 +950,11 @@ fn scan(root: &Path, cancel: &dyn Fn() -> bool) -> Result<Vec<String>> {
             {
                 return true;
             }
-            if path
-                .file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case("filelist.txt"))
+            if path.parent() == Some(root)
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("filelist.txt"))
             {
-                if path.parent() != Some(root) {
-                    problem = Some("Nested FileList detected");
-                    return false;
-                }
                 return true;
             }
             if classify_walker_entry(path, entry.file_type, true, true).is_none() {

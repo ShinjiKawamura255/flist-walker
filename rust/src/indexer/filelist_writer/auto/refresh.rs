@@ -17,6 +17,7 @@ const DELETE_LIMIT: usize = 10_000;
 #[derive(Default)]
 pub(in crate::indexer) struct Changes {
     pub(in crate::indexer) body: String,
+    pub(super) nested: bool,
     pub(in crate::indexer) removed: Vec<Range<usize>>,
     pub(in crate::indexer) added: usize,
     pub(in crate::indexer) kinds: Vec<u8>,
@@ -43,6 +44,7 @@ impl Budget {
 #[derive(Default)]
 pub(in crate::indexer) struct Listing {
     names: String,
+    lists: Vec<String>,
     kinds: Vec<u8>,
     children: Vec<String>,
     warnings: Vec<Warning>,
@@ -58,10 +60,13 @@ impl Listing {
     ) -> Result<()> {
         ensure!(!budget.is_stopped(), "Scan canceled");
         let is_list = name.eq_ignore_ascii_case("filelist.txt");
-        ensure!(
-            descend || !is_list || dir.is_empty(),
-            "Nested FileList detected"
-        );
+        if !descend
+            && !dir.is_empty()
+            && is_list
+            && crate::indexer::hierarchy_name_supported(Path::new(name))
+        {
+            self.lists.push(name.to_owned());
+        }
         let exclude = dir.is_empty() && (is_list || management_entry(name));
         if exclude && !descend {
             return Ok(());
@@ -136,10 +141,20 @@ fn read_entries(
             Err(e) if recoverable(&e) => {
                 let name = entry.file_name();
                 let name = name.to_str().context("Non-UTF-8 path")?;
+                if !dir.is_empty() && crate::indexer::hierarchy_name_supported(Path::new(name)) {
+                    return Ok(Listing {
+                        warnings: vec![directory_warning(
+                            dir,
+                            &format_args!("Cannot identify {name}: {e}"),
+                        )?],
+                        ..Default::default()
+                    });
+                }
                 ensure!(
-                    !name.eq_ignore_ascii_case("FileList.txt")
-                        && !(dir.is_empty()
-                            && (management_entry(name) || management_alias(root, name))),
+                    !dir.is_empty()
+                        || !(name.eq_ignore_ascii_case("FileList.txt")
+                            || management_entry(name)
+                            || management_alias(root, name)),
                     "Cannot identify management entry"
                 );
                 let warning = Warning {
@@ -414,7 +429,7 @@ pub(in crate::indexer) fn scan(
     body: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Changes> {
-    scan_mode(root, body, stop, false)
+    scan_mode(root, body, stop, false, None)
 }
 
 fn directory_warning(dir: &str, error: &dyn std::fmt::Display) -> Result<Warning> {
@@ -431,8 +446,9 @@ pub(in crate::indexer) fn scan_mode(
     body: &str,
     stop: &dyn Fn() -> bool,
     full: bool,
+    baseline: Option<SystemTime>,
 ) -> Result<Changes> {
-    enumerate_at(root, body, stop, full, |dir, budget| {
+    enumerate_with_base(root, body, stop, full, baseline, |dir, budget| {
         read(root, dir, budget, full).or_else(|error| {
             if !dir.is_empty()
                 && error
@@ -460,11 +476,65 @@ pub(in crate::indexer) fn enumerate(
     enumerate_at(Path::new("."), body, stop, false, list)
 }
 
+#[cfg(test)]
 fn enumerate_at(
     root: &Path,
     body: &str,
     stop: &dyn Fn() -> bool,
     full: bool,
+    list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
+) -> Result<Changes> {
+    enumerate_with_base(root, body, stop, full, None, list)
+}
+
+// Validate only potential overrides. Keep the physical inventory as fallback,
+// never copy child-supplied paths or write child caches during a parent scan.
+fn child_baseline(
+    root: &Path,
+    dir: &str,
+    names: &[String],
+    inherited: Option<SystemTime>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<SystemTime>> {
+    let folder = dir
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .fold(root.to_owned(), |p, part| p.join(part));
+    // Resolve peers before opening either body. An invalid, superseded
+    // spelling must not mask a valid newer list in the same folder.
+    let mut newest: Option<(SystemTime, &String)> = None;
+    for name in names {
+        ensure!(!stop(), "Canceled");
+        let modified = regular(&folder.join(name))?
+            .context("Child FileList disappeared")?
+            .modified()?;
+        if inherited.is_some_and(|time| modified <= time) {
+            continue;
+        }
+        if newest.is_none_or(|(time, other)| modified > time || (modified == time && name < other))
+        {
+            newest = Some((modified, name));
+        }
+    }
+    let Some((modified, name)) = newest else {
+        return Ok(inherited);
+    };
+    let path = folder.join(name);
+    ensure!(path.canonicalize()? == path, "Redirected child FileList");
+    let reader = crate::indexer::filelist_reader::open_managed_child(&path, &stop)?;
+    ensure!(
+        reader.get_ref().metadata()?.modified()? == modified,
+        "Child FileList changed"
+    );
+    Ok(hierarchy_policy(reader, Some(modified))?.0)
+}
+
+fn enumerate_with_base(
+    root: &Path,
+    body: &str,
+    stop: &dyn Fn() -> bool,
+    full: bool,
+    baseline: Option<SystemTime>,
     list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
 ) -> Result<Changes> {
     ensure!(
@@ -483,7 +553,7 @@ fn enumerate_at(
         .num_threads(WORKERS)
         .build()?;
     let mut budget = Budget::default();
-    let mut queue = VecDeque::from([String::new()]);
+    let mut queue = VecDeque::from([(String::new(), baseline)]);
     let mut warning_bytes = 0;
     let (mut limit, mut prior) = (2, None);
     while !queue.is_empty() {
@@ -495,7 +565,7 @@ fn enumerate_at(
         pool.in_place_scope(|scope| {
             let budget = &budget;
             let (tx, rx) = mpsc::channel::<()>();
-            for (slot, dir) in slots.iter_mut().zip(&dirs) {
+            for (slot, (dir, _)) in slots.iter_mut().zip(&dirs) {
                 let tx = tx.clone();
                 scope.spawn(move |_| {
                     match list(dir, budget) {
@@ -536,9 +606,34 @@ fn enumerate_at(
             }
             prior = Some(elapsed);
         }
-        for (dir, slot) in dirs.iter().zip(slots) {
-            let listing = slot.context("Missing directory listing")?;
+        for ((dir, inherited), slot) in dirs.iter().zip(slots) {
+            let mut listing = slot.context("Missing directory listing")?;
             ensure!(!stop(), "Canceled");
+            let mut base = *inherited;
+            if !listing.lists.is_empty() {
+                merge.changes.nested = true;
+                let result = child_baseline(root, dir, &listing.lists, base, stop);
+                ensure!(!stop(), "Canceled");
+                match result {
+                    Ok(time) => base = time,
+                    Err(error) => {
+                        let reason = error.root_cause().to_string();
+                        let reason = if reason.len() <= 440 {
+                            &reason
+                        } else {
+                            "Invalid or inaccessible child list"
+                        };
+                        let warning = directory_warning(
+                            dir,
+                            &format_args!("Cannot read {}: {reason}", listing.lists.join(", ")),
+                        )?;
+                        listing = Listing {
+                            warnings: vec![warning],
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
             let failed = listing
                 .warnings
                 .iter()
@@ -554,7 +649,7 @@ fn enumerate_at(
                 continue;
             }
             merge.accept(dir, &listing.names, &listing.kinds, failed && !full, stop)?;
-            queue.extend(listing.children);
+            queue.extend(listing.children.into_iter().map(|child| (child, base)));
         }
     }
     merge.finish(body, stop, full)
@@ -774,6 +869,32 @@ fn tc_241_interrupted_directory_preserves_observed_rows_and_descends() -> Result
         assert!(rows.contains("a/sub/blocked"));
         assert_eq!(rows.contains("a/sub/blocked/keep"), !full);
         assert_eq!(changes.retained.len(), 3 * usize::from(!full));
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_child_validation_uses_newest_in_either_order() -> Result<()> {
+    use crate::indexer::tests::TempDir;
+    let tmp = TempDir::new("newest-candidate");
+    let root = tmp.path().canonicalize()?;
+    // Distinct test names also exercise the selector on case-insensitive disks.
+    let old = root.join("older");
+    let new = root.join("newer");
+    fs::write(&old, [0xff])?;
+    fs::write(&new, "selected\n")?;
+    let saved = new.metadata()?.modified()?;
+    fs::File::options()
+        .write(true)
+        .open(&old)?
+        .set_modified(saved - Duration::from_secs(60))?;
+    let mut names = ["older".to_owned(), "newer".to_owned()];
+    for _ in 0..2 {
+        assert_eq!(
+            child_baseline(&root, "", &names, None, &|| false)?,
+            Some(saved)
+        );
+        names.reverse();
     }
     Ok(())
 }

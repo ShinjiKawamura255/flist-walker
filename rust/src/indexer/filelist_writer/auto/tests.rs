@@ -998,8 +998,8 @@ fn tc_241_full_refresh_keeps_interleaved_order_and_detects_edits() -> Result<()>
     assert_eq!(added, ["d12/移動", "d24/追加", "d3/新名"]);
     assert!(!update()?.refresh);
     fs::write(root.join("d39/FileList.txt"), [])?;
-    assert!(update().is_err());
-    assert_eq!(actual, fs::read(&file)?);
+    assert!(update()?.refresh);
+    assert!(fs::read_to_string(&file)?.contains("d39/FileList.txt"));
     Ok(())
 }
 
@@ -1427,12 +1427,14 @@ fn tc_241_management_lookalike_folder_keeps_children() -> Result<()> {
     let changes = refresh::scan(&root, &old, &|| false)?;
     assert!(changes.removed.is_empty() && changes.added == 0);
     fs::write(dir.join("FileList.txt"), [])?;
-    assert!(refresh::scan(&root, &old, &|| false).is_err());
+    assert!(refresh::scan(&root, &old, &|| false)?
+        .body
+        .contains(&format!("{name}/FileList.txt")));
     Ok(())
 }
 
 #[test]
-fn tc_238_ancestor_appearing_during_scan_stops_commit_and_check() -> Result<()> {
+fn tc_238_ancestor_appearing_during_scan_is_not_a_write_target() -> Result<()> {
     for changed in [false, true] {
         let tmp = TempDir::new("late-ancestor");
         let (file, pc) = fixture(&tmp);
@@ -1457,10 +1459,11 @@ fn tc_238_ancestor_appearing_during_scan_stops_commit_and_check() -> Result<()> 
                 })
             },
         );
-        assert!(result.is_err(), "changed={changed}");
-        assert_eq!(fs::read(&file)?, before);
+        result?;
+        assert_eq!(fs::read(&file)? != before, changed);
         assert_eq!(fs::read_to_string(&ancestor)?, "shared/FileList.txt\n");
-        assert!(!root.join(CHECK).exists() && !root.join(LOCK).exists());
+        assert_eq!(root.join(CHECK).exists(), !changed);
+        assert!(!root.join(LOCK).exists());
     }
     Ok(())
 }
@@ -2132,7 +2135,7 @@ fn tc_238_management_identity_includes_hardlinks() -> Result<()> {
 }
 
 #[test]
-fn tc_238_list_named_directory_allows_refresh_but_nested_file_stops_it() -> Result<()> {
+fn tc_238_list_named_directory_and_nested_file_allow_refresh() -> Result<()> {
     let tmp = TempDir::new("list-named-dir");
     let (file, pc) = fixture(&tmp);
     let root = file.parent().unwrap();
@@ -2154,8 +2157,10 @@ fn tc_238_list_named_directory_allows_refresh_but_nested_file_stops_it() -> Resu
     let saved = fs::read_to_string(&file)?;
     assert!(saved.contains("note.txt"), "{}", report.message);
     fs::write(dir.join("FileList.txt"), [])?;
-    let _ = update();
-    assert_eq!(fs::read_to_string(&file)?, saved);
+    assert!(update()?.refresh);
+    let refreshed = fs::read_to_string(&file)?.replace('\\', "/");
+    assert!(refreshed.contains("a/FileList.txt/FileList.txt"));
+    assert!(refreshed.contains("a/FileList.txt/note.txt"));
     Ok(())
 }
 
@@ -2539,6 +2544,288 @@ fn tc_241_unsaved_warnings_cannot_follow_a_peer_commit_or_check() -> Result<()> 
             run(&list, &pc, Action::Inspect, &|| false)?.info
         );
         assert!(result.info.warnings.is_empty());
+    }
+    Ok(())
+}
+
+fn update_list(file: &Path, pc: &Path, now: bool) -> Result<Outcome> {
+    let expected = run(file, pc, Action::Inspect, &|| false)?.info;
+    run(file, pc, Action::Update { now, expected }, &|| false)
+}
+
+fn hierarchy(file: &Path) -> Result<Vec<PathBuf>> {
+    crate::indexer::build_entries_from_filelist_hierarchy(
+        file,
+        file.parent().unwrap(),
+        true,
+        true,
+        || false,
+    )
+}
+
+#[test]
+fn tc_238_nested_priority_survives_repeated_parent_saves() -> Result<()> {
+    let tmp = TempDir::new("nested-priority");
+    filelist_cache::with_test_dir(&tmp.path().join("private"), || {
+        let (file, pc) = fixture(&tmp);
+        let root = file.parent().unwrap();
+        expire(&file);
+        let base = file.metadata()?.modified()?;
+        // Exceed the 256 KiB cache threshold with short filesystem components.
+        let dir = root.join("字".repeat(60));
+        fs::create_dir(&dir)?;
+        let prefix = "字".repeat(40);
+        for i in 0..900 {
+            fs::write(dir.join(format!("{prefix}{i}")), [])?;
+        }
+        for (dir, seconds) in [("new", 10), ("equal", 0), ("old", -10)] {
+            fs::create_dir(root.join(dir))?;
+            fs::write(root.join(dir).join("disk"), [])?;
+            let child = root.join(dir).join("filelist.txt");
+            fs::write(&child, "selected\n")?;
+            fs::File::options()
+                .write(true)
+                .open(child)?
+                .set_modified(if seconds < 0 {
+                    base - Duration::from_secs(10)
+                } else {
+                    base + Duration::from_secs(seconds as u64)
+                })?;
+        }
+        let child = root.join("new/filelist.txt");
+        let modified = child.metadata()?.modified()?;
+        for now in [false, true] {
+            if now {
+                fs::write(root.join("other"), [])?;
+            }
+            let saved = update_list(&file, &pc, now)?;
+            assert!(saved.refresh && !saved.info.paused, "{}", saved.message);
+            assert!(file.metadata()?.modified()? > modified);
+            assert_eq!(fs::read_to_string(&child)?, "selected\n");
+            assert_eq!(child.metadata()?.modified()?, modified);
+            assert!(filelist_cache::test_cached_paths(&file, root).contains(&child));
+            for cached in [true, false] {
+                if !cached {
+                    for path in [
+                        filelist_cache::location(&file).unwrap(),
+                        root.join("FileList.cache"),
+                    ] {
+                        if path.exists() {
+                            fs::remove_file(path)?;
+                        }
+                    }
+                    assert!(filelist_cache::load(&file, root, None, &|| false)?.is_none());
+                }
+                let rows = hierarchy(&file)?;
+                for dir in ["new", "equal", "old"] {
+                    assert_eq!(
+                        rows.contains(&root.join(dir).join("selected")),
+                        dir == "new",
+                        "{rows:?}"
+                    );
+                    assert_eq!(rows.contains(&root.join(dir).join("disk")), dir != "new");
+                }
+            }
+        }
+        fs::write(&child, "edited\n")?;
+        let before = fs::read(&file)?;
+        assert!(update_list(&file, &pc, true)?.refresh);
+        assert_eq!(before, fs::read(&file)?);
+        assert!(hierarchy(&file)?.contains(&root.join("new/edited")));
+        fs::remove_file(&child)?;
+        update_list(&file, &pc, true)?;
+        assert!(hierarchy(&file)?.contains(&root.join("new/disk")));
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_238_unreadable_child_retains_only_its_scope_and_recovers() -> Result<()> {
+    let tmp = TempDir::new("child-fallback");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    expire(&file);
+    fs::create_dir_all(root.join("sub/deep"))?;
+    let child = root.join("sub/FileList.txt");
+    let prior = root.join("sub/deep/prior");
+    fs::write(&prior, [])?;
+    fs::write(&child, "selected\n")?;
+    update_list(&file, &pc, false)?;
+    fs::remove_file(&prior)?;
+    fs::write(&child, [0xff])?;
+    fs::write(root.join("outside"), [])?;
+    let result = update_list(&file, &pc, true)?;
+    assert_eq!(result.info.warnings.len(), 1, "{}", result.message);
+    assert!(result.info.partial && !result.info.paused);
+    assert!(!root.join(CHECK).exists());
+    let rows = hierarchy(&file)?;
+    assert!(rows.contains(&prior) && rows.contains(&root.join("outside")));
+    assert_eq!(fs::read(&child)?, [0xff]);
+    fs::write(&child, "repaired\n")?;
+    assert!(update_list(&file, &pc, true)?.info.warnings.is_empty());
+    assert!(hierarchy(&file)?.contains(&root.join("sub/repaired")));
+    assert!(!fs::read_to_string(&file)?
+        .replace('\\', "/")
+        .contains("sub/deep/prior"));
+    Ok(())
+}
+
+#[test]
+fn tc_238_scheduled_update_under_ancestor_is_root_only() -> Result<()> {
+    let tmp = TempDir::new("ancestor-enabled");
+    let (file, pc) = fixture(&tmp);
+    let ancestor = tmp.path().join("FileList.txt");
+    fs::write(&ancestor, "shared/FileList.txt\n")?;
+    let before = ancestor.metadata()?.modified()?;
+    expire(&file);
+    fs::write(file.parent().unwrap().join("second"), [])?;
+    assert!(update_list(&file, &pc, false)?.refresh);
+    assert!(fs::read_to_string(&file)?.contains("second"));
+    update_list(&file, &pc, true)?;
+    assert!(file.parent().unwrap().join(CHECK).is_file());
+    assert_eq!(fs::read_to_string(&ancestor)?, "shared/FileList.txt\n");
+    assert_eq!(ancestor.metadata()?.modified()?, before);
+    Ok(())
+}
+
+#[test]
+fn tc_238_each_level_uses_its_own_base_after_opt_in_and_full_update() -> Result<()> {
+    let tmp = TempDir::new("grandchild-priority");
+    let (parent, pc) = fixture(&tmp);
+    let root = parent.parent().unwrap();
+    let folder = root.join("child");
+    fs::create_dir_all(folder.join("grand"))?;
+    let child = folder.join("FileList.txt");
+    let grand = folder.join("grand/FileList.txt");
+    fs::write(&child, "grand/FileList.txt\ngrand/stale\n")?;
+    fs::write(&grand, "winner\n")?;
+    let base = parent.metadata()?.modified()?;
+    for (path, secs) in [(&child, 50), (&grand, 100)] {
+        fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(base + Duration::from_secs(secs))?;
+    }
+    let inspect = || run(&child, &pc, Action::Inspect, &|| false).map(|o| o.info);
+    run(
+        &child,
+        &pc,
+        Action::Configure {
+            enable: true,
+            reviewed: inspect()?.reviewed,
+        },
+        &|| false,
+    )?;
+    assert!(hierarchy(&child)?.contains(&folder.join("grand/winner")));
+    let expected = inspect()?;
+    run(&child, &pc, Action::FullUpdate { expected }, &|| false)?;
+    let child_bytes = fs::read(&child)?;
+    update_list(&parent, &pc, false)?;
+    assert_eq!(child_bytes, fs::read(&child)?);
+    assert!(hierarchy(&parent)?.contains(&folder.join("grand/winner")));
+    fs::File::options()
+        .write(true)
+        .open(&grand)?
+        .set_modified(base + Duration::from_secs(25))?;
+    assert!(!hierarchy(&parent)?.contains(&folder.join("grand/winner")));
+    Ok(())
+}
+
+#[test]
+fn tc_238_inactive_invalid_child_does_not_block_inventory() -> Result<()> {
+    let tmp = TempDir::new("stale-child");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    fs::create_dir(root.join("sub"))?;
+    let child = root.join("sub/FileList.txt");
+    fs::write(&child, [0xff])?;
+    fs::File::options()
+        .write(true)
+        .open(&child)?
+        .set_modified(file.metadata()?.modified()?)?;
+    fs::write(root.join("sub/disk"), [])?;
+    let result = update_list(&file, &pc, false)?;
+    assert!(result.info.warnings.is_empty());
+    assert!(hierarchy(&file)?.contains(&root.join("sub/disk")));
+    Ok(())
+}
+
+#[test]
+fn tc_238_manual_off_keeps_bom_and_child_priority_without_permission() -> Result<()> {
+    let tmp = TempDir::new("manual-hierarchy");
+    let root = tmp.path().canonicalize()?.join("manual");
+    let pc = tmp.path().canonicalize()?.join("profile");
+    fs::create_dir_all(root.join("sub"))?;
+    let file = root.join("FileList.txt");
+    fs::write(&file, "\u{feff}sub/FileList.txt\r\n")?;
+    expire(&file);
+    fs::write(root.join("sub/FileList.txt"), "custom\n")?;
+    fs::write(root.join("extra"), [])?;
+    let expected = run(&file, &pc, Action::Review, &|| false)?.info;
+    let saved = run(
+        &file,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(saved.refresh && !saved.info.enabled && !saved.info.approved);
+    assert!(fs::read(&file)?.starts_with(BOM));
+    assert!(hierarchy(&file)?.contains(&root.join("sub/custom")));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn tc_238_managed_child_link_cannot_redirect_the_inventory() -> Result<()> {
+    let tmp = TempDir::new("managed-link");
+    let (file, pc) = fixture(&tmp);
+    let root = file.parent().unwrap();
+    fs::create_dir(root.join("sub"))?;
+    let child = root.join("sub/FileList.txt");
+    fs::write(&child, "selected\n")?;
+    fs::write(root.join("sub/disk"), [])?;
+    update_list(&file, &pc, false)?;
+    let outside = tmp.path().join("outside");
+    fs::write(&outside, "redirected\n")?;
+    fs::remove_file(&child)?;
+    std::os::unix::fs::symlink(&outside, &child)?;
+    let outcome = update_list(&file, &pc, true)?;
+    assert_eq!(outcome.info.warnings.len(), 1);
+    let rows = hierarchy(&file)?;
+    assert!(rows.contains(&root.join("sub/disk")));
+    assert!(!rows.contains(&root.join("sub/redirected")));
+    assert_eq!(fs::read_to_string(outside)?, "redirected\n");
+    Ok(())
+}
+
+#[test]
+fn tc_238_manual_ancestor_keeps_managed_child_fallback() -> Result<()> {
+    let tmp = TempDir::new("manual-above-managed");
+    let (child, _) = fixture(&tmp);
+    let root = child.parent().unwrap();
+    let ancestor = root.parent().unwrap().join("FileList.txt");
+    fs::write(&ancestor, "shared/FileList.txt\n")?;
+    expire(&ancestor);
+    let body = b"grand/FileList.txt\ngrand/retained\n";
+    fs::write(&child, Policy::default().render(root, true, b"", body)?)?;
+    fs::File::options()
+        .write(true)
+        .open(&child)?
+        .set_modified(ancestor.metadata()?.modified()? + Duration::from_secs(25))?;
+    fs::create_dir(root.join("grand"))?;
+    let grand = root.join("grand/FileList.txt");
+    fs::write(&grand, [0xff])?;
+    assert!(hierarchy(&ancestor)?.contains(&root.join("grand/retained")));
+    #[cfg(unix)]
+    {
+        let other = root.parent().unwrap().join("other");
+        fs::write(&other, "redirected\n")?;
+        fs::remove_file(&grand)?;
+        std::os::unix::fs::symlink(other, &grand)?;
+        assert!(hierarchy(&ancestor)?.contains(&root.join("grand/retained")));
     }
     Ok(())
 }

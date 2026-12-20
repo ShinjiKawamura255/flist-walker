@@ -14,7 +14,7 @@ fn stamp(path: &Path) -> Result<SystemTime> {
     Ok(m.modified()?)
 }
 
-fn read(dir: &Path) -> Result<Listing> {
+fn read(dir: &Path, root: &Path) -> Result<Listing> {
     let mut list = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -24,7 +24,9 @@ fn read(dir: &Path) -> Result<Listing> {
             .file_name()
             .into_string()
             .map_err(|_| anyhow::anyhow!("unsupported name"))?;
-        ensure!(!name.eq_ignore_ascii_case("FileList.txt"));
+        if dir == root && name.eq_ignore_ascii_case("FileList.txt") {
+            continue;
+        }
         list.push((name, ty.is_dir()));
     }
     Ok(list)
@@ -48,7 +50,7 @@ fn walk(root: &Path, previous: Option<&State>) -> Result<(Vec<String>, State)> {
                     .filter(|(v, _)| Some(*v) == version);
                 let rows = match cached {
                     Some((_, rows)) => rows.clone(),
-                    None => Arc::new(read(&dir)?),
+                    None => Arc::new(read(&dir, root)?),
                 };
                 Ok((version, rows))
             },
@@ -114,8 +116,9 @@ pub(in crate::indexer) fn mutations(serial: Serial) -> Result<()> {
     let stale = walk(root, Some(&old))?.0;
     assert!(stale.iter().any(|s| s == "c/旧名") && !stale.iter().any(|s| s == "c/新名"));
     fs::write(root.join("b/移動先/FileList.txt"), [])?;
-    assert!(walk(root, None).is_err());
-    assert!(serial(root, &|| false).is_err());
+    let reference = sorted(serial(root, &|| false)?);
+    assert!(reference.iter().any(|row| row == "b/移動先/FileList.txt"));
+    assert_eq!(sorted(walk(root, None)?.0), reference);
     Ok(())
 }
 

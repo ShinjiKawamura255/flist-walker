@@ -1118,9 +1118,25 @@ mod tests {
         let child = root.join("private");
         fs::create_dir_all(&child).unwrap();
         let list = root.join("FileList.txt");
-        let obstacle = child.join("FileList.txt");
-        fs::write(&list, "private\n").unwrap();
-        fs::write(&obstacle, "").unwrap();
+        // Nested lists are allowed. Exercise a non-recoverable scan error:
+        // an unrepresentable row on Unix, or the deletion guard on Windows.
+        #[cfg(unix)]
+        let failure = "private/";
+        #[cfg(unix)]
+        {
+            fs::write(&list, "private\n").unwrap();
+            fs::write(child.join("invalid\nname"), []).unwrap();
+        }
+        #[cfg(not(unix))]
+        let failure = "Large deletion detected";
+        #[cfg(not(unix))]
+        fs::write(
+            &list,
+            (0..100)
+                .map(|i| format!("private/{i}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
         let settings = scope.saved_roots_path();
         let profile = settings.parent().unwrap();
         let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
@@ -1161,17 +1177,16 @@ mod tests {
         }
         assert_eq!(fs::read(&list).unwrap(), before);
         let original = app.shared_owner().unwrap();
-        fs::remove_file(&obstacle).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(child.join("invalid\nname")).unwrap();
+        #[cfg(not(unix))]
+        for i in 0..100 {
+            fs::write(child.join(i.to_string()), []).unwrap();
+        }
         fs::write(child.join("new"), []).unwrap();
         app.create_new_tab();
         tick(&mut app);
-        assert!(!app
-            .shell
-            .features
-            .filelist
-            .shared
-            .message
-            .contains("private/"));
+        assert!(!app.shell.features.filelist.shared.message.contains(failure));
         app.switch_to_tab_index(0);
         tick(&mut app);
         assert_eq!(app.current_tab_id(), Some(original.tab));
@@ -1210,7 +1225,7 @@ mod tests {
         let paused = menu(&mut app, vec![]);
         assert!(text_rect(&paused, "Next update: Paused").is_some());
         assert!(
-            text_rect(&paused, "private/").is_some(),
+            text_rect(&paused, failure).is_some(),
             "{}",
             app.shell.features.filelist.shared.message
         );

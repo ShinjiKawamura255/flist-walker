@@ -13,6 +13,7 @@ pub(crate) struct Problem {
 pub(super) struct Policy {
     pub enabled: bool,
     pub partial: bool,
+    pub hierarchy_base: Option<SystemTime>,
     pub interval: Option<u64>,
     pub digest: Option<String>,
     pub offset: usize,
@@ -50,7 +51,7 @@ impl Policy {
 
     pub(super) fn parse(bytes: &[u8]) -> Self {
         let mut p = Self::default();
-        let mut seen = [false; 4];
+        let mut seen = [false; 5];
         let data = bytes.strip_prefix(BOM).unwrap_or(bytes);
         let bom = bytes.len() - data.len();
         // Keep the inspection bounded even for a single very long first row.
@@ -98,10 +99,15 @@ impl Policy {
             };
             let key = key.trim();
             let value = value.trim();
-            let Some(index) = ["AutoUpdate", "UpdateInterval", "BodySHA256", "Partial"]
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(key))
-            else {
+            let Some(index) = [
+                "AutoUpdate",
+                "UpdateInterval",
+                "BodySHA256",
+                "Partial",
+                "HierarchyBase",
+            ]
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(key)) else {
                 if key.is_empty() {
                     p.problem(
                         n,
@@ -161,6 +167,20 @@ impl Policy {
                         );
                     }
                 }
+                4 => {
+                    p.hierarchy_base = value.parse::<u64>().ok().and_then(|ns| {
+                        SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(ns))
+                    });
+                    if p.hierarchy_base.is_none() {
+                        p.problem(
+                            n,
+                            line,
+                            "Invalid HierarchyBase.",
+                            "Review the FileList header.",
+                            true,
+                        );
+                    }
+                }
                 3 if value.eq_ignore_ascii_case("true") => p.partial = true,
                 3 => p.problem(
                     n,
@@ -186,6 +206,18 @@ impl Policy {
         }
         p.enabled &= !p.invalid;
         p
+    }
+
+    pub(super) fn baseline(&self, modified: Option<SystemTime>) -> Option<SystemTime> {
+        modified.map(|saved| self.hierarchy_base.map_or(saved, |base| base.min(saved)))
+    }
+
+    pub(super) fn append_base(&self, data: &mut Vec<u8>) -> Result<()> {
+        if let Some(base) = self.hierarchy_base {
+            let ns = u64::try_from(base.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos())?;
+            data.extend(format!("{PREFIX}HierarchyBase={ns}\n").bytes());
+        }
+        Ok(())
     }
 
     pub(super) fn hours(&self, root: &Path) -> u64 {
@@ -242,6 +274,7 @@ impl Policy {
         if self.partial {
             data.extend_from_slice(b"#@FlistWalker Partial=true\n");
         }
+        self.append_base(&mut data)?;
         data.extend(self.extra.as_bytes());
         ensure!(
             data.len() <= 4096,

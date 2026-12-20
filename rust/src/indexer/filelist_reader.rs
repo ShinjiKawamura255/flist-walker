@@ -601,6 +601,37 @@ where
     preflight(file, filelist_path, should_cancel)
 }
 
+// Managed inventories may discover a list without a user-supplied reference.
+// Never open a link or block on a device substituted for the child file.
+pub(super) fn open_managed_child(
+    path: &Path,
+    cancel: &impl Fn() -> bool,
+) -> Result<BufReader<File>> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    let file = options
+        .open(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "Child FileList changed");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        anyhow::ensure!(
+            meta.file_attributes() & 0x400 == 0,
+            "Child FileList redirected"
+        );
+    }
+    preflight(file, path, cancel)
+}
+
 fn preflight<R: Read + Seek>(
     file: R,
     filelist_path: &Path,
@@ -785,6 +816,8 @@ impl FileListRow {
 
 pub(crate) struct FileListSelection {
     pub(super) kinds: (bool, bool),
+    pub(super) header: Option<Vec<u8>>,
+    pub(super) managed_child: bool,
     required: Option<String>,
     folder_references: Option<Vec<PathBuf>>,
 }
@@ -834,11 +867,13 @@ impl FileListSelection {
         Self {
             kinds,
             required: None,
+            header: None,
+            managed_child: false,
             folder_references: None,
         }
     }
 
-    fn hierarchy(kinds: (bool, bool)) -> Self {
+    pub(super) fn hierarchy(kinds: (bool, bool)) -> Self {
         // Folder results cannot carry the links to child lists. Keep only
         // those links separately, without rereading the list or probing other paths.
         Self {
@@ -928,7 +963,7 @@ impl FileListSelection {
     }
 }
 
-fn read_stream(
+pub(super) fn read_stream(
     filelist_path: &Path,
     root: &Path,
     selection: &mut FileListSelection,
@@ -956,7 +991,8 @@ fn read_stream(
         };
         let base = filelist_path.parent().unwrap_or(root);
         match lookup(filelist_path, base, projection, &should_cancel)? {
-            Some(Lookup::Cached(hit)) => {
+            Some(Lookup::Cached(mut hit)) => {
+                selection.header = Some(std::mem::take(&mut hit.header));
                 for (path, hint) in hit.rows(base) {
                     if should_cancel() {
                         anyhow::bail!("superseded");
@@ -989,7 +1025,11 @@ fn read_stream(
             None => {}
         }
     }
-    let reader = open_validated_filelist(filelist_path, &should_cancel)?;
+    let reader = if selection.managed_child {
+        open_managed_child(filelist_path, &should_cancel)?
+    } else {
+        open_validated_filelist(filelist_path, &should_cancel)?
+    };
     stream_text(
         reader,
         filelist_path,
@@ -1016,6 +1056,10 @@ fn stream_text(
     should_cancel: impl Fn() -> bool,
     mut on_entry: impl FnMut(FileListRow),
 ) -> Result<()> {
+    // Keep only the leading settings for hierarchy comparisons. A cached
+    // read supplies the same prefix from the verified image.
+    let mut header = Vec::new();
+    let mut in_header = true;
     let mut raw = Vec::new();
     let mut seen = HashSet::new();
     let filelist_base = filelist_path.parent().unwrap_or(root);
@@ -1041,6 +1085,13 @@ fn stream_text(
         )?;
         line_start_offset = line_start_offset.saturating_add(bytes_read);
         line_number = line_number.saturating_add(1);
+        if in_header {
+            in_header = super::auto::is_directive(validated.logical);
+            if in_header {
+                header.extend_from_slice(&raw[..raw.len().min(4100 - header.len())]);
+                in_header = header.len() < 4100;
+            }
+        }
         let Some(line) = entry_line(validated.logical) else {
             continue;
         };
@@ -1099,6 +1150,7 @@ fn stream_text(
             break;
         }
     }
+    selection.header = Some(header);
     Ok(())
 }
 
