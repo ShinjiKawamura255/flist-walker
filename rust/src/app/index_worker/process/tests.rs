@@ -455,6 +455,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
     let late_lease = Lease::acquire(&PHYSICAL, 4).unwrap();
     pool.reaper.retain_unconfirmed(ReapItem {
         child: late_child,
+        output: PollableOutput::pair().unwrap().0,
         _lease: late_lease,
     });
     assert!(pool.reaper.pending.lock().unwrap().is_empty());
@@ -852,4 +853,54 @@ fn tc_165_warning_frames_are_complete_bounded_and_final() {
             assert!(bytes > wire::MAX_FRAME);
         }
     }
+}
+
+#[test]
+fn tc_235_output_wait_wakes_on_fragments_timeout_and_close() {
+    let (mut input, mut writer) = PollableOutput::pair().unwrap();
+    // A quiet worker must return control for cancellation, without becoming EOF.
+    let start = Instant::now();
+    assert_eq!(input.read_for(POLL).unwrap(), None);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let producer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        writer.write_all(b"abc").unwrap();
+        writer.write_all(b"def").unwrap();
+    });
+    // Stretch the cancellation interval to make a fixed sleep observable
+    // without a sub-millisecond timing assertion. Drain data before EOF.
+    let start = Instant::now();
+    let mut data = Vec::new();
+    loop {
+        match input.read_for(Duration::from_secs(3)).unwrap() {
+            Some([]) => break,
+            Some(bytes) => data.extend_from_slice(bytes),
+            None => panic!("no readiness notification for data or EOF"),
+        }
+        assert!(data.len() <= 6);
+    }
+    producer.join().unwrap();
+    assert_eq!(data, b"abcdef");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn tc_235_quiet_pipe_can_be_reclaimed_while_writer_is_open() {
+    let (mut input, writer) = PollableOutput::pair().unwrap();
+    assert_eq!(input.read_for(POLL).unwrap(), None);
+    // Move the outstanding operation to another thread as the reaper does.
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !input.cancel_and_poll() {
+            assert!(
+                Instant::now() < deadline,
+                "pending pipe read did not cancel"
+            );
+            thread::sleep(POLL);
+        }
+        assert!(input.cancel_and_poll());
+    })
+    .join()
+    .unwrap();
+    drop(writer);
 }

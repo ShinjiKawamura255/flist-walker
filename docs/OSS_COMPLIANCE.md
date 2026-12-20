@@ -50,6 +50,10 @@
 - 確認した配布導線
 - 実行した検証コマンド
 
+## Windows index process pipe
+
+The Windows supervisor directly uses `windows-sys 0.61.2` for local named pipes, overlapped reads, cancellation and event waits. Windows GNU already resolves this crate and the required features. The four packaged targets retain the same packages, versions and features. The Windows root dependency edge is new. The MIT notice from the crate is included in `THIRD_PARTY_NOTICES.txt` and travels with the existing archive and sidecar files.
+
 ## FileList cache
 
 The four packaged targets use `lz4_flex 0.14.2` (MIT) for raw blocks with safe encoding, safe decoding and checked decoding. Frame support is disabled. The crate adds no transitive dependencies. Its copyright and MIT license are included in `THIRD_PARTY_NOTICES.txt` and travel with the existing archive, app bundle and standalone notices.

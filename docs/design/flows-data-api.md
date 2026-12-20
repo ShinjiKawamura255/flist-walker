@@ -125,6 +125,8 @@ See the [contract map](../requirements/traceability.md) for the requirements and
 ## DES-029 Index process supervision and recovery controls
 - `index_worker` の既存 source/stream algorithm を自己 executable の内部子 entrypoint で共有する。公開 CLI/TUI、FileList root-only/encoding/hierarchy、Walker 上限、root projection は維持する。内部 entrypoint は tracing/updater/bootstrap より前に分岐し、stdout を versioned IPC 専用とする。有効設定の snapshot と native root 引数を引き継ぎ、Unix bytes / Windows UTF-16 の path を損失なく転送する。
 - 親の固定 supervisor 2件が request-scoped mailbox へ順序付き応答を渡す。子 stdout は pollable に読み、frame byte/entry/identity/order を検証する。取得時点の FileList observation も子から転送し、親 sink はファイルへ再アクセスしない。mailbox Full 時も latest/shutdown を確認し、受信の背圧を filesystem 停滞と同一視しない。
+- 子の出力は macOS / Linux では非ブロッキングのパイプを `poll` で、Windows ではローカル専用の名前付きパイプを使い `ReadFile` の完了イベントで待つ。データ到着時はすぐに読み、無通信時は待機のタイムアウトを 5 ms に設定して要求世代・終了を再確認する。タイムアウトは EOF と区別し、切断時も残りのデータを読み切る。EOF 後に子の終了だけを待つ場合は短い間隔で終了を確認する。
+- Windows は未完了の読み取りを 1 件に限り、タイムアウトをまたいで同じ操作を監視する。取消時は `CancelIoEx` を要求し、完了通知と子の終了を両方確認するまで回収側がバッファ、ハンドル、physical lease を保持する。
 - physical lease は spawn 前に予約し、exit 確認後だけ解放する。稼働中と回収待ちを含む子の合計上限4、同時 indexing は2とし、固定 reaper へ終了待ち ownership を移す。キャンセルは論理終端を先行し、kill/try_wait と bounded polling で回収する。空き枯渇は明示失敗とし、要求ごとの reader/join/reaper thread を追加しない。
 - `index_recovery` と coordinator が停止対象と admission を所有し、明示更新だけで対象タブを再開する。停止時は最新世代、待機 queue、遅延 finish/refresh、index 待ちの FileList intent を失効する。build/mailbox/finalization payload は既存 bounded reclaimer を利用し、Full 時も所有権を保持する。確定 snapshot と write transaction は別責務として保護する。
 - render の共通有効条件が、admission、queue/inflight、active shell または inactive tab の要求・完了確定・遅延更新を参照する。active tab の保存 slot や停止後の資源回収待ちは停止対象に数えない。`Index...` 内の停止項目のグレーアウトと command dispatch の再確認に同じ条件を使い、surface snapshot に無効な action を記録する。
