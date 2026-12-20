@@ -527,9 +527,16 @@ impl FlistWalkerApp {
     pub(super) fn cached_filelist_filters_available(&self) -> bool {
         let indexing = &self.shell.indexing;
         self.shell.runtime.use_filelist
-            && !indexing.in_progress
-            && indexing.pending_finish.is_none()
             && self.shell.runtime.cached_filelist_filters
+            && indexing.pending_finish.is_none()
+            && (!indexing.in_progress
+                || indexing.pending_request_id.is_some_and(|id| {
+                    indexing.response_mailboxes.lock().ok().is_some_and(|map| {
+                        map.get(&id)
+                            .and_then(|m| m.ignore_plan.get())
+                            .is_some_and(|p| p.inherited)
+                    })
+                }))
     }
 
     pub(super) fn use_filelist_requires_locked_filters(&self) -> bool {
@@ -538,14 +545,18 @@ impl FlistWalkerApp {
 
     pub(super) fn compiled_ignore_terms(
         &mut self,
+        committed: bool,
     ) -> Option<std::sync::Arc<crate::query::CompiledIgnoreTerms>> {
-        if !self.shell.ui.ignore_list_enabled || self.shell.runtime.ignore_list_terms.is_empty() {
+        let rules = self.shell.runtime.rules_for_entries(committed);
+        if !self.shell.ui.ignore_list_enabled || rules.is_empty() {
             return None;
         }
-        Some(self.shell.cache.ignore_matcher.compiled(
-            self.shell.runtime.ignore_list_terms.as_slice(),
-            self.shell.runtime.ignore_case,
-        ))
+        Some(
+            self.shell
+                .cache
+                .ignore_matcher
+                .compiled(rules, self.shell.runtime.ignore_case),
+        )
     }
 
     pub(super) fn is_entry_visible_for_current_filter(
@@ -553,14 +564,24 @@ impl FlistWalkerApp {
         entry: &Entry,
         ignore_terms: Option<&crate::query::CompiledIgnoreTerms>,
     ) -> bool {
+        self.is_entry_visible_for_rules(entry, ignore_terms, &self.shell.runtime.ignore_list_terms)
+    }
+
+    pub(super) fn is_entry_visible_for_rules(
+        &self,
+        entry: &Entry,
+        ignore_terms: Option<&crate::query::CompiledIgnoreTerms>,
+        rules: &crate::ignore_list::IgnoreRules,
+    ) -> bool {
         if ignore_terms.is_some_and(|compiled| {
-            compiled.matches_path(
+            compiled.matches_entry(
                 entry.path(),
                 crate::query::QueryScope {
                     root: Some(&self.shell.runtime.root),
                     prefer_relative: self.prefer_relative_display(),
                     ignore_case: self.shell.runtime.ignore_case,
                 },
+                || rules.is_directory(entry),
             )
         }) {
             return false;

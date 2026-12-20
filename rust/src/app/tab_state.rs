@@ -196,6 +196,8 @@ pub(super) struct TabCommittedPayload {
     // Owned by the same generation as all_entries, independent of build
     // scratch and the optional path-to-row map used for rendering.
     pub(super) cached_filelist_filters: bool,
+    pub(super) ignore_probes: Option<Arc<crate::ignore_list::DirectoryProbes>>,
+    pub(super) snapshot_rules: Option<Arc<crate::ignore_list::IgnoreRules>>,
     pub(super) all_entries: Arc<Vec<Entry>>,
     pub(super) entries: Arc<Vec<Entry>>,
     pub(super) base_results: Vec<(PathBuf, f64)>,
@@ -217,6 +219,8 @@ impl Default for TabCommittedPayload {
         Self {
             freshness: None,
             cached_filelist_filters: false,
+            ignore_probes: None,
+            snapshot_rules: None,
             all_entries: Arc::new(Vec::new()),
             entries: Arc::new(Vec::new()),
             base_results: Vec::new(),
@@ -235,7 +239,8 @@ impl Default for TabCommittedPayload {
 
 impl TabCommittedPayload {
     pub(super) fn is_empty(&self) -> bool {
-        self.all_entries.capacity() == 0
+        self.ignore_probes.is_none()
+            && self.all_entries.capacity() == 0
             && self.entries.capacity() == 0
             && self.base_results.capacity() == 0
             && self.results.capacity() == 0
@@ -252,6 +257,9 @@ impl TabCommittedPayload {
                 .saturating_add(self.entries.capacity())
         };
         committed_entries
+            .saturating_add(self.ignore_probes.as_ref().map_or(0, |dirs| {
+                dirs.try_lock().map_or(self.all_entries.len(), |d| d.len())
+            }))
             .saturating_add(self.base_results.capacity())
             .saturating_add(self.results.capacity())
             .saturating_add(self.preview.capacity())
@@ -310,6 +318,8 @@ pub(crate) struct AppTabState {
     pub(super) require_filelist: bool,
     pub(super) preset_filelist_kind: bool,
     pub(super) preset_ignore: Option<bool>,
+    pub(super) ignore_rules: Arc<crate::ignore_list::IgnoreRules>,
+    pub(super) reload_ignore: bool,
     pub(super) use_regex: bool,
     pub(super) ignore_case: bool,
     pub(super) include_files: bool,
@@ -652,6 +662,8 @@ impl AppTabState {
             require_filelist: false,
             preset_filelist_kind: false,
             preset_ignore: None,
+            ignore_rules: Arc::clone(&shell.shell.runtime.ignore_list_terms),
+            reload_ignore: false,
             filelist_notice_search_id: None,
             last_filelist_scan: None,
             filelist_pause: None,
@@ -716,6 +728,8 @@ impl AppTabState {
             require_filelist: false,
             preset_filelist_kind: false,
             preset_ignore: None,
+            ignore_rules: Arc::default(),
+            reload_ignore: false,
             filelist_notice_search_id: None,
             last_filelist_scan: None,
             filelist_pause: None,
@@ -797,6 +811,8 @@ impl AppTabState {
                 committed: TabCommittedPayload {
                     freshness: shell.shell.runtime.freshness.clone(),
                     cached_filelist_filters: shell.shell.runtime.cached_filelist_filters,
+                    ignore_probes: shell.shell.runtime.ignore_probes.clone(),
+                    snapshot_rules: shell.shell.runtime.snapshot_rules.clone(),
                     all_entries: Arc::clone(&shell.shell.runtime.all_entries),
                     entries: Arc::clone(&shell.shell.runtime.entries),
                     results: base_results.clone(),
@@ -818,6 +834,8 @@ impl AppTabState {
             require_filelist: false,
             preset_filelist_kind: false,
             preset_ignore: None,
+            ignore_rules: Arc::clone(&shell.shell.runtime.ignore_list_terms),
+            reload_ignore: false,
             filelist_notice_search_id: None,
             last_filelist_scan: None,
             filelist_pause: None,
@@ -837,6 +855,7 @@ impl AppTabState {
         self.use_filelist = shell.shell.runtime.use_filelist;
         self.use_regex = shell.shell.runtime.use_regex;
         self.ignore_case = shell.shell.runtime.ignore_case;
+        self.ignore_rules = Arc::clone(&shell.shell.runtime.ignore_list_terms);
         self.include_files = shell.shell.runtime.include_files;
         self.include_dirs = shell.shell.runtime.include_dirs;
         self.max_depth = shell.shell.runtime.max_depth;
@@ -849,6 +868,7 @@ impl AppTabState {
         shell.shell.ui.activate_preset_ignore(self.preset_ignore);
         shell.shell.runtime.use_regex = self.use_regex;
         shell.shell.runtime.ignore_case = self.ignore_case;
+        shell.shell.runtime.ignore_list_terms = Arc::clone(&self.ignore_rules);
         shell.shell.runtime.include_files = self.include_files;
         shell.shell.runtime.include_dirs = self.include_dirs;
         shell.shell.runtime.max_depth = self.max_depth;
@@ -901,6 +921,7 @@ impl AppTabState {
         shell.shell.ui.activate_preset_ignore(self.preset_ignore);
         shell.shell.runtime.use_regex = self.use_regex;
         shell.shell.runtime.ignore_case = self.ignore_case;
+        shell.shell.runtime.ignore_list_terms = Arc::clone(&self.ignore_rules);
         shell.shell.runtime.include_files = self.include_files;
         shell.shell.runtime.include_dirs = self.include_dirs;
         shell.shell.runtime.max_depth = self.max_depth;

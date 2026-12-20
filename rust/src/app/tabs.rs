@@ -28,13 +28,22 @@ impl FlistWalkerApp {
         &mut self,
         request_id: u64,
     ) -> Option<bool> {
-        let ignore_terms = Arc::clone(&self.shell.runtime.ignore_list_terms);
         let finalization = self
             .shell
             .indexing
             .background_finalizations
             .get(&request_id)?;
         let finalization_tab_id = finalization.tab_id;
+        let ignore_terms = if self.current_tab_id() == Some(finalization_tab_id) {
+            Arc::clone(&self.shell.runtime.ignore_list_terms)
+        } else {
+            self.shell
+                .tabs
+                .iter()
+                .find(|t| t.id == finalization_tab_id)
+                .map(|t| Arc::clone(&t.ignore_rules))
+                .unwrap_or_else(|| Arc::clone(&finalization.ignore_terms_source))
+        };
         let filter_policy = if self.current_tab_id() == Some(finalization_tab_id) {
             (
                 self.collecting_filelist_only() || self.shell.runtime.include_files,
@@ -361,6 +370,8 @@ impl FlistWalkerApp {
         }
 
         slot.root = new_root;
+        slot.ignore_rules = Arc::default();
+        slot.reload_ignore = true;
         slot.index_state.build.index.source = IndexSource::None;
         slot.index_state
             .apply_resource_transition(TabResourceTransition::Reset);
@@ -430,6 +441,8 @@ impl FlistWalkerApp {
             .get_mut(tab_index)
             .expect("validated inactive tab");
         tab.root = new_root;
+        tab.ignore_rules = Arc::default();
+        tab.reload_ignore = true;
         tab.index_state.build.index.source = IndexSource::None;
         tab.index_state
             .apply_resource_transition(TabResourceTransition::Reset);
@@ -572,8 +585,8 @@ impl FlistWalkerApp {
                     )
                 })
                 .expect("validated tab");
-            let ignore_terms_source = Arc::clone(&self.shell.runtime.ignore_list_terms);
             let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
+            let ignore_terms_source = Arc::clone(&tab.ignore_rules);
             let ignore_list_enabled = tab
                 .preset_ignore
                 .unwrap_or_else(|| self.shell.ui.ignore_default())
@@ -847,6 +860,8 @@ impl FlistWalkerApp {
         debug_assert_eq!(finalization.tab_id, tab.id);
         tab.index_state.build.index.source = pending_finish.source;
         tab.result_state.committed.freshness = Some(snapshot);
+        tab.result_state.committed.ignore_probes = tab.ignore_rules.probed_dirs.upgrade();
+        tab.result_state.committed.snapshot_rules = Some(Arc::clone(&tab.ignore_rules));
         std::mem::swap(
             &mut tab.index_state.build.entry_kind_cache.hints,
             &mut finalization.hints,
@@ -1556,7 +1571,11 @@ impl FlistWalkerApp {
                     .as_ref()
                     .map_or(0, |snapshot| snapshot.request_id);
         let id = self.shell.tabs.take_next_tab_id();
-        let tab = AppTabState::new_tab_from_shell(self, id);
+        let mut tab = AppTabState::new_tab_from_shell(self, id);
+        // A new tab gets its own snapshot. Switching back must keep the
+        // original tab's rules, even when both tabs share a search root.
+        let reload_ignore = tab.ignore_rules.root.is_some();
+        tab.reload_ignore = reload_ignore && requires_default_walk_reindex;
         let previous_active = self.shell.tabs.active_tab_index();
         self.deactivate_active_tab_for_transition();
         if !self
@@ -1592,6 +1611,8 @@ impl FlistWalkerApp {
         }
         if requires_default_walk_reindex {
             self.request_filter_refresh(false);
+        } else if reload_ignore {
+            self.check_inherited_ignore_list();
         }
         // Inherited results produce no index/search completion event. Start their
         // display work explicitly, after any reindex has established its epoch.

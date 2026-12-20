@@ -218,8 +218,18 @@ impl ProcessPool {
         }
         let _running = Running(&self.reaper);
         sink.mailbox.record_worker_phase("Starting index process");
+        let cached = sink
+            .mailbox
+            .ignore_plan
+            .get()
+            .and_then(|p| p.previous.patterns.clone())
+            .filter(|p| p.has_directories());
         command
-            .stdin(Stdio::null())
+            .stdin(if cached.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         #[cfg(windows)]
@@ -238,6 +248,22 @@ impl ProcessPool {
             }),
             reaper: self.reaper.clone(),
         };
+        // Keep rules out of process arguments. Never block the supervisor on
+        // a pipe: killing/reaping the child closes its reader on cancellation.
+        if let Some(patterns) = cached {
+            static WRITERS: AtomicUsize = AtomicUsize::new(0);
+            let lease = Lease::acquire(&WRITERS, 4)?;
+            let input = owner.child().stdin.take().ok_or("missing rule pipe")?;
+            thread::Builder::new()
+                .name("flistwalker-index-rules".into())
+                .spawn(move || {
+                    let _lease = lease;
+                    // The child requires a complete JSON value; a short write fails the request.
+                    let _ =
+                        serde_json::to_writer(std::io::BufWriter::new(input), &patterns.lines());
+                })
+                .map_err(|e| format!("cannot start rule transfer: {e}"))?;
+        }
         let stdout = owner
             .child()
             .stdout
@@ -473,6 +499,8 @@ impl<W: Write> ChildWriter<W> {
 const DATA_FRAME_TRAILER: &[u8] = b"]}}";
 
 struct ChildSink {
+    root: PathBuf,
+    patterns: OnceLock<Arc<crate::ignore_list::Patterns>>,
     walked_root: OnceLock<(crate::indexer::WalkedRoot, bool)>,
     writer: Mutex<ChildWriter<std::io::Stdout>>,
 }
@@ -554,7 +582,10 @@ impl ChildSink {
             source: Source::encode(&source).map_err(|_| ())?,
         })
     }
-    fn entries(&self, entries: Vec<IndexEntry>, replace: bool) -> Result<(), ()> {
+    fn entries(&self, mut entries: Vec<IndexEntry>, replace: bool) -> Result<(), ()> {
+        if let Some(patterns) = self.patterns.get() {
+            super::resolve_ignore_dirs(&self.root, patterns, &mut entries, || false);
+        }
         self.writer
             .lock()
             .map_err(|_| ())?
@@ -613,10 +644,20 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         "unexpected private indexing argument"
     );
     let request = serde_json::from_str::<Request>(raw)?;
+    let reload_ignore = request.reload_ignore;
+    let cached = if request.cached_patterns {
+        let input = std::io::stdin().lock().take(wire::MAX_FRAME as u64 + 1);
+        let lines: Vec<(String, bool)> = serde_json::from_reader(input)?;
+        crate::ignore_list::Patterns::compile(&lines)?
+    } else {
+        None
+    };
     let require_filelist = request.require_filelist;
     let snapshot_filter = request.snapshot_filter;
     let req = request.into_request(root).map_err(anyhow::Error::msg)?;
     let sink = ChildSink {
+        root: req.root.clone(),
+        patterns: OnceLock::new(),
         walked_root: OnceLock::new(),
         writer: Mutex::new(ChildWriter::new(
             std::io::stdout(),
@@ -626,6 +667,21 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
     };
     let shutdown = AtomicBool::new(false);
     let latest = Mutex::new(HashMap::from([(req.tab_id, req.request_id)]));
+    let patterns = if reload_ignore {
+        let _ = sink.phase("Reading Ignore List");
+        let rules = crate::ignore_list::IgnoreSource::Auto
+            .load(&req.root, true)
+            .map_err(|e| format!("{e:#}"));
+        let effective = rules.as_ref().map(|r| r.patterns.clone()).unwrap_or(cached);
+        sink.emit(Event::Ignore { rules })
+            .map_err(|_| anyhow::anyhow!("private Ignore List IPC failed"))?;
+        effective
+    } else {
+        cached
+    };
+    if let Some(patterns) = patterns {
+        let _ = sink.patterns.set(patterns);
+    }
     let _ = sink.phase("Resolving root and detecting source");
     match super::build_index_request(
         &sink,

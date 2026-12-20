@@ -132,7 +132,7 @@ fn tc_110_ignore_list_toggle_requests_reindex_without_replacing_visible_snapshot
     reset_index_request_state_for_test(&mut app);
     app.shell.runtime.use_filelist = false;
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["ignored".to_string()].into());
     app.shell.runtime.result_sort_mode = ResultSortMode::NameAsc;
     app.shell.runtime.result_sort_scope = ResultSortScope::AllMatches;
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![
@@ -239,7 +239,7 @@ fn tc_110_ignore_refresh_keeps_sorted_snapshot_until_empty_query_terminal_sort()
     reset_index_request_state_for_test(&mut app);
     app.shell.runtime.use_filelist = false;
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".to_string()].into());
     app.replace_results_snapshot(vec![(old_a.clone(), 0.0), (old_b.clone(), 0.0)], false);
     app.shell.runtime.result_sort_mode = ResultSortMode::NameAsc;
     app.shell.runtime.result_sort_scope = ResultSortScope::ShownResults;
@@ -318,7 +318,7 @@ fn tc_110_metadata_sort_keeps_last_good_snapshot_until_sort_worker_finishes() {
     reset_index_request_state_for_test(&mut app);
     app.shell.runtime.use_filelist = false;
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".to_string()].into());
     app.replace_results_snapshot(vec![(old.clone(), 0.0)], false);
     app.shell.runtime.set_total_match_count(7);
     app.shell.runtime.result_sort_mode = ResultSortMode::SizeDesc;
@@ -456,7 +456,7 @@ fn tc_110_non_empty_query_refresh_keeps_sort_contract() {
     reset_index_request_state_for_test(&mut app);
     app.shell.runtime.use_filelist = false;
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["never-match".to_string()].into());
     app.replace_results_snapshot(vec![(old.clone(), 1.0)], false);
     app.shell.runtime.result_sort_mode = ResultSortMode::NameAsc;
     app.shell.runtime.result_sort_scope = ResultSortScope::AllMatches;

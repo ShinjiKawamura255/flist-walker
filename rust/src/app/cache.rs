@@ -26,7 +26,7 @@ pub(super) struct HighlightCacheState {
 
 #[derive(Default)]
 pub(super) struct IgnoreMatcherCacheState {
-    scope_terms: Vec<String>,
+    scope_terms: std::sync::Weak<crate::ignore_list::IgnoreRules>,
     scope_ignore_case: bool,
     compiled: Option<Arc<CompiledIgnoreTerms>>,
 }
@@ -180,16 +180,19 @@ impl HighlightCacheState {
 impl IgnoreMatcherCacheState {
     pub(super) fn compiled(
         &mut self,
-        terms: &[String],
+        terms: &Arc<crate::ignore_list::IgnoreRules>,
         ignore_case: bool,
     ) -> Arc<CompiledIgnoreTerms> {
         if self.compiled.is_none()
             || self.scope_ignore_case != ignore_case
-            || self.scope_terms != terms
+            || self.scope_terms.as_ptr() != Arc::as_ptr(terms)
         {
-            self.scope_terms = terms.to_vec();
+            self.scope_terms = Arc::downgrade(terms);
             self.scope_ignore_case = ignore_case;
-            self.compiled = Some(Arc::new(CompiledIgnoreTerms::compile(terms, ignore_case)));
+            self.compiled = Some(Arc::new(CompiledIgnoreTerms::from_rules(
+                terms,
+                ignore_case,
+            )));
         }
         Arc::clone(
             self.compiled

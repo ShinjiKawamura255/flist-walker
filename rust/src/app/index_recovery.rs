@@ -57,6 +57,10 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn restart_current_index(&mut self) {
+        let active = self.shell.tabs.active_tab_index();
+        if let Some(tab) = self.shell.tabs.get_mut(active) {
+            tab.reload_ignore = true;
+        }
         self.restart_current_index_with_mode(PendingIndexRefreshMode::Normal);
     }
 

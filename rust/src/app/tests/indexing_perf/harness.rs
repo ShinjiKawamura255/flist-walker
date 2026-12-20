@@ -263,7 +263,7 @@ impl Driver {
         let mut app = settings.app(startup_root.clone(), 1000, String::new());
         app.shell.ui.show_preview = false;
         app.shell.ui.ignore_list_enabled = false;
-        app.shell.runtime.ignore_list_terms = Arc::new(Vec::new());
+        app.shell.runtime.ignore_list_terms = Arc::new(Vec::new().into());
         app.filelist_auto_check_enabled = false;
         Self {
             app,

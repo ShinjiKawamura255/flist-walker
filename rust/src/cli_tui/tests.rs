@@ -1009,6 +1009,7 @@ fn tc_162_index_failure_keeps_tui_recoverable() {
 fn tc_162_walker_failure_emits_index_failed_without_finished() {
     let missing_root = TestTempDir::new("walker-failure").path.join("missing");
     let request = IndexRequest {
+        reload_ignore: None,
         filelist_root: Default::default(),
         request_id: 7,
         root: missing_root,
@@ -1036,6 +1037,7 @@ fn tc_162_stale_filelist_discovery_emits_no_response_and_latest_request_proceeds
     let temp = TestTempDir::new("stale-filelist-discovery");
     fs::write(temp.path.join("neighbor.txt"), "neighbor").expect("write fixture");
     let request = |request_id| IndexRequest {
+        reload_ignore: None,
         filelist_root: Default::default(),
         request_id,
         root: temp.path.clone(),
@@ -1074,6 +1076,7 @@ fn tc_162_initial_filelist_discovery_is_consumed_without_rescan_regression() {
     let discovered = temp.path.join("startup-discovered.txt");
     fs::write(&discovered, "listed.txt\n").expect("write injected FileList");
     let request = IndexRequest {
+        reload_ignore: None,
         filelist_root: Default::default(),
         request_id: 72,
         root: temp.path.clone(),
@@ -1143,6 +1146,7 @@ fn tc_162_explicit_walker_performs_zero_filelist_discovery_regression() {
     fs::write(temp.path.join("walked.txt"), "walked").expect("write walker fixture");
     fs::write(temp.path.join("FileList.txt"), "walked.txt\n").expect("write ignored FileList");
     let request = IndexRequest {
+        reload_ignore: None,
         filelist_root: Default::default(),
         request_id: 73,
         root: temp.path.clone(),
@@ -1189,6 +1193,7 @@ fn tc_162_tui_walker_uses_runtime_adaptive_limits_and_reports_cap_before_finish(
         fs::write(temp.path.join(name), name).expect("write walker fixture");
     }
     let request = IndexRequest {
+        reload_ignore: None,
         filelist_root: Default::default(),
         request_id: 8,
         root: temp.path.clone(),
@@ -1257,6 +1262,7 @@ fn tc_180_tui_index_request_applies_max_depth() {
     fs::write(child.join("visible.txt"), "visible").expect("write visible");
     fs::write(grandchild.join("hidden.txt"), "hidden").expect("write hidden");
     let request = IndexRequest {
+        reload_ignore: None,
         filelist_root: Default::default(),
         request_id: 180,
         root: temp.path.clone(),
@@ -2292,7 +2298,7 @@ fn tc_162_tui_search_applies_ignore_in_worker_snapshot_and_sorts_before_limit() 
             ignore_enabled: true,
             sort_mode: SearchSortMode::NameAsc,
         },
-        ignore_terms: Arc::new(vec!["ignored".to_string()]),
+        ignore_terms: Arc::new(vec!["ignored".to_string()].into()),
         cancel: Arc::new(AtomicBool::new(false)),
     };
     let mut snapshot_cache = TuiSearchSnapshotCache::default();
@@ -2346,7 +2352,7 @@ fn tui_search_reuses_candidate_projection_and_warms_prefix_cache_for_same_snapsh
             ignore_enabled: false,
             sort_mode: SearchSortMode::Score,
         },
-        ignore_terms: Arc::new(Vec::new()),
+        ignore_terms: Arc::default(),
         cancel: Arc::new(AtomicBool::new(false)),
     };
     let mut prefix_cache = SearchPrefixCache::default();
@@ -2403,7 +2409,7 @@ fn canceled_tui_candidate_projection_is_stopped_and_not_cached() {
             ignore_enabled: false,
             sort_mode: SearchSortMode::Score,
         },
-        ignore_terms: Arc::new(Vec::new()),
+        ignore_terms: Arc::default(),
         cancel: Arc::new(AtomicBool::new(false)),
     };
     let checks = std::sync::atomic::AtomicUsize::new(0);
@@ -2473,7 +2479,7 @@ fn tc_163_disabled_startup_ignore_can_be_reenabled_without_reloading_terms() {
         root: PathBuf::from("root"),
         limit: 10,
         options: runtime.search_options(SearchSortMode::Score),
-        ignore_terms: Arc::new(startup.ignore_terms),
+        ignore_terms: Arc::new(startup.ignore_terms.into()),
         cancel: Arc::new(AtomicBool::new(false)),
     };
 
@@ -4862,4 +4868,60 @@ fn tc_163_f4_reports_failed_root_read_without_an_empty_picker() {
     assert!(state.root_picker.is_none());
     assert_eq!(state.status, "Cannot read saved roots");
     assert_eq!(state.query, "query");
+}
+
+#[test]
+fn root_ignore_v2_tui_refresh_rejects_stale_rules_and_keeps_last_good() {
+    let first = TestTempDir::new("tui-ignore-first");
+    let second = TestTempDir::new("tui-ignore-second");
+    for temp in [&first, &second] {
+        fs::write(temp.path.join("a.txt"), "").unwrap();
+        fs::write(temp.path.join("b.txt"), "").unwrap();
+    }
+    fs::write(first.path.join(".flistwalkerignore"), "a.txt").unwrap();
+    fs::write(second.path.join(".flistwalkerignore"), "b.txt").unwrap();
+    let mut state = TuiState::new("");
+    state.ignore_source = Some(crate::ignore_list::IgnoreSource::Auto);
+    state.root = first.path.clone();
+    state.runtime_options.ignore_enabled = true;
+    let run = |state: &mut TuiState| {
+        let req = state.next_index_request(state.root.clone());
+        process_index_request(req, &|| false, |msg| {
+            apply_worker_response(state, msg).unwrap()
+        });
+        let (rows, error) = search(
+            &state.next_search_request(state.root.clone(), 100),
+            &mut SearchPrefixCache::default(),
+            &mut TuiSearchSnapshotCache::default(),
+        );
+        assert!(error.is_none());
+        rows.iter()
+            .filter(|(p, _)| p.extension().is_some_and(|s| s == "txt"))
+            .map(|(p, _)| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(&mut state), ["b.txt"]);
+    let old = state.ignore_terms.clone();
+    let old_id = state.next_index_request_id;
+    state.root = second.path.clone();
+    assert_eq!(run(&mut state), ["a.txt"]);
+    apply_worker_response(
+        &mut state,
+        WorkerResponse::IgnoreLoaded {
+            request_id: old_id,
+            root: first.path.clone(),
+            rules: Ok(old),
+        },
+    )
+    .unwrap();
+    assert_eq!(state.ignore_terms.root.as_ref(), Some(&second.path));
+    fs::write(second.path.join(".flistwalkerignore"), "**").unwrap();
+    state.prepare_refresh();
+    assert_eq!(run(&mut state), ["a.txt"]);
+    state.status = "Index failed".into();
+    assert!(state.status_line().starts_with("Ignore: line 1"));
+    assert!(state.status_for_width(60).contains("Index failed"));
+    fs::write(second.path.join(".flistwalkerignore"), "a.txt").unwrap();
+    state.prepare_refresh();
+    assert_eq!(run(&mut state), ["b.txt"]);
 }

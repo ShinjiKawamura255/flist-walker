@@ -49,7 +49,9 @@ pub(super) struct TuiState {
     pub(super) runtime_options: TuiRuntimeOptions,
     pub(super) max_depth: MaxDepth,
     pub(super) follow_links: bool,
-    pub(super) ignore_terms: Arc<Vec<String>>,
+    pub(super) ignore_terms: Arc<crate::ignore_list::IgnoreRules>,
+    pub(super) ignore_source: Option<crate::ignore_list::IgnoreSource>,
+    pub(super) refresh_rules: bool,
     pub(super) custom_ignore_file: bool,
     pub(super) sort_mode: SearchSortMode,
     pub(super) source_changed_on_apply: bool,
@@ -250,6 +252,7 @@ impl TuiState {
     }
 
     pub(super) fn prepare_refresh(&mut self) {
+        self.refresh_rules = true;
         if self.refresh_target.is_none() && !self.awaiting_input_results {
             self.refresh_target = self.current_path().cloned();
         }
@@ -297,7 +300,9 @@ impl TuiState {
             },
             max_depth: MaxDepth::unlimited(),
             follow_links: false,
-            ignore_terms: Arc::new(Vec::new()),
+            ignore_terms: Arc::default(),
+            ignore_source: None,
+            refresh_rules: false,
             custom_ignore_file: false,
             sort_mode: SearchSortMode::Score,
             source_changed_on_apply: false,
@@ -338,7 +343,32 @@ impl TuiState {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn status_line(&self) -> String {
+        self.status_for_width(usize::MAX)
+    }
+
+    pub(super) fn status_for_width(&self, width: usize) -> String {
+        use super::render::clip_to_width;
+        let status = self.current_status();
+        if self.runtime_options.ignore_enabled {
+            if let Some(error) = &self.ignore_terms.error {
+                // Show the line number ahead of the potentially long path.
+                let detail = error
+                    .rsplit_once(": line ")
+                    .map(|(prefix, line)| format!("line {line} ({prefix})"))
+                    .unwrap_or_else(|| error.clone());
+                let warning = clip_to_width(
+                    &format!("Ignore: {detail}"),
+                    width.saturating_sub(3) / 3 * 2,
+                );
+                return clip_to_width(&format!("{warning} | {status}"), width);
+            }
+        }
+        clip_to_width(&status, width)
+    }
+
+    fn current_status(&self) -> String {
         if self.refresh_target.is_some()
             && self.active_index_request.is_some()
             && !self.results.is_empty()
@@ -465,6 +495,11 @@ impl TuiState {
         self.dirty = true;
         self.filelist_root = Default::default();
         IndexRequest {
+            reload_ignore: self
+                .ignore_source
+                .as_ref()
+                .filter(|_| self.refresh_rules || self.ignore_terms.root.as_ref() != Some(&root))
+                .map(|source| (source.clone(), self.ignore_terms.clone())),
             filelist_root: Arc::clone(&self.filelist_root),
             request_id,
             root,

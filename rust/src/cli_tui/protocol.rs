@@ -78,6 +78,11 @@ impl<T> LatestReceiver<T> {
 }
 
 pub(super) enum WorkerResponse {
+    IgnoreLoaded {
+        request_id: u64,
+        root: PathBuf,
+        rules: anyhow::Result<Arc<crate::ignore_list::IgnoreRules>>,
+    },
     IndexedSharedBatch {
         request_id: u64,
         root: PathBuf,
@@ -152,7 +157,7 @@ pub(super) struct SearchRequest {
     pub(super) root: PathBuf,
     pub(super) limit: usize,
     pub(super) options: SearchOptions,
-    pub(super) ignore_terms: Arc<Vec<String>>,
+    pub(super) ignore_terms: Arc<crate::ignore_list::IgnoreRules>,
     pub(super) cancel: Arc<AtomicBool>,
 }
 
@@ -374,6 +379,10 @@ impl FileListRoot {
 
 #[derive(Clone, Debug)]
 pub(super) struct IndexRequest {
+    pub(super) reload_ignore: Option<(
+        crate::ignore_list::IgnoreSource,
+        Arc<crate::ignore_list::IgnoreRules>,
+    )>,
     pub(super) filelist_root: Arc<FileListRoot>,
     pub(super) request_id: u64,
     pub(super) root: PathBuf,

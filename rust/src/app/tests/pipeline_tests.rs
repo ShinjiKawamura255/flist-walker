@@ -538,7 +538,7 @@ fn regression_ignore_list_is_applied_when_files_and_folders_are_both_enabled() {
     app.shell.runtime.include_files = true;
     app.shell.runtime.include_dirs = true;
     app.shell.ui.ignore_list_enabled = true;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["old".to_string(), "~".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["old".to_string(), "~".to_string()].into());
 
     app.apply_entry_filters(false);
 
@@ -1139,7 +1139,7 @@ fn regression_ignore_list_toggle_off_keeps_all_entries_visible() {
     app.shell.runtime.include_files = true;
     app.shell.runtime.include_dirs = true;
     app.shell.ui.ignore_list_enabled = false;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["old".to_string()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["old".to_string()].into());
 
     app.apply_entry_filters(false);
 
@@ -1152,4 +1152,65 @@ fn regression_ignore_list_toggle_off_keeps_all_entries_visible() {
         vec![(ignored_old, 0.0), (kept, 0.0)]
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn root_ignore_v2_refresh_and_root_change_are_isolated() {
+    let root = test_root("ignore-v2-gui");
+    let other = root.join("other");
+    for dir in [&root, &other] {
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("FileList.txt"), ".git\n.git/config\n.github\n").unwrap();
+    }
+    fs::write(root.join(".flistwalkerignore"), ".git/").unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let settle = |app: &mut FlistWalkerApp, visible: &[&str]| {
+        wait_for_filelist_index_settlement(app, Instant::now() + Duration::from_secs(3));
+        let names: Vec<_> = app
+            .shell
+            .runtime
+            .entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .path
+                    .strip_prefix(&app.shell.runtime.root)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(names, visible.iter().map(PathBuf::from).collect::<Vec<_>>());
+    };
+    settle(&mut app, &[".github"]);
+    let probes = app.shell.runtime.ignore_list_terms.probed_dirs.clone();
+    assert!(probes.upgrade().is_some());
+    let retired = app.take_active_committed_resources();
+    assert!(app.shell.runtime.ignore_probes.is_none());
+    assert!(probes.upgrade().is_some());
+    app.restore_active_committed_resources(retired);
+    assert!(app.shell.runtime.ignore_probes.is_some());
+    // A dedicated Walker or an interrupted refresh retires its mailbox
+    // without installing new search rows. Refilter the committed FileList.
+    let original = app.shell.runtime.ignore_list_terms.clone();
+    app.shell.runtime.ignore_list_terms = Arc::new(original.for_new_index());
+    app.apply_entry_filters(false);
+    while app.active_entry_filter_pending() {
+        app.poll_active_entry_filter();
+    }
+    settle(&mut app, &[".github"]);
+    app.shell.runtime.ignore_list_terms = original;
+    fs::write(root.join(".flistwalkerignore"), ".github").unwrap();
+    app.create_new_tab();
+    settle(&mut app, &[".git", ".git/config"]);
+    app.switch_to_tab_index(0);
+    settle(&mut app, &[".github"]);
+    fs::write(root.join(".flistwalkerignore"), "**").unwrap();
+    app.restart_current_index();
+    settle(&mut app, &[".github"]);
+    fs::write(root.join(".flistwalkerignore"), ".github").unwrap();
+    app.restart_current_index();
+    settle(&mut app, &[".git", ".git/config"]);
+    app.apply_root_change_direct(other);
+    settle(&mut app, &[".git", ".git/config", ".github"]);
+    fs::remove_dir_all(root).unwrap();
 }

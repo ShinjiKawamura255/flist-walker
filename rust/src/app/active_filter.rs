@@ -29,7 +29,7 @@ pub(super) struct IncrementalFilterIdentity {
     ignore_enabled: bool,
     ignore_case: bool,
     prefer_relative: bool,
-    ignore_source: std::sync::Weak<Vec<String>>,
+    ignore_source: std::sync::Weak<crate::ignore_list::IgnoreRules>,
     kind_epoch: u64,
     kind_revision: usize,
 }
@@ -85,7 +85,7 @@ pub(super) struct ActiveFilterContinuation {
     include_dirs: bool,
     ignore_enabled: bool,
     ignore_case: bool,
-    ignore_source: Arc<Vec<String>>,
+    ignore_source: Arc<crate::ignore_list::IgnoreRules>,
     kind_epoch: u64,
     kind_revision: usize,
     pub(super) cursor: usize,
@@ -125,7 +125,10 @@ impl ActiveFilterContinuation {
             && self.include_dirs == app.shell.runtime.include_dirs
             && self.ignore_enabled == app.shell.ui.ignore_list_enabled
             && self.ignore_case == app.shell.runtime.ignore_case
-            && Arc::ptr_eq(&self.ignore_source, &app.shell.runtime.ignore_list_terms)
+            && Arc::ptr_eq(
+                &self.ignore_source,
+                app.shell.runtime.rules_for_entries(self.source.is_some()),
+            )
             && self.kind_epoch == app.shell.indexing.kind_resolution_epoch
             && (!self.results_only
                 || !super::result_policy::needs_search_worker(
@@ -292,10 +295,10 @@ impl FlistWalkerApp {
             && !self.collecting_filelist_only()
             && !self.shell.indexing.build.index.entries.is_empty();
         let source = (!live).then(|| Arc::clone(&self.shell.runtime.all_entries));
+        let rules = self.shell.runtime.rules_for_entries(!live);
         let needs_filter = !self.shell.runtime.include_files
             || !self.shell.runtime.include_dirs
-            || (self.shell.ui.ignore_list_enabled
-                && !self.shell.runtime.ignore_list_terms.is_empty());
+            || (self.shell.ui.ignore_list_enabled && !rules.is_empty());
         let captured_live_prefix_len = self.shell.indexing.build.index.entries.len();
         let reuse_incremental = live && needs_filter && self.incremental_entry_filter_current();
         let source_len = if reuse_incremental {
@@ -336,7 +339,7 @@ impl FlistWalkerApp {
             include_dirs: self.shell.runtime.include_dirs,
             ignore_enabled: self.shell.ui.ignore_list_enabled,
             ignore_case: self.shell.runtime.ignore_case,
-            ignore_source: Arc::clone(&self.shell.runtime.ignore_list_terms),
+            ignore_source: Arc::clone(rules),
             kind_epoch: self.shell.indexing.kind_resolution_epoch,
             kind_revision: self.shell.indexing.build.resolved_kind_updates.len(),
             cursor: 0,
@@ -406,7 +409,7 @@ impl FlistWalkerApp {
             return;
         }
         if pending.ready_entries.is_none() {
-            let compiled = self.compiled_ignore_terms();
+            let compiled = self.compiled_ignore_terms(pending.source.is_some());
             let end = pending
                 .source_len
                 .min(pending.cursor.saturating_add(ACTIVE_FILTER_KNOWN_MAX));
@@ -451,7 +454,11 @@ impl FlistWalkerApp {
                 // Ingestion already established membership under the same policy.
                 // The proof is checked by matches() on every poll and retry.
                 let visible = pending.reuse_incremental
-                    || self.is_entry_visible_for_current_filter(entry, compiled.as_deref());
+                    || self.is_entry_visible_for_rules(
+                        entry,
+                        compiled.as_deref(),
+                        &pending.ignore_source,
+                    );
                 if visible {
                     pending.entries.push(entry.clone());
                     if pending.source.is_none() && !pending.reuse_incremental {

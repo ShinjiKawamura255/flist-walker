@@ -866,7 +866,7 @@ fn tc_154_reclaimer_full_restores_complete_tab_mailbox_and_finalizer_ownership()
                 prefer_relative: false,
                 ignore_case: true,
                 ignore_list_enabled: false,
-                ignore_terms_source: Arc::new(Vec::new()),
+                ignore_terms_source: Arc::default(),
             },
             BackgroundIndexFinalizeInputs {
                 initial_entries: entries("full-rollback-finalizer").into(),

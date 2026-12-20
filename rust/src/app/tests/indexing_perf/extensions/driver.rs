@@ -1333,7 +1333,7 @@ pub(super) fn configure(
     app.shell.runtime.include_dirs = filter.dirs;
     app.shell.runtime.ignore_case = filter.ignore_case;
     app.shell.ui.ignore_list_enabled = filter.ignore_enabled;
-    app.shell.runtime.ignore_list_terms = Arc::new(vec!["SKIP".into()]);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["SKIP".into()].into());
     app.shell.runtime.follow_links = links;
     app.sync_active_tab_state();
 }

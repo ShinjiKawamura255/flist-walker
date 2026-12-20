@@ -270,6 +270,8 @@ enum RankProjection {
 
 #[derive(Debug, Clone)]
 pub struct CompiledIgnoreTerms {
+    v2: Option<std::sync::Arc<crate::ignore_list::Patterns>>,
+    unavailable: bool,
     terms: Vec<AlternativeSet>,
 }
 
@@ -278,11 +280,35 @@ impl CompiledIgnoreTerms {
         #[cfg(test)]
         IGNORE_COMPILE_COUNT.set(IGNORE_COMPILE_COUNT.get().saturating_add(1));
         Self {
+            v2: None,
+            unavailable: false,
             terms: terms
                 .iter()
                 .map(|term| compile_raw_alternative_set(term, ignore_case))
                 .collect(),
         }
+    }
+
+    pub(crate) fn from_rules(rules: &crate::ignore_list::IgnoreRules, ignore_case: bool) -> Self {
+        let mut matcher = Self::compile(&rules.legacy, ignore_case);
+        matcher.v2 = rules.patterns.clone();
+        matcher.unavailable = rules.unavailable;
+        matcher
+    }
+
+    pub(crate) fn matches_entry(
+        &self,
+        path: &Path,
+        scope: QueryScope<'_>,
+        is_dir: impl FnOnce() -> bool,
+    ) -> bool {
+        self.unavailable
+            || (!self.terms.is_empty() && self.matches_path(path, scope))
+            || self.v2.as_ref().is_some_and(|patterns| {
+                let relative =
+                    display_path_with_mode(path, scope.root.unwrap_or_else(|| Path::new("")), true);
+                patterns.matches(&relative.replace('\\', "/"), scope.ignore_case, is_dir)
+            })
     }
 
     pub fn matches(&self, candidate: &PreparedCandidate) -> bool {

@@ -25,7 +25,7 @@ GUIのResultsではCtrl＋クリック（macOSはCommand＋クリック）でTab
 - Root の保存、既定 root 設定
 - 検索履歴（全タブ共通）
 - `File List...` → `Create File List` で現在の Root から `FileList.txt` を生成
-- 実行ファイル横の `flistwalker.ignore.txt` による Ignore List
+- 共通・検索ルート別の Ignore List
 - Windows では `%LocalAppData%\flistwalker\`、Linux/macOS では `~/.flistwalker/` による runtime config / session files
 
 GUIのSource表示には、FileListを読み込んだ時刻／Walkerで取得した時刻からの経過を表示します。ホバーで取得元path、UTC取得時刻、確認範囲を確認できます。`filelist_auto_check_enabled=true`（既定）では、アプリとタブがactiveの間、読み込んだroot直下のFileListだけを約5秒間隔で確認します。変更・確認不能の通知から `Refresh Index` を選ぶと、検索語・フィルター・並び順と、残存する選択pathを維持して更新します。子FileList、新規FileList、tree内の増減は確認対象外です。Settings → Searchで無効化でき、保存内容はすぐに反映します。
@@ -226,9 +226,9 @@ CLI では:
 - 互換性: query 指定時も、旧来の `[score] absolute-path` ではなく空query時と同じpath専用形式になりました。旧出力の絶対pathを利用していた場合は `--absolute` へ移行してください。score文字列は出力しません。
 - `--type all|file|folder`、`--regex`、`--case-sensitive` で検索対象と照合方法を指定できます。
 - `--source auto|filelist|walker` でインデックス元を指定できます。`filelist` は root FileList がなければ失敗し、`auto` は FileList 優先で walker へフォールバックします。
-- `--ignore-file PATH` は実行ファイル横の ignore list を置き換え、`--no-ignore` は ignore を無効化します。両者は同時指定できません。
+- `--ignore-file PATH` は指定ファイルだけを使い、`--no-ignore` は ignore を無効化します。両者は同時指定できません。指定ファイルは既定で V1 です。V2 は `--ignore-file PATH --ignore-format v2` で指定します。
 - プリセットには独自の除外ファイルを保存できません。`--ignore-file` を使う検索は毎回そのパスを指定してください。`--save-preset` との併用と、独自の除外が有効な間の TUI での保存はできません。
-- ignore fileはUTF-8で、先頭UTF-8 BOMとCRLFを許容します。rule内の `/` と `\\` は同じpath separatorとして扱います。既定sidecarが無ければruleなしで継続し、存在するfileが読めない／UTF-8不正ならCLI/TUIは明示errorにします。
+- ignore fileはUTF-8で、先頭UTF-8 BOMとCRLFを許容します。rule内の `/` と `\\` は同じpath separatorとして扱います。自動検出するファイルがなければ、その分のルールは空になります。読み込み失敗や不正な UTF-8 は CLI/TUI でエラーになります。
 - batch モードの `--progress` は indexing 開始、候補件数と時間、一致/返却件数と時間だけを標準エラー出力へ表示します。`--limit` が一致結果を切り詰めた場合は返却件数と全一致件数をwarningとして明示し、`--progress` なしの既定実行は静かなままです。batch 専用の `--fail-no-match` は上限適用後の結果が空なら exit 1 を返します。`--limit 0` では一致があっても exit 1 です。存在確認には `--limit 1` を使ってください。interactive モードでは両 option を拒否します。キャンセルは exit 130 です。
 - 保存済みルートの読込エラーが出たら、表示された一覧ファイルのアクセス権と UTF-8 の内容を確認し、修復してから再起動してください。一覧が壊れている間は上書きを防ぐため、管理画面から保存できません。
 - `--sort score|name-asc|name-desc|path-asc|path-desc|modified-desc|modified-asc|created-desc|created-asc|size-desc|size-asc` は `--limit` より先にソートします。nameは末尾のfile/folder名、pathは正規化済みの完全pathをキーにします。`--type` は `all` に加えて `file|files|f` と `folder|folders|directory|directories|dir|d` を受理します。保存済み root は `--use-default-root`、`--saved-root INDEX`、`--list-saved-roots` で明示的に利用でき、一覧は `--print0` に対応します。
@@ -318,7 +318,7 @@ F6 の存在確認中や作成中に Enter を押すと、その時点の PIN �
 
 上限で9件中2件だけを返す場合は `2 of 9 result(s)` と表示します。長いパスが同じ省略表示になるときは、違いがある箇所と末尾を表示します。出力には省略前のパスを使います。
 
-軽量な TUI が起動します。`--root`、`--use-default-root`、`--saved-root` で起動 root を選択でき、`--sort` は初期並び順、`--no-ignore` は Ignore が無効と表示される初期状態へ反映されます。`--color auto|always|never` で CLI の色を制御できます。未指定時は `never` です。値なしの `--color` は `auto` と同じです。batch の `auto` は stdout が TTY のときだけ色を出し、空でない `NO_COLOR` 環境変数を尊重するため、pipe/redirect のパス出力はそのままです。`←` / `→` / `Home` / `End` / `Backspace` / `Delete` と貼り付けで query を編集し、`↑` / `↓` / `PageUp` / `PageDown` で移動します。`Tab` は選択項目を出力順に pin し、`Enter` は選択結果を確定します。`F2` は Files、Folders、Regex、Ignore Case、起動時に読み込んだ Ignore terms、Source（`Auto` / `FileList` / `Walker`）を確定/取消できる options overlay を開きます。Source と Files/Folders の変更は再インデックスし、検索だけに関わる変更は現在の snapshot を再利用します。`F3` は Score、名前、更新日時、作成日時、サイズの並び順（該当する昇順/降順）を選択し、Score 以外は limit 適用前に全 match を並べ替えます。`F4` は保存済みrootを開いて強調行へ切り替え、`F5` は現在のルートを更新し、選択したパスが残っていれば再選択します。更新中に別の行へ移動した場合は、その選択を優先します。`F6` は root のみ／ancestor までの作成範囲を選んで FileList を作成し、root に既存 FileList がある場合は別途上書き確認を要求します。作成はバックグラウンドで行われ、選択・終了・root 切替の要求は commit/cancel/rollback の完了後にだけ反映されます。root切替では旧選択とpinを消去しますが、query・履歴・optionsは維持し、更新時はpinを維持します。`Ctrl+O` は現在行だけを開く/実行し、`Shift+Enter` は現在行の格納フォルダだけを開きます。pin された行がこれらの副作用操作に含まれることはありません。`Ctrl+G` は query と pin をクリアし、`Alt+P` は幅に応じて表示される preview を切り替え、履歴永続化が有効なときの `Ctrl+R` は query 履歴検索を開き、長い結果は途中を省略してパスの末尾を表示します。`F1` のヘルプは端末幅に合わせて折り返し、上下キーや `PageUp` / `PageDown` でスクロールできます。履歴、help、options、sort、root、FileList の overlay 中は、`Enter` / `Esc` / `Ctrl+G` はその overlay だけを確定または閉じ、`Ctrl-C` は常に TUI 全体をキャンセルします。通常状態の `Esc` / `Ctrl-C` は端末を復旧して何も出力せず exit 130 で終了します。標準入力と標準エラー出力には TTY が必要ですが、標準出力はリダイレクトできるため、`fw --interactive > selection.txt` を利用できます。画面・status は標準エラー出力だけを使い、端末復旧後に選択パスを標準出力へ書くか、明示した `-x` command へ渡します。
+軽量な TUI が起動します。`--root`、`--use-default-root`、`--saved-root` で起動 root を選択でき、`--sort` は初期並び順、`--no-ignore` は Ignore が無効と表示される初期状態へ反映されます。`--color auto|always|never` で CLI の色を制御できます。未指定時は `never` です。値なしの `--color` は `auto` と同じです。batch の `auto` は stdout が TTY のときだけ色を出し、空でない `NO_COLOR` 環境変数を尊重するため、pipe/redirect のパス出力はそのままです。`←` / `→` / `Home` / `End` / `Backspace` / `Delete` と貼り付けで query を編集し、`↑` / `↓` / `PageUp` / `PageDown` で移動します。`Tab` は選択項目を出力順に pin し、`Enter` は選択結果を確定します。`F2` は Files、Folders、Regex、Ignore Case、現在の Ignore List、Source（`Auto` / `FileList` / `Walker`）を確定/取消できる options overlay を開きます。Source と Files/Folders の変更は再インデックスし、検索だけに関わる変更は現在の snapshot を再利用します。`F3` は Score、名前、更新日時、作成日時、サイズの並び順（該当する昇順/降順）を選択し、Score 以外は limit 適用前に全 match を並べ替えます。`F4` は保存済みrootを開いて強調行へ切り替え、`F5` は現在のルートを更新し、選択したパスが残っていれば再選択します。更新中に別の行へ移動した場合は、その選択を優先します。`F6` は root のみ／ancestor までの作成範囲を選んで FileList を作成し、root に既存 FileList がある場合は別途上書き確認を要求します。作成はバックグラウンドで行われ、選択・終了・root 切替の要求は commit/cancel/rollback の完了後にだけ反映されます。root切替では旧選択とpinを消去しますが、query・履歴・optionsは維持し、更新時はpinを維持します。`Ctrl+O` は現在行だけを開く/実行し、`Shift+Enter` は現在行の格納フォルダだけを開きます。pin された行がこれらの副作用操作に含まれることはありません。`Ctrl+G` は query と pin をクリアし、`Alt+P` は幅に応じて表示される preview を切り替え、履歴永続化が有効なときの `Ctrl+R` は query 履歴検索を開き、長い結果は途中を省略してパスの末尾を表示します。`F1` のヘルプは端末幅に合わせて折り返し、上下キーや `PageUp` / `PageDown` でスクロールできます。履歴、help、options、sort、root、FileList の overlay 中は、`Enter` / `Esc` / `Ctrl+G` はその overlay だけを確定または閉じ、`Ctrl-C` は常に TUI 全体をキャンセルします。通常状態の `Esc` / `Ctrl-C` は端末を復旧して何も出力せず exit 130 で終了します。標準入力と標準エラー出力には TTY が必要ですが、標準出力はリダイレクトできるため、`fw --interactive > selection.txt` を利用できます。画面・status は標準エラー出力だけを使い、端末復旧後に選択パスを標準出力へ書くか、明示した `-x` command へ渡します。
 
 候補を表示できないときは、端末を5列×5行以上に広げてください。一覧が再表示されたら、行移動、PIN、確定、実行を再開できます。
 
@@ -347,18 +347,33 @@ Root自体がsymlink／junctionの場合も、相対表示のResultsはRootか�
 
 - `Regex`: 正規表現検索を有効化
 - `Preview`: プレビューペインの表示切り替え
-- `Use Ignore List`: 実行ファイル横の ignore ルールを有効化/無効化する。既定は ON。
+- `Use Ignore List`: 共通・検索ルート別の除外ルールを有効化/無効化する。既定は ON。
 
 ### Ignore List
 
-- `flistwalker.ignore.txt` を `flistwalker` / `FlistWalker.exe` と同じフォルダに置きます。
-- 1 行 1 ルールが基本です。空行と `#` で始まる行は無視されます。
-- 各トークンは検索の除外条件として扱われます。例えば `old` や `~` は `!old !~` と同じ挙動になります。
-- 1 行に複数トークンをスペース区切りで書くこともできます。
-- `Use Ignore List` チェックボックスで適用の ON/OFF を切り替えます。既定は ON です。
-- サンプルは [flistwalker.ignore.txt.example](flistwalker.ignore.txt.example) を参照してください。
-- サンプルが無い場合は、起動時に実行ファイル横へ自動生成します。
-- そのファイルを実際の Ignore List として使う場合は、`flistwalker.ignore.txt` にリネームしてください。
+検索ルート直下に `.flistwalkerignore`（V2）を置くと、そのルートを開いたときだけ適用されます。親や子のフォルダーの設定は読みません。すべてのルートに適用する設定は実行ファイルの横に置きます。
+
+```text
+# ディレクトリ自身とその配下
+.git/
+src/generated/
+/target/
+My Build/
+
+# 名前の完全一致とワイルドカード
+.DS_Store
+*.tmp
+ログ?.txt
+```
+
+- 先頭の `/` だけがルート起点を指定します。`src/generated/` は `a/src/generated/` にも一致します。`/src/generated/` はルート直下からのパスだけに一致します。
+- 末尾の `/` はディレクトリ自身と配下全体に一致します。`.git/` は `.github`、`.gitignore`、通常ファイルの `.git` を残します。末尾の `/` がなければ、その項目だけが対象です。`old` は `folder` や `old/data.txt` に一致しません。
+- UTF-8 で1行に1ルールを書きます。1ファイルの上限は 1 MiB、4,096 ルールです。空行と `#` で始まる行はコメントです。前後の空白は除き、途中の空白は保持します。`*` は0文字以上、`?` は1文字に一致し、どちらもパス区切りを越えません。大文字・小文字は Ignore Case に従います。
+- `**` と先頭の `!` は未対応です。`"#資料"` や `"file?"` のように行全体を二重引用符で囲むと、予約文字やワイルドカードを文字どおりに扱います。パス区切りは `/` と `\` のどちらも使えます。
+- 実行ファイル横の旧形式 `flistwalker.ignore.txt`（V1）と V2、ルート直下の V2 のいずれかに一致すれば除外します。ルート固有の設定だけを使うには、ルート側の最初のルールの前に `@inherit off` と書きます。共通 V1 に `.git` が残っていると、共通設定の継承中は `.github` も引き続き除外されます。
+- 編集後は GUI の `Refresh Index` または TUI の `F5` で読み直します。GUI の `Use Ignore List` にポインターを置くと、読み込んだルール数を確認できます。GUI の手動作成で FileList に保存しなかった項目は、除外を解除しても一覧には戻りません。Walker に切り替えるか、一覧を再作成してください。
+
+**既存の V1** は空白区切りの非 fuzzy 部分一致と `^`・`$`・`|` を維持します。例えば `old ~` は検索の `!old !~` に相当します。起動時に実行ファイル横へ生成される [V1 サンプル](flistwalker.ignore.txt.example) を使うには `flistwalker.ignore.txt` にリネームします。
 
 ### Root 操作
 

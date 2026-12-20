@@ -16,10 +16,7 @@ use crate::actions::{
 };
 use crate::cli_tui::{run_cli_tui_with_ignore_source, CliTuiOptions, CliTuiOutcome};
 use crate::command_exec::{execute_external_command, ExecOptions, ExecOutcome, ExecReport};
-use crate::ignore_list::{
-    ensure_ignore_list_sample, load_ignore_terms_from_current_exe_result,
-    load_ignore_terms_from_path_result,
-};
+use crate::ignore_list::{ensure_ignore_list_sample, IgnoreRules, IgnoreSource};
 use crate::indexer::{
     build_from_discovery, complete_filelist_walk, execute_filelist_write_plan,
     find_filelist_in_first_level_cancellable, is_index_build_cancelled, plan_snapshot,
@@ -304,8 +301,9 @@ fn run_interactive(args: &Args) -> Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
     };
-    let options = cli_tui_options(args, load_cli_tui_ignore_terms(args)?);
-    let outcome = run_cli_tui_with_ignore_source(&root, &options, args.ignore_file.is_some())?;
+    let source = ignore_source(args);
+    let options = cli_tui_options(args, Vec::new());
+    let outcome = run_cli_tui_with_ignore_source(&root, &options, Some(source))?;
     Ok(match outcome {
         CliTuiOutcome::Selected { paths, root } => {
             if let Some(template) = parse_exec_template(args).expect("validated --exec") {
@@ -346,24 +344,14 @@ fn install_cli_signal_handler() -> Result<Arc<AtomicBool>> {
     Ok(cancelled)
 }
 
-fn read_cli_ignore_terms(args: &Args) -> Result<Vec<String>> {
-    if let Some(path) = args.ignore_file.as_deref() {
-        load_ignore_terms_from_path_result(path)
-    } else {
-        load_ignore_terms_from_current_exe_result()
+fn ignore_source(args: &Args) -> IgnoreSource {
+    match args.ignore_file.clone() {
+        Some(path) => IgnoreSource::Explicit {
+            path,
+            v2: args.ignore_format.as_deref() == Some("v2"),
+        },
+        None => IgnoreSource::Auto,
     }
-}
-
-fn load_cli_ignore_terms(args: &Args) -> Result<Vec<String>> {
-    if args.no_ignore {
-        Ok(Vec::new())
-    } else {
-        read_cli_ignore_terms(args)
-    }
-}
-
-fn load_cli_tui_ignore_terms(args: &Args) -> Result<Vec<String>> {
-    read_cli_ignore_terms(args)
 }
 
 fn cli_tui_options(args: &Args, ignore_terms: Vec<String>) -> CliTuiOptions {
@@ -423,7 +411,11 @@ fn run_cli_with_backend(
         );
     }
 
-    let ignore_terms = load_cli_ignore_terms(args)?;
+    let ignore_terms = if args.no_ignore {
+        IgnoreRules::default()
+    } else {
+        ignore_source(args).load(root, false)?
+    };
     let ignore_case = !args.case_sensitive;
 
     let index_started = Instant::now();
@@ -462,7 +454,7 @@ fn run_cli_with_backend(
     let entries = if ignore_terms.is_empty() {
         indexed_entries
     } else {
-        let ignore = CompiledIgnoreTerms::compile(&ignore_terms, ignore_case);
+        let ignore = CompiledIgnoreTerms::from_rules(&ignore_terms, ignore_case);
         let scope = QueryScope {
             root: Some(root),
             prefer_relative: true,
@@ -473,7 +465,12 @@ fn run_cli_with_backend(
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(BatchOutcome::Cancelled);
             }
-            if !ignore.matches_path(entry.path(), scope) {
+            if !ignore.matches_entry(entry.path(), scope, || {
+                entry
+                    .kind
+                    .and_then(|k| k.snapshot_is_dir())
+                    .unwrap_or_else(|| entry.path().is_dir())
+            }) {
                 visible.push(entry);
             }
         }
@@ -1022,9 +1019,8 @@ mod tests {
 
     use super::{
         batch_exit_code, cli_filelist_exit_code, cli_output_color_enabled, cli_tui_options,
-        dispatch_cli_action, filelist_write_options, format_cli_action_report,
-        load_cli_tui_ignore_terms, run_cli, write_cli_path_record, BatchOutcome,
-        CliFileListOutcome,
+        dispatch_cli_action, filelist_write_options, format_cli_action_report, ignore_source,
+        run_cli, write_cli_path_record, BatchOutcome, CliFileListOutcome,
     };
     use crate::cli::args::{Args, CliColorMode};
 
@@ -1168,7 +1164,10 @@ mod tests {
 
         let options = cli_tui_options(
             &args,
-            load_cli_tui_ignore_terms(&args).expect("load disabled TUI ignore terms"),
+            ignore_source(&args)
+                .load(&ignore_root, false)
+                .expect("load disabled TUI ignore terms")
+                .legacy,
         );
         assert_eq!(options.sort_mode, SearchSortMode::NameDesc);
         assert!(!options.ignore_enabled);

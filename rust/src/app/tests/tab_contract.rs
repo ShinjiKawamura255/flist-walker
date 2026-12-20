@@ -200,6 +200,8 @@ fn tab_state_contract_round_trip_pins_field_layout() {
     let result_state = TabResultState {
         committed: TabCommittedPayload {
             cached_filelist_filters: false,
+            ignore_probes: None,
+            snapshot_rules: None,
             freshness: None,
             all_entries: Arc::new(vec![file_entry(root.join("all.txt"))]),
             entries: Arc::new(vec![file_entry(root.join("visible.txt"))]),
@@ -232,6 +234,8 @@ fn tab_state_contract_round_trip_pins_field_layout() {
         require_filelist: false,
         preset_filelist_kind: false,
         preset_ignore: None,
+        ignore_rules: Default::default(),
+        reload_ignore: false,
         use_regex: true,
         ignore_case: true,
         include_files: false,

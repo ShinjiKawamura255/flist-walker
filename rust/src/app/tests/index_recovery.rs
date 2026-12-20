@@ -775,6 +775,27 @@ fn tc_235_real_process_gui_recovery() {
             "child metadata must reach committed snapshot"
         );
     }
+    // Exercise the real isolated transfer in both directions. Filter-only
+    // reindexing must reuse the loaded rules even if the file changes.
+    let ignore = root.join(".flistwalkerignore");
+    fs::write(&ignore, "item-1.txt\n.git/\n").unwrap();
+    app.restart_current_index();
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 1999);
+    let original = Arc::clone(&app.shell.runtime.all_entries);
+    app.create_new_tab();
+    finish(&mut app);
+    assert!(Arc::ptr_eq(&original, &app.shell.runtime.all_entries));
+    assert_eq!(app.shell.runtime.entries.len(), 1999);
+    app.switch_to_tab_index(0);
+    fs::write(&ignore, "item-*.txt").unwrap();
+    app.request_filter_refresh(true);
+    finish(&mut app);
+    assert_eq!(app.shell.runtime.entries.len(), 1999);
+    app.restart_current_index();
+    finish(&mut app);
+    assert!(app.shell.runtime.entries.is_empty());
+    fs::remove_file(ignore).unwrap();
     app.restart_current_index();
     finish(&mut app);
     for _ in 0..5 {

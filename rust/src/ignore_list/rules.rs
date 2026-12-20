@@ -1,0 +1,522 @@
+//! V2 is deliberately separate from the whitespace/token grammar used by V1.
+use super::{load_ignore_terms_from_current_exe_result, load_ignore_terms_from_path_result};
+use anyhow::{bail, Context, Result};
+use regex::{RegexSet, RegexSetBuilder};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const FILE: &str = ".flistwalkerignore";
+const MAX_BYTES: u64 = 1024 * 1024;
+const MAX_RULES: usize = 4096;
+
+#[derive(Debug)]
+struct LegacyReadError;
+
+impl std::fmt::Display for LegacyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("failed to read ignore file (V1)")
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub(crate) enum IgnoreSource {
+    #[default]
+    Auto,
+    Explicit {
+        path: PathBuf,
+        v2: bool,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct Patterns {
+    sensitive: RegexSet,
+    insensitive: RegexSet,
+    // Each directory rule emits both a path prefix and a directory-only suffix.
+    directory_only: Vec<bool>,
+}
+
+impl Patterns {
+    pub(crate) fn compile(lines: &[(String, bool)]) -> Result<Option<Arc<Self>>> {
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let compile = |fold: bool| {
+            RegexSetBuilder::new(lines.iter().map(|(p, _)| p))
+                .case_insensitive(fold)
+                .dot_matches_new_line(true)
+                .build()
+                .context("Ignore List patterns exceed the matcher limit")
+        };
+        Ok(Some(Arc::new(Self {
+            sensitive: compile(false)?,
+            insensitive: compile(true)?,
+            directory_only: lines.iter().map(|(_, dir)| *dir).collect(),
+        })))
+    }
+
+    pub(crate) fn matches(&self, path: &str, fold: bool, is_dir: impl FnOnce() -> bool) -> bool {
+        let set = if fold {
+            &self.insensitive
+        } else {
+            &self.sensitive
+        };
+        let hits = set.matches(path);
+        hits.matched_any() && (hits.iter().any(|i| !self.directory_only[i]) || is_dir())
+    }
+
+    pub(crate) fn has_directories(&self) -> bool {
+        self.directory_only.contains(&true)
+    }
+
+    pub(crate) fn lines(&self) -> Vec<(String, bool)> {
+        self.sensitive
+            .patterns()
+            .iter()
+            .cloned()
+            .zip(self.directory_only.iter().copied())
+            .collect()
+    }
+
+    pub(crate) fn needs_kind(&self, path: &str) -> bool {
+        self.insensitive
+            .matches(path)
+            .iter()
+            .any(|i| self.directory_only[i])
+    }
+}
+
+// The worker mailbox owns this set during indexing. Only committed
+// snapshots retain it afterwards, so eviction uses the tab reclaimer.
+pub(crate) type DirectoryProbes = std::sync::Mutex<std::collections::BTreeSet<PathBuf>>;
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct IgnoreRules {
+    pub(crate) legacy: Vec<String>,
+    #[serde(with = "wire_patterns")]
+    pub(crate) patterns: Option<Arc<Patterns>>,
+    #[serde(skip)]
+    pub(crate) root: Option<PathBuf>,
+    // Only positive directory probes for untyped rows. This belongs to a
+    // single GUI index generation and is never serialized or persisted.
+    #[serde(skip)]
+    pub(crate) probed_dirs: std::sync::Weak<DirectoryProbes>,
+    global_count: usize,
+    root_count: usize,
+    independent: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) unavailable: bool,
+}
+
+impl From<Vec<String>> for IgnoreRules {
+    fn from(legacy: Vec<String>) -> Self {
+        Self {
+            legacy,
+            ..Self::default()
+        }
+    }
+}
+
+impl IgnoreRules {
+    pub(crate) fn for_new_index(&self) -> Self {
+        Self {
+            probed_dirs: Default::default(),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn record_dir(&self, path: PathBuf) {
+        // One bounded tree operation per lock. Never probe the filesystem,
+        // clone a path or hold the lock across a batch while rendering.
+        if let Some(dirs) = self.probed_dirs.upgrade() {
+            dirs.lock().unwrap_or_else(|e| e.into_inner()).insert(path);
+        }
+    }
+
+    pub(crate) fn is_directory(&self, entry: &crate::entry::Entry) -> bool {
+        entry
+            .kind
+            .and_then(|k| k.snapshot_is_dir())
+            .unwrap_or_else(|| {
+                self.probed_dirs.upgrade().is_some_and(|dirs| {
+                    dirs.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains(entry.path())
+                })
+            })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.unavailable && self.legacy.is_empty() && self.patterns.is_none()
+    }
+
+    // Compare on the worker. A new tab can reuse all of the inherited
+    // entries and their type hints if no list has changed.
+    pub(crate) fn equivalent(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.error == other.error
+            && self.independent == other.independent
+            && self.global_count == other.global_count
+            && self.root_count == other.root_count
+            && self.legacy == other.legacy
+            && match (&self.patterns, &other.patterns) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.directory_only == b.directory_only
+                        && a.sensitive.patterns() == b.sensitive.patterns()
+                }
+                _ => false,
+            }
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        let legacy = self.legacy.len();
+        let global = self.global_count;
+        let local = self.root_count;
+        let mut label = format!(
+            "Global (legacy): {legacy}\nGlobal: {global}\nRoot: {local}\nTotal: {} rules",
+            legacy + global + local
+        );
+        if self.independent {
+            label.push_str("\nRoot only (@inherit off)");
+        }
+        if let Some(error) = &self.error {
+            label.push('\n');
+            label.push_str(error);
+        }
+        label
+    }
+
+    // A failed refresh must not inherit a different root's rules. On first
+    // failure the enabled filter blocks candidates until disabled or retried.
+    pub(crate) fn refresh(&self, source: &IgnoreSource, root: &Path, gui: bool) -> Self {
+        source
+            .load(root, gui)
+            .unwrap_or_else(|e| self.failed(root, format!("{e:#}")))
+    }
+
+    pub(crate) fn failed(&self, root: &Path, error: String) -> Self {
+        let mut rules = if self.root.as_deref() == Some(root) {
+            self.for_new_index()
+        } else {
+            Self {
+                root: Some(root.to_owned()),
+                unavailable: true,
+                ..Self::default()
+            }
+        };
+        let recovery = if rules.unavailable {
+            "Refresh or disable Ignore List"
+        } else {
+            "Keeping previous rules; refresh to retry"
+        };
+        rules.error = Some(format!("{recovery}: {error}"));
+        rules
+    }
+}
+
+#[derive(Default)]
+struct List {
+    patterns: Vec<(String, bool)>,
+    count: usize,
+    independent: bool,
+}
+
+impl List {
+    fn read(path: &Path, local: bool, optional: bool) -> Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | if optional { libc::O_NOFOLLOW } else { 0 });
+        }
+        #[cfg(windows)]
+        if optional {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default())
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !file.metadata()?.is_file() {
+            bail!("expected a regular file");
+        }
+        let mut text = String::new();
+        file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_BYTES {
+            bail!("Ignore List exceeds 1 MiB");
+        }
+        Self::parse(&text, local)
+    }
+
+    fn parse(text: &str, local: bool) -> Result<Self> {
+        let mut list = Self::default();
+        let mut first = true;
+        for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('@') {
+                if !local || !first || !matches!(line, "@inherit on" | "@inherit off") {
+                    bail!(
+                        "line {}: expected @inherit on/off at the start of a root list",
+                        i + 1
+                    );
+                }
+                list.independent = line == "@inherit off";
+            } else {
+                list.add(line).with_context(|| format!("line {}", i + 1))?;
+            }
+            first = false;
+        }
+        Ok(list)
+    }
+
+    fn add(&mut self, line: &str) -> Result<()> {
+        if self.count >= MAX_RULES {
+            bail!("Ignore List exceeds {MAX_RULES} rules");
+        }
+        let literal = line.starts_with('"');
+        let line = if literal {
+            line[1..]
+                .strip_suffix('"')
+                .context("missing closing quote")?
+        } else {
+            line
+        };
+        let value = line.replace('\\', "/");
+        let directory = value.ends_with('/');
+        let rooted = value.starts_with('/');
+        let body = value.strip_prefix('/').unwrap_or(&value);
+        let body = body.strip_suffix('/').unwrap_or(body);
+        if body.split('/').any(|part| matches!(part, "" | "." | "..")) || body.contains('\0') {
+            bail!("expected a non-empty path without . or .. components");
+        }
+        if !literal && (value.starts_with('!') || body.contains("**")) {
+            bail!("! and ** are unsupported; quote a literal name");
+        }
+        let mut pattern = String::from(if rooted { "^" } else { "(?:^|/)" });
+        if literal {
+            pattern.push_str(&regex::escape(body));
+        } else {
+            pattern.push_str(
+                &regex::escape(body)
+                    .replace(r"\*", "[^/]*")
+                    .replace(r"\?", "[^/]"),
+            );
+        }
+        if directory {
+            self.patterns.push((format!("{pattern}/"), false));
+        }
+        self.patterns.push((format!("{pattern}$"), directory));
+        self.count += 1;
+        Ok(())
+    }
+}
+
+impl IgnoreSource {
+    pub(crate) fn load(&self, root: &Path, gui: bool) -> Result<IgnoreRules> {
+        let mut rules = match self {
+            Self::Explicit { path, v2: false } => IgnoreRules::from(
+                load_ignore_terms_from_path_result(path).context(LegacyReadError)?,
+            ),
+            Self::Explicit { path, v2: true } => {
+                let list =
+                    List::read(path, false, false).with_context(|| path.display().to_string())?;
+                IgnoreRules {
+                    patterns: Patterns::compile(&list.patterns)?,
+                    root_count: list.count,
+                    ..IgnoreRules::default()
+                }
+            }
+            Self::Auto => {
+                let exe = std::env::current_exe()?;
+                let global = exe.parent().context("missing executable directory")?;
+                Self::combined(root, global, || {
+                    let legacy = load_ignore_terms_from_current_exe_result();
+                    if gui {
+                        Ok(legacy.unwrap_or_default())
+                    } else {
+                        legacy.context(LegacyReadError)
+                    }
+                })?
+            }
+        };
+        rules.root = Some(root.to_owned());
+        Ok(rules)
+    }
+
+    pub(crate) fn load_for_tui(&self, root: &Path, previous: &IgnoreRules) -> Result<IgnoreRules> {
+        match self.load(root, false) {
+            // Legacy startup errors have always terminated the CLI.
+            Err(e) if previous.root.is_none() && e.is::<LegacyReadError>() => Err(e),
+            Err(e) => Ok(previous.failed(root, format!("{e:#}"))),
+            Ok(rules) => Ok(rules),
+        }
+    }
+
+    fn combined(
+        root: &Path,
+        global: &Path,
+        legacy: impl FnOnce() -> Result<Vec<String>>,
+    ) -> Result<IgnoreRules> {
+        let read = |dir: &Path, local| {
+            let path = dir.join(FILE);
+            List::read(&path, local, true).with_context(|| path.display().to_string())
+        };
+        let same_directory = root == global
+            || (root.join(FILE).is_file()
+                && root
+                    .canonicalize()
+                    .is_ok_and(|r| global.canonicalize().is_ok_and(|g| g == r)));
+        let mut local = if same_directory {
+            List::default()
+        } else {
+            read(root, true)?
+        };
+        let (legacy, mut shared) = if local.independent {
+            (Vec::new(), List::default())
+        } else {
+            (legacy()?, read(global, false)?)
+        };
+        shared.patterns.append(&mut local.patterns);
+        Ok(IgnoreRules {
+            legacy,
+            patterns: Patterns::compile(&shared.patterns)?,
+            global_count: shared.count,
+            root_count: local.count,
+            independent: local.independent,
+            ..IgnoreRules::default()
+        })
+    }
+}
+
+// IPC transports escaped patterns, never a process-local compiled matcher.
+mod wire_patterns {
+    use super::Patterns;
+    use serde::{Deserialize, Serialize};
+    use std::sync::Arc;
+    pub(super) fn serialize<S: serde::Serializer>(
+        p: &Option<Arc<Patterns>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        p.as_deref()
+            .map(Patterns::lines)
+            .unwrap_or_default()
+            .serialize(s)
+    }
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Arc<Patterns>>, D::Error> {
+        Patterns::compile(&Vec::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_names_are_exact_and_directory_tests_are_lazy() {
+        let list = List::parse(
+            "old\n.git/\nsrc\\generated/\n/target/\n*.tmp\n\"#data\"\n\"!ok\"\n\"file?\"\n~$*\n",
+            true,
+        )
+        .unwrap();
+        let matcher = Patterns::compile(&list.patterns).unwrap().unwrap();
+        for path in [
+            "old",
+            "a/old",
+            "x/.git/config",
+            "a/src/generated/ok",
+            "target/x",
+            "a/file.tmp",
+            "#data",
+            "!ok",
+            "file?",
+            "a/~$foo",
+        ] {
+            assert!(
+                matcher.matches(path, false, || panic!("unexpected kind probe")),
+                "{path}"
+            );
+        }
+        for path in [
+            "folder",
+            "old/sub",
+            "a/old.txt",
+            ".github/c",
+            "a/project.git/x",
+            "a/mysrc/generated/x",
+            "a/target/file",
+            "file1",
+            "file.tmp/a",
+        ] {
+            assert!(
+                !matcher.matches(path, false, || panic!("unexpected kind probe")),
+                "{path}"
+            );
+        }
+        assert!(!matcher.matches("a/.git", true, || false));
+        assert!(matcher.matches("a/.git", true, || true));
+        assert!(!matcher.matches("a/.GIT", false, || true));
+        assert!(matcher.matches("a/.GIT", true, || true));
+        for invalid in [
+            "!old",
+            "@inherit maybe",
+            "a//b",
+            "**",
+            "../outside",
+            "/",
+            "\"abc",
+            "@inherit on\n@inherit off",
+        ] {
+            assert!(List::parse(invalid, true).is_err(), "{invalid}");
+        }
+        assert!(List::parse("@inherit off", false).is_err());
+    }
+
+    #[test]
+    fn v2_root_can_opt_out_of_both_globals() {
+        let global = std::env::temp_dir().join(format!("fw-combined-{}", std::process::id()));
+        let local = global.join("project");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(global.join(FILE), "build/").unwrap();
+        std::fs::write(local.join(FILE), "# a\n@inherit on\nlocal").unwrap();
+        let load = || IgnoreSource::combined(&local, &global, || Ok(vec!["old".into()])).unwrap();
+        let combined = load();
+        assert_eq!(combined.legacy, ["old"]);
+        assert_eq!(combined.global_count, 1);
+        assert_eq!(combined.root_count, 1);
+        assert!(combined
+            .patterns
+            .unwrap()
+            .matches("a/build/f", false, || false));
+        std::fs::write(local.join(FILE), "@inherit off\nlocal").unwrap();
+        let independent = load();
+        assert!(independent.legacy.is_empty());
+        let patterns = independent.patterns.unwrap();
+        assert!(!patterns.matches("a/build/f", false, || false));
+        assert!(patterns.matches("local", false, || false));
+        let same = IgnoreSource::combined(&global, &global, || Ok(Vec::new())).unwrap();
+        assert_eq!((same.global_count, same.root_count), (1, 0));
+        let alias = IgnoreSource::combined(&local.join(".."), &global, || Ok(Vec::new())).unwrap();
+        assert_eq!((alias.global_count, alias.root_count), (1, 0));
+        let source = IgnoreSource::Explicit {
+            path: local.join("missing"),
+            v2: false,
+        };
+        assert!(source
+            .load_for_tui(&local, &IgnoreRules::default())
+            .is_err());
+        assert!(List::parse(&"x\n".repeat(MAX_RULES + 1), true).is_err());
+        std::fs::remove_dir_all(global).unwrap();
+    }
+}

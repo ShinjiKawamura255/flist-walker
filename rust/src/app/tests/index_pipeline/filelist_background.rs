@@ -136,7 +136,7 @@ fn active_filelist_finalization_waits_when_both_finalizer_slots_are_full() {
                 prefer_relative: false,
                 ignore_case: true,
                 ignore_list_enabled: false,
-                ignore_terms_source: Arc::new(Vec::new()),
+                ignore_terms_source: Arc::default(),
             },
             BackgroundIndexFinalizeInputs {
                 initial_entries: VecDeque::new(),

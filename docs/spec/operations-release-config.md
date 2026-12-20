@@ -147,6 +147,18 @@
 - Notes for Future Changes: mixed feedの両assetを同一copyへ戻さず、wrong-family選択が必ずinstalled hash mismatchになる識別力を維持する。
 
 ## SP-015 Ignore List フィルタ
+
+共通の `flistwalker.ignore.txt` は V1 のまま解釈する。以下の既存のトークン・検索除外比較の規定は V1 に適用する。
+
+#### V2 と適用範囲
+
+- GUI・CLI・TUI は実行ファイル横の V1 と `.flistwalkerignore`（V2）、選択した検索ルート直下の V2 を合算する。親や子のリストは読まず、実行ファイルのディレクトリが検索ルートのときは同じリストを一度だけ使う。ルート固有 V2 の最初の有効行に限り `@inherit on`（既定）または `@inherit off` を受理し、off なら両共通リストを読まない。
+- V2 は UTF-8（先頭 BOM 可）、LF/CRLF、1行1ルール。前後の空白を除き、空行と先頭 `#` を無視する。内部の空白は保持する。パス区切りは `/` と `\`。空の構成要素、`.`、`..`、NUL、未定義の先頭 `@`、先頭 `!`、`**` は不正。行全体を二重引用符で囲むと先頭の予約記号とワイルドカードを文字どおり扱う。
+- 先頭区切りがあればルート起点、それ以外はどの階層からでも構成要素単位で完全一致とする。`src/generated/` は `a/src/generated/x` にも一致し、`/src/generated/` は一致しない。末尾区切りはディレクトリ自身と配下全体、それ以外は項目自身だけを除外する。`*` は0文字以上、`?` は1文字で、区切りを越えない。Ignore Case を適用し、検索の Regex 設定は使わない。
+- ルート変更・起動・新規タブ作成・セッション復元・明示更新（GUI Refresh Index、TUI F5）で読み直す。切替・入力・Ignore の変更だけでは読み直さない。タブごとのルート、要求と適用するルールを対応させる。GUI はチェックボックスの説明に各リストのルール数を表示する。
+- 自動検出 V2 は通常ファイルを対象とする。V2 は各ファイル 1 MiB、4,096 ルールまでとする。存在しない場合は空、構文エラーはパス・行番号・理由を示す。読み込み失敗時、バッチは非ゼロ終了し、対話画面は同じルートの前回のルールを保持する。初回失敗時は除外が有効な限り候補を出さず、更新または無効化で復帰できる。既存の V1 のエラー処理は維持する。
+- [CLI の Walker と FileList](../../rust/tests/cli_contract.rs) の `root_ignore_v2_scopes_paths_and_preserves_legacy_override`、[共通ルールと構文](../../rust/src/ignore_list/rules.rs)、[タブと更新](../../rust/src/app/tests/pipeline_tests.rs)、[TUI の再読み込み](../../rust/src/cli_tui/tests.rs) の `root_ignore_v2` 試験を参照。
+
 ### Requirements
 - MUST: 実行中 binary と同じフォルダにある `flistwalker.ignore.txt` を ignore list ファイルとして読み取れる。
 - MUST: ignore list ファイルは 1 行 1 ルールを基本とし、空行と `#` コメント行を無視しなければならない。

@@ -220,12 +220,13 @@
 - 役割補足: diagnostics 強化で request routing や response acceptance を変えない。hot UI path へ重い同期 I/O や新しい汎用 logging framework を導入しない。
 
 - DES-016 Ignore List Filter
-- 役割: 実行中 binary と同じフォルダにある ignore list を読み取り、検索候補と空クエリ表示から除外する。
+- 役割: `rust/src/ignore_list/rules.rs` が共通 V1・V2 と検索ルート直下 V2 の継承とパターン生成を担い、検索候補と空クエリ表示から除外する。
 - 実装: `rust/src/ignore_list.rs`, `rust/src/query.rs`, `rust/src/app/session.rs`, `rust/src/app/ui_state.rs`, `rust/src/app/bootstrap.rs`, `rust/src/app/shell_support.rs`, `rust/src/app/pipeline.rs`, `rust/src/app/render.rs`, `rust/src/app/render_panels.rs`, `rust/src/app/render_panels/top_panel.rs`, `rust/src/main.rs`, `rust/src/cli/batch.rs`
-- 役割補足: ignore list の各ルールは query の `!` 除外と同じ非 fuzzy の literal / anchor 比較で評価し、既定では GUI の `Use Ignore List` チェックボックスが有効な状態で候補集合へ反映する。
+- 役割補足: V1 の各ルールは query の `!` 除外と同じ非 fuzzy の literal / anchor 比較で評価し、既定では GUI の `Use Ignore List` チェックボックスが有効な状態で候補集合へ反映する。
 - 役割補足: GUI の `Use Ignore List` 切替は committed candidate を描画 frame で全件再filterせず、既存の request identity、bounded index mailbox、増分 filter、terminal settlement を使う refresh として処理する。refresh開始時は表示中の committed snapshot を同期置換せず、単独の Ignore List 切替では現在の result sort mode/scope を resource reclaim 待ち後も維持する。active/background terminal は非 Score sort の表示結果、preview、row、件数を旧 committed payload からまとめて ownership transfer し、ShownResultsは同期sortまたはbounded sort worker、空queryを含むAllMatchesはlimit適用前の全候補を扱うbounded search workerの受理済み結果が確定するまで同世代のlast-goodとして保持する。worker unavailable と stale response は last-good を置換しない。
 - 役割補足: parserは先頭UTF-8 BOMとCRLFを正規化し、compiled ignore matcherだけがpath separatorを `/` へ統一する。通常queryのpath表現は変更しない。
-- 役割補足: 未存在sidecarは空ルールとして扱う。CLI/TUIは存在する既定sidecarまたは明示fileのread/UTF-8 failureを明示errorとして停止し、除外漏れをfail-openさせない。GUIの既存bootstrapは互換loaderを維持する。
+- 役割補足: 未存在sidecarは空ルールとして扱う。CLI/TUIは存在する既定sidecarまたは明示fileのread/UTF-8 failureを明示errorとして停止し、除外漏れをfail-openさせない。GUI の V1 読込失敗は従来どおり空扱いとする。
+- GUI では隔離した index worker が読み込み、要求単位の mailbox を通じて Started 時に該当タブへ反映する。子へ再利用するパターンを渡すときは引数に含めず、終了時に読取側が閉じるパイプを使う。種類が未確定の行のうちディレクトリ規則の末尾に一致し得るものだけを worker が確認する。TUI は index 応答でルールを候補より先に渡す。
 - 役割補足: CLI/TUI の filter/sort/root transition は GUI と同じ ignore setting を shared query input として渡し、adapter 固有の別解釈を作らない。
 
 - DES-017 Runtime Config Bootstrap

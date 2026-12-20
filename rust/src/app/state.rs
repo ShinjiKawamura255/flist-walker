@@ -287,7 +287,7 @@ pub(super) struct AppRuntimeState {
     pub(super) use_filelist: bool,
     pub(super) use_regex: bool,
     pub(super) ignore_case: bool,
-    pub(super) ignore_list_terms: Arc<Vec<String>>,
+    pub(super) ignore_list_terms: Arc<crate::ignore_list::IgnoreRules>,
     pub(super) include_files: bool,
     pub(super) include_dirs: bool,
     committed: TabCommittedPayload,
@@ -312,7 +312,7 @@ impl AppRuntimeState {
         max_depth: crate::indexer::MaxDepth,
         follow_links: bool,
         query_state: QueryState,
-        ignore_list_terms: Arc<Vec<String>>,
+        ignore_list_terms: Arc<crate::ignore_list::IgnoreRules>,
         pinned_paths: BTreeSet<PathBuf>,
         emacs_keybindings_enabled: bool,
         ctrl_w_deletes_word_in_query: bool,
@@ -355,12 +355,28 @@ impl AppRuntimeState {
         self.committed.entries = visible_entries;
     }
 
+    // A canceled refresh or a dedicated scan can have its own rule
+    // generation. Refilter old rows with the rules that produced them.
+    pub(super) fn rules_for_entries(
+        &self,
+        committed: bool,
+    ) -> &Arc<crate::ignore_list::IgnoreRules> {
+        if committed && self.ignore_list_terms.root.is_some() {
+            if let Some(rules) = &self.committed.snapshot_rules {
+                return rules;
+            }
+        }
+        &self.ignore_list_terms
+    }
+
     pub(super) fn set_cached_filelist_filters(&mut self, available: bool) {
         self.committed.cached_filelist_filters = available;
     }
 
     pub(super) fn replace_all_entries(&mut self, all_entries: Arc<Vec<Entry>>) {
         self.committed.all_entries = all_entries;
+        self.committed.ignore_probes = self.ignore_list_terms.probed_dirs.upgrade();
+        self.committed.snapshot_rules = Some(Arc::clone(&self.ignore_list_terms));
     }
 
     pub(super) fn replace_visible_entries(&mut self, entries: Arc<Vec<Entry>>) {
