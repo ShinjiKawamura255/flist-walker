@@ -4,7 +4,7 @@ use super::{fold_name, HierarchyEntry};
 use anyhow::{ensure, Result};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Components, Path, PathBuf};
 
 // Flat storage also bounds stack use for deeply nested paths. Node zero is
 // the root and doubles as the owner of rows outside every target.
@@ -17,10 +17,22 @@ struct Node {
 
 struct Targets(Vec<Node>);
 
+// Keep the original parser state. Re-parsing the suffix as a path can
+// introduce a drive prefix or change verbatim separator rules on Windows.
+fn components_below<'a>(path: &'a Path, root: &Path) -> Option<Components<'a>> {
+    let mut parts = path.components();
+    for base in root.components() {
+        if parts.next()? != base {
+            return None;
+        }
+    }
+    Some(parts)
+}
+
 impl Targets {
     fn insert(&mut self, root: &Path, dir: &Path) -> Option<()> {
         let mut node = 0;
-        for component in dir.strip_prefix(root).ok()?.components() {
+        for component in components_below(dir, root)? {
             if self.0[node].target.is_some() {
                 return None;
             }
@@ -45,7 +57,7 @@ impl Targets {
     // Folded-only matches need the ordered index's directory identity checks.
     fn classify(&self, root: &Path, path: &Path) -> Option<(usize, bool)> {
         let mut node = 0;
-        let mut parts = path.strip_prefix(root).ok()?.components();
+        let mut parts = components_below(path, root)?;
         while let Some(part) = parts.next() {
             let key = fold_name(part.as_os_str());
             let siblings_match = !parts.as_path().as_os_str().is_empty();
@@ -129,10 +141,10 @@ impl<T: HierarchyEntry> Disjoint<T> {
         }
         for row in rows.iter() {
             ensure!(!cancel(), "superseded");
-            let Ok(relative) = row.path().strip_prefix(dir) else {
+            let Some(mut relative) = components_below(row.path(), dir) else {
                 return Ok(false);
             };
-            if relative.components().any(|c| c == Component::ParentDir) {
+            if relative.any(|c| c == Component::ParentDir) {
                 return Ok(false);
             }
         }
@@ -171,6 +183,28 @@ impl<T: HierarchyEntry> Disjoint<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_161_disjoint_keeps_drive_like_names_in_their_original_context() {
+        // "x:stream" is one component here. Parsing it as a standalone
+        // Windows path would split off a drive prefix and enable sibling reuse.
+        let stream = if cfg!(windows) {
+            Path::new(r"\\?\C:\r\x:stream")
+        } else {
+            Path::new("/r/x:stream")
+        };
+        let root = stream.parent().unwrap();
+        let dir = root.join("a");
+        let mut rows = vec![stream.to_owned(), dir.clone(), dir.join("FileList.txt")];
+        let mut index = Disjoint::build(&rows, root, [dir.as_path()].into_iter(), &|| false)
+            .unwrap()
+            .unwrap();
+        assert!(index
+            .try_replace(root, &dir, &mut vec![dir.join("new")], &|| false)
+            .unwrap());
+        index.finish(&mut rows, &|| false).unwrap();
+        assert_eq!(rows, [stream.to_owned(), dir.join("new")]);
+    }
 
     #[test]
     fn tc_161_disjoint_cancel_restores_every_compaction_prefix() {
