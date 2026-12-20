@@ -174,7 +174,7 @@ Both `--check-update` and `--update` honor the saved CLI setting `disable_self_u
 - Only the commonly useful toggles are documented here. Advanced keys are intentionally undocumented.
 - The file is plain JSON, so you can edit it directly.
 - Deleting the CLI file causes it to inherit the current GUI settings again on the next CLI/TUI launch. Deleting the GUI file uses the existing legacy-location migration or environment seed rules; it never imports CLI settings. Invalid or unreadable settings are left untouched. If the GUI source cannot be copied, CLI startup continues using environment/default values without creating a replacement CLI file.
-- `walker_max_entries` is also exposed here because it caps large-root Walker scans in both the GUI and TUI.
+- **Walker entry limit** (`walker_max_entries`) defaults to 1,000,000 entries for GUI and TUI scans. Existing settings keep their saved limit. To raise a saved limit of 500,000, change it in Settings.
 - Set `emacs_keybindings_enabled` to `false` to disable Emacs-like shortcuts such as `Ctrl+N`, `Ctrl+P`, `Ctrl+V`, `Alt+V`, `Ctrl+J`, `Ctrl+M`, and text-editing chords in both the GUI and TUI. When enabled (the default), navigation/accept/cancel applies to active result lists, history, root selectors, preset/Named Root screens, overlays, and modals wherever the corresponding arrow/Enter/Esc command exists. Editing chords such as `Ctrl+A/E/B/F/H/D/K/Y/U` apply to every application-owned single-line field, including preset and root-management inputs. GUI `Ctrl+W` remains governed separately by `ctrl_w_deletes_word_in_query` because it conflicts with tab close.
 - Set `ctrl_w_deletes_word_in_query` to `true` to make `Ctrl+W` delete the previous word while the GUI search box or history filter is focused and Emacs keybindings are enabled. It is disabled by default, so `Ctrl+W` continues to close the current tab on Windows/Linux. The TUI has no tab conflict and keeps its existing Emacs `Ctrl+W` behavior.
 - In GUI Results, Ctrl+click (Command+click on macOS) toggles the same pins as Tab and keeps the cursor on the clicked row. This is enabled by default; turn off `modifier_click_pins_enabled` in Settings and save to restore the previous click behavior. Shift gestures keep their existing actions.
@@ -184,7 +184,7 @@ Example:
 
 ```json
 {
-  "walker_max_entries": 500000,
+  "walker_max_entries": 1000000,
   "history_persist_disabled": false,
   "restore_tabs_enabled": false,
   "restore_queries_enabled": true,

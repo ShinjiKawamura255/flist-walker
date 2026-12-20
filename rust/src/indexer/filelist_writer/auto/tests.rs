@@ -2358,3 +2358,187 @@ fn tc_241_unchanged_partial_does_not_publish_a_complete_check() -> Result<()> {
     assert!(recovered.info.checked.is_some() && recovered.info.warnings.is_empty());
     Ok(())
 }
+
+#[test]
+fn tc_241_local_warning_receipt_cannot_block_an_authorized_update() -> Result<()> {
+    let tmp = TempDir::new("damaged-warning-receipt");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    let receipt = permit_path(&pc, root).with_extension("partial");
+    fs::write(&receipt, "invalid")?;
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    assert!(expected.due() && !expected.paused);
+    assert!(expected
+        .problems
+        .iter()
+        .any(|p| !p.error && p.reason.contains("warning")));
+    fs::write(root.join("new"), "")?;
+    let result = run(
+        &list,
+        &pc,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(result.refresh);
+    assert!(fs::read_to_string(&list)?.lines().any(|s| s == "new"));
+    // Do not silently remove an unrecognized receipt.
+    assert_eq!(fs::read_to_string(&receipt)?, "invalid");
+    Ok(())
+}
+
+#[test]
+fn tc_241_warning_storage_failure_does_not_discard_the_scan() -> Result<()> {
+    let tmp = TempDir::new("blocked-warning-receipt");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    fs::create_dir(permit_path(&pc, root).with_extension("partial"))?;
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    let result = run_with(
+        &list,
+        &pc,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+        |_, _, _| {
+            Ok(refresh::Changes {
+                warnings: vec![Warning {
+                    path: "one".into(),
+                    reason: "Denied".into(),
+                }],
+                ..Default::default()
+            })
+        },
+    )?;
+    assert!(
+        result.message.contains("Could not save warning details"),
+        "{}",
+        result.message
+    );
+    assert_eq!(result.info.warnings.len(), 1);
+    assert!(!result.info.due());
+    assert!(!root.join(CHECK).exists());
+    Ok(())
+}
+
+#[test]
+fn tc_241_unsaved_warnings_allow_retry_over_older_receipt() -> Result<()> {
+    let tmp = TempDir::new("old-warning-receipt");
+    let (list, pc) = fixture(&tmp);
+    let warnings = |path: &str| {
+        Warnings::collect(vec![Warning {
+            path: path.into(),
+            reason: "Denied".into(),
+        }])
+    };
+    save_warnings(&pc, &list, warnings("old")?, false)?;
+    let mut expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    assert_eq!(expected.warnings, warnings("old")?);
+    let later = expected.partial_at.unwrap() + Duration::from_secs(1);
+    expected.retain_unsaved(warnings("new")?, true, later);
+    let current = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    for mut other in [
+        Info {
+            modified: None,
+            ..current.clone()
+        },
+        Info {
+            digest: Some("other".into()),
+            ..current.clone()
+        },
+        Info {
+            checked: Some(SystemTime::now()),
+            ..current.clone()
+        },
+        Info {
+            resolved_root: pc.clone(),
+            ..current.clone()
+        },
+    ] {
+        let unchanged = other.clone();
+        other.restore_unsaved(&expected);
+        assert_eq!(other, unchanged);
+    }
+    let mut reloaded = current;
+    reloaded.restore_unsaved(&expected);
+    assert_eq!(reloaded, expected);
+    let result = run(
+        &list,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(result.info.checked.is_some(), "{}", result.message);
+    assert!(result.info.warnings.is_empty());
+    Ok(())
+}
+
+#[test]
+fn tc_241_unsaved_warnings_cannot_follow_a_peer_commit_or_check() -> Result<()> {
+    for replace in [true, false] {
+        let tmp = TempDir::new("peer-after-partial");
+        let (list, pc) = fixture(&tmp);
+        let root = list.parent().unwrap();
+        fs::create_dir(permit_path(&pc, root).with_extension("partial"))?;
+        let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+        let scanned = std::cell::Cell::new(false);
+        let intervened = std::cell::Cell::new(false);
+        let result = run_with(
+            &list,
+            &pc,
+            Action::Update {
+                now: true,
+                expected,
+            },
+            &|| {
+                if scanned.get() && !root.join(LOCK).exists() && !intervened.replace(true) {
+                    let committed = fs::read(&list).unwrap();
+                    let p = Policy::parse(&committed);
+                    assert!(p.partial);
+                    if replace {
+                        fs::write(
+                            &list,
+                            Policy::default()
+                                .render(root, true, b"", b"peer\n")
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    } else {
+                        fs::write(root.join(CHECK), format!("FWCHECK1{}", p.digest.unwrap()))
+                            .unwrap();
+                    }
+                }
+                false
+            },
+            |_, _, _| {
+                scanned.set(true);
+                Ok(refresh::Changes {
+                    body: "one\ntwo\n".into(),
+                    added: 1,
+                    kinds: vec![1, 1],
+                    warnings: vec![Warning {
+                        path: "private".into(),
+                        reason: "Denied".into(),
+                    }],
+                    ..Default::default()
+                })
+            },
+        )?;
+        assert!(
+            intervened.get() && result.refresh && result.message.contains("Could not save warning")
+        );
+        assert_eq!(
+            result.info,
+            run(&list, &pc, Action::Inspect, &|| false)?.info
+        );
+        assert!(result.info.warnings.is_empty());
+    }
+    Ok(())
+}

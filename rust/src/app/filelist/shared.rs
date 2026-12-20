@@ -98,6 +98,7 @@ enum Job {
     Copy(auto::Warnings, mpsc::SyncSender<String>),
 }
 struct Operation {
+    unsaved: Option<Info>,
     inspected: Option<PathBuf>,
     #[cfg(test)]
     profile: Option<PathBuf>,
@@ -118,6 +119,8 @@ pub(in crate::app) struct Maintenance {
     pending: Option<Pending>,
     owner: Option<Owner>,
     info: Option<Info>,
+    // One accepted warning report can survive the refresh it triggered.
+    unsaved: Option<(Owner, Info)>,
     schedule: Schedule,
     last_input: Option<Instant>,
     next: Option<Instant>,
@@ -237,13 +240,16 @@ fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
                     == job.owner.root.canonicalize()?,
                 "Not a root FileList"
             );
-            let out = auto::run_inspected(
+            let mut out = auto::run_inspected(
                 &job.owner.path,
                 &profile,
                 job.action,
                 job.inspected.as_deref(),
                 &stop,
             )?;
+            if let Some(previous) = job.unsaved {
+                out.info.restore_unsaved(&previous);
+            }
             let schedule = Schedule::for_list(&out.info);
             Ok((out, schedule))
         })();
@@ -360,7 +366,15 @@ impl FlistWalkerApp {
         shared.confirm_full = false;
         shared.next = None;
         shared.message.clear();
+        let unsaved = shared.unsaved.as_ref().and_then(|(prior, info)| {
+            (!updating
+                && prior.tab == owner.tab
+                && prior.path == owner.path
+                && prior.root == owner.root)
+                .then(|| info.clone())
+        });
         let job = Operation {
+            unsaved,
             inspected: shared.info.as_ref().map(|i| i.resolved_root.clone()),
             #[cfg(test)]
             profile: self
@@ -536,6 +550,11 @@ impl FlistWalkerApp {
                     }
                     shared.schedule = schedule;
                     let retry = p.updating && out.info.due();
+                    shared.unsaved = out
+                        .info
+                        .saved_report
+                        .is_some()
+                        .then(|| (p.owner.clone(), out.info.clone()));
                     shared.info = Some(out.info);
                     shared.message = out.message;
                     shared.next = Some(if retry {
@@ -879,6 +898,92 @@ mod tests {
     use super::*;
     use crate::app::tests::{test_root, test_settings_scope};
     use std::{fs, time::SystemTime};
+
+    #[cfg(unix)]
+    #[test]
+    fn tc_241_unsaved_warnings_survive_only_the_updated_list_reload() {
+        use std::os::unix::fs::PermissionsExt;
+        let scope = test_settings_scope("volatile-warnings");
+        let root = test_root("volatile-warnings");
+        let private = root.join("restricted");
+        fs::create_dir_all(&private).unwrap();
+        let list = root.join("FileList.txt");
+        fs::write(&list, "restricted\nrestricted/old\n").unwrap();
+        fs::write(root.join("new"), []).unwrap();
+        let settings = scope.saved_roots_path();
+        let profile = settings.parent().unwrap();
+        let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
+        run(Action::Configure {
+            enable: true,
+            reviewed: run(Action::Review).reviewed,
+        });
+        run(Action::Permit(true));
+        let permit = fs::read_dir(profile.join("filelist-writers"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| fs::read(p).unwrap() == b"allow")
+            .unwrap();
+        fs::create_dir(permit.with_extension("partial")).unwrap();
+        let mut app = scope.app(root.clone(), 30, String::new());
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let settle = |app: &mut FlistWalkerApp| loop {
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                app.shell.features.filelist.shared.message
+            );
+            app.poll_index_response();
+            app.poll_search_response();
+            app.tick_shared_filelist(&ctx);
+            let state = &app.shell.features.filelist.shared;
+            if state.owner.is_some() && state.pending.is_none() && !app.shell.indexing.in_progress {
+                break;
+            }
+            std::thread::yield_now();
+        };
+        settle(&mut app);
+        app.start_shared(Action::Inspect);
+        settle(&mut app);
+        let before = app.shared_owner().unwrap();
+        let expected = app.shell.features.filelist.shared.info.clone().unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let inaccessible = fs::read_dir(&private).is_err();
+        app.start_shared(Action::Update {
+            now: true,
+            expected,
+        });
+        settle(&mut app);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_ne!(before.generation, app.shared_owner().unwrap().generation);
+        assert!(fs::read_to_string(&list)
+            .unwrap()
+            .lines()
+            .any(|p| p == "new"));
+        if inaccessible {
+            assert!(run(Action::Inspect).due());
+            app.start_shared(Action::Inspect);
+            settle(&mut app);
+            let info = app.shell.features.filelist.shared.info.clone().unwrap();
+            assert_eq!(info.warnings.len(), 1);
+            assert!(!info.due());
+            assert!(
+                info.next_update_at().unwrap()
+                    >= info.partial_at.unwrap() + Duration::from_secs(3600)
+            );
+            app.start_shared(Action::Update {
+                now: true,
+                expected: info,
+            });
+            settle(&mut app);
+            app.start_shared(Action::Inspect);
+            settle(&mut app);
+            let after = app.shell.features.filelist.shared.info.as_ref().unwrap();
+            assert!(after.warnings.is_empty() && !after.partial);
+        }
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn tc_238_bad_check_record_shows_pause_and_allows_local_revoke() {

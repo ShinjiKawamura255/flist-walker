@@ -574,6 +574,7 @@ fn run_checked(
             hours: local::hours(&permit, &p, &root)?,
             partial: p.partial,
             partial_at: None,
+            saved_report: None,
             warnings: Warnings::default(),
             full_scan: false,
             problems: p.problems.clone(),
@@ -583,7 +584,8 @@ fn run_checked(
             digest: p.digest.clone(),
             reviewed: None,
         };
-        local::restore(&permit, &mut current)?;
+        current.restore_warnings(&permit);
+        let expected = expected.without_unsaved();
         if now
             && !p.enabled
             && !p.invalid
@@ -693,26 +695,30 @@ fn run_checked(
                 local_only = matches!(publication, Err(filelist_cache::CacheSkip::SharedStorage));
                 refreshed = publication.is_ok() || local_only;
             }
-            let message = if warnings.is_empty() {
-                if current.partial_at.is_some() {
-                    fs::remove_file(permit.with_extension("partial"))
-                        .context("Could not clear previous FileList warnings")?;
+            let mut message = if warnings.is_empty() {
+                let mut message = "Checked — no changes".to_owned();
+                if current.partial_at.is_some()
+                    && fs::remove_file(permit.with_extension("partial")).is_err()
+                {
+                    message.push_str(" Could not clear previous FileList warnings.");
                 }
-                "Checked — no changes".to_owned()
+                message
             } else {
-                let message = format!(
+                format!(
                     "Checked with {} warnings. {}",
                     warnings.len(),
                     warnings.summary(full)
-                );
-                save_warnings(profile, &list, warnings, full)?;
-                message
+                )
             };
-            let mut message = message;
+            let unsaved = record_warnings(profile, &list, original, warnings, full, &mut message);
             if local_only {
                 message.push_str(" · Local cache saved. Shared cache unavailable.");
             }
-            return finish(status()?, refreshed, &message);
+            let mut info = status()?;
+            if let Some(report) = unsaved {
+                report.attach(&mut info);
+            }
+            return finish(info, refreshed, &message);
         }
         p.partial = !warnings.is_empty();
         target.content = if p.enabled {
@@ -790,11 +796,14 @@ fn run_checked(
             message = format!("FileList saved. Could not enable updates on this PC: {error}");
         }
     }
-    if !warnings.is_empty() {
-        if let Err(error) = save_warnings(profile, &list, warnings, full) {
-            message.push_str(&format!(" Could not save warning details: {error}"));
-        }
-    }
+    let unsaved = record_warnings(
+        profile,
+        &list,
+        &plan.targets[0].content,
+        warnings,
+        full,
+        &mut message,
+    );
     drop(claim);
     // Publication is best effort, after the transaction and outside the lease.
     if !cancel() {
@@ -810,7 +819,65 @@ fn run_checked(
     }
     drop(plan);
     // Inspect also seeds the cache on eligible volumes, including for peers.
-    finish(status()?, true, &message)
+    let mut info = status()?;
+    if let Some(report) = unsaved {
+        report.attach(&mut info);
+    }
+    finish(info, true, &message)
+}
+
+// Pin the scan to the committed body while the lease still excludes peers.
+// Cache publication can race another replacement or complete check.
+struct PendingReport {
+    modified: SystemTime,
+    digest: Option<String>,
+    checked: Option<SystemTime>,
+    warnings: Warnings,
+    full: bool,
+    at: SystemTime,
+}
+
+impl PendingReport {
+    fn attach(self, info: &mut Info) {
+        if !info.paused
+            && info.modified == Some(self.modified)
+            && info.digest == self.digest
+            && info.checked == self.checked
+            && info.partial_at < Some(self.at)
+        {
+            info.retain_unsaved(self.warnings, self.full, self.at);
+        }
+    }
+}
+
+fn record_warnings(
+    profile: &Path,
+    list: &Path,
+    content: &[u8],
+    warnings: Warnings,
+    full: bool,
+    message: &mut String,
+) -> Option<PendingReport> {
+    if !warnings.is_empty() {
+        if let Err(error) = save_warnings(profile, list, warnings.clone(), full) {
+            message.push_str(&format!(" Could not save warning details: {error}"));
+            let policy = Policy::parse(content);
+            let checked = if policy.enabled {
+                last_check(list.parent()?, policy.digest.as_deref().unwrap_or_default()).ok()?
+            } else {
+                None
+            };
+            return Some(PendingReport {
+                modified: regular(list).ok()??.modified().ok()?,
+                digest: policy.digest,
+                checked,
+                warnings,
+                full,
+                at: SystemTime::now(),
+            });
+        }
+    }
+    None
 }
 
 #[cfg(test)]

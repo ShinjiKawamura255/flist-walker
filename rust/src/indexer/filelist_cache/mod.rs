@@ -2,6 +2,9 @@
 //! discover FileLists through cache files or publish a partially decoded hit.
 mod codec;
 mod encoder;
+#[cfg(test)]
+mod measurements;
+mod parallel;
 mod paths;
 mod reader;
 mod shared;

@@ -15,7 +15,7 @@
   "update_allow_downgrade": false,
   "update_allow_same_version": false,
   "update_feed_url": "https://api.github.com/repos/ShinjiKawamura255/flist-walker/releases/latest",
-  "walker_max_entries": 500000,
+  "walker_max_entries": 1000000,
   "window_trace_enabled": false,
   "window_trace_path": ".flistwalker_window_trace.log",
   "window_trace_verbose": false

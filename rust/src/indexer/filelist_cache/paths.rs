@@ -63,6 +63,17 @@ fn append(dst: &mut Vec<u8>, s: &[u8]) {
 // Compare actual packed sizes. A marginal win does not justify decoding
 // predecessor rows. Never sort: equal-score ordering depends on the input.
 pub(super) fn encode(rows: &[&str]) -> (bool, Vec<u8>) {
+    let (dict, front) = candidates(rows);
+    let dict = pack(&dict);
+    let front = pack(&front);
+    if front.len() * 100 <= dict.len() * 95 {
+        (true, front)
+    } else {
+        (false, dict)
+    }
+}
+
+pub(super) fn candidates(rows: &[&str]) -> (Vec<u8>, Vec<u8>) {
     let mut ids = HashMap::new();
     let mut dirs = Vec::new();
     let mut names = Vec::new();
@@ -91,13 +102,7 @@ pub(super) fn encode(rows: &[&str]) -> (bool, Vec<u8>) {
     put(&mut dict, ids.len());
     dict.extend(dirs);
     dict.extend(names);
-    let dict = pack(&dict);
-    let front = pack(&front);
-    if front.len() * 100 <= dict.len() * 95 {
-        (true, front)
-    } else {
-        (false, dict)
-    }
+    (dict, front)
 }
 
 pub(super) fn decode(

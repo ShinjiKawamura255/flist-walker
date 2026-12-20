@@ -116,7 +116,7 @@ Tab restore (opt-in):
 Common runtime config keys:
 - restore_tabs_enabled: true restores tabs on the next launch.
 - history_persist_disabled: true disables query history load and save.
-- walker_max_entries: walker maximum entry count (default: 500000).
+- walker_max_entries: walker maximum entry count (default: 1000000).
 
 Index options:
 - Use FileList: prefer FileList.txt / filelist.txt at the repository root

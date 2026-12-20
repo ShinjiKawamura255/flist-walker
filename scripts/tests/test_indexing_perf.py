@@ -402,7 +402,8 @@ class IndexingContractTests(unittest.TestCase):
     def test_legacy_settings_require_explicit_measured_reference_and_stay_strict(self):
         current = control_log("matched")
         legacy = mutate_record(current, "INDEX_PERF_META",
-                               lambda m: m["runtime_settings"].pop("modifier_click_pins_enabled"))
+                               lambda m: (m["runtime_settings"].pop("modifier_click_pins_enabled"),
+                                          m["runtime_settings"].update(walker_max_entries=500000)))
         reference = "fcdea8ee05a5f08c5ee19a9ae8b58b8c8736a645"
         with self.assertRaisesRegex(contract.ValidationError, "runtime settings schema"):
             contract.validate_log(legacy, "matched")
@@ -431,6 +432,7 @@ class IndexingContractTests(unittest.TestCase):
         changes = [
             lambda s: s.pop("theme"),
             lambda s: s.pop("restore_queries_enabled"),
+            lambda s: s.update(walker_max_entries=500000),
             lambda s: s.update(theme="dark"),
             lambda s: s.update(theme="light"),
             lambda s: s.update(theme=None),
