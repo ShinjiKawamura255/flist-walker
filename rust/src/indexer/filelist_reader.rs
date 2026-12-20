@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::filelist_hierarchy::apply_nested_filelist_overrides;
 use super::filelist_writer::filelist_modified_time;
-use super::MaxDepth;
+use super::{hierarchy_name_supported, MaxDepth};
 
 const FILELIST_READ_BUFFER_BYTES: usize = 1024 * 1024;
 const FILELIST_VALIDATION_CHUNK_BYTES: usize = 64 * 1024;
@@ -799,10 +799,10 @@ impl FileListRow {
             Self::NestedReference => true,
             Self::Entry(path, kind) => {
                 kind.and_then(|k| k.is_dir) != Some(true)
+                    && hierarchy_name_supported(path)
                     && path != filelist
                     && path.parent() != Some(root)
                     && path.starts_with(root)
-                    && FileListSelection::is_list(path)
             }
         }
     }
@@ -898,20 +898,13 @@ impl FileListSelection {
             .chain(entries.iter().map(T::path))
     }
 
-    fn is_list(path: &Path) -> bool {
-        matches!(
-            path.file_name().and_then(|s| s.to_str()),
-            Some("FileList.txt" | "filelist.txt")
-        )
-    }
-
     fn possible(&self, path: &Path, root: &Path) -> bool {
         let Some(required) = &self.required else {
             return true;
         };
         // A child list can replace a whole subtree, even if its own name
         // doesn't match. External paths retain their full resolution rules.
-        if Self::is_list(path) {
+        if hierarchy_name_supported(path) {
             return true;
         }
         let Ok(relative) = path.strip_prefix(root) else {
@@ -932,7 +925,8 @@ impl FileListSelection {
     }
 
     fn selected_kind(&self, path: &Path, meta: &std::fs::Metadata) -> Option<bool> {
-        let file = self.kinds.0 || (self.folder_references.is_some() && Self::is_list(path));
+        let file =
+            self.kinds.0 || (self.folder_references.is_some() && hierarchy_name_supported(path));
         ((file && meta.is_file()) || (self.kinds.1 && meta.is_dir())).then(|| meta.is_dir())
     }
 
@@ -963,6 +957,15 @@ impl FileListSelection {
     }
 }
 
+// Only validated cache rows have a canonical final component for the suffix check.
+fn cached_child_candidate(path: &Path, base: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    (bytes.ends_with(b"FileList.txt") || bytes.ends_with(b"filelist.txt"))
+        && hierarchy_name_supported(path)
+        && path.parent() != Some(base)
+}
+
+// Some(count) is the pre-query total when no hierarchy pass is needed.
 pub(super) fn read_stream(
     filelist_path: &Path,
     root: &Path,
@@ -993,12 +996,18 @@ pub(super) fn read_stream(
         match lookup(filelist_path, base, projection, &should_cancel)? {
             Some(Lookup::Cached(mut hit)) => {
                 selection.header = Some(std::mem::take(&mut hit.header));
+                let mut in_scope = 0;
+                let mut has_child = false;
                 for (path, hint) in hit.rows(base) {
                     if should_cancel() {
                         anyhow::bail!("superseded");
                     }
                     if both {
                         if max_depth.includes_path(root, &path) {
+                            in_scope += 1;
+                            if hit.projected_total.is_none() && !has_child {
+                                has_child = cached_child_candidate(&path, base);
+                            }
                             on_entry(FileListRow::Entry(path, hint));
                         }
                     } else if selection.possible(&path, root) {
@@ -1007,7 +1016,16 @@ pub(super) fn read_stream(
                         }
                     }
                 }
-                return Ok(if both { hit.projected_total } else { None });
+                if should_cancel() {
+                    anyhow::bail!("superseded");
+                }
+                // A projected read already accounts for every row. Typed reads
+                // can retain hidden references outside the emitted entries.
+                return Ok(if both && !has_child {
+                    Some(hit.projected_total.unwrap_or(in_scope))
+                } else {
+                    None
+                });
             }
             Some(Lookup::Text(bytes)) => {
                 let reader = preflight(std::io::Cursor::new(bytes), filelist_path, &should_cancel)?;

@@ -1502,3 +1502,67 @@ fn tc_237_cached_link_target_survives_publication_and_partial_rebuild() {
         });
     }
 }
+
+#[test]
+fn tc_237_cached_stream_skips_discovery_only_without_child_candidates() {
+    let tmp = TempDir::new("cached-discovery");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    cache::with_test_dir(&root.join("private"), || {
+        let mut paths: Vec<_> = (0..12000)
+            .map(|i| root.join(format!("資料_{i:05}_inventory_record.csv")))
+            .collect();
+        paths.push(list.clone());
+        let root_count = paths.len();
+        paths.extend([
+            root.join("sub/FILELIST.TXT"),
+            root.join("sub/CopyFileList.txt"),
+        ]);
+        let read = |depth| {
+            let mut got = Vec::<PathBuf>::new();
+            cache::CACHE_BYTES.set(0);
+            let total = filelist_reader::read_stream(
+                &list,
+                &root,
+                &mut FileListSelection::hierarchy((true, true)),
+                depth,
+                None,
+                || false,
+                |row| row.collect_into(&mut got),
+            )
+            .unwrap();
+            assert!(cache::CACHE_BYTES.get() > 0);
+            (got, total)
+        };
+        write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        let (rows, total) = read(MaxDepth::unlimited());
+        assert_eq!(rows, paths);
+        assert_eq!(total, Some(paths.len()), "no child discovery pass needed");
+
+        // A cancellation at the last callback must survive skipping discovery.
+        let emitted = std::cell::Cell::new(0);
+        let result = filelist_reader::read_stream(
+            &list,
+            &root,
+            &mut FileListSelection::hierarchy((true, true)),
+            MaxDepth::unlimited(),
+            None,
+            || emitted.get() == paths.len(),
+            |_| emitted.set(emitted.get() + 1),
+        );
+        assert_eq!(emitted.get(), paths.len());
+        assert!(result.is_err());
+
+        for name in ["FileList.txt", "filelist.txt"] {
+            let mut with_child = paths.clone();
+            with_child.push(root.join("sub").join(name));
+            write_filelist(&root, &with_child, "FileList.txt", false).unwrap();
+            let (rows, total) = read(MaxDepth::unlimited());
+            assert_eq!(rows, with_child);
+            assert_eq!(total, None, "late child must trigger hierarchy discovery");
+            let (limited, total) = read(MaxDepth::limited(1).unwrap());
+            assert_eq!(limited, paths[..root_count]);
+            assert_eq!(total, Some(limited.len()));
+        }
+    });
+}

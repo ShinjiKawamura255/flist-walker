@@ -2,14 +2,19 @@ use super::filelist_reader::{FileListSelection, HierarchyEntry};
 use super::filelist_writer::filelist_modified_time;
 use super::MaxDepth;
 use anyhow::Result;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+mod disjoint;
+use disjoint::Disjoint;
+
 #[cfg(test)]
 thread_local! {
+    static TARGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SUBTREE_INDEX_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ORDERED_INDEX_BUILD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPLACEMENT_MUTATION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -19,23 +24,25 @@ thread_local! {
 // case-sensitive directories can contain both spellings.
 type ComponentKey = (Vec<OsString>, PathBuf);
 
+fn fold_name(name: &OsStr) -> Cow<'_, OsStr> {
+    if name.is_ascii() {
+        if !name.as_encoded_bytes().iter().any(u8::is_ascii_uppercase) {
+            return Cow::Borrowed(name);
+        }
+    } else if let Some(text) = name.to_str() {
+        return Cow::Owned(OsString::from(
+            text.chars()
+                .flat_map(char::to_uppercase)
+                .flat_map(char::to_lowercase)
+                .collect::<String>(),
+        ));
+    }
+    Cow::Owned(name.to_ascii_lowercase())
+}
+
 fn folded_components(path: &Path) -> Vec<OsString> {
     path.components()
-        .map(|part| {
-            let name = part.as_os_str();
-            if name.is_ascii() {
-                name.to_ascii_lowercase()
-            } else if let Some(text) = name.to_str() {
-                OsString::from(
-                    text.chars()
-                        .flat_map(char::to_uppercase)
-                        .flat_map(char::to_lowercase)
-                        .collect::<String>(),
-                )
-            } else {
-                name.to_ascii_lowercase()
-            }
-        })
+        .map(|part| fold_name(part.as_os_str()).into_owned())
         .collect()
 }
 
@@ -290,6 +297,7 @@ where
         vec![(root.to_path_buf(), root_times)],
     );
     let mut indexed_entries = None;
+    let mut disjoint = None;
     let processing_result = (|| -> Result<()> {
         while let Some((_depth, _seq, child_filelist)) = pending.pop() {
             if should_cancel() {
@@ -349,24 +357,47 @@ where
                 &mut pending_seq,
                 should_cancel,
             )?;
-            if indexed_entries.is_none() {
-                // Regression guard: stale child FileLists must not pay the full
-                // catalog indexing cost. Build only after an accepted child parses.
-                let source_entries = std::mem::take(entries);
-                indexed_entries =
-                    match OrderedPathIndex::from_entries_cancellable(source_entries, should_cancel)
-                    {
+            // Build only after an accepted child parses. Only a reader-produced
+            // full selection has unique rows and includes its own list references.
+            if indexed_entries.is_none()
+                && disjoint.is_none()
+                && selection.header.is_some()
+                && selection.kinds == (true, true)
+            {
+                let dirs = std::iter::once(child_root.as_path())
+                    .chain(pending.iter().filter_map(|(_, _, path)| path.parent()));
+                disjoint = Disjoint::build(entries, root, dirs, should_cancel)?;
+            }
+            let applied = match &mut disjoint {
+                Some(index) => {
+                    index.try_replace(root, &child_root, &mut child_entries, should_cancel)?
+                }
+                None => false,
+            };
+            if applied {
+                changed = true;
+            } else {
+                if let Some(index) = disjoint.take() {
+                    index.finish(entries, should_cancel)?;
+                }
+                if indexed_entries.is_none() {
+                    let source_entries = std::mem::take(entries);
+                    indexed_entries = match OrderedPathIndex::from_entries_cancellable(
+                        source_entries,
+                        should_cancel,
+                    ) {
                         Ok(index) => Some(index),
                         Err(restored) => {
                             *entries = restored;
                             anyhow::bail!("superseded");
                         }
                     };
+                }
+                changed |= indexed_entries
+                    .as_mut()
+                    .expect("accepted child initializes the index")
+                    .replace_subtree(&child_root, child_entries, should_cancel)?;
             }
-            changed |= indexed_entries
-                .as_mut()
-                .expect("accepted child initializes the index")
-                .replace_subtree(&child_root, child_entries, should_cancel)?;
             active_lists
                 .entry(folded_components(&child_root))
                 .or_default()
@@ -378,6 +409,9 @@ where
         *entries = indexed_entries.into_entries();
     }
     processing_result?;
+    if let Some(index) = disjoint {
+        index.finish(entries, should_cancel)?;
+    }
     Ok(changed)
 }
 
@@ -394,6 +428,9 @@ fn enqueue_nested_filelists_from_entries<'a>(
         if should_cancel() {
             anyhow::bail!("superseded");
         }
+        if !super::hierarchy_name_supported(path) {
+            continue;
+        }
         // A sibling spelling remains searchable, but cannot replace the
         // referring list's subtree, including at deeper levels.
         let parent = referring_filelist.parent().unwrap_or(root);
@@ -406,9 +443,6 @@ fn enqueue_nested_filelists_from_entries<'a>(
                 .components()
                 .any(|part| part == std::path::Component::ParentDir)
         {
-            continue;
-        }
-        if !super::hierarchy_name_supported(path) {
             continue;
         }
         if !path.is_file() {
@@ -823,4 +857,107 @@ fn tc_161_parent_traversal_never_delegates_to_another_list() {
     )
     .unwrap();
     assert!(pending.is_empty());
+}
+
+#[cfg(test)]
+mod reader_overrides {
+    use super::*;
+    use crate::indexer::tests::TempDir;
+    use std::fs;
+    use std::time::UNIX_EPOCH;
+
+    fn streamed(root: &Path, text: &str) -> (Vec<PathBuf>, FileListSelection) {
+        let list = root.join("FileList.txt");
+        fs::write(&list, text).unwrap();
+        let mut entries = Vec::new();
+        let selection = FileListSelection::stream_hierarchy_level(
+            &list,
+            root,
+            (true, true),
+            MaxDepth::unlimited(),
+            || false,
+            |row| row.collect_into(&mut entries),
+        )
+        .unwrap();
+        (entries, selection)
+    }
+
+    #[test]
+    fn tc_161_disjoint_reader_reuses_only_decided_folders() {
+        let tmp = TempDir::new("disjoint");
+        let root = tmp.path();
+        for dir in ["a", "b", "deep/子"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("FileList.txt"), "new\nnew\n").unwrap();
+        }
+        let mut text = String::from("other\na\nb\nabc/keep\ndeep/keep\ndeep/子\na/FileList.txt\nb/FileList.txt\ndeep/子/FileList.txt\n");
+        for i in 0..1000 {
+            text.push_str(&format!("a/old-{i}\n"));
+        }
+        text.push_str("kept/first\nkept/second\nb/old\nkept/last\n");
+        let (mut entries, selection) = streamed(root, &text);
+        ORDERED_INDEX_BUILD_VISITS.set(0);
+        TARGET_LOOKUPS.set(0);
+        assert!(apply_nested_filelist_overrides(
+            &root.join("FileList.txt"),
+            root,
+            Some(UNIX_EPOCH),
+            &mut entries,
+            &selection,
+            MaxDepth::unlimited(),
+            &|| false,
+        )
+        .unwrap());
+        assert_eq!(
+            entries,
+            [
+                "other",
+                "abc/keep",
+                "deep/keep",
+                "kept/first",
+                "kept/second",
+                "kept/last",
+                "b/new",
+                "a/new",
+                "deep/子/new"
+            ]
+            .map(|p| root.join(p))
+        );
+        assert_eq!(ORDERED_INDEX_BUILD_VISITS.get(), 0);
+        assert!((1..20).contains(&TARGET_LOOKUPS.get()));
+    }
+
+    #[test]
+    fn tc_161_disjoint_then_grandchild_preserves_committed_siblings() {
+        let tmp = TempDir::new("later-overlap");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("a/sub")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        let a = root.join("a/FileList.txt");
+        fs::write(&a, "sub/FileList.txt\nsub/old\na-new\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(60))
+            .unwrap();
+        fs::write(root.join("a/sub/FileList.txt"), "sub-new\n").unwrap();
+        fs::write(root.join("b/FileList.txt"), "b-new\n").unwrap();
+        let (mut entries, selection) =
+            streamed(root, "a/FileList.txt\nb/FileList.txt\nkeep\na/old\nb/old\n");
+        apply_nested_filelist_overrides(
+            &root.join("FileList.txt"),
+            root,
+            Some(UNIX_EPOCH),
+            &mut entries,
+            &selection,
+            MaxDepth::unlimited(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            entries,
+            ["keep", "b/b-new", "a/a-new", "a/sub/sub-new"].map(|p| root.join(p))
+        );
+    }
 }
