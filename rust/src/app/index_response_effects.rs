@@ -229,6 +229,17 @@ impl<'a> IndexResponseApplicationOwner<'a> {
                 request_id,
                 entries,
             } => {
+                if self.app.shell.indexing.build.filelist_reload {
+                    self.app
+                        .shell
+                        .indexing
+                        .background_states
+                        .entry(request_id)
+                        .or_default()
+                        .entries
+                        .extend(entries.into_iter().map(crate::entry::Entry::from));
+                    return IndexResponseApplicationEffect::continue_after_message(false);
+                }
                 self.app.queue_index_batch(request_id, entries);
                 IndexResponseApplicationEffect::continue_after_message(true)
             }
@@ -352,7 +363,10 @@ impl<'a> IndexResponseApplicationOwner<'a> {
     ) -> IndexFrameCompletionEffect {
         if let Some(request_id) = self.app.shell.indexing.pending_request_id {
             let remaining_budget = frame_budget.saturating_sub(frame_start.elapsed());
-            let consumed = if remaining_budget.is_zero() {
+            let consumed = if self.app.shell.indexing.build.filelist_reload {
+                // Even after tab promotion the replacement stays private until Finished.
+                false
+            } else if remaining_budget.is_zero() {
                 self.app.drain_queued_index_entries(request_id, 32)
             } else {
                 let max_entries = if self.app.shell.indexing.pending_finish.is_some() {

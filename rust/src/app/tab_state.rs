@@ -116,6 +116,9 @@ pub(super) struct TabBuildPayload {
     pub(super) incremental_filter_identity: Option<super::active_filter::IncrementalFilterIdentity>,
     pub(super) live_results_only: bool,
     pub(super) creation_only: bool,
+    // While streaming a replacement the build's kind cache still belongs
+    // to the searchable, committed FileList.
+    pub(super) filelist_reload: bool,
     pub(super) enabling_filelist: bool,
     pub(super) entry_kind_cache: EntryKindCacheState,
 }
@@ -137,6 +140,7 @@ impl Default for TabBuildPayload {
             incremental_filter_identity: None,
             live_results_only: false,
             creation_only: false,
+            filelist_reload: false,
             enabling_filelist: false,
             entry_kind_cache: EntryKindCacheState::default(),
         }
@@ -383,6 +387,7 @@ impl TabIndexState {
     }
 
     pub(super) fn clear_index_request_state(&mut self) {
+        self.build.filelist_reload = false;
         self.pending_index_request_id = None;
         self.index_in_progress = false;
         self.pending_index_entries_request_id = None;

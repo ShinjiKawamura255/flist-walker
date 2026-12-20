@@ -31,6 +31,27 @@ fn clamp_tab_result_selection(tab: &mut AppTabState) {
     );
 }
 
+fn restore_tab_result_selection(tab: &mut AppTabState, response_failed: bool) {
+    if let Some(selected) = tab.result_state.evicted_selected_path.clone() {
+        let selected_row = tab
+            .result_state
+            .committed
+            .results
+            .iter()
+            .position(|(path, _)| *path == selected);
+        if selected_row.is_some() || (!tab.index_state.index_in_progress && !response_failed) {
+            tab.result_state.evicted_selected_path = None;
+        }
+        tab.result_state.committed.current_row = selected_row
+            .or_else(|| normalized_result_row(None, tab.result_state.committed.results.len()));
+        if tab.result_state.committed.results.is_empty() {
+            clear_tab_result_selection(tab);
+        }
+    } else {
+        clamp_tab_result_selection(tab);
+    }
+}
+
 fn selected_tab_path(tab: &AppTabState) -> Option<&PathBuf> {
     let results = if tab.result_state.results_compacted {
         &tab.result_state.committed.base_results
@@ -188,23 +209,9 @@ pub(super) fn apply_background_search_response(
         );
         tab.result_state.committed.total_match_count = response_total_match_count;
     }
-    if let Some(selected) = tab.result_state.evicted_selected_path.clone() {
-        let selected_row = tab
-            .result_state
-            .committed
-            .results
-            .iter()
-            .position(|(path, _)| *path == selected);
-        if selected_row.is_some() || (!tab.index_state.index_in_progress && !response_failed) {
-            tab.result_state.evicted_selected_path = None;
-        }
-        tab.result_state.committed.current_row = selected_row
-            .or_else(|| normalized_result_row(None, tab.result_state.committed.results.len()));
-        if tab.result_state.committed.results.is_empty() {
-            clear_tab_result_selection(tab);
-        }
-    } else {
-        clamp_tab_result_selection(tab);
+    // Until metadata arrives, the displayed rows still belong to the old snapshot.
+    if missing_paths.is_empty() {
+        restore_tab_result_selection(tab, response_failed);
     }
     let preview_invalidated =
         invalidate_background_preview_if_selection_changed(tab, previous_path.as_ref());
@@ -290,7 +297,8 @@ pub(super) fn apply_active_search_response(
             }
         }
     }
-    if !app.shell.indexing.in_progress && !response_failed {
+    if !app.shell.indexing.in_progress && !response_failed && !app.shell.worker_bus.sort.in_progress
+    {
         clear_unrestored_evicted_selection(app);
     }
     if matches!(app.shell.indexing.build.index.source, IndexSource::Walker) {
@@ -337,6 +345,11 @@ fn replace_results_snapshot_with_ranking(
 }
 
 pub(super) fn invalidate_result_sort(app: &mut FlistWalkerApp, keep_scroll_position: bool) {
+    // An edit supersedes any path restoration queued for the retained results.
+    // During indexing a not-yet-visible selection may still need restoring.
+    if !app.shell.indexing.in_progress && !app.shell.runtime.results.is_empty() {
+        clear_unrestored_evicted_selection(app);
+    }
     let had_non_score_sort = app.shell.runtime.result_sort_mode != ResultSortMode::Score;
     app.shell.worker_bus.sort.clear_request();
     app.shell.runtime.result_sort_mode = ResultSortMode::Score;
@@ -726,16 +739,7 @@ pub(super) fn apply_background_sort_response(
             .max(tab.result_state.committed.results.len());
         tab.result_state.committed.total_match_count = total_match_count;
         tab.result_state.results_compacted = false;
-        if tab.result_state.committed.results.is_empty() {
-            tab.result_state.committed.current_row = None;
-            tab.result_state.committed.preview.clear();
-            tab.clear_preview_request_state();
-        } else {
-            tab.result_state.committed.current_row = normalized_result_row(
-                tab.result_state.committed.current_row,
-                tab.result_state.committed.results.len(),
-            );
-        }
+        restore_tab_result_selection(tab, false);
         let preview_invalidated =
             invalidate_background_preview_if_selection_changed(tab, previous_path.as_ref());
         FlistWalkerApp::trim_inactive_tab_preview(tab);
@@ -767,7 +771,12 @@ pub(super) fn apply_active_sort_response(
     let pending_total_match_count = app.shell.worker_bus.sort.pending_total_match_count.take();
     app.shell.worker_bus.sort.clear_request();
     if response.mode == app.shell.runtime.result_sort_mode {
-        apply_result_sort(app, false);
+        let restoring = app.shell.runtime.evicted_selected_path.is_some();
+        if apply_result_sort(app, restoring) == ResultSortApplyOutcome::Applied
+            && !app.shell.indexing.in_progress
+        {
+            clear_unrestored_evicted_selection(app);
+        }
         let total_match_count = pending_total_match_count
             .unwrap_or(app.shell.runtime.total_match_count)
             .max(app.shell.runtime.results.len());

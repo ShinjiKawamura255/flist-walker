@@ -780,10 +780,18 @@ impl FlistWalkerApp {
             .tabs
             .get(tab_index)
             .and_then(|tab| tab.result_state.pending_sort_request_id);
+        let reload = self
+            .shell
+            .tabs
+            .get(tab_index)
+            .expect("validated tab")
+            .index_state
+            .build
+            .filelist_reload;
         let (previous, mut retained_results) = {
             let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
             let preserve_last_good_results =
-                tab.result_state.result_sort_mode != ResultSortMode::Score;
+                reload || tab.result_state.result_sort_mode != ResultSortMode::Score;
             let mut previous = tab
                 .index_state
                 .committed_snapshot_present()
@@ -827,6 +835,15 @@ impl FlistWalkerApp {
             .result_state
             .clear_sort_request_state();
 
+        if reload {
+            self.clear_sort_metadata_cache();
+            let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
+            tab.index_state.kind_resolution_epoch =
+                tab.index_state.kind_resolution_epoch.saturating_add(1);
+            if let Ok(mut latest) = self.shell.indexing.latest_kind_epochs.lock() {
+                latest.insert(tab.id, tab.index_state.kind_resolution_epoch);
+            }
+        }
         let limit = self.shell.runtime.limit;
         let sort_metadata = self.shell.cache.sort_metadata.get_map().clone();
         let mut background_sort_request = None;

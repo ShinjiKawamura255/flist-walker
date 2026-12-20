@@ -1207,7 +1207,7 @@ fn render_result_row(
     let kind = app.find_entry_kind(path).or_else(|| {
         let indexing = &app.shell.indexing;
         let build = &indexing.build;
-        let entries = if indexing.in_progress {
+        let entries = if indexing.in_progress && !build.filelist_reload {
             build.index.entries.as_slice()
         } else {
             app.shell.runtime.all_entries.as_slice()

@@ -866,6 +866,7 @@ impl IndexCoordinator {
     }
 
     pub(super) fn settle_active_terminal_state(&mut self) {
+        self.build.filelist_reload = false;
         #[cfg(test)]
         if self.perf_observe_requests {
             if let Some(request_id) = self.pending_request_id {

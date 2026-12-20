@@ -138,24 +138,26 @@ impl FlistWalkerApp {
     }
 
     fn status_line_text_with_memory_sample(&mut self, sample_memory: bool) -> String {
-        let indexed_count =
-            if self.shell.indexing.in_progress || self.shell.indexing.pending_finish.is_some() {
-                let active_indexed_count = self
-                    .shell
-                    .indexing
-                    .build
-                    .index
-                    .entries
-                    .len()
-                    .saturating_add(self.shell.indexing.build.pending_entries.len());
-                if active_indexed_count == 0 {
-                    self.shell.runtime.all_entries.len()
-                } else {
-                    active_indexed_count
-                }
-            } else {
+        let reload = self.shell.indexing.build.filelist_reload;
+        let indexed_count = if !reload
+            && (self.shell.indexing.in_progress || self.shell.indexing.pending_finish.is_some())
+        {
+            let active_indexed_count = self
+                .shell
+                .indexing
+                .build
+                .index
+                .entries
+                .len()
+                .saturating_add(self.shell.indexing.build.pending_entries.len());
+            if active_indexed_count == 0 {
                 self.shell.runtime.all_entries.len()
-            };
+            } else {
+                active_indexed_count
+            }
+        } else {
+            self.shell.runtime.all_entries.len()
+        };
         let memory = self.memory_usage_text(sample_memory);
         let status_line = build_status_line(StatusLineContext {
             active_tab: self.shell.tabs.active_tab_index(),
@@ -167,7 +169,7 @@ impl FlistWalkerApp {
             pinned_paths_len: self.shell.runtime.pinned_paths.len(),
             search_in_progress: self.shell.search.in_progress()
                 || self.active_entry_filter_pending(),
-            indexing_in_progress: self.shell.indexing.in_progress,
+            indexing_in_progress: !reload && self.shell.indexing.in_progress,
             action_in_progress: self.shell.worker_bus.action.in_progress,
             filelist_in_progress: self.shell.features.filelist.workflow.in_progress,
             filelist_cancel_requested: self.shell.features.filelist.workflow.cancel_requested,
@@ -180,6 +182,11 @@ impl FlistWalkerApp {
             notice: &self.shell.runtime.notice,
             memory_text: memory,
         });
+        let status_line = if reload {
+            format!("Reloading FileList in background... · {status_line}")
+        } else {
+            status_line
+        };
         let status_line = if let Some(recovery) = self.index_recovery_status() {
             format!("{recovery} | {status_line}")
         } else {
@@ -232,6 +239,16 @@ impl FlistWalkerApp {
 
     pub(super) fn set_current_row(&mut self, row: Option<usize>) {
         self.shell.runtime.set_current_row(row);
+        // Navigation on retained rows supersedes the selection captured at
+        // publication. A query edit clears the restoration intent instead.
+        if self.shell.runtime.evicted_selected_path.is_some()
+            && !self.shell.indexing.in_progress
+            && (self.shell.search.in_progress() || self.shell.worker_bus.sort.in_progress)
+        {
+            self.shell.runtime.evicted_selected_path = row
+                .and_then(|i| self.shell.runtime.results.get(i))
+                .map(|(path, _)| path.clone());
+        }
     }
 
     pub(super) fn request_scroll_to_current(&mut self) {
