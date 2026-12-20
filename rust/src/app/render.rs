@@ -737,18 +737,18 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn schedule_frame_repaint(&mut self, ctx: &egui::Context) {
+        self.shell.search.repaint.attach(ctx);
+        self.shell.worker_bus.sort.repaint.attach(ctx);
         let memory_elapsed = self.shell.ui.last_memory_sample.elapsed();
         if memory_elapsed >= Self::MEMORY_SAMPLE_INTERVAL {
             self.refresh_status_line_with_memory_sample();
         } else {
             ctx.request_repaint_after(Self::MEMORY_SAMPLE_INTERVAL - memory_elapsed);
         }
-        if self.shell.search.in_progress()
-            || self.shell.indexing.in_progress
+        if self.shell.indexing.in_progress
             || self.shell.indexing.pending_finish.is_some()
             || self.shell.worker_bus.preview.in_progress
             || self.shell.worker_bus.action.in_progress
-            || self.shell.worker_bus.sort.in_progress
             || self.shell.indexing.kind_resolution_in_progress
             || self.shell.features.filelist.workflow.in_progress
             || self.shell.features.update.state.in_progress
@@ -767,9 +767,18 @@ impl FlistWalkerApp {
             || self.settings_commit_in_progress()
             || (self.shell.ui.persistence.saving() && self.shell.ui.persistence.error().is_none())
             || self.active_entry_filter_pending()
-            || self.any_tab_async_in_progress()
+            || self.background_tab_async_in_progress()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.shell.search.in_progress() || self.shell.worker_bus.sort.in_progress {
+            // egui subtracts predicted_dt. Leave a real fallback timer so an
+            // immediate completion can advance it, even on a 60 Hz display.
+            let predicted = ctx.input(|i| {
+                std::time::Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default()
+            });
+            ctx.request_repaint_after(
+                predicted.saturating_add(std::time::Duration::from_millis(16)),
+            );
         }
     }
 

@@ -650,6 +650,8 @@ impl TabResultState {
             &mut self.pending_sort_request_id,
             &mut shell.shell.worker_bus.sort.pending_request_id,
         );
+        let sort = &shell.shell.worker_bus.sort;
+        sort.repaint.watch(sort.pending_request_id);
         mem::swap(
             &mut self.sort_in_progress,
             &mut shell.shell.worker_bus.sort.in_progress,

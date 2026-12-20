@@ -12,7 +12,7 @@ use crate::updater::{
 };
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 
 mod active_filter;
 mod bootstrap;

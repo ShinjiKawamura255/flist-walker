@@ -5,11 +5,40 @@ use super::protocol::{
     RootValidationRequest, RootValidationResponse, SortMetadataRequest, SortMetadataResponse,
     UpdateRequest, UpdateResponse,
 };
+use eframe::egui;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// One visible request per worker. Repaints are hints only; response routing
+/// and selection validation stay on the GUI thread.
+#[derive(Default)]
+pub(in crate::app) struct ResultRepaint {
+    context: OnceLock<egui::Context>,
+    visible: AtomicU64,
+}
+
+impl ResultRepaint {
+    pub(in crate::app) fn attach(&self, ctx: &egui::Context) {
+        self.context.get_or_init(|| ctx.clone());
+    }
+
+    pub(in crate::app) fn watch(&self, request: Option<u64>) {
+        // Both request counters start at one. Tab changes can restore an older ID.
+        self.visible.store(request.unwrap_or(0), Ordering::Release);
+    }
+
+    pub(in crate::app) fn published(&self, id: u64) {
+        if self.visible.load(Ordering::Acquire) == id {
+            if let Some(ctx) = self.context.get() {
+                // egui coalesces immediate requests for the same viewport.
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 pub(in crate::app) struct ActionFreshnessRegistry {
@@ -194,6 +223,7 @@ impl ActionWorkerBus {
 }
 
 pub(in crate::app) struct SortWorkerBus {
+    pub(in crate::app) repaint: Arc<ResultRepaint>,
     pub(in crate::app) tx: Sender<SortMetadataRequest>,
     pub(in crate::app) rx: Receiver<SortMetadataResponse>,
     pub(in crate::app) next_request_id: u64,
@@ -205,14 +235,17 @@ pub(in crate::app) struct SortWorkerBus {
 impl SortWorkerBus {
     pub(in crate::app) fn begin_request(&mut self) -> u64 {
         self.pending_total_match_count = None;
-        begin_request(
+        let id = begin_request(
             &mut self.next_request_id,
             &mut self.pending_request_id,
             &mut self.in_progress,
-        )
+        );
+        self.repaint.watch(Some(id));
+        id
     }
 
     pub(in crate::app) fn clear_request(&mut self) {
+        self.repaint.watch(None);
         clear_request(&mut self.pending_request_id, &mut self.in_progress);
         self.pending_total_match_count = None;
     }
