@@ -146,6 +146,8 @@ pub(super) struct Request {
     // Requests without this extension retain the original JSON byte stream.
     #[serde(default)]
     pub(super) binary_entries: bool,
+    #[serde(default)]
+    pub(super) report_cache_capacity: bool,
     include_files: bool,
     include_dirs: bool,
     max_depth: crate::indexer::MaxDepth,
@@ -169,6 +171,7 @@ impl Request {
             require_filelist: mailbox.require_filelist,
             snapshot_filter: mailbox.snapshot_filter,
             binary_entries: true,
+            report_cache_capacity: true,
             include_files: r.include_files,
             include_dirs: r.include_dirs,
             max_depth: r.max_depth,
@@ -282,6 +285,9 @@ pub(super) enum Event {
     Phase {
         phase: String,
     },
+    CacheCapacity {
+        rows: usize,
+    },
     Started {
         source: Source,
     },
@@ -372,6 +378,7 @@ impl Decoder {
 pub(super) struct Protocol {
     next_sequence: u64,
     source: Option<Source>,
+    data_started: bool,
     terminal: bool,
     snapshot: bool,
     truncated: bool,
@@ -386,6 +393,7 @@ impl Protocol {
         Self {
             next_sequence: 0,
             source: None,
+            data_started: false,
             terminal: false,
             snapshot: false,
             truncated: false,
@@ -432,7 +440,21 @@ impl Protocol {
         {
             return Err("incomplete Walker warning stream".into());
         }
+        if matches!(frame.event, Event::Batch { .. } | Event::ReplaceAll { .. }) {
+            self.data_started = true;
+        }
         let response = match frame.event {
+            Event::CacheCapacity { rows } => {
+                if self.data_started
+                    || !matches!(self.source, Some(Source::FileList(_)))
+                    || !req.max_depth.is_unlimited()
+                    || !(1..=crate::indexer::MAX_FILELIST_CACHE_ROWS).contains(&rows)
+                    || sink.mailbox.record_cache_rows(rows).is_err()
+                {
+                    return Err("invalid FileList cache capacity".into());
+                }
+                return Ok(());
+            }
             Event::Ignore { rules } => {
                 let plan = sink
                     .mailbox

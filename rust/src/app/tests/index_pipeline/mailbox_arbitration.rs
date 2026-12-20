@@ -415,3 +415,60 @@ fn tc_207_borrowed_terminal_waits_without_republishing_when_slots_fill() {
     );
     assert!(!app.shell.indexing.request_tabs.contains_key(&id));
 }
+
+#[test]
+fn tc_206_cache_capacity_reserves_only_for_the_active_generation_without_counting_ahead() {
+    let root = test_root("tc-206-cache-reserve");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    let tab = app.current_tab_id();
+    let stale = app.shell.indexing.allocate_request_id(tab);
+    install_mailbox(&mut app, stale, 8)
+        .record_cache_rows(1_000_000)
+        .unwrap();
+    let id = app.shell.indexing.allocate_request_id(tab);
+    let mailbox = install_mailbox(&mut app, id, 8);
+    mailbox.record_cache_rows(20_000).unwrap();
+    app.shell.indexing.pending_request_id = Some(id);
+    app.shell.indexing.in_progress = true;
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    publish_batches(&mailbox, id, &root, 1);
+    app.poll_index_response();
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 1);
+    let entries = &app.shell.indexing.build.index.entries;
+    assert_eq!(entries.len(), 1);
+    assert!(mailbox.take_cache_rows().is_none());
+    assert!((20_000..1_000_000).contains(&entries.capacity()));
+    let ptr = entries.as_ptr();
+    for offset in (1..20_000).step_by(1024) {
+        let batch = (offset..(offset + 1024).min(20_000))
+            .map(|i| IndexEntry {
+                path: root.join(format!("item-{i}")),
+                kind: EntryKind::filelist_hint(1).unwrap(),
+                kind_known: false,
+            })
+            .collect();
+        app.queue_index_batch(id, batch);
+        assert!(app.drain_queued_index_entries(id, 1024));
+        assert_eq!(app.shell.indexing.build.index.entries.as_ptr(), ptr);
+    }
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 20_000);
+    mailbox
+        .try_publish(IndexResponse::ReplaceAll {
+            request_id: id,
+            entries: vec![IndexEntry {
+                path: root.join("only.txt"),
+                kind: EntryKind::file(),
+                kind_known: true,
+            }],
+        })
+        .unwrap();
+    app.poll_index_response();
+    let replaced = &app.shell.indexing.build.index.entries;
+    assert_eq!(replaced.len(), 1);
+    assert_eq!(replaced[0].path, root.join("only.txt"));
+    assert!(
+        replaced.capacity() < 20_000,
+        "replacement inherited the parent allocation"
+    );
+}

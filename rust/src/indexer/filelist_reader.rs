@@ -787,6 +787,8 @@ impl HierarchyEntry for PathBuf {
 }
 
 pub(crate) enum FileListRow {
+    // Initial allocation only. Nested overrides can change the final length.
+    CacheCapacity(usize),
     Entry(PathBuf, Option<crate::entry::EntryKind>),
     // Notify streaming consumers as soon as a hidden child list is found
     // so they can retain the current batch for the eventual replacement.
@@ -796,6 +798,7 @@ pub(crate) enum FileListRow {
 impl FileListRow {
     pub(crate) fn is_nested_candidate(&self, filelist: &Path, root: &Path) -> bool {
         match self {
+            Self::CacheCapacity(_) => false,
             Self::NestedReference => true,
             Self::Entry(path, kind) => {
                 kind.and_then(|k| k.is_dir) != Some(true)
@@ -820,6 +823,7 @@ pub(crate) struct FileListSelection {
     pub(super) managed_child: bool,
     required: Option<String>,
     folder_references: Option<Vec<PathBuf>>,
+    report_capacity: bool,
 }
 
 impl FileListSelection {
@@ -832,6 +836,7 @@ impl FileListSelection {
         on_entry: impl FnMut(FileListRow),
     ) -> Result<Self> {
         let mut selection = Self::hierarchy(kinds);
+        selection.report_capacity = true;
         read_stream(
             filelist_path,
             root,
@@ -870,6 +875,7 @@ impl FileListSelection {
             header: None,
             managed_child: false,
             folder_references: None,
+            report_capacity: false,
         }
     }
 
@@ -996,6 +1002,14 @@ pub(super) fn read_stream(
         match lookup(filelist_path, base, projection, &should_cancel)? {
             Some(Lookup::Cached(mut hit)) => {
                 selection.header = Some(std::mem::take(&mut hit.header));
+                if selection.report_capacity
+                    && both
+                    && max_depth.is_unlimited()
+                    && projection.is_none()
+                    && hit.row_count() > 0
+                {
+                    on_entry(FileListRow::CacheCapacity(hit.row_count()));
+                }
                 let mut in_scope = 0;
                 let mut has_child = false;
                 for (path, hint) in hit.rows(base) {

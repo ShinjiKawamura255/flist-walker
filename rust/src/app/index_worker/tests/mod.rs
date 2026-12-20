@@ -2859,3 +2859,65 @@ fn root_ignore_v2_keeps_cached_filelist_filters() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tc_235_cache_capacity_reaches_the_projected_request_sink() {
+    #[derive(Default)]
+    struct Capture {
+        capacity: std::cell::Cell<Option<usize>>,
+        received: std::cell::Cell<usize>,
+    }
+    impl IndexResponseSink for Capture {
+        fn cache_capacity(&self, rows: usize) -> Result<(), ()> {
+            assert_eq!(self.received.get(), 0);
+            assert_eq!(self.capacity.replace(Some(rows)), None);
+            Ok(())
+        }
+        fn send(&self, response: IndexResponse) -> Result<(), ()> {
+            if let IndexResponse::Batch { entries, .. } = response {
+                self.received.set(self.received.get() + entries.len());
+            }
+            Ok(())
+        }
+    }
+    let top = test_root("cache-reservation-projection");
+    let root = top.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let paths: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("folder/sample-{i:06}.txt")))
+        .collect();
+    crate::indexer::with_test_filelist_cache(&top.join("private"), || {
+        crate::indexer::write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+        for (max_depth, expected) in [
+            (MaxDepth::unlimited(), Some(paths.len())),
+            (MaxDepth::limited(3).unwrap(), None),
+        ] {
+            let req = IndexRequest {
+                request_id: 1,
+                tab_id: 1,
+                root: root.clone(),
+                use_filelist: true,
+                include_files: true,
+                include_dirs: true,
+                max_depth,
+                follow_links: false,
+                complete_walker_snapshot: false,
+            };
+            let sink = Capture::default();
+            build_index_request(
+                &sink,
+                &req,
+                false,
+                false,
+                &AtomicBool::new(false),
+                &Mutex::new(HashMap::from([(1, 1)])),
+                &Path::to_path_buf,
+            )
+            .unwrap();
+            assert_eq!(sink.received.get(), paths.len());
+            assert_eq!(sink.capacity.get(), expected);
+        }
+    });
+    std::fs::remove_dir_all(top).unwrap();
+}

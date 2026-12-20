@@ -79,6 +79,9 @@ impl<'a, S> RootProjectionSink<'a, S> {
 }
 
 impl<S: IndexResponseSink> IndexResponseSink for RootProjectionSink<'_, S> {
+    fn cache_capacity(&self, rows: usize) -> Result<(), ()> {
+        self.inner.cache_capacity(rows)
+    }
     #[cfg(test)]
     fn observe_nested_input(&self, reused: bool) {
         self.inner.observe_nested_input(reused);

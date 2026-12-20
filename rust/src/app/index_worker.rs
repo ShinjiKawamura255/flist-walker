@@ -41,6 +41,9 @@ pub(crate) mod process;
 mod root_projection;
 
 trait IndexResponseSink {
+    fn cache_capacity(&self, _rows: usize) -> Result<(), ()> {
+        Ok(())
+    }
     fn record_walked_root(
         &self,
         _root: crate::indexer::WalkedRoot,
@@ -653,6 +656,12 @@ fn stream_filelist_index(
         should_cancel,
         |row| {
             if stream_err.is_some() {
+                return;
+            }
+            if let FileListRow::CacheCapacity(rows) = row {
+                if tx_res.cache_capacity(rows).is_err() {
+                    stream_err = Some("index receiver closed".to_string());
+                }
                 return;
             }
             if !has_nested_filelist_candidate && row.is_nested_candidate(&filelist, root) {

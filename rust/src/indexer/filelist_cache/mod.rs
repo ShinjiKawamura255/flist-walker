@@ -57,7 +57,7 @@ enum Stamp {
 
 const MIN: usize = 256 * 1024;
 pub(super) const MAX: usize = 512 * 1024 * 1024;
-pub(super) const MAX_ROWS: usize = 5_000_000;
+pub(crate) const MAX_ROWS: usize = 5_000_000;
 const CHUNK: usize = 64 * 1024;
 const BLOCK_BYTES: usize = 40 * 1024;
 
@@ -537,6 +537,10 @@ pub(super) struct Hit {
     pub(super) projected_total: Option<usize>,
 }
 impl Hit {
+    pub(super) fn row_count(&self) -> usize {
+        self.ranges.len()
+    }
+
     pub(super) fn rows<'a>(
         &'a self,
         root: &'a Path,
