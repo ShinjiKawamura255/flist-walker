@@ -3069,3 +3069,121 @@ fn double_click_rejects_a_row_replaced_during_the_gesture() {
         assert!(result.action_rows.is_empty(), "replacement executed");
     }
 }
+
+fn result_repaint_fixture(
+    label: &str,
+) -> (
+    FlistWalkerApp,
+    egui::Context,
+    mpsc::Receiver<egui::ViewportId>,
+) {
+    let root = test_root(label);
+    let mut app = FlistWalkerApp::new(root, 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    let ctx = egui::Context::default();
+    // Finish egui's startup passes. Only a new immediate request can wake us.
+    for _ in 0..4 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.schedule_frame_repaint(ui.ctx())
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |event| {
+        if event.delay.is_zero() {
+            let _ = tx.send(event.viewport_id);
+        }
+    });
+    (app, ctx, rx)
+}
+
+#[test]
+fn result_repaint_search_wakes_root_after_publication() {
+    let (mut app, _ctx, wake) = result_repaint_fixture("search-result-wake");
+    let path = app.shell.runtime.root.join("selected.txt");
+    app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![file_entry(path.clone())]);
+    app.shell.runtime.query_state.query = "selected".into();
+    app.enqueue_search_request();
+    assert_eq!(
+        wake.recv_timeout(Duration::from_secs(2))
+            .expect("search completed without repaint"),
+        egui::ViewportId::ROOT
+    );
+    assert!(app.shell.search.in_progress());
+    app.poll_search_response();
+    assert!(!app.shell.search.in_progress());
+    assert_eq!(app.shell.runtime.results[0].0, path);
+}
+
+#[test]
+fn result_repaint_shown_sort_wakes_root_after_publication() {
+    let (mut app, _ctx, wake) = result_repaint_fixture("metadata-result-wake");
+    let root = app.shell.runtime.root.clone();
+    fs::create_dir_all(&root).unwrap();
+    let small = root.join("a.txt");
+    let large = root.join("b.txt");
+    fs::write(&small, "a").unwrap();
+    fs::write(&large, "longer").unwrap();
+    app.replace_results_snapshot(vec![(small, 2.0), (large.clone(), 1.0)], false);
+    app.set_result_sort_mode(ResultSortMode::SizeDesc);
+    assert!(app.shell.worker_bus.sort.in_progress);
+    assert_eq!(
+        wake.recv_timeout(Duration::from_secs(2))
+            .expect("metadata completed without repaint"),
+        egui::ViewportId::ROOT
+    );
+    app.poll_sort_response();
+    assert!(!app.shell.worker_bus.sort.in_progress);
+    assert_eq!(app.shell.runtime.results[0].0, large);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn result_repaint_ignores_superseded_and_inactive_ids_and_coalesces_completions() {
+    let (mut app, _ctx, wake) = result_repaint_fixture("result-wake-ownership");
+    let tab = app.current_tab_id();
+    let (old, _) = app.shell.search.begin_active_request(tab);
+    let (search, _) = app.shell.search.begin_active_request(tab);
+    let sort = app.shell.worker_bus.sort.begin_request();
+    app.shell.search.repaint.published(old);
+    assert!(wake.try_recv().is_err());
+
+    app.create_new_tab();
+    assert_ne!(app.current_tab_id(), tab);
+    app.shell.search.repaint.published(search);
+    app.shell.worker_bus.sort.repaint.published(sort);
+    assert!(wake.try_recv().is_err());
+
+    app.switch_to_tab_index(0);
+    assert_eq!(app.current_tab_id(), tab);
+    assert_eq!(app.shell.search.pending_request_id(), Some(search));
+    assert_eq!(app.shell.worker_bus.sort.pending_request_id, Some(sort));
+    app.shell.search.repaint.published(search);
+    app.shell.worker_bus.sort.repaint.published(sort);
+    assert_eq!(wake.try_recv().unwrap(), egui::ViewportId::ROOT);
+    assert!(wake.try_recv().is_err());
+}
+
+#[test]
+fn result_repaint_keeps_a_fallback_timer_without_spinning_at_60_hz() {
+    let (mut app, ctx, wake) = result_repaint_fixture("result-wake-timer");
+    app.shell.search.begin_active_request(app.current_tab_id());
+    let output = ctx.run_ui(
+        egui::RawInput {
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        },
+        |ui| {
+            app.schedule_frame_repaint(ui.ctx());
+        },
+    );
+    assert_eq!(
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::from_millis(16)
+    );
+    assert!(wake.try_recv().is_err());
+    let id = app.shell.search.pending_request_id().unwrap();
+    app.shell.search.clear_active_request_state();
+    app.shell.search.repaint.published(id);
+    assert!(wake.try_recv().is_err());
+}

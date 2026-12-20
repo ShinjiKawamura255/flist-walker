@@ -7,8 +7,8 @@ use super::{
     IgnoreMatcherCacheState, IndexCoordinator, IndexRequest, IndexResponse, KindWorkerBus,
     LaunchSettings, PresetManagerState, PreviewCacheState, PreviewWorkerBus, QueryState, Receiver,
     RootBrowserState, RootValidationWorkerBus, RuntimeUiState, SavedTabState, SearchCoordinator,
-    SearchRequest, SearchResponse, Sender, SortMetadataCacheState, SortWorkerBus, TabSessionState,
-    UpdateWorkerBus, WorkerBus, WorkerRuntime,
+    SortMetadataCacheState, SortWorkerBus, TabSessionState, UpdateWorkerBus, WorkerBus,
+    WorkerRuntime,
 };
 use crate::app::state::{UpdateManager, UpdateState};
 use crate::app::tab_resources::TabResourceReclaimer;
@@ -23,8 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 type WorkerBootstrapParts = (
-    Sender<SearchRequest>,
-    Receiver<SearchResponse>,
+    SearchCoordinator,
     WorkerBus,
     BoundedSender<IndexRequest>,
     Receiver<IndexResponse>,
@@ -50,8 +49,7 @@ type LaunchSeedParts = (
 );
 
 pub(super) struct AppWorkerBootstrap {
-    search_tx: Sender<SearchRequest>,
-    search_rx: Receiver<SearchResponse>,
+    search: SearchCoordinator,
     worker_bus: WorkerBus,
     index_tx: BoundedSender<IndexRequest>,
     index_rx: Receiver<IndexResponse>,
@@ -80,8 +78,7 @@ pub(super) struct AppLaunchSeed {
 impl AppWorkerBootstrap {
     pub(super) fn into_parts(self) -> WorkerBootstrapParts {
         (
-            self.search_tx,
-            self.search_rx,
+            self.search,
             self.worker_bus,
             self.index_tx,
             self.index_rx,
@@ -236,8 +233,11 @@ impl FlistWalkerApp {
                 &worker_shutdown,
             ));
         worker_runtime.push("config-settings", config_settings_handle);
-        let (search_tx, search_rx, search_handle) =
-            spawn_search_worker(Arc::clone(&worker_shutdown));
+        let search_repaint = Arc::default();
+        let (search_tx, search_rx, search_handle) = spawn_search_worker(
+            Arc::clone(&worker_shutdown),
+            Arc::downgrade(&search_repaint),
+        );
         worker_runtime.push("search", search_handle);
         let (finalizer, handle) =
             super::index_finalization::Finalizer::spawn(Arc::clone(&worker_shutdown));
@@ -252,8 +252,9 @@ impl FlistWalkerApp {
         for (idx, handle) in action_handles.into_iter().enumerate() {
             worker_runtime.push(format!("action-{idx}"), handle);
         }
+        let sort_repaint = Arc::default();
         let (sort_tx, sort_rx, sort_handle) =
-            spawn_sort_metadata_worker(Arc::clone(&worker_shutdown));
+            spawn_sort_metadata_worker(Arc::clone(&worker_shutdown), Arc::downgrade(&sort_repaint));
         worker_runtime.push("sort-metadata", sort_handle);
         let latest_kind_epochs = Arc::new(Mutex::new(HashMap::new()));
         let offers = super::worker::preview_handoff::Offers::default();
@@ -288,8 +289,7 @@ impl FlistWalkerApp {
         worker_runtime.push("tab-reclaimer", tab_resource_reclaimer_handle);
 
         AppWorkerBootstrap {
-            search_tx,
-            search_rx,
+            search: SearchCoordinator::with_repaint(search_tx, search_rx, search_repaint),
             worker_bus: WorkerBus {
                 config_open,
                 config_settings,
@@ -315,6 +315,7 @@ impl FlistWalkerApp {
                     freshness: action_freshness,
                 },
                 sort: SortWorkerBus {
+                    repaint: sort_repaint,
                     tx: sort_tx,
                     rx: sort_rx,
                     next_request_id: 1,
@@ -403,8 +404,7 @@ impl FlistWalkerApp {
         follow_links: bool,
     ) -> Self {
         let (
-            search_tx,
-            search_rx,
+            search,
             worker_bus,
             index_tx,
             index_rx,
@@ -469,7 +469,7 @@ impl FlistWalkerApp {
                     tab_pin_moves_to_next_row,
                     runtime_config.modifier_click_pins_enabled,
                 ),
-                search: SearchCoordinator::new(search_tx, search_rx),
+                search,
                 worker_bus,
                 indexing: IndexCoordinator::new(
                     index_tx,

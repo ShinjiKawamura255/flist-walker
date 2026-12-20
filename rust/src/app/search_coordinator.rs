@@ -1,3 +1,4 @@
+use super::worker::bus::ResultRepaint;
 use super::{AppTabState, SearchRequest, SearchResponse};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +22,7 @@ pub(super) struct SearchPerfEvent {
 }
 
 pub(super) struct SearchCoordinator {
+    pub(super) repaint: Arc<ResultRepaint>,
     pub(super) tx: Sender<SearchRequest>,
     pub(super) rx: Receiver<SearchResponse>,
     #[cfg(test)]
@@ -40,8 +42,18 @@ pub(super) struct SearchCoordinator {
 }
 
 impl SearchCoordinator {
+    #[cfg(test)]
     pub(super) fn new(tx: Sender<SearchRequest>, rx: Receiver<SearchResponse>) -> Self {
+        Self::with_repaint(tx, rx, Arc::default())
+    }
+
+    pub(super) fn with_repaint(
+        tx: Sender<SearchRequest>,
+        rx: Receiver<SearchResponse>,
+        repaint: Arc<ResultRepaint>,
+    ) -> Self {
         Self {
+            repaint,
             tx,
             rx,
             #[cfg(test)]
@@ -90,7 +102,7 @@ impl SearchCoordinator {
     pub(super) fn begin_active_request(&mut self, tab_id: Option<u64>) -> (u64, Arc<AtomicBool>) {
         let request_id = self.allocate_request_id();
         let cancel = self.register_request(request_id, tab_id);
-        self.pending_request_id = Some(request_id);
+        self.set_pending_request_id(Some(request_id));
         self.in_progress = true;
         (request_id, cancel)
     }
@@ -108,6 +120,7 @@ impl SearchCoordinator {
 
     pub(super) fn set_pending_request_id(&mut self, request_id: Option<u64>) {
         self.pending_request_id = request_id;
+        self.repaint.watch(request_id);
     }
 
     pub(super) fn in_progress(&self) -> bool {
@@ -127,7 +140,7 @@ impl SearchCoordinator {
         }
         self.request_tabs.clear();
         self.latest_tab_requests.clear();
-        self.pending_request_id = None;
+        self.set_pending_request_id(None);
         self.in_progress = false;
     }
 
@@ -136,7 +149,8 @@ impl SearchCoordinator {
     }
 
     pub(super) fn clear_active_request_state(&mut self) {
-        if let Some(request_id) = self.pending_request_id.take() {
+        if let Some(request_id) = self.pending_request_id {
+            self.set_pending_request_id(None);
             let tab_id = self.take_request_tab(request_id);
             self.cancel_request(request_id);
             self.finish_request(request_id, tab_id);

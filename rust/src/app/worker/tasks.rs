@@ -147,6 +147,7 @@ fn trace_worker_receiver_closed(flow: &'static str, request_id: u64) {
 
 pub(in crate::app) fn spawn_search_worker(
     shutdown: Arc<AtomicBool>,
+    repaint: std::sync::Weak<super::bus::ResultRepaint>,
 ) -> (
     Sender<SearchRequest>,
     Receiver<SearchResponse>,
@@ -261,6 +262,11 @@ pub(in crate::app) fn spawn_search_worker(
             {
                 trace_worker_receiver_closed("search", req.request_id);
                 break;
+            }
+            if !shutdown.load(Ordering::Acquire) {
+                if let Some(wake) = repaint.upgrade() {
+                    wake.published(req.request_id);
+                }
             }
         }
     });
@@ -1494,6 +1500,7 @@ fn run_action_target(_path: &Path) -> anyhow::Result<()> {
 
 pub(in crate::app) fn spawn_sort_metadata_worker(
     shutdown: Arc<AtomicBool>,
+    repaint: std::sync::Weak<super::bus::ResultRepaint>,
 ) -> (
     Sender<SortMetadataRequest>,
     Receiver<SortMetadataResponse>,
@@ -1549,6 +1556,11 @@ pub(in crate::app) fn spawn_sort_metadata_worker(
             {
                 trace_worker_receiver_closed("sort_metadata", req.request_id);
                 break;
+            }
+            if !shutdown.load(Ordering::Acquire) {
+                if let Some(wake) = repaint.upgrade() {
+                    wake.published(req.request_id);
+                }
             }
         }
     });

@@ -2056,23 +2056,16 @@ impl FlistWalkerApp {
         Self::tab_root_label(&tab.root)
     }
 
-    pub(super) fn any_tab_async_in_progress(&self) -> bool {
-        let active_in_progress = self.shell.search.in_progress()
-            || self.shell.worker_bus.preview.in_progress
-            || self.shell.worker_bus.action.in_progress
-            || self.shell.indexing.in_progress
-            || self.shell.indexing.pending_finish.is_some()
-            || self.shell.worker_bus.sort.in_progress;
-        active_in_progress
-            || self.shell.tabs.iter().enumerate().any(|(index, tab)| {
-                index != self.shell.tabs.active_tab_index()
-                    && (tab.search_in_progress
-                        || tab.preview_in_progress
-                        || tab.action_in_progress
-                        || tab.index_state.index_in_progress
-                        || tab.index_state.pending_index_finish.is_some()
-                        || tab.result_state.sort_in_progress)
-            })
+    pub(super) fn background_tab_async_in_progress(&self) -> bool {
+        self.shell.tabs.iter().enumerate().any(|(index, tab)| {
+            index != self.shell.tabs.active_tab_index()
+                && (tab.search_in_progress
+                    || tab.preview_in_progress
+                    || tab.action_in_progress
+                    || tab.index_state.index_in_progress
+                    || tab.index_state.pending_index_finish.is_some()
+                    || tab.result_state.sort_in_progress)
+        })
     }
 
     pub(super) fn saved_tab_state_from_app(&self) -> SavedTabState {
