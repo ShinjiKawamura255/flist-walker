@@ -1207,7 +1207,9 @@ fn render_result_row(
     let kind = app.find_entry_kind(path).or_else(|| {
         let indexing = &app.shell.indexing;
         let build = &indexing.build;
-        let hint = if !build.filelist_reload && (indexing.in_progress || indexing.pending_finish.is_some()) {
+        let hint = if !build.filelist_reload
+            && (indexing.in_progress || indexing.pending_finish.is_some())
+        {
             build
                 .entry_kind_cache
                 .hints

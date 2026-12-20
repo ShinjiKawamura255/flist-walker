@@ -3,7 +3,7 @@ use super::{IndexEntry, IndexRequest, IndexResponse, IndexResponseSink, MailboxR
 use crate::app::freshness::{observe_file, FileObservation, SnapshotFreshness};
 use crate::indexer::IndexSource;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -267,7 +267,7 @@ impl ProcessPool {
         if let Some(patterns) = cached {
             static WRITERS: AtomicUsize = AtomicUsize::new(0);
             let lease = Lease::acquire(&WRITERS, 4)?;
-            let input = owner.child().stdin.take().ok_or("missing rule pipe")?;
+            let input = owner.live().child.stdin.take().ok_or("missing rule pipe")?;
             thread::Builder::new()
                 .name("flistwalker-index-rules".into())
                 .spawn(move || {

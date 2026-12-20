@@ -392,25 +392,26 @@ impl<'a> IndexResponseApplicationOwner<'a> {
     ) -> IndexFrameCompletionEffect {
         if let Some(request_id) = self.app.shell.indexing.pending_request_id {
             let remaining_budget = frame_budget.saturating_sub(frame_start.elapsed());
-            let consumed = if max_index_entries == 0 || self.app.shell.indexing.build.filelist_reload {
-                // Even after tab promotion the replacement stays private until Finished.
-                false
-            } else if remaining_budget.is_zero() {
-                self.app
-                    .drain_queued_index_entries(request_id, max_index_entries.min(32))
-            } else {
-                let max_entries = if self.app.shell.indexing.pending_finish.is_some() {
-                    max_post_finish_entries.min(max_index_entries)
+            let consumed =
+                if max_index_entries == 0 || self.app.shell.indexing.build.filelist_reload {
+                    // Even after tab promotion the replacement stays private until Finished.
+                    false
+                } else if remaining_budget.is_zero() {
+                    self.app
+                        .drain_queued_index_entries(request_id, max_index_entries.min(32))
                 } else {
-                    max_index_entries
+                    let max_entries = if self.app.shell.indexing.pending_finish.is_some() {
+                        max_post_finish_entries.min(max_index_entries)
+                    } else {
+                        max_index_entries
+                    };
+                    self.app.drain_queued_index_entries_with_budget(
+                        request_id,
+                        Instant::now(),
+                        remaining_budget,
+                        max_entries,
+                    )
                 };
-                self.app.drain_queued_index_entries_with_budget(
-                    request_id,
-                    Instant::now(),
-                    remaining_budget,
-                    max_entries,
-                )
-            };
             has_index_progress |= consumed;
         }
 

@@ -511,6 +511,33 @@ impl FlistWalkerApp {
         }
     }
 
+    // A failed refresh or unchanged-rule check retires the index request,
+    // not a user edit on the still-visible snapshot. Keep that continuation
+    // with its tab, including when a full reclaimer forces a retry after a
+    // tab switch. Its normal poll validates the generation before publishing.
+    fn retire_build_preserving_filter(
+        &self,
+        mut resources: RetiredIndexBuildResources,
+        keep_committed: bool,
+    ) -> Result<
+        Option<super::active_filter::ActiveFilterContinuation>,
+        Box<RetiredIndexBuildResources>,
+    > {
+        let filter = resources
+            .build
+            .active_filter
+            .take_if(|pending| keep_committed && pending.reads_committed_entries());
+        match self.shell.tabs.try_retire_index_build_resources(resources) {
+            Ok(()) => Ok(filter),
+            Err(mut returned) => {
+                if filter.is_some() {
+                    returned.build.active_filter = filter;
+                }
+                Err(returned)
+            }
+        }
+    }
+
     pub(super) fn try_retire_active_index_build_resources(&mut self) -> bool {
         self.try_retire_active_index_build_resources_with_scope(false)
     }
@@ -558,8 +585,11 @@ impl FlistWalkerApp {
         resources.set_background_states(background_states);
         resources.set_background_finalizations(background_finalizations);
         resources.set_mailboxes(mailboxes);
-        match self.shell.tabs.try_retire_index_build_resources(resources) {
-            Ok(()) => {
+        let keep_committed =
+            !include_all_tab_requests && self.shell.indexing.build_reclaim_request_id.is_some();
+        match self.retire_build_preserving_filter(resources, keep_committed) {
+            Ok(filter) => {
+                self.shell.indexing.build.active_filter = filter;
                 if !request_ids.is_empty() {
                     self.shell.indexing.settle_active_terminal_state();
                 }
@@ -661,9 +691,11 @@ impl FlistWalkerApp {
         resources.set_background_states(background_states);
         resources.set_background_finalizations(background_finalizations);
         resources.set_mailboxes(mailboxes);
-        match self.shell.tabs.try_retire_index_build_resources(resources) {
-            Ok(()) => {
+        let keep_committed = !include_all_tab_requests && build_reclaim_request_id.is_some();
+        match self.retire_build_preserving_filter(resources, keep_committed) {
+            Ok(filter) => {
                 let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
+                tab.index_state.build.active_filter = filter;
                 tab.index_state.build_reclaim_pending = false;
                 tab.index_state.build_reclaim_request_id = None;
                 if !request_ids.is_empty() {
