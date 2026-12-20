@@ -42,7 +42,7 @@ impl IncrementalFilterIdentity {
             root: app.shell.runtime.root.clone(),
             request_id: app.shell.indexing.pending_request_id,
             source_len: app.shell.indexing.build.live_len(),
-            filtered_len: app.shell.indexing.build.incremental_filtered_entries.len(),
+            filtered_len: app.shell.indexing.build.filtered_len(),
             include_files: app.shell.runtime.include_files,
             include_dirs: app.shell.runtime.include_dirs,
             ignore_enabled: app.shell.ui.ignore_list_enabled,
@@ -59,7 +59,7 @@ impl IncrementalFilterIdentity {
             && self.root == app.shell.runtime.root
             && self.request_id == app.shell.indexing.pending_request_id
             && self.source_len == app.shell.indexing.build.live_len()
-            && self.filtered_len == app.shell.indexing.build.incremental_filtered_entries.len()
+            && self.filtered_len == app.shell.indexing.build.filtered_len()
             && self.include_files == app.shell.runtime.include_files
             && self.include_dirs == app.shell.runtime.include_dirs
             && self.ignore_enabled == app.shell.ui.ignore_list_enabled
@@ -97,6 +97,8 @@ pub(super) struct ActiveFilterContinuation {
     job: Option<ignore::Output>,
     retired_visible: Option<Arc<Vec<Entry>>>,
     retired_incremental: Vec<Entry>,
+    retired_prefix: Option<Arc<Vec<Entry>>>,
+    retry_lend: bool,
     keep_scroll: bool,
     restart: bool,
     results_only: bool,
@@ -119,6 +121,7 @@ impl ActiveFilterContinuation {
             .saturating_add(self.ready_entries.as_ref().map_or(0, |v| v.capacity()))
             .saturating_add(self.retired_visible.as_ref().map_or(0, |v| v.capacity()))
             .saturating_add(self.retired_incremental.capacity())
+            .saturating_add(self.retired_prefix.as_ref().map_or(0, |v| v.capacity()))
             .saturating_add(self.discarded_kind_paths.len())
             .saturating_add(self.discarded_kind_set.len())
             .saturating_add(self.discarded_inflight.len())
@@ -153,8 +156,7 @@ impl ActiveFilterContinuation {
                 None => {
                     self.captured_live_prefix_len == app.shell.indexing.build.live_len()
                         && (!self.reuse_incremental
-                            || (self.source_len
-                                == app.shell.indexing.build.incremental_filtered_entries.len()
+                            || (self.source_len == app.shell.indexing.build.filtered_len()
                                 && app.incremental_entry_filter_current()))
                 }
             }
@@ -200,25 +202,28 @@ impl FlistWalkerApp {
         self.shell.indexing.search_rerun_pending = false;
         if !needs_filter
             && !self.active_entry_filter_pending()
-            && self
-                .shell
-                .indexing
-                .build
-                .incremental_filtered_entries
-                .capacity()
-                > 0
+            && (self.shell.indexing.build.filtered_prefix.is_some()
+                || self
+                    .shell
+                    .indexing
+                    .build
+                    .incremental_filtered_entries
+                    .capacity()
+                    > 0)
         {
-            self.start_active_entry_filter(keep_scroll);
+            self.start_active_entry_filter(keep_scroll, false);
         }
         // Cancellation must not destroy a partially built large snapshot on the UI.
         // A full reclaimer retains the owner and retries through the frame poll.
         if let Some(mut pending) = self.shell.indexing.build.active_filter.take() {
             if !needs_filter {
+                pending.retired_prefix = self.shell.indexing.build.filtered_prefix.take();
                 pending.retired_incremental =
                     std::mem::take(&mut self.shell.indexing.build.incremental_filtered_entries);
             }
             if let Err(mut pending) = self.retire_active_filter(pending) {
                 if !needs_filter {
+                    self.shell.indexing.build.filtered_prefix = pending.retired_prefix.take();
                     self.shell.indexing.build.incremental_filtered_entries =
                         std::mem::take(&mut pending.retired_incremental);
                 }
@@ -231,7 +236,7 @@ impl FlistWalkerApp {
         }
         let build = &self.shell.indexing.build;
         let (prefix, tail) = if needs_filter {
-            (&[][..], build.incremental_filtered_entries.as_slice())
+            build.filtered_parts()
         } else {
             (build.prefix(), build.index.entries.as_slice())
         };
@@ -270,7 +275,7 @@ impl FlistWalkerApp {
             pending.keep_scroll = keep_scroll;
             return;
         }
-        self.start_active_entry_filter(keep_scroll);
+        self.start_active_entry_filter(keep_scroll, false);
         // Small inputs retain their synchronous contract. Large inputs are only
         // scheduled here, and run once per rendered frame through the poll hook.
         if self
@@ -288,7 +293,13 @@ impl FlistWalkerApp {
         }
     }
 
-    fn start_active_entry_filter(&mut self, keep_scroll: bool) {
+    pub(super) fn retry_live_search_after_cancel(&mut self) {
+        self.shell.search.clear_active_request_state();
+        self.clear_active_sort_request();
+        self.start_active_entry_filter(false, true);
+    }
+
+    fn start_active_entry_filter(&mut self, keep_scroll: bool, retry_lend: bool) {
         let (discarded_kind_paths, discarded_kind_set, discarded_inflight) =
             if !self.kind_resolution_needed_for_filters() {
                 self.shell.indexing.kind_resolution_epoch =
@@ -318,7 +329,7 @@ impl FlistWalkerApp {
         let captured_live_prefix_len = self.shell.indexing.build.live_len();
         let reuse_incremental = live && needs_filter && self.incremental_entry_filter_current();
         let source_len = if reuse_incremental {
-            self.shell.indexing.build.incremental_filtered_entries.len()
+            self.shell.indexing.build.filtered_len()
         } else {
             source
                 .as_ref()
@@ -360,7 +371,7 @@ impl FlistWalkerApp {
         } else {
             None
         };
-        let capacity = if ready_entries.is_some() || job.is_some() {
+        let capacity = if retry_lend || ready_entries.is_some() || job.is_some() {
             0
         } else {
             source_len
@@ -392,6 +403,8 @@ impl FlistWalkerApp {
             job,
             retired_visible: None,
             retired_incremental: Vec::new(),
+            retired_prefix: None,
+            retry_lend,
             keep_scroll,
             restart: false,
             results_only,
@@ -442,11 +455,31 @@ impl FlistWalkerApp {
         if !pending.matches(self) || replacing {
             let keep_scroll = pending.keep_scroll;
             match self.retire_active_filter(pending) {
-                Ok(()) if !replacing => self.start_active_entry_filter(keep_scroll),
+                Ok(()) if !replacing && self.shell.indexing.pending_finish.is_none() => {
+                    self.start_active_entry_filter(keep_scroll, false)
+                }
                 Ok(()) => {}
                 Err(pending) => self.shell.indexing.build.active_filter = Some(*pending),
             }
             return;
+        }
+        // The cancelled reader normally releases before the next frame.
+        // A slow reader still gets the bounded copy fallback, without a spin.
+        if pending.retry_lend {
+            let build = &mut self.shell.indexing.build;
+            if build.try_join_search_prefix() {
+                if let Err(pending) = self.retire_active_filter(pending) {
+                    self.shell.indexing.build.active_filter = Some(*pending);
+                    return;
+                }
+                self.enqueue_search_request();
+                return;
+            }
+            pending.retry_lend = false;
+            pending.entries.reserve_exact(pending.source_len);
+            if !pending.reuse_incremental {
+                pending.incremental.reserve_exact(pending.source_len);
+            }
         }
         if let Some(job) = pending.job.take() {
             match Arc::try_unwrap(job) {
@@ -476,7 +509,7 @@ impl FlistWalkerApp {
                 let entry = match &pending.source {
                     Some(source) => &source[pending.cursor],
                     None if pending.reuse_incremental => {
-                        &self.shell.indexing.build.incremental_filtered_entries[pending.cursor]
+                        self.shell.indexing.build.filtered_entry(pending.cursor)
                     }
                     None => self.shell.indexing.build.live_entry(pending.cursor),
                 };
@@ -564,6 +597,7 @@ impl FlistWalkerApp {
         let snapshot = pending.snapshot.clone();
         let reuse_incremental = pending.reuse_incremental;
         if !reuse_incremental {
+            pending.retired_prefix = self.shell.indexing.build.filtered_prefix.take();
             std::mem::swap(
                 &mut pending.incremental,
                 &mut self.shell.indexing.build.incremental_filtered_entries,
@@ -573,6 +607,7 @@ impl FlistWalkerApp {
             Ok(()) => {}
             Err(mut pending) => {
                 if !reuse_incremental {
+                    self.shell.indexing.build.filtered_prefix = pending.retired_prefix.take();
                     std::mem::swap(
                         &mut pending.incremental,
                         &mut self.shell.indexing.build.incremental_filtered_entries,

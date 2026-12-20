@@ -198,6 +198,8 @@ impl FlistWalkerApp {
             || self.shell.search.pending_request_id().is_some()
             || self.shell.worker_bus.sort.in_progress
             || self.active_entry_filter_pending()
+            || (self.shell.indexing.pending_finish.is_some()
+                && self.shell.indexing.search_resume_pending)
         {
             self.shell.runtime.query_state.activation_index_floor =
                 self.shell.indexing.next_request_id;
@@ -212,6 +214,8 @@ impl FlistWalkerApp {
                 || tab.pending_request_id.is_some()
                 || tab.result_state.sort_in_progress
                 || tab.index_state.build.active_filter.is_some()
+                || (tab.index_state.pending_index_finish.is_some()
+                    && tab.index_state.search_resume_pending)
             {
                 tab.query_state.activation_index_floor = self.shell.indexing.next_request_id;
             }
@@ -1710,7 +1714,7 @@ impl FlistWalkerApp {
         } else {
             max_entries.min(
                 MAX_PENDING_INDEX_ENTRIES
-                    .saturating_sub(self.shell.indexing.build.index.entries.len()),
+                    .saturating_sub(self.shell.indexing.build.borrowed_tail_len()),
             )
         };
         let incremental_current = self.incremental_entry_filter_current()
@@ -2501,7 +2505,7 @@ impl FlistWalkerApp {
             if build.live_results_only && !self.should_track_incremental_filtered_entries() {
                 build.live_len()
             } else {
-                build.incremental_filtered_entries.len()
+                build.filtered_len()
             };
         let delta = current_len.saturating_sub(self.shell.indexing.last_search_snapshot_len);
         if delta == 0 {

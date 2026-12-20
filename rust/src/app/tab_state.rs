@@ -109,6 +109,7 @@ pub(super) struct TabBuildPayload {
     // A live search lends the immutable prefix to the existing search worker.
     // While borrowed, index.entries contains only newly ingested rows.
     search_prefix: Option<Arc<Vec<Entry>>>,
+    pub(super) filtered_prefix: Option<Arc<Vec<Entry>>>,
     pub(super) index: IndexBuildResult,
     pub(super) pending_entries: VecDeque<IndexEntry>,
     pub(super) pending_kind_paths: VecDeque<PathBuf>,
@@ -131,6 +132,7 @@ impl Default for TabBuildPayload {
         Self {
             active_filter: None,
             search_prefix: None,
+            filtered_prefix: None,
             index: IndexBuildResult {
                 entries: Vec::new(),
                 source: IndexSource::None,
@@ -157,9 +159,9 @@ impl TabBuildPayload {
     }
 
     pub(super) fn search_prefix_in_use(&self) -> bool {
-        self.search_prefix
-            .as_ref()
-            .is_some_and(|rows| Arc::strong_count(rows) > 1)
+        [&self.search_prefix, &self.filtered_prefix]
+            .into_iter()
+            .any(|p| p.as_ref().is_some_and(|rows| Arc::strong_count(rows) > 1))
     }
 
     pub(super) fn live_len(&self) -> usize {
@@ -175,35 +177,88 @@ impl TabBuildPayload {
         }
     }
 
+    pub(super) fn filtered_parts(&self) -> (&[Entry], &[Entry]) {
+        (
+            self.filtered_prefix.as_deref().map_or(&[], Vec::as_slice),
+            &self.incremental_filtered_entries,
+        )
+    }
+
+    pub(super) fn filtered_len(&self) -> usize {
+        let (prefix, tail) = self.filtered_parts();
+        prefix.len() + tail.len()
+    }
+
+    pub(super) fn filtered_entry(&self, row: usize) -> &Entry {
+        let (prefix, tail) = self.filtered_parts();
+        prefix.get(row).unwrap_or_else(|| &tail[row - prefix.len()])
+    }
+
+    // Try both owners independently so that a busy reader cannot prevent
+    // the other allocation from returning to the build.
+    pub(super) fn try_join_search_prefix(&mut self) -> bool {
+        let raw = Self::join(&mut self.search_prefix, &mut self.index.entries);
+        let filtered = Self::join(
+            &mut self.filtered_prefix,
+            &mut self.incremental_filtered_entries,
+        );
+        raw && filtered
+    }
+
+    pub(super) fn borrowed_tail_len(&self) -> usize {
+        let raw = if self.search_prefix.is_some() {
+            self.index.entries.len()
+        } else {
+            0
+        };
+        let filtered = if self.filtered_prefix.is_some() {
+            self.incremental_filtered_entries.len()
+        } else {
+            0
+        };
+        raw.max(filtered)
+    }
+
     // Recover the allocation without cloning paths. The weak reference held
     // by the search cache belongs to the old (shorter) snapshot.
-    pub(super) fn try_join_search_prefix(&mut self) -> bool {
-        let Some(prefix) = self.search_prefix.take() else {
+    fn join(prefix: &mut Option<Arc<Vec<Entry>>>, tail: &mut Vec<Entry>) -> bool {
+        let Some(rows) = prefix.take() else {
             return true;
         };
-        match Arc::try_unwrap(prefix) {
+        match Arc::try_unwrap(rows) {
             Ok(mut rows) => {
-                rows.append(&mut self.index.entries);
-                self.index.entries = rows;
+                rows.append(tail);
+                *tail = rows;
                 true
             }
-            Err(prefix) => {
-                self.search_prefix = Some(prefix);
+            Err(rows) => {
+                *prefix = Some(rows);
                 false
             }
         }
     }
 
-    pub(super) fn lend_search_entries(&mut self) -> Option<Arc<Vec<Entry>>> {
-        if !self.index.entries.is_empty() && !self.try_join_search_prefix() {
-            // The previous search still reads the prefix. Let the existing
-            // budgeted preparation read both parts in their original order.
+    fn lend(
+        prefix: &mut Option<Arc<Vec<Entry>>>,
+        tail: &mut Vec<Entry>,
+    ) -> Option<Arc<Vec<Entry>>> {
+        if !tail.is_empty() && !Self::join(prefix, tail) {
             return None;
         }
-        let prefix = self
-            .search_prefix
-            .get_or_insert_with(|| Arc::new(mem::take(&mut self.index.entries)));
-        Some(Arc::clone(prefix))
+        Some(Arc::clone(
+            prefix.get_or_insert_with(|| Arc::new(mem::take(tail))),
+        ))
+    }
+
+    pub(super) fn lend_search_entries(&mut self) -> Option<Arc<Vec<Entry>>> {
+        Self::lend(&mut self.search_prefix, &mut self.index.entries)
+    }
+
+    pub(super) fn lend_filtered_entries(&mut self) -> Option<Arc<Vec<Entry>>> {
+        Self::lend(
+            &mut self.filtered_prefix,
+            &mut self.incremental_filtered_entries,
+        )
     }
 
     pub(super) fn take_reclaimable(&mut self) -> Self {
@@ -219,6 +274,7 @@ impl TabBuildPayload {
 
     pub(super) fn is_empty(&self) -> bool {
         self.search_prefix.is_none()
+            && self.filtered_prefix.is_none()
             && self.active_filter.is_none()
             && self.incremental_filter_identity.is_none()
             && self.index.entries.capacity() == 0
@@ -252,6 +308,7 @@ impl TabBuildPayload {
             .saturating_add(self.in_flight_kind_paths.capacity())
             .saturating_add(self.resolved_kind_updates.capacity())
             .saturating_add(self.incremental_filtered_entries.capacity())
+            .saturating_add(self.filtered_prefix.as_ref().map_or(0, |v| v.capacity()))
             .saturating_add(self.entry_kind_cache.entries.capacity())
             .saturating_add(self.entry_kind_cache.hints.len())
     }
