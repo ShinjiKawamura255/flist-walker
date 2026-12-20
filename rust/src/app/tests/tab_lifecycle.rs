@@ -1693,6 +1693,12 @@ fn tc_207_restore_light_closed_tab_rolls_back_before_cache_overflow() {
     let root = test_root("tc-207-restore-role-preflight");
     fs::create_dir_all(&root).expect("create root");
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    // Model two cold cached tabs. A live startup request would pin one
+    // of them as Warm and leave a free slot in the cold cache.
+    reset_index_request_state_for_test(&mut app);
+    app.shell
+        .indexing
+        .apply_resource_transition(crate::app::tab_state::TabResourceTransition::Success);
     app.create_new_tab();
     app.close_active_tab();
     for _ in 0..2 {
@@ -1720,6 +1726,13 @@ fn tc_207_restore_light_closed_tab_rolls_back_before_cache_overflow() {
         tab.result_state.committed.entries = Arc::new(vec![entry]);
         app.shell.tabs.touch_heavy_resource(tab_id);
     }
+    assert_eq!(app.shell.indexing.warm_tab_id, None);
+    assert_eq!(
+        app.shell
+            .tabs
+            .cached_heavy_resource_count(app.current_tab_id(), None),
+        TAB_RESOURCE_CACHE_MAX_COUNT
+    );
     app.shell.tabs.pause_resource_reclaimer();
     for index in 0..TAB_RESOURCE_RECLAIMER_CAPACITY {
         let mut tab = app.capture_active_tab_state(2_700 + index as u64);
@@ -1775,6 +1788,12 @@ fn tc_207_new_tab_is_refused_before_it_can_exceed_the_heavy_cache_bound() {
     let root = test_root("tc-207-new-tab-admission");
     fs::create_dir_all(&root).expect("create root");
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    // Model two cold cached tabs. A live startup request would pin one
+    // of them as Warm and leave a free slot in the cold cache.
+    reset_index_request_state_for_test(&mut app);
+    app.shell
+        .indexing
+        .apply_resource_transition(crate::app::tab_state::TabResourceTransition::Success);
     app.create_new_tab();
     app.create_new_tab();
     for index in 0..2 {
@@ -1798,6 +1817,13 @@ fn tc_207_new_tab_is_refused_before_it_can_exceed_the_heavy_cache_bound() {
     app.shell
         .indexing
         .set_committed_snapshot_present_for_test(true);
+    assert_eq!(app.shell.indexing.warm_tab_id, None);
+    assert_eq!(
+        app.shell
+            .tabs
+            .cached_heavy_resource_count(app.current_tab_id(), None),
+        TAB_RESOURCE_CACHE_MAX_COUNT
+    );
     app.shell.tabs.pause_resource_reclaimer();
     for index in 0..TAB_RESOURCE_RECLAIMER_CAPACITY {
         let mut tab = app.capture_active_tab_state(1_500 + index as u64);
