@@ -352,6 +352,7 @@ impl<'a> PipelineOwner<'a> {
     ) -> SearchRequest {
         SearchRequest {
             request_id,
+            background: true,
             query: tab.query_state.query.clone(),
             entries: Arc::clone(&tab.result_state.committed.entries),
             limit,
@@ -375,6 +376,7 @@ impl<'a> PipelineOwner<'a> {
     ) -> SearchRequest {
         SearchRequest {
             request_id,
+            background: false,
             query: self.app.shell.runtime.query_state.query.clone(),
             entries: live_entries.unwrap_or_else(|| Arc::clone(&self.app.shell.runtime.entries)),
             limit: self.app.shell.runtime.limit,

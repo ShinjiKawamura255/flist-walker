@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub(in crate::app) struct SearchRequest {
+    pub(in crate::app) background: bool,
     pub(in crate::app) request_id: u64,
     pub(in crate::app) query: String,
     pub(in crate::app) entries: Arc<Vec<Entry>>,

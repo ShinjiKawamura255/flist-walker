@@ -133,3 +133,37 @@ fn search_failure_drains_completed_response_before_disconnection() {
         "completed requests are not canceled"
     );
 }
+
+#[test]
+fn search_failure_panicking_background_worker_closes_both_lanes() {
+    use crate::app::pipeline_owner::PipelineOwner;
+    let scope = test_settings_scope("search-worker-fault");
+    let root = test_root("worker-fault");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let old = root.join("last-good");
+    seed_results(&mut app, &old);
+    app.create_new_tab();
+    seed_results(&mut app, &old);
+    let (tx, rx) = mpsc::channel();
+    let real = std::mem::replace(&mut app.shell.search.tx, tx);
+    PipelineOwner::new(&mut app).enqueue_search_request_for_tab_index(0);
+    app.shell.search.tx = real;
+    let req = rx.try_recv().unwrap();
+    let observation = crate::app::worker::search_perf::register(&req.cancel);
+    // Inject a panic before ranking, outside the evaluation itself.
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = observation.lock().unwrap();
+        panic!("poison the test observer");
+    });
+    app.shell.search.tx.send(req).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !app.shell.search.worker_unavailable() && Instant::now() < deadline {
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert!(app.shell.search.worker_unavailable());
+    assert!(!app.shell.tabs.get(0).unwrap().search_in_progress);
+    assert_eq!(app.shell.runtime.results[0].0, old);
+    assert_eq!(app.shell.runtime.current_row, Some(0));
+    assert!(app.shell.runtime.pinned_paths.contains(&old));
+}

@@ -148,7 +148,7 @@ pub fn rank_search_results(
         use_regex,
         ignore_case,
         prefer_relative,
-        Some(prefix_cache),
+        SearchWork::Cached(prefix_cache),
         sort_mode,
         sort_scope,
         &never_cancel,
@@ -179,7 +179,7 @@ pub fn rank_search_results_uncached(
         use_regex,
         ignore_case,
         prefer_relative,
-        None,
+        SearchWork::Uncached,
         sort_mode,
         sort_scope,
         &never_cancel,
@@ -190,34 +190,10 @@ pub fn rank_search_results_uncached(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn rank_search_results_cancellable(
-    entries: &Arc<Vec<Entry>>,
-    query: &str,
-    root: &Path,
-    limit: usize,
-    use_regex: bool,
-    ignore_case: bool,
-    prefer_relative: bool,
-    prefix_cache: &mut SearchPrefixCache,
-    sort_mode: SearchSortMode,
-    sort_scope: SearchSortScope,
-    cancellation: &(dyn Fn() -> bool + Sync),
-) -> SearchRunOutcome {
-    rank_search_results_cancellable_with_cache(
-        entries,
-        query,
-        root,
-        limit,
-        use_regex,
-        ignore_case,
-        prefer_relative,
-        Some(prefix_cache),
-        sort_mode,
-        sort_scope,
-        cancellation,
-        None,
-    )
+pub(crate) enum SearchWork<'a> {
+    Cached(&'a mut SearchPrefixCache),
+    Uncached,
+    Background,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -229,7 +205,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     use_regex: bool,
     ignore_case: bool,
     prefer_relative: bool,
-    mut prefix_cache: Option<&mut SearchPrefixCache>,
+    work: SearchWork<'_>,
     sort_mode: SearchSortMode,
     sort_scope: SearchSortScope,
     cancellation: &(dyn Fn() -> bool + Sync),
@@ -239,6 +215,11 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
         return SearchRunOutcome::Canceled;
     }
     let query_trimmed = query.trim().to_string();
+    let background = matches!(work, SearchWork::Background);
+    let mut prefix_cache = match work {
+        SearchWork::Cached(cache) => Some(cache),
+        SearchWork::Uncached | SearchWork::Background => None,
+    };
     let cached_candidates = if use_regex {
         None
     } else {
@@ -277,6 +258,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
             Some(root),
             prefer_relative,
             cached_candidates.as_ref().map(|items| items.as_slice()),
+            background,
             cancellation,
         ) {
             Ok(Some(scored_matches)) => scored_matches,
@@ -544,8 +526,46 @@ fn try_collect_entry_matches_cancellable(
     root: Option<&Path>,
     prefer_relative: bool,
     candidate_indices: Option<&[usize]>,
+    background: bool,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(SearchScoredMatches, bool)>, String> {
+    // A whole background snapshot submitted as one Rayon job can occupy
+    // the shared pool until completion. Release it between batches without
+    // ranking or truncating partial results. Compile the query only once.
+    const BATCH: usize = 32_768;
+    if background
+        && entries.len() > BATCH
+        && resolve_execution_mode(SearchExecutionMode::Auto, entries.len())
+            == SearchExecutionMode::Parallel
+    {
+        debug_assert!(candidate_indices.is_none());
+        let compiled = compile_query(query.trim(), use_regex, ignore_case)?;
+        let ctx = SearchContext {
+            root,
+            prefer_relative,
+        };
+        let mut matches = SearchScoredMatches::default();
+        for (i, chunk) in entries.chunks(BATCH).enumerate() {
+            if cancellation() {
+                return Ok(None);
+            }
+            let Some(mut partial) =
+                collect_entries_parallel(chunk, &compiled, ctx, None, cancellation)
+            else {
+                return Ok(None);
+            };
+            let base = i * BATCH;
+            for item in &mut partial.scored {
+                item.index += base;
+                item.ordinal += base;
+            }
+            matches.scored.append(&mut partial.scored);
+        }
+        return Ok(Some((
+            matches,
+            use_regex && compiled.extension_can_match_empty(),
+        )));
+    }
     try_collect_entry_matches_with_mode_cancellable(
         query,
         entries,
