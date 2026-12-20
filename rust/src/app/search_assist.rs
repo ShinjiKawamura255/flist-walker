@@ -238,7 +238,9 @@ impl FlistWalkerApp {
         ) {
             return EmptyState::Invalid;
         }
-        if self.shell.indexing.in_progress || self.shell.indexing.pending_finish.is_some() {
+        if !self.shell.indexing.build.filelist_reload
+            && (self.shell.indexing.in_progress || self.shell.indexing.pending_finish.is_some())
+        {
             return EmptyState::Indexing;
         }
         if self.shell.search.in_progress() || self.shell.worker_bus.sort.in_progress {

@@ -112,6 +112,7 @@ struct Pending {
     cancel: Arc<AtomicBool>,
     reply: mpsc::Receiver<Reply>,
     updating: bool,
+    scheduled: bool,
 }
 #[derive(Default)]
 pub(in crate::app) struct Maintenance {
@@ -362,6 +363,7 @@ impl FlistWalkerApp {
         }
         let (reply, rx) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
+        let scheduled = matches!(action, Action::Update { now: false, .. });
         let updating = matches!(action, Action::Update { .. } | Action::FullUpdate { .. });
         shared.confirm_full = false;
         shared.next = None;
@@ -404,6 +406,7 @@ impl FlistWalkerApp {
             cancel,
             reply: rx,
             updating,
+            scheduled,
         });
     }
 
@@ -565,7 +568,11 @@ impl FlistWalkerApp {
                     if reload {
                         shared.info = None;
                         let notice = std::mem::take(&mut shared.message);
-                        self.refresh_changed_filelist();
+                        if p.scheduled || (changed && !out.refresh) {
+                            self.reload_filelist_in_background();
+                        } else {
+                            self.refresh_changed_filelist();
+                        }
                         if !notice.is_empty() {
                             self.set_notice(notice);
                         }
@@ -1336,6 +1343,7 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
         };
+        let mut saw_reload = false;
         while app
             .shared_owner()
             .is_none_or(|o| o.generation == before.generation)
@@ -1343,7 +1351,17 @@ mod tests {
             || app.shell.search.in_progress()
         {
             hidden(&mut app);
+            if app.shell.indexing.pending_request_id.is_some() {
+                saw_reload = true;
+                let status = app.status_line_text();
+                assert!(
+                    status.contains("Reloading FileList in background"),
+                    "{status}"
+                );
+                assert!(!status.contains("Indexing..."), "{status}");
+            }
         }
+        assert!(saw_reload);
         assert_eq!(app.shell.runtime.query_state.query, "two");
         assert_eq!(app.shell.runtime.results.len(), 1);
         assert_eq!(app.shell.runtime.results[0].0, root.join("two"));
@@ -1796,6 +1814,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             reply: rx,
             updating: true,
+            scheduled: true,
         });
         let updating = frame(&mut app, vec![]);
         assert_eq!(

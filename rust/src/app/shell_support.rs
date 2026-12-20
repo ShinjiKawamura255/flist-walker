@@ -526,9 +526,13 @@ impl FlistWalkerApp {
 
     pub(super) fn cached_filelist_filters_available(&self) -> bool {
         let indexing = &self.shell.indexing;
-        self.shell.runtime.use_filelist
-            && self.shell.runtime.cached_filelist_filters
-            && indexing.pending_finish.is_none()
+        if !self.shell.runtime.use_filelist || !self.shell.runtime.cached_filelist_filters {
+            return false;
+        }
+        if indexing.build.filelist_reload {
+            return true;
+        }
+        indexing.pending_finish.is_none()
             && (!indexing.in_progress
                 || indexing.pending_request_id.is_some_and(|id| {
                     indexing.response_mailboxes.lock().ok().is_some_and(|map| {

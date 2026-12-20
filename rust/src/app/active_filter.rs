@@ -397,12 +397,12 @@ impl FlistWalkerApp {
         let Some(mut pending) = self.shell.indexing.build.active_filter.take() else {
             return;
         };
-        if !pending.matches(self) || self.shell.indexing.pending_finish.is_some() {
+        let replacing = self.shell.indexing.pending_finish.is_some()
+            && !self.shell.indexing.build.filelist_reload;
+        if !pending.matches(self) || replacing {
             let keep_scroll = pending.keep_scroll;
             match self.retire_active_filter(pending) {
-                Ok(()) if self.shell.indexing.pending_finish.is_none() => {
-                    self.start_active_entry_filter(keep_scroll)
-                }
+                Ok(()) if !replacing => self.start_active_entry_filter(keep_scroll),
                 Ok(()) => {}
                 Err(pending) => self.shell.indexing.build.active_filter = Some(*pending),
             }

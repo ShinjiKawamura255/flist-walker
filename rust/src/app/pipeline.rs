@@ -118,6 +118,41 @@ impl FlistWalkerApp {
         self.request_index_refresh_with_mode(super::PendingIndexRefreshMode::Normal);
     }
 
+    // Called only for the idle index generation that owned the maintenance
+    // reply. Keep search, sort, preview and kind resolution on that generation.
+    pub(super) fn reload_filelist_in_background(&mut self) {
+        let Some(tab_id) = self.current_tab_id() else {
+            return;
+        };
+        let runtime = &self.shell.runtime;
+        let snapshot_filter = !self.active_preset_owns_kind();
+        let indexing = &mut self.shell.indexing;
+        debug_assert!(indexing.pending_request_id.is_none());
+        debug_assert!(indexing.build.index.entries.is_empty());
+        // Never replace the previous list with a Walker if it disappears.
+        let request_id = indexing.allocate_index_request(Some(tab_id), true, snapshot_filter);
+        indexing.begin_active_refresh(request_id, false);
+        indexing.build.enabling_filelist = false;
+        indexing.build.filelist_reload = true;
+        indexing
+            .background_states
+            .insert(request_id, BackgroundIndexState::default());
+        let req = IndexRequest {
+            request_id,
+            tab_id,
+            root: runtime.root.clone(),
+            use_filelist: true,
+            include_files: runtime.include_files,
+            include_dirs: runtime.include_dirs,
+            max_depth: runtime.max_depth,
+            follow_links: runtime.follow_links,
+            complete_walker_snapshot: false,
+        };
+        self.enqueue_index_request(req);
+        self.dispatch_index_queue();
+        self.refresh_status_line();
+    }
+
     pub(super) fn refresh_changed_filelist(&mut self) {
         self.shell.runtime.evicted_selected_path = self
             .shell
@@ -1248,7 +1283,45 @@ impl FlistWalkerApp {
         else {
             unreachable!("replace-all retry received a different response")
         };
-        match self.shell.indexing.route_response(request_id) {
+        let route = self.shell.indexing.route_response(request_id);
+        let reload = match route {
+            IndexResponseRoute::Active => self.shell.indexing.build.filelist_reload,
+            IndexResponseRoute::Background(tab_id) => self.shell.tabs.iter().any(|t| {
+                t.id == tab_id
+                    && t.index_state.pending_index_request_id == Some(request_id)
+                    && t.index_state.build.filelist_reload
+            }),
+            IndexResponseRoute::Stale => false,
+        };
+        if reload {
+            // A child list replaces only the unpublished rows. Do not retire
+            // the displayed catalog's cache or interrupt filtering it.
+            let mut retired = super::tab_resources::RetiredIndexBuildResources::empty();
+            retired.set_background_states(
+                self.shell
+                    .indexing
+                    .take_background_states_for_requests(&[request_id]),
+            );
+            if let Err(mut retired) = self.shell.tabs.try_retire_index_build_resources(retired) {
+                self.shell
+                    .indexing
+                    .restore_background_states(retired.take_background_states());
+                self.shell.indexing.pending_replace_all = Some(IndexResponse::ReplaceAll {
+                    request_id,
+                    entries,
+                });
+                return false;
+            }
+            self.shell
+                .indexing
+                .background_states
+                .entry(request_id)
+                .or_default()
+                .entries
+                .extend(entries.into_iter().map(Entry::from));
+            return true;
+        }
+        match route {
             IndexResponseRoute::Active => {
                 let background_states = self
                     .shell
@@ -1541,10 +1614,12 @@ impl FlistWalkerApp {
     }
 
     fn active_index_handoff_pending(&self) -> bool {
-        self.shell
-            .indexing
-            .pending_request_id
-            .is_some_and(|id| self.shell.indexing.background_states.contains_key(&id))
+        !self.shell.indexing.build.filelist_reload
+            && self
+                .shell
+                .indexing
+                .pending_request_id
+                .is_some_and(|id| self.shell.indexing.background_states.contains_key(&id))
     }
 
     fn drain_ordered_index_entries(
@@ -1825,7 +1900,9 @@ impl FlistWalkerApp {
                 .advance_request_owned_index_finalization(pending_finish.request_id)
                 .unwrap_or(false)
         {
-            self.set_notice("Finalizing background tab snapshot");
+            if !self.shell.indexing.build.filelist_reload {
+                self.set_notice("Finalizing background tab snapshot");
+            }
             return false;
         }
         if let Some(root) = self.shell.indexing.root_after_pending_finish.clone() {
@@ -1976,8 +2053,9 @@ impl FlistWalkerApp {
                 return false;
             }
         }
+        let reload = self.shell.indexing.build.filelist_reload;
         let preserve_last_good_results =
-            self.shell.runtime.result_sort_mode != ResultSortMode::Score;
+            reload || self.shell.runtime.result_sort_mode != ResultSortMode::Score;
         let mut previous = self.take_active_committed_resources();
         let mut retained_results =
             Some(previous.take_visible_result_snapshot(preserve_last_good_results));
@@ -1996,6 +2074,10 @@ impl FlistWalkerApp {
                 .runtime
                 .restore_visible_result_snapshot(retained_results);
         }
+        if reload {
+            self.clear_preview_cache();
+            self.clear_sort_metadata_cache();
+        }
         if preserve_last_good_results {
             if let Some(request_id) = self.shell.worker_bus.sort.pending_request_id {
                 self.take_sort_request_tab(request_id);
@@ -2010,7 +2092,7 @@ impl FlistWalkerApp {
             .indexing
             .background_finalizations
             .remove(&pending_finish.request_id);
-        self.finish_active_index_request(pending_finish, finalization);
+        self.finish_active_index_request(pending_finish, finalization, reload);
         if let Some(root) = root_after_finish {
             if crate::path_utils::path_key(&root)
                 != crate::path_utils::path_key(&self.shell.runtime.root)
@@ -2097,6 +2179,7 @@ impl FlistWalkerApp {
         &mut self,
         pending_finish: PendingActiveIndexFinish,
         mut finalization: Option<super::PendingBackgroundIndexFinalize>,
+        reload: bool,
     ) {
         let request_id = pending_finish.request_id;
         self.shell.indexing.build.index.source = pending_finish.source.clone();
@@ -2238,7 +2321,9 @@ impl FlistWalkerApp {
             }
         }
 
-        if self.shell.runtime.query_state.query.trim().is_empty() {
+        if self.shell.runtime.query_state.query.trim().is_empty()
+            && !(reload && preserve_empty_query_sort)
+        {
             result_reducer::clear_unrestored_evicted_selection(self);
         }
 
@@ -2251,7 +2336,10 @@ impl FlistWalkerApp {
             // work together. The final index snapshot supersedes the retained
             // snapshot, so reapply the preserved empty-query sort after the
             // replacement index settles.
-            let sort_outcome = self.apply_result_sort(false);
+            let sort_outcome = self.apply_result_sort(reload);
+            if reload && sort_outcome == result_reducer::ResultSortApplyOutcome::Applied {
+                result_reducer::clear_unrestored_evicted_selection(self);
+            }
             if let Some(total_match_count) = pending_empty_query_total_match_count {
                 match sort_outcome {
                     result_reducer::ResultSortApplyOutcome::Applied => {

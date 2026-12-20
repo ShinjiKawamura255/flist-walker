@@ -118,6 +118,7 @@ See the [contract map](../requirements/traceability.md) for the requirements and
 - `TabCommittedPayload::freshness`が小さな取得情報を所有し、active/inactive移動に追従する。index workerのrequest mailboxに開始時fingerprintと完了時比較を記録し、成功したcommitだけが取得情報を公開する。root FileListの取得metadata pathは要求されたlexical rootへ投影し、resolved root aliasの違いで監視を拒否しない。UI threadはmetadataを読まない。
 - `FreshnessMonitor`は1本のworkerとbounded request/result channelを所有する。tab/root/snapshot request ID/source path/check IDで照合し、focus・active・index settlementを確認して応答を採用する。Changedは次の取得まで保持し、通常のUnavailableは再試行できる。timeoutはそのsnapshotを停止し、物理pendingを完了まで保持する。shutdownは既存WorkerRuntimeへ登録する。
 - 定期更新は選択タブの `Maintenance` が管理する。通常の描画が省略される間は eframe の `logic` で読込・検索の結果を受け取り、表示中と同じ期限判定と単一の更新ワーカーを使う。タブ、ルート、パス、読込世代が変われば旧要求を取り消す。日時はワーカーで現地時刻に変換する。変更を確定したときのパス・保存日時・本文ハッシュをタブごとにメモリ上で保持し、再読込後も一致する間だけ確認日時に使う。非表示中も設定保存の応答を先に処理してから更新の要否を判断する。設定の保存だけでは走査完了として扱わない。
+- 自動再読込は FileList 必須の要求を既存の索引ワーカーに渡す。`TabBuildPayload::filelist_reload` はタブと共に移動する。選択中も要求 ID ごとの `background_states` に行を蓄積し、子一覧の置換は未公開の行だけを回収する。読込後の種類判定と絞り込みは既存の分割処理で完了させる。旧一覧とその種類キャッシュを一緒に回収キューへ渡せた時点で新一覧を公開し、満杯なら両方を戻して再試行する。表示中の結果とプレビューは次の検索結果の反映まで保持する（SP-026、TC-238）。
 - 変更通知のrefreshはPreserveSortと既存selected-path復元intentを利用し、query/filter/PINは維持する。取得情報はsession保存schemaに含めない。追加依存はない。
 - rollbackは監視・設定と取得情報接続を独立して戻せる。
 

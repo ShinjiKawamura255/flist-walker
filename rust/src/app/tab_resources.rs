@@ -116,6 +116,9 @@ impl RetiredTabResources {
 }
 
 pub(super) struct RetiredActiveResources {
+    // During an automatic reload the old hints index the old rows. Admit
+    // both to the same retirement slot, or restore both on backpressure.
+    previous_build: Option<Box<TabBuildPayload>>,
     committed: TabCommittedPayload,
 }
 
@@ -264,7 +267,7 @@ impl RetiredIndexBuildResources {
 
 impl RetiredActiveResources {
     pub(super) fn is_empty(&self) -> bool {
-        self.committed.is_empty()
+        self.previous_build.is_none() && self.committed.is_empty()
     }
 
     pub(super) fn take_visible_result_snapshot(
@@ -721,11 +724,20 @@ impl FlistWalkerApp {
             .map(|(path, _)| path.clone())
             .or_else(|| self.shell.runtime.evicted_selected_path.clone());
         RetiredActiveResources {
+            previous_build: self
+                .shell
+                .indexing
+                .build
+                .filelist_reload
+                .then(|| Box::new(self.shell.indexing.build.take_reclaimable())),
             committed: self.shell.runtime.take_committed_payload(),
         }
     }
 
     pub(super) fn restore_active_committed_resources(&mut self, resources: RetiredActiveResources) {
+        if let Some(build) = resources.previous_build {
+            self.shell.indexing.build.restore_reclaimable(*build);
+        }
         self.shell
             .runtime
             .restore_committed_payload(resources.committed);
@@ -757,6 +769,11 @@ impl AppTabState {
         self.index_state
             .apply_resource_transition(TabResourceTransition::SnapshotRemoved);
         RetiredActiveResources {
+            previous_build: self
+                .index_state
+                .build
+                .filelist_reload
+                .then(|| Box::new(self.index_state.build.take_reclaimable())),
             committed: std::mem::take(&mut self.result_state.committed),
         }
     }
@@ -764,6 +781,9 @@ impl AppTabState {
     pub(super) fn restore_committed_resources(&mut self, resources: RetiredActiveResources) {
         self.index_state
             .apply_resource_transition(TabResourceTransition::SnapshotRestored);
+        if let Some(build) = resources.previous_build {
+            self.index_state.build.restore_reclaimable(*build);
+        }
         self.result_state.committed = resources.committed;
     }
 }
@@ -1214,7 +1234,10 @@ mod tests {
         };
         assert!(
             reclaimer
-                .try_retire_active(RetiredActiveResources { committed })
+                .try_retire_active(RetiredActiveResources {
+                    committed,
+                    previous_build: None
+                })
                 .is_ok(),
             "retire tab payload"
         );
