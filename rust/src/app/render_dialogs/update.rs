@@ -33,89 +33,82 @@ pub(in crate::app) fn check_failure_command(
 }
 
 pub(super) fn render_prompt(app: &mut FlistWalkerApp, ctx: &egui::Context) {
-    if let Some(prompt) = app.shell.features.update.state.prompt.as_ref().cloned() {
-        let mut confirm = false;
-        let mut later = false;
-        let mut skip_until_next_version = prompt.skip_until_next_version;
-        let cancel = !prompt.install_started && app.consume_gui_cancel(ctx);
-        let contents = |ui: &mut egui::Ui| {
-            ui.label(format!(
-                "FlistWalker {} is available. Current version is {}.",
-                prompt.candidate.target_version, prompt.candidate.current_version
-            ));
-            match &prompt.candidate.support {
-                UpdateSupport::Auto => {
-                    ui.label("Download the new release, replace the current binary, and restart?");
-                    ui.label(
-                            "If no window returns after the updater finishes, reopen FlistWalker once and check for recovery warnings.",
-                        );
-                    if prompt.install_started {
-                        ui.label("Downloading update... please wait.");
-                    }
-                    ui.checkbox(
-                        &mut skip_until_next_version,
-                        "Don't show again until the next version",
-                    );
-                    super::right_actions(ui, |ui| {
-                        if ui
-                            .add_enabled(!prompt.install_started, action_button("Later"))
-                            .clicked()
-                        {
-                            later = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !prompt.install_started,
-                                action_button("Download and Restart"),
-                            )
-                            .clicked()
-                        {
-                            confirm = true;
-                        }
-                    });
-                }
-                UpdateSupport::ManualOnly { message } => {
-                    ui.label(normalize_text_for_display(message));
-                    ui.label(format!("Release: {}", prompt.candidate.release_url));
-                    ui.checkbox(
-                        &mut skip_until_next_version,
-                        "Don't show again until the next version",
-                    );
-                    super::right_actions(ui, |ui| {
-                        if ui.add(action_button("Later")).clicked() {
-                            later = true;
-                        }
-                    });
-                }
-            }
-        };
-        if prompt.install_started {
-            egui::Window::new("Update Available")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(ctx, contents);
-        } else {
-            egui::Modal::new(egui::Id::new("update-available-modal")).show(ctx, |ui| {
-                ui.heading("Update Available");
-                let mut contents = contents;
-                contents(ui);
-            });
-        }
-
-        app.shell
-            .features
-            .update
-            .set_prompt_skip_until_next_version(skip_until_next_version);
-
-        if let Some(command) = prompt_command(
-            confirm && !cancel,
-            later || cancel,
-            skip_until_next_version && !cancel,
-        ) {
-            app.queue_render_command(crate::app::render::RenderCommand::UpdateDialog(command));
-        }
+    if !app.update_choice_visible() {
+        return;
     }
+    let cancel = app.consume_gui_cancel(ctx);
+    let Some(prompt) = &app.shell.features.update.state.prompt else {
+        return;
+    };
+    let candidate = &prompt.candidate;
+    let mut confirm = false;
+    let mut later = false;
+    let mut skip = prompt.skip_until_next_version;
+    egui::Modal::new(egui::Id::new("update-available-modal")).show(ctx, |ui| {
+        ui.heading("Update Available");
+        ui.label(format!(
+            "FlistWalker {} is available. Current version is {}.",
+            candidate.target_version, candidate.current_version
+        ));
+        match &candidate.support {
+            UpdateSupport::Auto => {
+                ui.label("Download the new release, replace the current binary, and restart?");
+                ui.label("If no window returns after the updater finishes, reopen FlistWalker once and check for recovery warnings.");
+            }
+            UpdateSupport::ManualOnly { message } => {
+                ui.label(normalize_text_for_display(message));
+                ui.label(format!("Release: {}", candidate.release_url));
+            }
+        }
+        ui.checkbox(&mut skip, "Don't show again until the next version");
+        super::right_actions(ui, |ui| {
+            later = ui.add(action_button("Later")).clicked();
+            if candidate.support == UpdateSupport::Auto {
+                confirm = ui.add(action_button("Download and Restart")).clicked();
+            }
+        });
+    });
+
+    app.shell
+        .features
+        .update
+        .set_prompt_skip_until_next_version(skip);
+    if let Some(command) = prompt_command(confirm && !cancel, later || cancel, skip && !cancel) {
+        app.queue_render_command(crate::app::render::RenderCommand::UpdateDialog(command));
+    }
+}
+
+pub(in crate::app) fn render_progress(app: &FlistWalkerApp, ui: &mut egui::Ui) {
+    let state = &app.shell.features.update.state;
+    let Some(prompt) = state.prompt.as_ref().filter(|p| p.install_started) else {
+        return;
+    };
+    egui::Panel::bottom("update-progress").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.vertical(|ui| {
+                if state.close_after_update_terminal {
+                    ui.strong("Waiting for the update to finish or cancel before closing…");
+                } else {
+                    ui.strong(format!(
+                        "Downloading and verifying FlistWalker {}…",
+                        prompt.candidate.target_version
+                    ));
+                    ui.label("FlistWalker will restart automatically.");
+                }
+            });
+        });
+    });
+}
+
+pub(in crate::app) fn render_restart(ctx: &egui::Context, version: &str) {
+    egui::Modal::new(egui::Id::new("update-restart")).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.heading("Restarting FlistWalker");
+        });
+        ui.label(format!("Applying update {version}…"));
+    });
 }
 
 pub(super) fn render_check_failure(app: &mut FlistWalkerApp, ctx: &egui::Context) {

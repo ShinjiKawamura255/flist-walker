@@ -3,13 +3,14 @@ use super::{
 };
 use crate::app::state::{
     UpdateCheckFailureState, UpdateInstallFailureState, UpdateManager, UpdatePromptState,
-    UpdateState,
+    UpdateRestart, UpdateState,
 };
 use crate::path_utils::normalize_text_for_display;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Update reducer command surface. Update-specific state transitions live in
 // UpdateManager; this module bridges those commands back into FlistWalkerApp.
@@ -85,10 +86,6 @@ impl UpdateManager {
                 },
                 control,
             })),
-            UpdateCommand::Ui(UpdateUiCommand::SetNotice(format!(
-                "Downloading update {}...",
-                candidate.target_version
-            ))),
             UpdateCommand::App(UpdateAppCommand::AppendWindowTrace {
                 event: "update_install_requested",
                 details: format!(
@@ -260,6 +257,12 @@ impl UpdateManager {
                 }
                 self.state.prompt = None;
                 self.state.close_requested_for_install = true;
+                if !self.state.close_after_update_terminal {
+                    self.state.restart = Some(UpdateRestart {
+                        version: target_version.clone(),
+                        close_at: Instant::now() + Duration::from_secs(1),
+                    });
+                }
                 vec![
                     UpdateCommand::Ui(UpdateUiCommand::SetNotice(format!(
                         "Restarting to apply update {}...",

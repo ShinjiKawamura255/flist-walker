@@ -230,7 +230,13 @@ pub(super) struct FileListManager {
     pub(super) workflow: FileListWorkflowState,
 }
 
+pub(super) struct UpdateRestart {
+    pub(super) version: String,
+    pub(super) close_at: Instant,
+}
+
 pub(super) struct UpdateState {
+    pub(super) restart: Option<UpdateRestart>,
     pub(super) next_request_id: u64,
     pub(super) pending_request_id: Option<u64>,
     pub(super) in_progress: bool,
@@ -258,6 +264,7 @@ impl Default for UpdateState {
             previous_update_failure: None,
             recovery_required: false,
             skipped_target_version: None,
+            restart: None,
             suppress_check_failure_dialog: false,
             close_requested_for_install: false,
             close_after_update_terminal: false,

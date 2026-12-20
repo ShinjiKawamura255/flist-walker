@@ -254,7 +254,19 @@ pub(super) fn gui_surface_snapshot(app: &FlistWalkerApp) -> GuiSurfaceSnapshot {
     }
 
     let mut update_dialogs = Vec::new();
-    if let Some(prompt) = app.shell.features.update.state.prompt.as_ref() {
+    let update = &app.shell.features.update.state;
+    if let Some(restart) = &update.restart {
+        update_dialogs.push(DialogSnapshot {
+            title: "Restarting FlistWalker".into(),
+            lines: vec![format!("Applying update {}…", restart.version)],
+            buttons: Vec::new(),
+        });
+    }
+    if let Some(prompt) = update
+        .prompt
+        .as_ref()
+        .filter(|_| app.update_choice_visible())
+    {
         let (title, lines, buttons) = match &prompt.candidate.support {
             UpdateSupport::Auto => (
                 "Update Available".to_string(),

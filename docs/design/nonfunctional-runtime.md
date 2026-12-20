@@ -214,7 +214,7 @@
 - Self Update Coordinator details
 - GitHub Releases API の latest endpoint から `tag_name` / asset 名 / `browser_download_url` を取得し、現在 version と比較する。
 - asset 選択は release asset 命名規則から current platform/arch と一致する standalone binary、対応する `*.README.txt` / `*.LICENSE.txt` / `*.THIRD_PARTY_NOTICES.txt`、`SHA256SUMS` / `SHA256SUMS.sig` を選択する。
-- update worker は check/download を担当し、GUI 側は dialog 表示と再起動要求だけを扱う。
+- update worker が更新確認と取得・検証を担当する。GUI は表示中のフレームと非表示時の `App::logic` で同じ応答処理と終了判定を使う。非表示中も更新要求の処理中は FileList 設定に依存せず 100 ms 後の再処理を要求する。helper の親終了待ち時間を消費し続けないよう、再起動案内は適用開始の応答から 1 秒で終了を要求し、非表示時や終了要求時には案内の待ち時間を省く。
 - TUI は専用の短命 update-check worker を起動し、candidate だけを channel で event loop へ渡す。event loop は candidate を永続的な英語 status notice に変換するだけで、download/apply を dispatch しない。check error と up-to-date は通常の TUI state を変更しない。
 - `--check-update` / `--update` は GUI/TUI dispatch より前の独立 CLI 分岐で処理する。引数正規化は、`--` および `--exec` / `-x` の command 引数より前にこの2操作がある場合に限り、alias 由来の `--cli` と有効な `--color`（値省略、空白区切り、`=` 区切り）を除去する。不正な色値とそれ以外の引数は clap の排他・値検証へ残し、query や外部 command tail を変更しない。`--update` の明示指定だけが `prepare_and_start_update` を headless restart mode で呼び、manual-only candidate は release URL を返して apply しない。
 - 起動時の update check 失敗は worker からエラー文字列つきで返し、GUI 側は通常操作を継続したまま軽量ダイアログで理由を表示する。利用者が「今後この種の起動時エラーを表示しない」を選んだ場合は UI state へ永続化し、次回以降の startup check failure dialog を抑止する。
