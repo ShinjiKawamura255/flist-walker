@@ -24,6 +24,33 @@
 ### Known issues
 - なし。
 
+## [0.39.0] - 2026-12-21
+### Added
+- 検索ルート直下の `.flistwalkerignore` で、そのルートだけの除外ルールを設定できる。フォルダーは `build/`、拡張子は `*.tmp` のように指定する。既存の `flistwalker.ignore.txt` も引き続き使える。
+
+### Changed
+- 大きな FileList の読み込みと子フォルダーの一覧の検出を高速化した。自動更新後の再読み込み中も、直前の一覧で検索を続けられる。
+- 索引作成中の検索や絞り込みで候補を再利用し、別タブでの索引作成や検索が手前のタブの操作に与える影響を減らした。
+- 検索結果、並べ替え、ファイルのプレビューが準備でき次第、画面を更新するようにした。
+- アプリの更新中にダウンロードの進捗と再起動の案内を表示する。
+
+### Fixed
+- 複数のタブで続けて日時順に並べ替えたとき、先に操作したタブの並べ替えが反映されない問題を修正した。
+- アプリの更新中にウィンドウを最小化すると再起動が進まないことがある問題を修正した。
+- Windows でドライブ名に似たフォルダー名を含むパスを分類するとき、フォルダーの境界を誤って扱う問題を修正した。
+
+### Breaking
+- なし。
+
+### Deprecated
+- なし。
+
+### Security
+- なし。
+
+### Known issues
+- macOS 版は未公証。
+
 ## [0.38.0] - 2026-12-20
 ### Added
 - FileList の更新中に一部のフォルダーを読めなくても、前回の行を残してほかの変更を反映できる。未確認の行も一覧から外す場合は手動で全更新を選び、確認する。実ファイルは削除されない。
@@ -2573,7 +2600,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.38.0...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.39.0...HEAD
+[0.39.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.1...v0.37.0
 [0.36.1]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.0...v0.36.1
