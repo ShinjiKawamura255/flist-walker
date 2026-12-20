@@ -3049,3 +3049,43 @@ fn tab_drag_cannot_retarget_a_neighbor_when_a_shortcut_closes_the_source() {
         );
     }
 }
+
+#[test]
+fn tc_237_filelist_filter_widgets_keep_identity_when_cache_availability_changes() {
+    let scope = test_settings_scope("ux-filelist-filter-identity");
+    let root = test_root("ux-filelist-filter-identity");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    prepare(&mut app, &[]);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.runtime.use_filelist = true;
+    app.shell.runtime.set_cached_filelist_filters(true);
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    for label in ["Files", "Folders"] {
+        let pos = text_rect(&gui.idle(&mut app), |text| text == label).center();
+        gui.frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(pos)],
+            egui::Modifiers::NONE,
+        );
+        let ids = gui.ctx.interaction_snapshot(|s| s.hovered.clone());
+        let control = ids
+            .iter()
+            .filter_map(|&id| gui.ctx.read_response(id))
+            .find(|r| r.sense.senses_click() && r.rect.contains(pos) && r.rect.height() < 36.)
+            .expect("enabled filter under the pointer");
+        for available in [false, true] {
+            app.shell.runtime.set_cached_filelist_filters(available);
+            // read_response also sees the previous pass. Let it age out.
+            gui.idle(&mut app);
+            gui.idle(&mut app);
+            assert_eq!(app.use_filelist_requires_locked_filters(), !available);
+            let current = gui
+                .ctx
+                .read_response(control.id)
+                .unwrap_or_else(|| panic!("{label} changed widget ID"));
+            assert_eq!(current.rect, control.rect);
+            assert_eq!(current.enabled(), available, "{label}");
+        }
+    }
+}

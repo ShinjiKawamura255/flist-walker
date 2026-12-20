@@ -78,6 +78,11 @@ ico = "0.5"
 resvg = "0.48.1"
 winres = "0.1"
 
+# Keep application debug info and dependency backtraces while fitting the
+# instrumented test executable in the Linux collector's 1 GiB snapshot.
+[profile.test.package."*"]
+debug = "line-tables-only"
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
