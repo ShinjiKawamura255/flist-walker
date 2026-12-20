@@ -3,16 +3,21 @@ use super::{IndexEntry, IndexRequest, IndexResponse, IndexResponseSink, MailboxR
 use crate::app::freshness::{observe_file, FileObservation, SnapshotFreshness};
 use crate::indexer::IndexSource;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+#[cfg_attr(unix, path = "process/output_unix.rs")]
+#[cfg_attr(windows, path = "process/output_windows.rs")]
+mod output;
+use output::PollableOutput;
 mod wire;
 use wire::{Decoder, Event, Frame, Protocol, Request, Source};
 const INTERNAL_FLAG: &str = "--internal-index-worker-v1";
+const READ_SIZE: usize = 16_384;
 const POLL: Duration = Duration::from_millis(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 static PHYSICAL: AtomicUsize = AtomicUsize::new(0);
@@ -37,17 +42,21 @@ impl Drop for Lease {
 }
 struct ReapItem {
     child: Child,
+    output: PollableOutput,
     _lease: Lease,
 }
 impl ReapItem {
     fn terminate_and_poll(&mut self) -> bool {
-        match self.child.try_wait() {
+        // The lease covers both process exit and any outstanding Windows read.
+        let output_done = self.output.cancel_and_poll();
+        let exited = match self.child.try_wait() {
             Ok(Some(_)) => true,
             _ => {
                 let _ = self.child.kill();
                 matches!(self.child.try_wait(), Ok(Some(_)))
             }
-        }
+        };
+        exited && output_done
     }
 }
 // OS-refused termination is retained with its physical lease, including after
@@ -95,8 +104,8 @@ struct ChildOwner {
     reaper: Arc<ReaperState>,
 }
 impl ChildOwner {
-    fn child(&mut self) -> &mut Child {
-        &mut self.item.as_mut().expect("live child owner").child
+    fn live(&mut self) -> &mut ReapItem {
+        self.item.as_mut().expect("live child owner")
     }
     fn mark_reaped(&mut self) {
         self.item.take();
@@ -218,6 +227,8 @@ impl ProcessPool {
         }
         let _running = Running(&self.reaper);
         sink.mailbox.record_worker_phase("Starting index process");
+        let (output, writer) =
+            PollableOutput::pair().map_err(|e| format!("cannot create index process pipe: {e}"))?;
         let cached = sink
             .mailbox
             .ignore_plan
@@ -230,20 +241,23 @@ impl ProcessPool {
             } else {
                 Stdio::null()
             })
-            .stdout(Stdio::piped())
+            .stdout(writer)
             .stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        let child = command
-            .spawn()
-            .map_err(|e| format!("cannot start index process: {e}"))?;
+        let spawned = command.spawn();
+        // Command retains custom stdio across spawns. Release the parent's writer
+        // immediately so the last child write can be followed by EOF.
+        command.stdout(Stdio::null());
+        let child = spawned.map_err(|e| format!("cannot start index process: {e}"))?;
         // Register cleanup immediately, before any further fallible operation.
         let mut owner = ChildOwner {
             item: Some(ReapItem {
                 child,
+                output,
                 _lease: lease,
             }),
             reaper: self.reaper.clone(),
@@ -264,16 +278,8 @@ impl ProcessPool {
                 })
                 .map_err(|e| format!("cannot start rule transfer: {e}"))?;
         }
-        let stdout = owner
-            .child()
-            .stdout
-            .take()
-            .ok_or("index process missing stdout")?;
-        let mut output =
-            PollableOutput::new(stdout).map_err(|e| format!("cannot poll index process: {e}"))?;
         let mut decoder = Decoder::default();
         let mut protocol = Protocol::new();
-        let mut bytes = [0u8; 16_384];
         let mut eof = false;
         let mut exit = None;
         let mut closing_at: Option<Instant> = None;
@@ -285,10 +291,10 @@ impl ProcessPool {
                 protocol.accept(frame, req, sink)?;
             }
             if !eof {
-                match output.read_available(&mut bytes) {
-                    Ok(Some(0)) => eof = true,
-                    Ok(Some(n)) => {
-                        decoder.push(&bytes[..n])?;
+                match owner.live().output.read_for(POLL) {
+                    Ok(Some([])) => eof = true,
+                    Ok(Some(bytes)) => {
+                        decoder.push(bytes)?;
                         continue;
                     }
                     Ok(None) => {}
@@ -297,12 +303,10 @@ impl ProcessPool {
             }
             if exit.is_none() {
                 exit = owner
-                    .child()
+                    .live()
+                    .child
                     .try_wait()
                     .map_err(|e| format!("index process status failed: {e}"))?;
-                if exit.is_some() {
-                    owner.mark_reaped();
-                }
             }
             if (protocol.terminal() || eof || exit.is_some()) && closing_at.is_none() {
                 closing_at = Some(Instant::now());
@@ -312,6 +316,7 @@ impl ProcessPool {
             }
             if let Some(status) = exit {
                 if eof {
+                    owner.mark_reaped();
                     if !decoder.is_empty() {
                         return Err("index process exited with partial IPC frame".into());
                     }
@@ -324,87 +329,17 @@ impl ProcessPool {
                     return protocol.publish_terminal(sink);
                 }
             }
-            thread::sleep(POLL);
+            // After EOF the pipe is permanently readable. Only process exit
+            // remains, so avoid spinning while preserving the closing deadline.
+            if eof {
+                thread::sleep(POLL);
+            }
         }
     }
 }
 impl Drop for ProcessPool {
     fn drop(&mut self) {
         self.reaper.stopping.store(true, Ordering::Release);
-    }
-}
-struct PollableOutput(ChildStdout);
-impl PollableOutput {
-    fn new(stdout: ChildStdout) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let fd = stdout.as_raw_fd();
-            // SAFETY: fcntl operates on this owned, live pipe descriptor.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok(Self(stdout))
-    }
-    fn read_available(&mut self, bytes: &mut [u8]) -> std::io::Result<Option<usize>> {
-        #[cfg(windows)]
-        {
-            use std::ffi::c_void;
-            use std::os::windows::io::AsRawHandle;
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn PeekNamedPipe(
-                    pipe: *mut c_void,
-                    buffer: *mut c_void,
-                    size: u32,
-                    read: *mut u32,
-                    available: *mut u32,
-                    left: *mut u32,
-                ) -> i32;
-            }
-            let mut available = 0u32;
-            // SAFETY: self owns the pipe, available is live, null optional
-            // buffers ask Windows only for the number of readable bytes.
-            let ok = unsafe {
-                PeekNamedPipe(
-                    self.0.as_raw_handle(),
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut available,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                let e = std::io::Error::last_os_error();
-                return if e.raw_os_error() == Some(109) {
-                    Ok(Some(0))
-                } else {
-                    Err(e)
-                };
-            }
-            if available == 0 {
-                return Ok(None);
-            }
-            let len = bytes.len().min(available as usize);
-            self.0.read(&mut bytes[..len]).map(Some)
-        }
-        #[cfg(unix)]
-        match self.0.read(bytes) {
-            Ok(n) => Ok(Some(n)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(e) => Err(e),
-        }
     }
 }
 struct ChildWriter<W> {
