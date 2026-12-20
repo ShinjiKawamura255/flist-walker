@@ -623,6 +623,13 @@ impl FlistWalkerApp {
                 return;
             }
         }
+        // Only update provenance after retirement succeeds. A blocked
+        // exchange above restores the previous candidates and their owner.
+        if !results_only {
+            self.shell
+                .runtime
+                .mark_visible_entries_provisional(live_filtered);
+        }
         if let Some(snapshot) = snapshot {
             self.shell.cache.ignore_matcher.published = Some(ignore::Published::new(
                 snapshot,

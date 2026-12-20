@@ -1242,3 +1242,43 @@ fn tc_221_unknown_file_kind_disconnect_releases_preview_before_next_selection() 
     assert_eq!(previews.try_recv().unwrap().path, next);
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn tc_237_inherited_filter_uses_pending_kind_selection() {
+    let scope = test_settings_scope("pending-kind-new-tab");
+    let root = test_root("pending-kind-new-tab");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell
+        .indexing
+        .apply_resource_transition(crate::app::tab_state::TabResourceTransition::Success);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.runtime.use_filelist = true;
+    app.shell.ui.ignore_list_enabled = false;
+    let mut rows =
+        vec![crate::entry::Entry::new(root.join("directory"), EntryKind::filelist_hint(2)); 99_999];
+    rows.push(crate::entry::Entry::new(
+        root.join("tail.txt"),
+        EntryKind::filelist_hint(1),
+    ));
+    let all = Arc::new(rows);
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&all), all);
+    app.shell.runtime.set_cached_filelist_filters(true);
+    app.shell.runtime.include_dirs = false;
+    app.maybe_reindex_from_filter_toggles(false, false, true, false);
+    assert!(app.active_entry_filter_pending());
+    let first = app.current_tab_id();
+    app.create_new_tab();
+    assert_ne!(app.current_tab_id(), first);
+    assert!(!app.shell.runtime.include_dirs);
+    let start = Instant::now();
+    while app.active_entry_filter_pending() {
+        app.poll_active_entry_filter();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.entries.len(), 1);
+    assert_eq!(app.shell.runtime.entries[0].path, root.join("tail.txt"));
+}

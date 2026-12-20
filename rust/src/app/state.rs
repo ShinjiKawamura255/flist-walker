@@ -360,6 +360,7 @@ impl AppRuntimeState {
     ) {
         self.committed.all_entries = all_entries;
         self.committed.entries = visible_entries;
+        self.committed.provisional_entries = false;
     }
 
     // A canceled refresh or a dedicated scan can have its own rule
@@ -388,6 +389,11 @@ impl AppRuntimeState {
 
     pub(super) fn replace_visible_entries(&mut self, entries: Arc<Vec<Entry>>) {
         self.committed.entries = entries;
+        self.committed.provisional_entries = false;
+    }
+
+    pub(super) fn mark_visible_entries_provisional(&mut self, provisional: bool) {
+        self.committed.provisional_entries = provisional;
     }
 
     pub(super) fn exchange_visible_entries(&mut self, entries: Arc<Vec<Entry>>) -> Arc<Vec<Entry>> {

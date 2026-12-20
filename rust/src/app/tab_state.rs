@@ -325,6 +325,9 @@ pub(super) struct TabCommittedPayload {
     pub(super) snapshot_rules: Option<Arc<crate::ignore_list::IgnoreRules>>,
     pub(super) all_entries: Arc<Vec<Entry>>,
     pub(super) entries: Arc<Vec<Entry>>,
+    // A search during ingestion can replace entries without replacing all_entries.
+    // Only the tab owning that build can finish this candidate set.
+    pub(super) provisional_entries: bool,
     pub(super) base_results: Vec<(PathBuf, f64)>,
     // Travels with the snapshot: AllMatches can replace both ranking and membership.
     pub(super) base_results_are_score_ranked: bool,
@@ -348,6 +351,7 @@ impl Default for TabCommittedPayload {
             snapshot_rules: None,
             all_entries: Arc::new(Vec::new()),
             entries: Arc::new(Vec::new()),
+            provisional_entries: false,
             base_results: Vec::new(),
             base_results_are_score_ranked: true,
             results: Vec::new(),
@@ -876,10 +880,17 @@ impl AppTabState {
     }
 
     pub(super) fn new_tab_from_shell(shell: &FlistWalkerApp, id: u64) -> Self {
-        let base_results = shell
-            .shell
-            .runtime
-            .entries
+        let runtime = &shell.shell.runtime;
+        // Pending membership changes (for example Files only) also make
+        // the previous visible set unsuitable for the inherited controls.
+        let provisional_entries =
+            runtime.provisional_entries || shell.active_entry_filter_pending();
+        let entries = if provisional_entries {
+            Arc::default()
+        } else {
+            Arc::clone(&runtime.entries)
+        };
+        let base_results = entries
             .iter()
             .take(shell.shell.runtime.limit)
             .cloned()
@@ -925,7 +936,7 @@ impl AppTabState {
                 kind_resolution_epoch: 1,
                 kind_resolution_in_progress: false,
                 last_incremental_results_refresh: Instant::now(),
-                last_search_snapshot_len: shell.shell.runtime.entries.len(),
+                last_search_snapshot_len: entries.len(),
                 search_resume_pending: false,
                 search_rerun_pending: false,
             },
@@ -940,10 +951,11 @@ impl AppTabState {
                     ignore_probes: shell.shell.runtime.ignore_probes.clone(),
                     snapshot_rules: shell.shell.runtime.snapshot_rules.clone(),
                     all_entries: Arc::clone(&shell.shell.runtime.all_entries),
-                    entries: Arc::clone(&shell.shell.runtime.entries),
+                    provisional_entries,
                     results: base_results.clone(),
                     base_results,
-                    total_match_count: shell.shell.runtime.entries.len(),
+                    total_match_count: entries.len(),
+                    entries,
                     current_row,
                     ..TabCommittedPayload::default()
                 },
