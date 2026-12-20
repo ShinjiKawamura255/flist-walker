@@ -1,0 +1,170 @@
+{
+  "version": "v0.38.0",
+  "source": "ac9f4548433506b90c802f966ea6d0fa2fc74b97",
+  "operator": "Codex release operator",
+  "reassess": "Release operator must reassess every run, including changes in pin, runtime, inputs, callsite, frequency and impact. Each decision applies only to the identified attempt.",
+  "runs": [
+    {
+      "run": 50603530698,
+      "attempt": 1,
+      "mode": "candidate",
+      "latest_checked": "2026-12-20T18:19:59+09:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24 action, runner >= 2.327.1 (https://github.com/actions/runner/releases/tag/v2.327.1)",
+      "hosted": [
+        {
+          "job_id": 156150970995,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 156143682752,
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        },
+        {
+          "job": 156146591058,
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 156150970995,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-20T09:10:47.9194286Z (node:2195) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "pattern release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        }
+      ],
+      "classification": "Minor external Action warning limited to the listed calls.",
+      "evidence": "The unmodified official entry point processed this run’s actual ZIPs on loopback. Extraction emitted once per Node process at UnzipStream 67720:17 via 126654:33. The constructor takes a constant empty string, with no uninitialized bytes or external input. All extracted files matched. Raw ZIP controls emitted nothing. Hosted callsite inferred from the pin, inputs and local trace. No adverse security, integrity or functional effect identified.",
+      "gates": "Full logs and check annotations inspected. No product, test, Clippy or audit warnings. Producer and bundle digests, inventory, archives, licenses, notices, embedded keys, signature, tamper rejection and v0.37.0 manifest compatibility passed.",
+      "reviewer": "Independent read-only release reviewer",
+      "bundle": {
+        "id": 17358131012,
+        "digest": "sha256:070a4c32305601da188610e0865005825be1b495308368a1bc00e8631cf01fce",
+        "expires_at": "2027-01-03T09:12:17Z"
+      },
+      "producers": [
+        {
+          "name": "release-macos-arm64",
+          "id": 17357970494,
+          "digest": "sha256:75d825764d9497acc99f67f1511dfcae6a9391badb493335c4ea3c10270efd51"
+        },
+        {
+          "name": "release-macos-x86_64",
+          "id": 17357483957,
+          "digest": "sha256:57dcc8660981be45329e808091f676e8f4b026b35efb6ade8d96ba0b05230f18"
+        },
+        {
+          "name": "release-windows-x86_64",
+          "id": 17357193737,
+          "digest": "sha256:e57fa934effdda04e1839edbb895a4fb9f558cc55f879b45ef48284e4cbb29c5"
+        },
+        {
+          "name": "release-linux-x86_64",
+          "id": 17356922936,
+          "digest": "sha256:febf6cb19c6161782dd811ecaa57f56a9bc59b8ba5fab7629b87df09b141c738"
+        }
+      ]
+    },
+    {
+      "run": 50608839243,
+      "attempt": 1,
+      "mode": "tagged",
+      "latest_checked": "2026-12-20T19:15:33+09:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24 action, runner >= 2.327.1 (https://github.com/actions/runner/releases/tag/v2.327.1)",
+      "hosted": [
+        {
+          "job_id": 156169921664,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        },
+        {
+          "job_id": 156169097949,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 156160366236,
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        },
+        {
+          "job": 156162630244,
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 156169921664,
+          "job": "Create Draft Release",
+          "step": "Download validated candidate bundle",
+          "emission": "2026-12-20T10:12:44.4911440Z (node:2712) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "name validated-release-bundle-v0.38.0-ac9f4548433506b90c802f966ea6d0fa2fc74b97",
+          "extracted_files_matched": 28,
+          "raw_downloads_matched": 1,
+          "raw_control_warnings": 0
+        },
+        {
+          "job_id": 156169097949,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-20T10:10:20.1116413Z (node:2937) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "pattern release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        }
+      ],
+      "classification": "Minor external Action warning limited to the listed calls.",
+      "evidence": "The unmodified official entry point processed this run’s actual ZIPs on loopback. Extraction emitted once per Node process at UnzipStream 67720:17 via 126654:33. The constructor takes a constant empty string, with no uninitialized bytes or external input. All extracted files matched. Raw ZIP controls emitted nothing. Hosted callsite inferred from the pin, inputs and local trace. No adverse security, integrity or functional effect identified.",
+      "gates": "Full logs and check annotations inspected. No product, test, Clippy or audit warnings. Producer and bundle digests, inventory, archives, licenses, notices, embedded keys, signature, tamper rejection and v0.37.0 manifest compatibility passed.",
+      "reviewer": "Independent read-only release reviewer",
+      "bundle": {
+        "id": 17359784936,
+        "digest": "sha256:2eb52c9db2744164f605bab85f1606993d24d98f2a2cfcacc28562d0690a7035",
+        "expires_at": "2027-01-03T10:12:28Z"
+      },
+      "producers": [
+        {
+          "name": "release-macos-x86_64",
+          "id": 17360001941,
+          "digest": "sha256:ba70d99716ac6d0e084a87125502118e1027453a2b44e42e6d4c208f045320a1"
+        },
+        {
+          "name": "release-macos-arm64",
+          "id": 17359463317,
+          "digest": "sha256:248427240efbc0059fe2d82702a80c0c2d28e35c38fc8b424b61be8b993a785b"
+        },
+        {
+          "name": "release-linux-x86_64",
+          "id": 17358944194,
+          "digest": "sha256:f18bc8625acb0fabdbc5ffbebf81f207b5c0a29e444ed10a51a7700eaa4030bc"
+        },
+        {
+          "name": "release-windows-x86_64",
+          "id": 17358744303,
+          "digest": "sha256:0816d931aa62d03bfc574b08f22a6bacc4c6ab2507fc4dfd152c2c9d8a09d373"
+        }
+      ]
+    }
+  ]
+}

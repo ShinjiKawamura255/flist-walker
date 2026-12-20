@@ -1,0 +1,82 @@
+{
+  "previous": "dd465e6eb34d2e5b11f05966c3d5feef8a0b2f78",
+  "source": "ac9f4548433506b90c802f966ea6d0fa2fc74b97",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/v0.37.0...v0.38.0",
+  "commits": [
+    {
+      "sha": "05e4c742dd5e28984a3aaba6a71eed10dd42769b",
+      "subject": "Record v0.37.0 publication and verified release assets",
+      "classification": "Internal release evidence"
+    },
+    {
+      "sha": "0b7719aadd73b85734cf0e5648d398c306b9190b",
+      "subject": "Simplify local FileList scheduling, refresh cached kinds and retain unreadable subtrees",
+      "classification": "Scheduling and partial updates"
+    },
+    {
+      "sha": "efc8fc67379c5b416bcc6789f1f30d6bbe572089",
+      "subject": "Raise managed FileList and cache limits to 5 million entries and 512 MiB",
+      "classification": "Capacity"
+    },
+    {
+      "sha": "21728129256db7d9770b8252e860ed2f89ec5552",
+      "subject": "Reduce peak memory during partial FileList rebuilds by streaming retained rows and cached kinds",
+      "classification": "Memory use"
+    },
+    {
+      "sha": "7a7fd594991c1f33d2cad18dc60856f3f623e119",
+      "subject": "Count only in-scope FileList candidates for depth-limited batch progress",
+      "classification": "Progress"
+    },
+    {
+      "sha": "4942a3e7ce268c630dbbf707774ad93ec4748080",
+      "subject": "Scale FileList warnings, support partial and full refreshes, and filter by cached link targets",
+      "classification": "Kinds and manual updates"
+    },
+    {
+      "sha": "5d24e3a6d61e4eafb12e78bcad778d60269da40e",
+      "subject": "Parallelize FileList cache blocks, keep updates running on warning storage errors and default Walker to one million",
+      "classification": "Cache processing and defaults"
+    },
+    {
+      "sha": "6bd40c8c1f1b8ac9857081f780f0a1a847fa8500",
+      "subject": "Keep FileList filter IDs stable and fit Linux coverage snapshots",
+      "classification": "Widget identity and internal coverage"
+    },
+    {
+      "sha": "44b0870e3f8b18a48df1166b670fa81b9613056a",
+      "subject": "Share the parallel FileList decoder across cancellation callbacks",
+      "classification": "Internal decoder build"
+    },
+    {
+      "sha": "953b621d5a5650d4c98e5618a72fef365f73d447",
+      "subject": "Retire unsent FileList row checks after a successful tab switch",
+      "classification": "Tab checks"
+    },
+    {
+      "sha": "3fe60450c683fa5618e29353d81b66148742c3d0",
+      "subject": "Keep paged preview layout and text identities stable while scrolling",
+      "classification": "Preview"
+    },
+    {
+      "sha": "996259775a19a3d23b2f71552a5a962b5b548f13",
+      "subject": "Preserve nested FileList precedence across independent scheduled updates",
+      "classification": "Nested lists"
+    },
+    {
+      "sha": "ae6dcc693d39e6cb1dfe8169009390065b1d6fe3",
+      "subject": "Show English FileList warning summaries and hide update markers on Windows",
+      "classification": "Warnings and hidden markers"
+    },
+    {
+      "sha": "0703f84b4673dac9480238d033a6dd61d399e3ed",
+      "subject": "Prepare v0.38.0 and verify updates from v0.37.0",
+      "classification": "Internal release metadata and compatibility"
+    },
+    {
+      "sha": "ac9f4548433506b90c802f966ea6d0fa2fc74b97",
+      "subject": "Distinguish autosave phases in test worker timeout reports",
+      "classification": "Test-only timeout diagnostics"
+    }
+  ]
+}
