@@ -3089,3 +3089,71 @@ fn tc_237_filelist_filter_widgets_keep_identity_when_cache_availability_changes(
         }
     }
 }
+
+#[test]
+fn tc188_update_progress_replaces_choice_and_allows_search() {
+    let scope = test_settings_scope("update-progress");
+    let mut app = scope.app(test_root("update-progress"), 50, String::new());
+    let (tx, requests) = mpsc::channel();
+    app.shell.worker_bus.update.tx = tx;
+    let mut gui = Gui::default();
+    show_update_choice(&mut app);
+    gui.idle(&mut app);
+    let choice = gui.idle(&mut app);
+    let button = text_rect(&choice, |s| s == "Download and Restart");
+    gui.click(&mut app, button.center(), egui::Modifiers::NONE);
+    let req = requests.try_recv().expect("one install request");
+    assert!(matches!(
+        req.kind,
+        UpdateRequestKind::DownloadAndApply { .. }
+    ));
+    gui.idle(&mut app);
+    let progress = gui.idle(&mut app);
+    assert!(maybe_text_rect(&progress, |s| s == "Update Available"
+        || s.contains("replace the current binary")
+        || s.starts_with("Don't show again")
+        || s == "Download and Restart"
+        || s == "Later")
+    .is_none());
+    text_rect(&progress, |s| {
+        s.contains("Downloading and verifying FlistWalker 2.0.0")
+    });
+    text_rect(&progress, |s| s.contains("restart automatically"));
+    assert!(app.gui_surface_snapshot().update_dialogs.is_empty());
+    gui.idle(&mut app);
+    let query = gui.ctx.read_response(app.shell.ui.query_input_id).unwrap();
+    gui.click(&mut app, query.rect.center(), egui::Modifiers::NONE);
+    assert!(
+        gui.ctx.memory(|m| m.has_focus(app.shell.ui.query_input_id)),
+        "query: {query:?}, focused: {:?}",
+        gui.ctx.memory(|m| m.focused())
+    );
+    gui.frame(
+        &mut app,
+        vec![egui::Event::Text("report".into())],
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(app.shell.runtime.query_state.query, "report");
+    assert!(requests.try_recv().is_err());
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
+    let mut small = || {
+        gui.time += 0.02;
+        gui.ctx.run_ui(
+            egui::RawInput {
+                time: Some(gui.time),
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.run_ui_frame(ui),
+        )
+    };
+    small();
+    let compact = small();
+    let title = text_rect(&compact, |s| s.contains("Downloading and verifying"));
+    let details = text_rect(&compact, |s| s.contains("restart automatically"));
+    assert!(screen.contains_rect(title) && screen.contains_rect(details));
+    assert!(
+        title.bottom() <= details.top() && details.bottom() <= screen.bottom() - 24.0,
+        "{title:?} {details:?}"
+    );
+}

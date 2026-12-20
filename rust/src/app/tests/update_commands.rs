@@ -789,3 +789,170 @@ fn tc159_install_detects_a_peer_transaction_after_startup() {
     worker.join().unwrap();
     fs::remove_dir_all(root).unwrap();
 }
+
+fn pending_install(app: &mut FlistWalkerApp) -> (mpsc::Sender<UpdateResponse>, u64) {
+    let (tx, rx) = mpsc::channel();
+    app.shell.worker_bus.update.rx = rx;
+    let manager = &mut app.shell.features.update;
+    manager.state.prompt = Some(UpdatePromptState {
+        candidate: test_update_candidate("2.0.0"),
+        skip_until_next_version: false,
+        install_started: true,
+    });
+    let (id, _) = manager.begin_request();
+    (tx, id)
+}
+
+fn hidden_frame(
+    app: &mut FlistWalkerApp,
+    ctx: &egui::Context,
+    close: bool,
+) -> egui::ViewportOutput {
+    let mut input = egui::RawInput::default();
+    let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    viewport.minimized = Some(true);
+    if close {
+        viewport.events.push(egui::ViewportEvent::Close);
+    }
+    ctx.run_ui(input, |_| {
+        eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest());
+    })
+    .viewport_output
+    .remove(&egui::ViewportId::ROOT)
+    .unwrap()
+}
+
+#[test]
+fn tc188_minimized_update_polls_until_matching_handoff_and_closes() {
+    let scope = test_settings_scope("hidden-update");
+    let mut app = scope.app(test_root("hidden-update"), 50, String::new());
+    app.shell.runtime.use_filelist = false;
+    let (tx, request_id) = pending_install(&mut app);
+    let ctx = egui::Context::default();
+    let applied = |request_id| UpdateResponse::ApplyStarted {
+        request_id,
+        target_version: "2.0.0".into(),
+    };
+    tx.send(applied(request_id - 1)).unwrap();
+    for _ in 0..4 {
+        let output = hidden_frame(&mut app, &ctx, false);
+        assert!(!output.commands.contains(&egui::ViewportCommand::Close));
+        assert!(app.shell.features.update.state.in_progress);
+        assert!(
+            output.repaint_delay <= Duration::from_secs(1),
+            "lost hidden wakeup"
+        );
+    }
+    tx.send(applied(request_id)).unwrap();
+    assert!(hidden_frame(&mut app, &ctx, false)
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    assert!(!app.shell.features.update.state.in_progress);
+}
+
+#[test]
+fn tc188_minimized_update_defers_native_close_until_cancellation() {
+    let scope = test_settings_scope("hidden-cancel");
+    let mut app = scope.app(test_root("hidden-cancel"), 50, String::new());
+    let (tx, request_id) = pending_install(&mut app);
+    let ctx = egui::Context::default();
+    let output = hidden_frame(&mut app, &ctx, true);
+    assert!(output
+        .commands
+        .contains(&egui::ViewportCommand::CancelClose));
+    assert!(app
+        .shell
+        .features
+        .update
+        .state
+        .active_control
+        .as_ref()
+        .unwrap()
+        .cancel_requested());
+    tx.send(UpdateResponse::Canceled { request_id }).unwrap();
+    assert!(hidden_frame(&mut app, &ctx, false)
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+}
+
+#[test]
+fn tc188_visible_update_paints_restart_before_closing() {
+    let scope = test_settings_scope("visible-restart");
+    let mut app = scope.app(test_root("visible-restart"), 50, String::new());
+    let (tx, request_id) = pending_install(&mut app);
+    tx.send(UpdateResponse::ApplyStarted {
+        request_id,
+        target_version: "2.0.0".into(),
+    })
+    .unwrap();
+    let ctx = egui::Context::default();
+    let mut frame = || {
+        ctx.run_ui(Default::default(), |ui| {
+            app.run_update_cycle(ui);
+        })
+    };
+    let first = frame();
+    assert!(!first.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+    let painted = frame();
+    assert!(painted.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text().contains("Restarting FlistWalker"))));
+    assert!(painted.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text().contains("Applying update 2.0.0"))));
+    let restart = app.shell.features.update.state.restart.as_mut().unwrap();
+    assert!(restart.close_at <= Instant::now() + Duration::from_secs(1));
+    restart.close_at = Instant::now();
+    let ended = ctx.run_ui(Default::default(), |ui| {
+        app.run_update_cycle(ui);
+    });
+    assert!(ended.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .contains(&egui::ViewportCommand::Close));
+}
+
+#[test]
+fn tc188_minimized_update_failure_is_visible_on_return() {
+    let scope = test_settings_scope("hidden-failure");
+    let mut app = scope.app(test_root("hidden-failure"), 50, String::new());
+    let (tx, request_id) = pending_install(&mut app);
+    let ctx = egui::Context::default();
+    tx.send(UpdateResponse::Failed {
+        request_id,
+        error: "Network disconnected".into(),
+    })
+    .unwrap();
+    let hidden = hidden_frame(&mut app, &ctx, false);
+    assert!(!hidden.commands.contains(&egui::ViewportCommand::Close));
+    assert!(!app.shell.features.update.state.in_progress);
+    assert!(app.shell.features.update.state.prompt.is_none());
+    let mut show = || {
+        ctx.run_ui(Default::default(), |ui| {
+            app.run_update_cycle(ui);
+        })
+    };
+    show();
+    let visible = show();
+    for expected in [
+        "Update Installation Failed",
+        "Network disconnected",
+        "Release: v2.0.0",
+    ] {
+        assert!(
+            visible.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text().contains(expected))),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
+fn tc188_status_distinguishes_startup_check_from_install() {
+    let scope = test_settings_scope("update-check-status");
+    let mut app = scope.app(test_root("update-check-status"), 50, String::new());
+    app.shell.features.update.begin_request();
+    assert!(app.status_line_text().contains("Checking for updates"));
+    let (_tx, _) = pending_install(&mut app);
+    let status = app.status_line_text();
+    assert!(!status.contains("Checking for updates") && !status.contains("Updating..."));
+}

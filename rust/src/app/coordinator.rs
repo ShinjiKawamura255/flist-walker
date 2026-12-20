@@ -21,7 +21,7 @@ pub(super) struct StatusLineContext<'a> {
     pub(super) action_in_progress: bool,
     pub(super) filelist_in_progress: bool,
     pub(super) filelist_cancel_requested: bool,
-    pub(super) update_in_progress: bool,
+    pub(super) checking_for_updates: bool,
     pub(super) sort_in_progress: bool,
     pub(super) history_search_active: bool,
     pub(super) history_search_results_len: usize,
@@ -72,8 +72,8 @@ pub(super) fn build_status_line(ctx: StatusLineContext<'_>) -> String {
     } else {
         ""
     };
-    let updating = if ctx.update_in_progress {
-        " | Updating..."
+    let updating = if ctx.checking_for_updates {
+        " | Checking for updates..."
     } else {
         ""
     };
@@ -171,7 +171,8 @@ impl FlistWalkerApp {
             action_in_progress: self.shell.worker_bus.action.in_progress,
             filelist_in_progress: self.shell.features.filelist.workflow.in_progress,
             filelist_cancel_requested: self.shell.features.filelist.workflow.cancel_requested,
-            update_in_progress: self.shell.features.update.state.in_progress,
+            checking_for_updates: self.shell.features.update.state.in_progress
+                && self.shell.features.update.state.prompt.is_none(),
             sort_in_progress: self.shell.worker_bus.sort.in_progress,
             history_search_active: self.shell.runtime.query_state.history_search_active,
             history_search_results_len: self.shell.runtime.query_state.history_search_results.len(),
@@ -340,6 +341,19 @@ impl FlistWalkerApp {
             self.cancel_root_browse();
         }
         self.poll_runtime_events();
+        // Acknowledgement starts the helper's parent-exit deadline. Show a
+        // bounded final message without accepting any further UI actions.
+        if let Some(restart) = &self.shell.features.update.state.restart {
+            let remaining = restart.close_at.saturating_duration_since(Instant::now());
+            if !remaining.is_zero()
+                && !super::process_shutdown_requested()
+                && !ctx.input(|input| input.viewport().close_requested())
+            {
+                super::render_dialogs::update::render_restart(&ctx, &restart.version);
+                ctx.request_repaint_after(remaining);
+                return true;
+            }
+        }
         self.tick_freshness(&ctx);
         self.tick_shared_filelist(&ctx);
         if self.request_viewport_close_if_needed(&ctx) {
@@ -356,6 +370,16 @@ impl eframe::App for FlistWalkerApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // eframe skips ui() for minimized and occluded windows.
         if ctx.input(|i| i.viewport().visible() == Some(false)) {
+            // The helper cannot apply the update until this process exits.
+            // Keep polling independently of FileList settings and never wait
+            // for a visible restart frame when the window is hidden.
+            self.poll_update_response();
+            if self.request_viewport_close_if_needed(ctx) {
+                return;
+            }
+            if self.shell.features.update.state.in_progress {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             self.poll_hidden_filelist(ctx);
         }
     }
@@ -395,7 +419,7 @@ mod tests {
             action_in_progress: false,
             filelist_in_progress: true,
             filelist_cancel_requested: true,
-            update_in_progress: false,
+            checking_for_updates: false,
             sort_in_progress: true,
             history_search_active: true,
             history_search_results_len: 4,
@@ -438,7 +462,7 @@ mod tests {
             action_in_progress: false,
             filelist_in_progress: false,
             filelist_cancel_requested: false,
-            update_in_progress: false,
+            checking_for_updates: false,
             sort_in_progress: false,
             history_search_active: false,
             history_search_results_len: 0,

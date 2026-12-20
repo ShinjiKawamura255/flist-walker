@@ -849,11 +849,9 @@ impl FlistWalkerApp {
         }
         render_panels::render_top_panel(self, ui);
         render_panels::render_status_panel(self, ui);
+        render_dialogs::update::render_progress(self, ui);
         if !choosing_update && !previous_update_failure_visible && !update_install_failure_visible {
             render_dialogs::render_filelist_dialogs(self, &ctx);
-            if !update_check_failure_visible {
-                render_dialogs::render_update_dialog(self, &ctx);
-            }
         }
         self.reserve_activation_input(&ctx);
         self.render_central_panel(ui);
@@ -1057,6 +1055,7 @@ impl FlistWalkerApp {
                 }
                 RenderCommand::UpdateDialog(RenderUpdateDialogCommand::StartInstall) => {
                     self.start_update_install();
+                    ctx.request_repaint();
                 }
                 RenderCommand::UpdateDialog(
                     RenderUpdateDialogCommand::SkipPromptUntilNextVersion,
