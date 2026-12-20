@@ -250,3 +250,7 @@ The four packaged targets use `lz4_flex 0.14.2` (MIT) for raw blocks with safe e
 
 - Windows GUI startup directly uses the already resolved `raw-window-handle 0.6.2` (MIT OR Apache-2.0 OR Zlib) to obtain its own root HWND. The lockfile adds only the root dependency edge; no package version, checksum, or enabled feature is changed. `THIRD_PARTY_NOTICES.txt` records the direct usage.
 - The adapter is owned by the GUI binary under `gui_launch/windows_theme.rs`; `fw` does not import its Comctl32/Dwmapi functions. Existing sidecar, archive and self-update notice copying remains unchanged; the release asset inventory in `docs/RELEASE.md` is unchanged.
+
+## FileList hint lookup
+
+The GUI uses `nohash-hasher 0.2.0` (Apache-2.0 OR MIT) directly for randomized path digests. The version was already resolved through egui. The packaged `THIRD_PARTY_NOTICES.txt` includes the upstream MIT notice. No sidecar names or archive layout change.

@@ -3405,3 +3405,54 @@ fn result_repaint_background_preview_alone_preserves_fallback() {
     );
     assert!(wake.try_recv().is_err());
 }
+
+#[test]
+fn tc_151_filelist_progress_wakes_on_refill_or_ready_batch_at_120_hz() {
+    let (mut app, ctx, wake) = result_repaint_fixture("filelist-progress");
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.request_index_refresh();
+    let id = rx.try_recv().unwrap().request_id;
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&id].clone();
+    app.shell.indexing.build.index.source =
+        IndexSource::FileList(app.shell.runtime.root.join("FileList.txt"));
+    let frame = |app: &mut FlistWalkerApp| {
+        ctx.run_ui(
+            egui::RawInput {
+                predicted_dt: 1.0 / 120.0,
+                ..Default::default()
+            },
+            |ui| app.schedule_frame_repaint(ui.ctx()),
+        )
+        .viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+    };
+    assert!(!frame(&mut app).is_zero());
+    assert!(wake.try_recv().is_err());
+    for _ in 0..2 {
+        mailbox
+            .try_publish(IndexResponse::Batch {
+                request_id: id,
+                entries: vec![IndexEntry {
+                    path: PathBuf::from("visible"),
+                    kind: EntryKind::filelist_hint(1).unwrap(),
+                    kind_known: true,
+                }],
+            })
+            .unwrap();
+    }
+    assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+    assert!(wake.try_recv().is_err());
+    for _ in 0..3 {
+        assert!(frame(&mut app).is_zero(), "ready batch waited on a timer");
+    }
+    app.poll_index_response();
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 2);
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert!(
+        !frame(&mut app).is_zero(),
+        "no spinning while the producer is idle"
+    );
+}

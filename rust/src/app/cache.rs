@@ -264,16 +264,26 @@ pub(super) struct KindHints {
     // Typed requests can deliver a live, already narrowed stream. That
     // stream cannot be widened by filtering the local snapshot.
     pub(super) has_resolved: bool,
-    rows: HashMap<u64, u32>,
+    // A single resize at ~1.8M paths used to exceed an entire frame.
+    // Route by the existing randomized path digest, without storing paths twice.
+    // Allocate the directory only for tabs that actually receive hints.
+    rows: Vec<nohash_hasher::IntMap<u64, u32>>,
+    count: usize,
     hash: std::hash::RandomState,
 }
 impl KindHints {
+    // Reuse the randomized digest directly in each map. Select the shard
+    // from the middle so the map still has well distributed low/high bits.
+    fn shard(key: u64) -> usize {
+        ((key >> 32) & 0xff) as usize
+    }
+
     pub(super) fn can_filter(&self) -> bool {
         self.filterable && !self.has_resolved
     }
 
     pub(super) fn len(&self) -> usize {
-        self.rows.len()
+        self.count
     }
     pub(super) fn observe(&mut self, path: &Path, row: usize, kind: EntryKind) {
         use std::hash::BuildHasher;
@@ -283,7 +293,13 @@ impl KindHints {
         }
         self.filterable |= kind.snapshot_is_dir().is_some();
         if let Ok(i) = u32::try_from(row) {
-            self.rows.insert(self.hash.hash_one(path), i);
+            if self.rows.is_empty() {
+                self.rows.resize_with(256, Default::default);
+            }
+            let key = self.hash.hash_one(path);
+            if self.rows[Self::shard(key)].insert(key, i).is_none() {
+                self.count += 1;
+            }
         }
     }
     pub(super) fn get(&self, path: &Path, entries: &[crate::entry::Entry]) -> Option<EntryKind> {
@@ -296,7 +312,8 @@ impl KindHints {
         entries: &[crate::entry::Entry],
     ) -> Option<EntryKind> {
         use std::hash::BuildHasher;
-        let i = *self.rows.get(&self.hash.hash_one(path))? as usize;
+        let key = self.hash.hash_one(path);
+        let i = *self.rows.get(Self::shard(key))?.get(&key)? as usize;
         let entry = if i < prefix.len() {
             &prefix[i]
         } else {
@@ -322,4 +339,40 @@ impl EntryKindCacheState {
     pub(super) fn set(&mut self, path: PathBuf, kind: EntryKind) {
         self.entries.insert(path, kind);
     }
+}
+
+#[cfg(test)]
+impl KindHints {
+    fn largest_hint_table(&self) -> usize {
+        self.rows.iter().map(HashMap::len).max().unwrap_or_default()
+    }
+}
+
+#[test]
+fn tc_151_filelist_progress_avoids_whole_index_hint_growth() {
+    let mut hints = KindHints::default();
+    let file = EntryKind::filelist_hint(1).unwrap();
+    let dir = EntryKind::filelist_hint(2).unwrap();
+    let mut entries = Vec::new();
+    for row in 0..100_000 {
+        let path = PathBuf::from(format!("folder/item{row}"));
+        hints.observe(&path, row, file);
+        entries.push(crate::entry::Entry::new(path, Some(file)));
+    }
+    let path = entries[1].path.clone();
+    hints.observe(&path, entries.len(), dir);
+    entries.push(crate::entry::Entry::new(path.clone(), Some(dir)));
+    assert_eq!(hints.len(), 100_000);
+    let (prefix, tail) = entries.split_at(50_000);
+    assert_eq!(hints.get_split(&path, prefix, tail), Some(dir));
+    assert_eq!(
+        hints.get_split(entries[123].path(), prefix, tail),
+        Some(file)
+    );
+    assert_eq!(hints.get_split(&path, prefix, &[]), None);
+    assert!(
+        hints.largest_hint_table() < 1024,
+        "one growth could rehash {} hints",
+        hints.largest_hint_table()
+    );
 }

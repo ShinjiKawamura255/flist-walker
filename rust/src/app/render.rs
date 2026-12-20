@@ -736,10 +736,47 @@ impl FlistWalkerApp {
         )
     }
 
+    fn schedule_filelist_progress(&self, ctx: &egui::Context) {
+        let indexing = &self.shell.indexing;
+        let Some(id) = indexing.pending_request_id else {
+            return;
+        };
+        if !indexing.in_progress
+            || indexing.build.filelist_reload
+            || indexing.build.creation_only
+            || !matches!(
+                indexing.build.index.source,
+                crate::indexer::IndexSource::FileList(_)
+            )
+            || self.active_entry_filter_pending()
+            || indexing.build.search_prefix_in_use()
+        {
+            return;
+        }
+        let handoff = indexing.background_states.get(&id);
+        if !indexing.build.pending_entries.is_empty()
+            || handoff.is_some_and(|state| !state.entries.is_empty())
+        {
+            ctx.request_repaint();
+        } else if handoff.is_none() {
+            // An empty handoff still blocks newer batches until the reclaimer
+            // accepts it. Keep the normal timer in that case.
+            let mailbox = indexing
+                .response_mailboxes
+                .lock()
+                .ok()
+                .and_then(|boxes| boxes.get(&id).cloned());
+            if let Some(mailbox) = mailbox {
+                mailbox.repaint_on_progress(ctx);
+            }
+        }
+    }
+
     pub(super) fn schedule_frame_repaint(&mut self, ctx: &egui::Context) {
         self.shell.search.repaint.attach(ctx);
         self.shell.worker_bus.sort.repaint.attach(ctx);
         self.shell.worker_bus.preview.repaint.attach(ctx);
+        self.schedule_filelist_progress(ctx);
         let (background_poll, background_preview) = self.background_tab_polling();
         let memory_elapsed = self.shell.ui.last_memory_sample.elapsed();
         if memory_elapsed >= Self::MEMORY_SAMPLE_INTERVAL {

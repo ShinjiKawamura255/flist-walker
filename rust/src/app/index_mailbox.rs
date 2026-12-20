@@ -59,6 +59,7 @@ pub(super) struct IndexPerfObservation {
 
 #[derive(Default)]
 struct MailboxState {
+    repaint_on_publish: Option<eframe::egui::Context>,
     next_sequence: u64,
     data: VecDeque<SequencedResponse>,
     started: Option<SequencedResponse>,
@@ -68,6 +69,15 @@ struct MailboxState {
     snapshot: Option<super::freshness::SnapshotFreshness>,
     worker_phase: Option<(String, std::time::Instant)>,
     worker_activity: Option<std::time::Instant>,
+}
+
+impl MailboxState {
+    fn has_payload(&self) -> bool {
+        !self.data.is_empty()
+            || self.started.is_some()
+            || self.truncated.is_some()
+            || self.terminal.is_some()
+    }
 }
 
 pub(super) enum IndexMailboxPublishError {
@@ -370,6 +380,23 @@ impl IndexResponseMailbox {
         }
     }
 
+    // Arm under the publication lock. A refill racing the end of the GUI
+    // drain either finds the one-shot wake or is already visible here.
+    pub(super) fn repaint_on_progress(&self, ctx: &eframe::egui::Context) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.closed {
+            return;
+        }
+        if !state.has_payload() {
+            state.repaint_on_publish = Some(ctx.clone());
+        } else {
+            drop(state);
+            ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+        }
+    }
+
     pub(super) fn try_publish(
         &self,
         response: IndexResponse,
@@ -463,6 +490,10 @@ impl IndexResponseMailbox {
                 state.terminal = Some(sequenced);
             }
         }
+        if let Some(ctx) = state.repaint_on_publish.take() {
+            drop(state);
+            ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+        }
         Ok(())
     }
 
@@ -528,6 +559,7 @@ impl IndexResponseMailbox {
     pub(super) fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
+            state.repaint_on_publish = None;
             #[cfg(test)]
             if self.perf_enabled() {
                 self.update_perf(|p| {
@@ -546,12 +578,7 @@ impl IndexResponseMailbox {
     }
 
     pub(super) fn has_payload(&self) -> bool {
-        self.state.lock().is_ok_and(|state| {
-            !state.data.is_empty()
-                || state.started.is_some()
-                || state.truncated.is_some()
-                || state.terminal.is_some()
-        })
+        self.state.lock().is_ok_and(|state| state.has_payload())
     }
 
     pub(super) fn has_terminal_response(&self) -> bool {
