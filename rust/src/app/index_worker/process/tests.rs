@@ -906,3 +906,64 @@ fn tc_235_quiet_pipe_can_be_reclaimed_while_writer_is_open() {
     .unwrap();
     drop(writer);
 }
+
+#[test]
+fn tc_235_cache_capacity_is_a_bounded_hint_before_the_first_batch() {
+    let mut req = request(1);
+    req.use_filelist = true;
+    let file = req.root.join("FileList.txt");
+    for (source, rows, valid) in [
+        (IndexSource::FileList(file.clone()), 1, false),
+        (IndexSource::Walker, 20_000, false),
+        (IndexSource::FileList(file.clone()), 0, false),
+        (IndexSource::FileList(file.clone()), 5_000_001, false),
+        (IndexSource::FileList(file.clone()), 20_000, true),
+    ] {
+        let sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        let mut p = Protocol::new();
+        let frame = |sequence, event| Frame {
+            version: 1,
+            request_id: 1,
+            tab_id: 1,
+            sequence,
+            event,
+        };
+        let hint = || {
+            serde_json::from_value::<Event>(
+                serde_json::json!({"type":"cache_capacity","rows":rows}),
+            )
+            .unwrap()
+        };
+        p.accept(
+            frame(
+                0,
+                Event::Started {
+                    source: Source::encode(&source).unwrap(),
+                },
+            ),
+            &req,
+            &sink,
+        )
+        .unwrap();
+        if rows == 1 {
+            p.accept(frame(1, Event::Batch { entries: vec![] }), &req, &sink)
+                .unwrap();
+            assert!(p.accept(frame(2, hint()), &req, &sink).is_err());
+            continue;
+        }
+        assert_eq!(p.accept(frame(1, hint()), &req, &sink).is_ok(), valid);
+        if valid {
+            assert!(p.accept(frame(2, hint()), &req, &sink).is_err());
+            assert_eq!(sink.mailbox.take_cache_rows(), Some(rows));
+            assert_eq!(sink.mailbox.take_cache_rows(), None);
+            assert!(matches!(
+                sink.mailbox.try_recv(),
+                Some(IndexResponse::Started { .. })
+            ));
+            assert!(
+                sink.mailbox.try_recv().is_none(),
+                "capacity must not be counted as data"
+            );
+        }
+    }
+}

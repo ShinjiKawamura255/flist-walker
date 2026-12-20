@@ -60,6 +60,7 @@ pub(super) struct IndexPerfObservation {
 #[derive(Default)]
 struct MailboxState {
     repaint_on_publish: Option<eframe::egui::Context>,
+    cache_rows: Option<usize>,
     next_sequence: u64,
     data: VecDeque<SequencedResponse>,
     started: Option<SequencedResponse>,
@@ -397,6 +398,19 @@ impl IndexResponseMailbox {
         }
     }
 
+    pub(super) fn record_cache_rows(&self, rows: usize) -> Result<(), ()> {
+        let mut state = self.state.lock().map_err(|_| ())?;
+        if state.closed || state.cache_rows.is_some() {
+            return Err(());
+        }
+        state.cache_rows = Some(rows);
+        Ok(())
+    }
+
+    pub(super) fn take_cache_rows(&self) -> Option<usize> {
+        self.state.lock().ok()?.cache_rows.take()
+    }
+
     pub(super) fn try_publish(
         &self,
         response: IndexResponse,
@@ -476,6 +490,11 @@ impl IndexResponseMailbox {
                 state.started = Some(sequenced);
             }
             IndexResponse::Batch { .. } | IndexResponse::ReplaceAll { .. } => {
+                // A child list may replace even an unconsumed parent with
+                // just a handful of rows. Its size is independent of the parent.
+                if matches!(sequenced.response, IndexResponse::ReplaceAll { .. }) {
+                    state.cache_rows = None;
+                }
                 state.data.push_back(sequenced);
             }
             IndexResponse::Truncated { .. } => {

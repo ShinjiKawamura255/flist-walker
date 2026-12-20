@@ -2251,19 +2251,24 @@ mod filelist_worker_tests {
             assert_eq!(paths[10000], root.join("#notes"));
             crate::indexer::with_test_filelist_cache(&store, || {
                 let mut hints = Vec::new();
+                let mut capacity = None;
                 crate::indexer::FileListSelection::stream_hierarchy_level(
                     &list,
                     &root,
                     (true, true),
                     crate::indexer::MaxDepth::unlimited(),
                     || false,
-                    |row| {
-                        if let crate::indexer::FileListRow::Entry(_, kind) = row {
-                            hints.push(kind);
+                    |row| match row {
+                        crate::indexer::FileListRow::CacheCapacity(rows) => {
+                            assert!(hints.is_empty());
+                            assert!(capacity.replace(rows).is_none());
                         }
+                        crate::indexer::FileListRow::Entry(_, kind) => hints.push(kind),
+                        crate::indexer::FileListRow::NestedReference => unreachable!(),
                     },
                 )
                 .unwrap();
+                assert_eq!(capacity, Some(paths.len()));
                 assert_eq!(hints.len(), paths.len());
                 assert!(hints.iter().all(Option::is_some), "Walker kinds were lost");
             });

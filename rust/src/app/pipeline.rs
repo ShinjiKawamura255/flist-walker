@@ -1603,7 +1603,26 @@ impl FlistWalkerApp {
             self.shell.indexing.build.pending_entries.clear();
             self.shell.indexing.pending_entries_request_id = Some(request_id);
         }
-        self.shell.indexing.build.pending_entries.extend(entries);
+        // Only reserve uninitialized storage on the first active batch.
+        // No path is copied and no estimated count enters status or results.
+        let indexing = &mut self.shell.indexing;
+        if indexing.pending_request_id == Some(request_id)
+            && indexing.build.live_len() == 0
+            && indexing.build.pending_entries.is_empty()
+            && matches!(indexing.build.index.source, IndexSource::FileList(_))
+        {
+            let rows = indexing
+                .response_mailboxes
+                .lock()
+                .ok()
+                .and_then(|boxes| boxes.get(&request_id).cloned())
+                .and_then(|mailbox| mailbox.take_cache_rows());
+            if let Some(rows) = rows {
+                // An unsuccessful reservation leaves ordinary Vec growth intact.
+                let _ = indexing.build.index.entries.try_reserve_exact(rows);
+            }
+        }
+        indexing.build.pending_entries.extend(entries);
     }
 
     fn ingest_ordered_index_entry(
