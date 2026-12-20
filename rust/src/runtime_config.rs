@@ -27,7 +27,7 @@ const WINDOWS_SETTINGS_DIR_NAME: &str = "flistwalker";
 #[cfg(not(windows))]
 const UNIX_SETTINGS_DIR_NAME: &str = ".flistwalker";
 const SEARCH_PARALLEL_THRESHOLD_DEFAULT: usize = 25_000;
-const WALKER_MAX_ENTRIES_DEFAULT: usize = 500_000;
+const WALKER_MAX_ENTRIES_DEFAULT: usize = 1_000_000;
 const GUI_EDITABLE_SETTINGS_MAX_BYTES: usize = 64 * 1024;
 const WINDOW_TRACE_LOG_NAME: &str = ".flistwalker_window_trace.log";
 

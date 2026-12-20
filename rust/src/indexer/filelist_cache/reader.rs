@@ -609,7 +609,20 @@ struct Frame {
     digest: [u8; 32],
 }
 
-// Keep dense projections sequential. For sparse projections coalesce small
+impl Frame {
+    fn decode_into(&self, hit: &mut Hit, mut data: &[u8]) -> Option<()> {
+        if Sha256::digest(data)[..] != self.digest {
+            return None;
+        }
+        let raw = unpack(&mut data)?;
+        if data.len() != self.block.packing.len(self.block.count) {
+            return None;
+        }
+        self.block.append(hit, &raw, data)
+    }
+}
+
+// Read sequentially in bounded windows. For sparse projections coalesce small
 // intervening gaps (one 4 KiB page) and seek past larger ones.
 fn read_frames(
     file: &mut fs::File,
@@ -622,6 +635,11 @@ fn read_frames(
     let kinds_only = matches!(mode, ReadMode::Kinds);
     let needed: usize = frames.iter().map(|f| f.range.len()).sum();
     let dense = needed * 4 >= payload * 3;
+    let window = if kinds_only {
+        1024 * 1024
+    } else {
+        4 * 1024 * 1024
+    };
     let mut pos = 0;
     let mut buf = Vec::new();
     while let Some(first) = frames.first() {
@@ -632,9 +650,7 @@ fn read_frames(
         let mut end = first.range.end;
         let mut count = 1;
         for next in &frames[1..] {
-            if (kinds_only && next.range.end - start > 1024 * 1024)
-                || (!dense && next.range.start - end > 4096)
-            {
+            if next.range.end - start > window || (!dense && next.range.start - end > 4096) {
                 break;
             }
             end = next.range.end;
@@ -645,21 +661,52 @@ fn read_frames(
         }
         buf.resize(end - start, 0);
         read(file, &mut buf, cancel)?;
-        for frame in &frames[..count] {
-            let mut data = &buf[frame.range.start - start..frame.range.end - start];
-            if checksum(data, cancel)? != frame.digest {
+        for batch in frames[..count].chunks(parallel::BATCH) {
+            if cancel() {
                 return None;
             }
-            let raw = unpack(&mut data)?;
-            if data.len() != frame.block.packing.len(frame.block.count) {
-                return None;
+            let data = |frame: &Frame| &buf[frame.range.start - start..frame.range.end - start];
+            if batch.len() < 4 || parallel::pool().is_none() {
+                for frame in batch {
+                    if cancel() {
+                        return None;
+                    }
+                    frame.decode_into(hit, data(frame))?;
+                    if kinds_only {
+                        hit.text.clear();
+                        hit.ranges.clear();
+                    }
+                }
+                continue;
             }
-            frame.block.append(hit, &raw, data)?;
-            // Validate every path as before. Only the row-aligned kinds
-            // survive the frame when the writer is retaining old entries.
-            if kinds_only {
-                hit.text.clear();
-                hit.ranges.clear();
+            let portable = hit.portable;
+            let parts = parallel::ordered(batch, |frame| {
+                let mut part = Hit {
+                    portable,
+                    text: String::with_capacity(frame.block.len),
+                    ranges: Vec::with_capacity(frame.block.count),
+                    kinds: Vec::with_capacity(frame.block.count),
+                    projected_total: None,
+                };
+                frame.decode_into(&mut part, data(frame))?;
+                Some(part)
+            });
+            for part in parts {
+                let part = part?;
+                if cancel() {
+                    return None;
+                }
+                hit.kinds.extend(part.kinds);
+                // Even a kinds-only lookup validates every path first.
+                if !kinds_only {
+                    let base = hit.text.len() as u32;
+                    hit.text.push_str(&part.text);
+                    hit.ranges.extend(
+                        part.ranges
+                            .into_iter()
+                            .map(|r| base + r.start..base + r.end),
+                    );
+                }
             }
         }
         frames = &frames[count..];

@@ -532,7 +532,7 @@ def validate_runtime_settings(meta, measured_source_head=None):
     settings = meta["runtime_settings"]
     expected_defaults = {
         "search_parallel_threshold":25000, "search_threads":min(cpus,32),
-        "walker_max_entries":500000, "filelist_auto_check_enabled":True,
+        "walker_max_entries":1000000, "filelist_auto_check_enabled":True,
         "window_trace_enabled":False, "window_trace_verbose":False,
         "history_persist_disabled":False, "restore_tabs_enabled":False,
         "restore_queries_enabled":True, "theme":"system",
@@ -544,6 +544,7 @@ def validate_runtime_settings(meta, measured_source_head=None):
     }
     if measured_source_head == REFERENCE_RUNTIME_SETTINGS_HEAD:
         del expected_defaults["modifier_click_pins_enabled"]
+        expected_defaults["walker_max_entries"] = 500000
     require(type(settings) is dict and set(settings) == set(expected_defaults) | {"window_trace_path"},
             "runtime settings schema")
     for key, value in expected_defaults.items():
@@ -555,13 +556,13 @@ def validate_runtime_settings(meta, measured_source_head=None):
 def comparison_runtime_settings(meta, measured_source_head):
     """Project only validated defaults, without changing or modernizing raw data.
 
-    The harness emits UI frames but generates no modifier-click input. Ignore
-    this one source-versioned input option, not arbitrary new UI/settings keys.
+    Matched 100k workloads cannot reach either validated Walker cap.
+    The harness emits UI frames but generates no modifier-click input.
     Actual product rendering cost remains subject to the unchanged timing gate.
     """
     settings = validate_runtime_settings(meta, measured_source_head)
     return {k:v for k,v in settings.items()
-            if k not in {"window_trace_path", "modifier_click_pins_enabled"}}
+            if k not in {"window_trace_path", "modifier_click_pins_enabled", "walker_max_entries"}}
 
 
 def validate_log(text, group, *, measured_source_head=None):

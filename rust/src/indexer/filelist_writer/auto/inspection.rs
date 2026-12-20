@@ -9,6 +9,7 @@ pub(crate) struct Info {
     pub approved: bool,
     pub partial: bool,
     pub partial_at: Option<SystemTime>,
+    pub(crate) saved_report: Option<Box<SavedReport>>,
     pub warnings: Warnings,
     pub full_scan: bool,
     pub paused: bool,
@@ -20,6 +21,15 @@ pub(crate) struct Info {
     pub problems: Vec<Problem>,
     // Actual bytes inspected for opt-in, independent of the declared digest.
     pub reviewed: Option<[u8; 32]>,
+}
+
+// Preserve the actual receipt for under-lock comparison while a newer
+// report is only available in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedReport {
+    at: Option<SystemTime>,
+    warnings: Warnings,
+    full: bool,
 }
 
 // Only a confirmed absence means "off". An unreadable or malformed record
@@ -204,6 +214,7 @@ pub(super) fn inspect(
         hours: local::hours(permit, &p, root)?,
         partial: p.partial,
         partial_at: None,
+        saved_report: None,
         warnings: Warnings::default(),
         full_scan: false,
         checked: check.ok().flatten(),
@@ -212,11 +223,62 @@ pub(super) fn inspect(
         digest: p.digest,
         reviewed,
     };
-    local::restore(permit, &mut info)?;
+    info.restore_warnings(permit);
     Ok(info)
 }
 
 impl Info {
+    pub(super) fn restore_warnings(&mut self, permit: &Path) {
+        // This private receipt never authorizes a scan or a deletion.
+        if local::restore(permit, self).is_err() {
+            self.problems.push(Problem {
+                line: None,
+                text: String::new(),
+                reason: "Previous scan warnings could not be read.",
+                fix: "Check access to this PC's settings folder. Updates can continue.",
+                error: false,
+            });
+        }
+    }
+
+    pub(super) fn retain_unsaved(&mut self, warnings: Warnings, full: bool, at: SystemTime) {
+        self.saved_report = Some(Box::new(SavedReport {
+            at: self.partial_at,
+            warnings: std::mem::replace(&mut self.warnings, warnings),
+            full: self.full_scan,
+        }));
+        self.partial_at = Some(at);
+        self.full_scan = full;
+    }
+
+    // Called after a fresh inspection of the same tab and path. Only carry
+    // display data and the retry timestamp across the index reload.
+    pub(crate) fn restore_unsaved(&mut self, previous: &Self) {
+        let Some(at) = previous.partial_at else {
+            return;
+        };
+        if previous.saved_report.is_some()
+            && !self.paused
+            && self.resolved_root == previous.resolved_root
+            && self.modified == previous.modified
+            && self.digest.is_some()
+            && self.digest == previous.digest
+            && self.checked == previous.checked
+            && self.partial_at < previous.partial_at
+        {
+            self.retain_unsaved(previous.warnings.clone(), previous.full_scan, at);
+        }
+    }
+
+    pub(super) fn without_unsaved(mut self) -> Self {
+        if let Some(saved) = self.saved_report.take() {
+            self.partial_at = saved.at;
+            self.full_scan = saved.full;
+            self.warnings = saved.warnings;
+        }
+        self
+    }
+
     pub(crate) fn permission_status(&self) -> &'static str {
         if self.approved && self.check_error.is_some() {
             "This PC has permission, but updates are paused"

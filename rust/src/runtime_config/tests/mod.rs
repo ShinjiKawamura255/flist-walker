@@ -821,6 +821,30 @@ fn legacy_settings_base_dirs_include_home_directory_for_transition_migration() {
 }
 
 #[test]
+fn tc_125_walker_limit_defaults_to_one_million_and_keeps_saved_limits() {
+    let _guard = locked_env();
+    let home = test_home("walker-limit-default");
+    fs::create_dir_all(&home).unwrap();
+    let path = home.join(RUNTIME_CONFIG_FILE_NAME);
+    assert_eq!(RuntimeConfig::default().walker_max_entries, 1_000_000);
+    for (json, expected) in [
+        ("{}", 1_000_000),
+        (r#"{"walker_max_entries":500000}"#, 500_000),
+    ] {
+        fs::write(&path, json).unwrap();
+        assert_eq!(
+            load_runtime_config_from_path(&path)
+                .unwrap()
+                .walker_max_entries,
+            expected
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["walker_max_entries"], expected);
+    }
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn load_runtime_config_from_path_handles_missing_field_defaults() {
     let _guard = locked_env();
     let home = test_home("defaults");

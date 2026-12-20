@@ -279,7 +279,7 @@ fn tc_229_leaf_process_inherited_cap_isolation() {
         assert_eq!(sample.observation.entries_emitted, 16_384);
         assert_eq!(
             crate::runtime_config::current_runtime_config().walker_max_entries,
-            500_000
+            1_000_000
         );
         // This simulation is isolated inside a leaf and creates a Command only;
         // it does not spawn or claim a real mutable parent's roundtrip state.

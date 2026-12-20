@@ -174,14 +174,14 @@ CLI の `--check-update` と `--update` も保存済みの `disable_self_update=
 - このファイルは JSON なので直接編集できます。
 - ここでは一般的に使う項目だけを案内しています。高度な項目は意図的に記載していません。
 - CLI ファイルを削除すると、次回 CLI/TUI 起動時に現在の GUI 設定から再度引き継ぎます。GUI ファイルを削除した場合は従来の旧配置移行または環境変数からの生成を行い、CLI 設定からは引き継ぎません。破損・読込不能なファイルは変更しません。GUI 元ファイルの複製に失敗した CLI は、CLI ファイルを生成せず環境変数・既定値で起動を続けます。
-- `walker_max_entries` は大きい root で効くので、ここでは公開しています。
+- GUI・TUI の走査件数の上限 **Walker entry limit**（`walker_max_entries`）の初期値は 1,000,000 件です。保存済みの値は維持されます。以前の 500,000 件から増やす場合は Settings で変更してください。
 - `emacs_keybindings_enabled` を `false` にすると、`Ctrl+N`、`Ctrl+P`、`Ctrl+V`、`Alt+V`、`Ctrl+J`、`Ctrl+M`、text-editing chord などの Emacs 風操作を無効化できます。既定は有効で、有効時の移動・確定・キャンセル chord は、対応する矢印キー・`Enter`・`Esc` 操作がある結果一覧、履歴、root 選択、preset/Named Root 画面、overlay、modal 全体へ適用されます。`Ctrl+A/E/B/F/H/D/K/Y/U` は通常検索・履歴だけでなく、preset と root 管理を含む application-owned の全単一行入力へ適用されます。GUI の `Ctrl+W` はタブ終了と競合するため、従来どおり `ctrl_w_deletes_word_in_query` で別途制御します。
 
 例:
 
 ```json
 {
-  "walker_max_entries": 500000,
+  "walker_max_entries": 1000000,
   "history_persist_disabled": false,
   "restore_tabs_enabled": false,
   "restore_queries_enabled": true,

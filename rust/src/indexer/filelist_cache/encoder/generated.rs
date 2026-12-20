@@ -1,7 +1,7 @@
 use super::*;
 
-// Writer input is already unique, canonical and quoted. Retain only one
-// unfinished block after the cache threshold is crossed.
+// Writer input is already unique, canonical and quoted. Stage at most
+// one bounded batch of complete blocks plus the unfinished tail.
 #[derive(Debug)]
 pub(in crate::indexer) struct Generated {
     pub(in crate::indexer::filelist_cache) image: Image,
@@ -33,7 +33,7 @@ impl Generator {
     ) -> anyhow::Result<()> {
         if self.disabled
             || (self.size == 0 && text.len() < crate::indexer::filelist_cache::MIN)
-            || (!last && text.len() < BLOCK_BYTES * 2)
+            || (!last && text.len() < BLOCK_BYTES * parallel::BATCH)
         {
             return Ok(());
         }
@@ -44,56 +44,73 @@ impl Generator {
             self.image.bytes.resize(FLAGS + 1, 0);
         }
         let mut consumed = 0;
-        let mut rows = Vec::with_capacity(BLOCK);
+        let mut batch = Vec::with_capacity(parallel::BATCH);
         while consumed < text.len() && (last || text.len() - consumed >= BLOCK_BYTES) {
             anyhow::ensure!(!cancel(), "filelist creation canceled");
-            rows.clear();
-            let mut len = 0;
-            let mut logical = 0;
-            for row in text[consumed..].split_inclusive('\n').take(BLOCK) {
-                if len + row.len() > BLOCK_BYTES {
-                    break;
+            let head = self.image.bytes.len();
+            let mut end = consumed;
+            let mut row_end = self.rows;
+            let mut omitted = 0;
+            while end < text.len()
+                && batch.len() < parallel::BATCH
+                && (last || text.len() - end >= BLOCK_BYTES)
+            {
+                anyhow::ensure!(!cancel(), "filelist creation canceled");
+                let mut rows = Vec::with_capacity(BLOCK);
+                let mut len = 0;
+                let mut logical = 0;
+                for row in text[end..].split_inclusive('\n').take(BLOCK) {
+                    if len + row.len() > BLOCK_BYTES {
+                        break;
+                    }
+                    let raw = &row[..row.len() - 1];
+                    let path = crate::indexer::filelist_reader::strip_wrapping_quotes(raw);
+                    if raw.len() > 4096 || !paths::safe_relative(path) {
+                        self.disabled = true;
+                        break;
+                    }
+                    if matches!(
+                        path.rsplit(['/', '\\']).next(),
+                        Some("FileList.txt" | "filelist.txt")
+                    ) && list.file_name().is_some_and(|n| n != path)
+                    {
+                        self.image.bytes[FLAGS] |= NESTED;
+                    }
+                    self.needs_filter |= crate::indexer::auto::excluded(list, raw);
+                    rows.push(path);
+                    logical += path.len() + 1;
+                    len += row.len();
                 }
-                let raw = &row[..row.len() - 1];
-                let path = crate::indexer::filelist_reader::strip_wrapping_quotes(raw);
-                if raw.len() > 4096 || !paths::safe_relative(path) {
+                if self.disabled
+                    || rows.is_empty()
+                    || self.size + end - consumed + len > crate::indexer::filelist_cache::MAX
+                    || row_end + rows.len() > MAX_ROWS
+                    || head + (batch.len() + 1) * RECORD + 68 > MAX_DIRECTORY
+                {
                     self.disabled = true;
                     break;
                 }
-                if matches!(
-                    path.rsplit(['/', '\\']).next(),
-                    Some("FileList.txt" | "filelist.txt")
-                ) && list.file_name().is_some_and(|n| n != path)
-                {
-                    self.image.bytes[FLAGS] |= NESTED;
-                }
-                self.needs_filter |= crate::indexer::auto::excluded(list, raw);
-                rows.push(path);
-                logical += path.len() + 1;
-                len += row.len();
+                let hints = &kinds[row_end..row_end + rows.len()];
+                row_end += rows.len();
+                end += len;
+                omitted += len - logical;
+                batch.push(Input {
+                    rows,
+                    len: logical,
+                    hints,
+                });
             }
             let image = &mut self.image;
-            let head = image.bytes.len();
-            if self.disabled
-                || rows.is_empty()
-                || self.size + len > crate::indexer::filelist_cache::MAX
-                || self.rows + rows.len() > MAX_ROWS
-                || head + RECORD + 68 > MAX_DIRECTORY
-                || encode_block(
-                    &mut image.bytes,
-                    &mut image.frames,
-                    &mut image.ascii,
-                    &mut image.japanese,
-                    &rows,
-                    logical,
-                    &kinds[self.rows..self.rows + rows.len()],
-                )
-                .is_err()
-                || image.frames.len() > MAX_PATHS
-                || image.ascii.len() > MAX_ASCII
-                || image.japanese.len() > MAX_JAPANESE
-            {
-                // A cache limit or a failed scratch write must not lose rows.
+            if !self.disabled {
+                match image.flush_blocks(&mut batch, cancel) {
+                    Ok(()) => {}
+                    Err(CacheSkip::Canceled) => anyhow::bail!("filelist creation canceled"),
+                    Err(_) => self.disabled = true,
+                }
+            }
+            if self.disabled {
+                // Replay only earlier, fully committed batches. The entire
+                // current batch still has its original spelling in text.
                 image.bytes.truncate(head);
                 let mut plain = Vec::with_capacity(self.size + text.len() - consumed);
                 let written = image.replay(
@@ -118,11 +135,11 @@ impl Generator {
                 };
                 return Ok(());
             }
-            self.rows += rows.len();
-            self.size += len;
-            self.omitted += len - logical;
-            self.hash.update(&text.as_bytes()[consumed..consumed + len]);
-            consumed += len;
+            self.rows = row_end;
+            self.size += end - consumed;
+            self.omitted += omitted;
+            self.hash.update(&text.as_bytes()[consumed..end]);
+            consumed = end;
         }
         text.drain(..consumed);
         Ok(())

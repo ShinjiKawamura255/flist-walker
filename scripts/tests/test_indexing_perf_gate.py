@@ -152,6 +152,8 @@ class GateTests(unittest.TestCase):
             gate.validate_triplet(sessions, "matched")
             self.assertEqual(sessions, original)
             for role, mutate in [
+                ("candidate", lambda s: s.update(walker_max_entries=500000)),
+                ("reference-before", lambda s: s.update(walker_max_entries=1000000)),
                 ("candidate", lambda s: s.update(modifier_click_pins_enabled=False)),
                 ("candidate", lambda s: s.update(modifier_click_pins_enabled=1)),
                 ("candidate", lambda s: s.pop("modifier_click_pins_enabled")),
@@ -172,6 +174,26 @@ class GateTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(witness.encode()).hexdigest(),
                          "c303bd7f864a6ac596e2a034c34397046c040d44ca5f00759568790bd2b26e42")
         self.assertEqual(gate.PROTOCOL, "same-job-RCR-f1-matched-21-observer-v10")
+
+    def test_only_exact_leaf_default_assertion_delta_is_comparable(self):
+        path = gate.WORK_PREFIX + "child_process.rs"
+        current = (ROOT / path).read_bytes().replace(b"\r\n", b"\n")
+        prior = current.replace(b"            1_000_000\n", b"            500_000\n")
+        self.assertNotEqual(prior, current)
+        source = synthetic_receipt(control_log("f1"), "f1")["source_before"]
+        reference = copy.deepcopy(source)
+        reference["head"] = gate.REFERENCE
+        reference["files"][path] = hashlib.sha256(prior).hexdigest()
+        source["files"][path] = hashlib.sha256(current).hexdigest()
+        gate.validate_work_contract(reference, source)
+        for key in ("head", "reference", "candidate"):
+            a, b = copy.deepcopy(reference), copy.deepcopy(source)
+            if key == "head":
+                a["head"] = "e" * 40
+            else:
+                (a if key == "reference" else b)["files"][path] = "e" * 64
+            with self.subTest(key=key), self.assertRaises(contract.ValidationError):
+                gate.validate_work_contract(a, b)
 
     def test_complete_harness_inventory_rejects_changes_additions_and_removals(self):
         with tempfile.TemporaryDirectory() as name:

@@ -40,6 +40,13 @@ def validate_work_contract(source, executor):
     select = lambda record: {p: digest for p, digest in record["files"].items()
                              if p.startswith(WORK_PREFIX)}
     observed, expected = select(source), select(executor)
+    # Only the standalone isolation test's expected default changed. Pin
+    # both complete files. No measured runner or fixture differences qualify.
+    leaf = WORK_PREFIX + "child_process.rs"
+    if (source["head"] == REFERENCE and executor["head"] != REFERENCE
+            and observed.get(leaf) == "1811c3cec2402528754c7bfc12bd6fecf155aa2a45e9786d6dadd1c409951fa1"
+            and expected.get(leaf) == "5aed9a473b2a4a18187f9562600a909fdeb3829e7026addbc727e3148cf877cf"):
+        del observed[leaf], expected[leaf]
     changed = sorted(p for p in observed.keys() | expected.keys()
                      if observed.get(p) != expected.get(p))
     contract.require(not changed, "benchmark work contract changed: " + ", ".join(changed))
