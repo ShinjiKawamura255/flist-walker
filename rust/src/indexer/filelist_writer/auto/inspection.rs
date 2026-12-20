@@ -68,7 +68,10 @@ fn read_check(marker: &Path, digest: &str) -> Result<Option<SystemTime>> {
     );
     // Another PC can replace this file between a path stat and open.
     // Always pair the digest with the timestamp from the same handle.
-    let mut file = fs::File::open(marker)?;
+    read_check_record(&mut fs::File::open(marker)?, digest)
+}
+
+pub(super) fn read_check_record(file: &mut fs::File, digest: &str) -> Result<Option<SystemTime>> {
     let mut record = [0; 72];
     file.read_exact(&mut record)?;
     let meta = file.metadata()?;

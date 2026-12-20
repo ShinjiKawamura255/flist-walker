@@ -1635,29 +1635,52 @@ pub(super) fn file_system_object_identity(
 }
 
 #[cfg(windows)]
+#[repr(C)]
+struct FileTime {
+    low_date_time: u32,
+    high_date_time: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+fn windows_handle_info(
+    handle: std::os::windows::io::RawHandle,
+) -> std::io::Result<ByHandleFileInformation> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut information = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+    // SAFETY: the caller keeps the handle live, and the C-layout output
+    // buffer is read only when the Windows call succeeds.
+    if unsafe { GetFileInformationByHandle(handle, information.as_mut_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { information.assume_init() })
+}
+
+#[cfg(windows)]
 fn windows_file_system_object_identity(path: &Path) -> std::io::Result<FileSystemObjectIdentity> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
-
-    #[repr(C)]
-    struct FileTime {
-        low_date_time: u32,
-        high_date_time: u32,
-    }
-
-    #[repr(C)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1670,10 +1693,6 @@ fn windows_file_system_object_identity(path: &Path) -> std::io::Result<FileSyste
             flags_and_attributes: u32,
             template_file: *mut c_void,
         ) -> *mut c_void;
-        fn GetFileInformationByHandle(
-            file: *mut c_void,
-            information: *mut ByHandleFileInformation,
-        ) -> i32;
         fn CloseHandle(object: *mut c_void) -> i32;
     }
 
@@ -1703,21 +1722,12 @@ fn windows_file_system_object_identity(path: &Path) -> std::io::Result<FileSyste
     if handle == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
-    let mut information = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
-    let ok = unsafe { GetFileInformationByHandle(handle, information.as_mut_ptr()) };
-    let query_error = if ok == 0 {
-        Some(std::io::Error::last_os_error())
-    } else {
-        None
-    };
+    let information = windows_handle_info(handle);
     let close_ok = unsafe { CloseHandle(handle) };
-    if let Some(error) = query_error {
-        return Err(error);
-    }
+    let information = information?;
     if close_ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let information = unsafe { information.assume_init() };
     Ok(FileSystemObjectIdentity {
         volume_serial_number: information.volume_serial_number,
         file_index: (u64::from(information.file_index_high) << 32)

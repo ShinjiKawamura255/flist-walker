@@ -38,9 +38,20 @@ fn lock_guard(path: &Path, create: bool) -> Result<Option<GuardLock>> {
         .truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    if create {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(hidden::OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(GuardLock(file))),
+        Ok(()) => {
+            #[cfg(windows)]
+            if create {
+                hidden::empty_marker(&file);
+            }
+            Ok(Some(GuardLock(file)))
+        }
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -133,7 +144,7 @@ impl Claim {
         OsRng
             .try_fill_bytes(&mut token[8..])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        crate::fs_atomic::write_bytes_atomic(&path, &token)?;
+        write_marker(&path, &token, || Ok(()))?;
         Ok(Some(Self {
             root: root.to_owned(),
             token,
@@ -165,7 +176,7 @@ impl Claim {
     fn renew(&self) -> Result<()> {
         let _guard = gate(&self.root)?.context("FileList lease busy")?;
         ensure!(self.current(), "FileList lease expired");
-        crate::fs_atomic::write_bytes_atomic(&self.root.join(LOCK), &self.token)?;
+        write_marker(&self.root.join(LOCK), &self.token, || Ok(()))?;
         self.last.set(Instant::now());
         Ok(())
     }
@@ -240,6 +251,24 @@ mod tests {
         let next = Claim::take(root).unwrap().expect("subsequent manual write");
         drop(inherited);
         assert!(next.current());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tc_238_renewal_keeps_lock_hidden_and_does_not_hide_guard_aliases() {
+        use std::os::windows::fs::MetadataExt;
+        let tmp = TempDir::new("hidden-renew");
+        let root = tmp.path();
+        let ordinary = root.join("ordinary");
+        fs::write(&ordinary, []).unwrap();
+        fs::hard_link(&ordinary, root.join(GUARD)).unwrap();
+        let owner = Claim::take(root).unwrap().unwrap();
+        owner.renew().unwrap();
+        assert_ne!(root.join(LOCK).metadata().unwrap().file_attributes() & 2, 0);
+        assert_eq!(ordinary.metadata().unwrap().file_attributes() & 2, 0);
+        assert!(owner.current());
+        drop(owner);
+        assert!(!root.join(LOCK).exists());
     }
 
     #[test]

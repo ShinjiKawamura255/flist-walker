@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
 
+#[cfg(windows)]
+mod hidden;
 mod inspection;
 mod lease;
 mod local;
@@ -298,6 +300,26 @@ fn permit_path(profile: &Path, root: &Path) -> PathBuf {
     profile
         .join("filelist-writers")
         .join(hash(root.as_os_str().as_encoded_bytes()))
+}
+
+// Apply the display attribute to each replacement, before the final
+// ownership check. Hiding a marker must never be required for publication.
+fn write_marker(
+    path: &Path,
+    bytes: &[u8],
+    mut verify: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    crate::fs_atomic::write_stream_atomic(
+        path,
+        |file| {
+            #[cfg(windows)]
+            hidden::empty_marker(file);
+            file.write_all(bytes)
+        },
+        AtomicWriteMetadata::default(),
+        |_| verify(),
+    )
 }
 
 fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
@@ -656,6 +678,8 @@ fn run_checked(
             claim.current() && !cancel(),
             "FileList lease lost or canceled"
         );
+        #[cfg(windows)]
+        hidden::existing_check(&root);
         let mut changes = walker(&root, body_text, &|| cancel() || claim.stopped(), baseline)?;
         ensure!(
             !cancel() && claim.current() && authorize(),
@@ -679,11 +703,10 @@ fn run_checked(
             ensure!(!cancel() && claim.current(), "Canceled");
             let digest = p.digest.unwrap_or_default();
             if warnings.is_empty() && p.enabled {
-                write_bytes_atomic_with_metadata_observed(
+                write_marker(
                     &root.join(CHECK),
                     format!("FWCHECK1{digest}").as_bytes(),
-                    AtomicWriteMetadata::default(),
-                    |_| {
+                    || {
                         check_root_selection(&target)?;
                         revalidate_filelist_target(&target)?;
                         if cancel()

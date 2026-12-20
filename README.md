@@ -45,7 +45,7 @@ Use `Update Now` for a single scan, even with auto-update off. It replaces the l
 
 To remove unverified rows, choose `Full update...` beside `Update Now` and select `Confirm full update`. When rebuilding an existing list with `Create File List`, the overwrite dialog also offers `Full update` if the scan has warnings. This changes the list for everyone who uses it. Files on disk and your schedule stay intact. If the large-deletion safeguard stops the update, review the target and rebuild it with `Create File List`.
 
-Open the warning beside `Source` to see paths grouped by cause. With nine or more warnings, expand the causes you need. `Copy details` includes every path and reason, even in collapsed groups. If the scan exceeds 100,000 warnings or a 32 MiB warning budget, the list stays unchanged.
+Open the warning beside `Source` to see paths grouped by cause. With nine or more warnings, expand the causes you need. Scan warnings use English headings. `Copy details` includes every path and the original OS message and error number when available, even in collapsed groups. If the scan exceeds 100,000 warnings or a 32 MiB warning budget, the list stays unchanged.
 
 The selected tab continues scheduled updates while you use another app or minimize the window. Switching tabs changes the target. Quitting the app stops updates. The separate `Check root FileList for changes` option in Settings controls notifications about external edits.
 
@@ -80,7 +80,7 @@ If a preferred child list cannot be read, scheduled and manual partial updates w
 
 Use the same version on all PCs that update a FileList. Older versions may include the new management files in the list. Existing legacy locks and check records are left in place.
 
-The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. Leave the empty `.filelist-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. The shared cache lives alongside the FileList. Each PC keeps its own verification record. If the share cannot reliably identify changes, FlistWalker reads the full text each time.
+The share must support cross-client file locks and atomic replacement. Keep client and server clocks synchronized. On Windows, updates hide `.filelist-auto.guard`, `.filelist-auto.lock` and `.filelist-auto.checked` where the folder allows it. Leave the empty `.filelist-auto.guard` file in place and grant all writers read and write access to it. Legacy empty lock directories have no expiry. If one remains, an administrator should verify that all writers have stopped before removing it. The shared cache lives alongside the FileList. Each PC keeps its own verification record. If the share cannot reliably identify changes, FlistWalker reads the full text each time.
 
 ## Quick Start
 

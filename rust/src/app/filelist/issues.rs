@@ -112,6 +112,33 @@ fn icon(ui: &mut egui::Ui, info: &Info) -> egui::Response {
     response
 }
 
+// Receipts and Copy details keep the OS message verbatim. Interpret only
+// the numeric suffix written by std::io::Error, including older receipts.
+fn scan_heading(reason: &str, count: usize) -> String {
+    use std::io::{Error, ErrorKind};
+    let Some((message, code)) = reason
+        .strip_suffix(')')
+        .and_then(|s| s.rsplit_once(" (os error "))
+        .and_then(|(msg, code)| Some((msg, code.parse::<i32>().ok()?)))
+    else {
+        return format!("{reason} ({count})");
+    };
+    let label = match Error::from_raw_os_error(code).kind() {
+        ErrorKind::PermissionDenied => "Access denied",
+        ErrorKind::NotFound => "File not found",
+        ErrorKind::NotADirectory => "Not a directory",
+        ErrorKind::TimedOut => "Operation timed out",
+        ErrorKind::InvalidData => "Invalid data",
+        _ => "File system error",
+    };
+    // A nested list failure names the affected list before the OS message.
+    let context = message
+        .split_once(": ")
+        .filter(|(s, _)| s.starts_with("Cannot read ") || s.starts_with("Cannot identify "))
+        .map_or("", |(s, _)| &message[..s.len() + 2]);
+    format!("{context}{label} ({count})")
+}
+
 pub(super) fn scan_details(ui: &mut egui::Ui, info: &Info) -> bool {
     let report = &info.warnings;
     if report.is_empty() {
@@ -127,7 +154,7 @@ pub(super) fn scan_details(ui: &mut egui::Ui, info: &Info) -> bool {
     if report.len() <= 8 {
         for i in 0..report.group_count() {
             let (reason, range) = report.group(i);
-            egui::CollapsingHeader::new(format!("{reason} ({})", range.len()))
+            egui::CollapsingHeader::new(scan_heading(reason, range.len()))
                 .id_salt(id.with(i))
                 .default_open(true)
                 .show(ui, |ui| {
@@ -171,7 +198,7 @@ pub(super) fn scan_details(ui: &mut egui::Ui, info: &Info) -> bool {
                     let (reason, range) = report.group(i);
                     let expanded = open == Some(i);
                     let arrow = if expanded { "▼" } else { "▶" };
-                    let title = format!("{arrow} {reason} ({})", range.len());
+                    let title = format!("{arrow} {}", scan_heading(reason, range.len()));
                     let button = egui::Button::new(&title).truncate().frame(false);
                     if ui
                         .add_sized([width, height], button)
@@ -410,6 +437,59 @@ mod warning_tests {
             )
             .unwrap(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tc_241_scan_heading_preserves_context_and_non_os_reasons() {
+        assert_eq!(
+            scan_heading(
+                "Cannot read FileList.txt: 指定されたファイルが見つかりません。 (os error 2)",
+                1
+            ),
+            "Cannot read FileList.txt: File not found (1)"
+        );
+        assert_eq!(
+            scan_heading("Invalid child list", 2),
+            "Invalid child list (2)"
+        );
+        assert_eq!(
+            scan_heading("未知のエラー (os error 987654)", 3),
+            "File system error (3)"
+        );
+    }
+
+    #[test]
+    fn tc_241_scan_warning_headings_are_english_and_copy_preserves_os_details() {
+        #[cfg(windows)]
+        let denied = 5;
+        #[cfg(not(windows))]
+        let denied = 13;
+        let original = format!("アクセスが拒否されました。 (os error {denied})");
+        for n in [4, 12] {
+            let info = Info {
+                warnings: Warnings::collect(
+                    (0..n)
+                        .map(|i| Warning {
+                            path: format!("資料/{i}"),
+                            reason: original.clone(),
+                        })
+                        .collect(),
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let output = ctx.run_ui(Default::default(), |ui| {
+                scan_details(ui, &info);
+            });
+            assert!(text_rect(&output.shapes, &format!("Access denied ({n})")).is_some());
+            assert!(text_rect(&output.shapes, "os error").is_none());
+            assert!(text_rect(&output.shapes, "アクセス").is_none());
+            assert!(text_rect(&output.shapes, "Copy details").is_some());
+            let details = info.warnings.copy_text();
+            assert_eq!(details.lines().count(), n);
+            assert!(details.contains(&format!("資料/0 — {original}")));
         }
     }
 
