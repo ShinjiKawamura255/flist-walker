@@ -24,6 +24,34 @@
 ### Known issues
 - なし。
 
+## [0.38.0] - 2026-12-20
+### Added
+- FileList の更新中に一部のフォルダーを読めなくても、前回の行を残してほかの変更を反映できる。未確認の行も一覧から外す場合は手動で全更新を選び、確認する。実ファイルは削除されない。
+- 種類情報がそろったキャッシュでは、FileList 使用中も Files と Folders を個別に選べる。リンクはリンク先の種類で絞り込める。
+
+### Changed
+- 自動更新の有効化と間隔を PC ごとに設定できる。親と子の一覧を独立して更新でき、親を定期更新しても優先されていた子の一覧を引き続き使う。
+- 自動更新付きの一覧とキャッシュの上限を 500 万件、512 MiB に拡大。キャッシュ処理を並列化し、部分再作成時のメモリ使用量を削減した。
+- Walker の初期上限を 100 万件に変更。保存済みの設定は維持する。
+- 走査警告を原因別にまとめ、最大 10 万件かつ換算 32 MiB まで扱う。英語の見出しから詳細を開き、OS の原文と番号をコピーできる。
+- Windows では対応する保存先で更新用の管理ファイルに隠し属性を付ける。
+
+### Fixed
+- タブ切り替え後に非表示の一覧の種類確認が残る問題と、深さ制限がある場合の進捗件数を修正した。
+- 絞り込みの切り替えやプレビューのスクロールで発生するウィジェット ID の警告を解消した。
+
+### Breaking
+- なし。
+
+### Deprecated
+- なし。
+
+### Security
+- なし。
+
+### Known issues
+- macOS 版は未公証。
+
 ## [0.37.0] - 2026-12-19
 ### Added
 - FileList の定期更新が、別のアプリを使っている間やウィンドウの最小化中も続く。対象は選択中のタブ。`File List...` の `Last checked` と `Next update` で最終確認日時と次回予定を確認できる。
@@ -2545,7 +2573,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.37.0...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.38.0...HEAD
+[0.38.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.1...v0.37.0
 [0.36.1]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.0...v0.36.1
 [0.36.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.35.0...v0.36.0
