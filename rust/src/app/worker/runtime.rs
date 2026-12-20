@@ -183,6 +183,7 @@ impl FlistWalkerApp {
             service.disconnect();
         }
         self.cancel_root_browse();
+        self.shell.worker_bus.preview.finish_offer(false);
         self.freshness_monitor.disconnect();
         self.shell.worker_bus.config_open.disconnect();
         self.shell.worker_bus.config_settings.disconnect();
@@ -359,7 +360,6 @@ impl FlistWalkerApp {
         self.poll_index_response();
         self.poll_search_response();
         self.poll_routed_worker_responses();
-        self.poll_kind_response();
         self.poll_active_entry_filter();
         self.pump_kind_resolution_requests();
         self.poll_filelist_response();

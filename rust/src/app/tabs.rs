@@ -309,6 +309,13 @@ impl FlistWalkerApp {
         if !self.shell.tabs.commit_recent_inactive_transition() {
             return false;
         }
+        // An unbound preview belongs only to the outgoing selection.
+        if self.shell.worker_bus.preview.offer.is_some() {
+            self.shell.worker_bus.preview.finish_offer(false);
+            if let Some(tab) = self.shell.tabs.get_mut(self.shell.tabs.active_tab_index()) {
+                tab.mark_preview_reload_pending();
+            }
+        }
         // The old slot still owns the payload here. A failed switch must
         // restore its unsent preview requests too.
         let previous = self.shell.tabs.active_tab_index();
@@ -383,6 +390,7 @@ impl FlistWalkerApp {
             self.shell.worker_bus.action.invalidate_request(request_id);
         }
 
+        self.shell.worker_bus.preview.finish_offer(false);
         slot.root = new_root;
         slot.ignore_rules = Arc::default();
         slot.reload_ignore = true;
@@ -1839,6 +1847,9 @@ impl FlistWalkerApp {
             let _ = self.load_tab_payload(index);
             self.set_notice("Waiting for background tab resource reclamation");
             return;
+        }
+        if closing_active {
+            self.shell.worker_bus.preview.finish_offer(false);
         }
         let mut removed = self.shell.tabs.remove(index);
         let activation_refresh_pending = interrupted_index_before_close

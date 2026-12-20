@@ -2556,6 +2556,28 @@ fn ready_tab_return_revalidation_keeps_loaded_document() {
         &before
     ));
 
+    // The inherited tab can have started a preview before the immediate
+    // switch back. Drain its canceled terminal before replacing the receiver.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app
+        .shell
+        .worker_bus
+        .preview
+        .worker_inflight_request_id
+        .is_some()
+    {
+        app.poll_preview_response();
+        assert!(
+            Instant::now() < deadline,
+            "inherited preview did not settle"
+        );
+        thread::yield_now();
+    }
+    assert!(Arc::ptr_eq(
+        app.paged_preview_for_current().unwrap(),
+        &before
+    ));
+
     // Observe the same revalidation entry point used when Refresh reapplies results.
     let (tx, requests) = mpsc::channel();
     let (responses, rx) = mpsc::channel();

@@ -762,7 +762,8 @@ fn kind_resolver_marks_symlink_as_link() {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let latest_epochs = Arc::new(Mutex::new(HashMap::from([(1, 7)])));
-    let (tx, rx, handle) = spawn_kind_resolver_worker(Arc::clone(&shutdown), latest_epochs);
+    let (tx, rx, handle) =
+        spawn_kind_resolver_worker(Default::default(), Arc::clone(&shutdown), latest_epochs);
     tx.send(KindResolveRequest {
         tab_id: 1,
         epoch: 7,
@@ -1089,4 +1090,153 @@ fn tc_229_inherited_filelist_limits_display_checks_and_prioritizes_preview() {
     assert_eq!(rx.try_recv().unwrap().path, root.join("busy"));
     app.switch_to_tab_index(1);
     assert_eq!(rx.try_recv().unwrap().path, root.join("999"));
+}
+
+#[test]
+fn tc_221_unknown_file_reaches_preview_worker_without_gui_round_trip() {
+    let root = test_root("kind-preview-direct");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("file.txt");
+    fs::write(&path, "sample\n".repeat(601)).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = true;
+    app.shell.runtime.committed_for_test_mut().results = vec![(path.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+    app.request_preview_for_current();
+    assert_eq!(app.shell.runtime.preview, "Resolving entry type...");
+    // Do not poll the kind receiver until the first page is already built.
+    let reply = app
+        .shell
+        .worker_bus
+        .preview
+        .rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("kind resolution must start the selected preview before the next frame");
+    assert_eq!(reply.path, path);
+    assert_eq!(reply.document.as_ref().unwrap().line_count(), 100);
+    let (tx, rx) = mpsc::channel();
+    app.shell.worker_bus.preview.rx = rx;
+    tx.send(reply).unwrap();
+    app.poll_preview_response();
+    app.poll_kind_response();
+    assert_eq!(app.find_entry_kind(&path), Some(EntryKind::file()));
+    assert_eq!(app.paged_preview_for_current().unwrap().line_count(), 100);
+    assert!(!app.shell.worker_bus.preview.in_progress);
+    assert!(app
+        .shell
+        .worker_bus
+        .preview
+        .worker_inflight_request_id
+        .is_none());
+    assert!(app.shell.worker_bus.preview.latest_request.is_none());
+    assert!(!app.shell.indexing.kind_resolution_in_progress);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tc_221_unknown_file_late_page_releases_slot_for_latest_selection() {
+    let root = test_root("kind-preview-superseded");
+    fs::create_dir_all(&root).unwrap();
+    let first = root.join("first.txt");
+    let latest = root.join("latest.txt");
+    fs::write(&first, "first\n").unwrap();
+    fs::write(&latest, "latest\n").unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = true;
+    app.shell.runtime.committed_for_test_mut().results =
+        vec![(first.clone(), 0.0), (latest.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+    app.request_preview_for_current();
+    let stale = app
+        .shell
+        .worker_bus
+        .preview
+        .rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(stale.path, first);
+    let (request_tx, requests) = mpsc::channel();
+    let (responses, response_rx) = mpsc::channel();
+    app.shell.worker_bus.preview.tx = request_tx;
+    app.shell.worker_bus.preview.rx = response_rx;
+
+    app.set_entry_kind(&latest, EntryKind::file());
+    app.shell.runtime.committed_for_test_mut().current_row = Some(1);
+    app.request_preview_for_current();
+    let id = app.shell.worker_bus.preview.pending_request_id.unwrap();
+    assert_ne!(id, stale.request_id);
+    assert!(requests.try_recv().is_err());
+    responses.send(stale).unwrap();
+    app.poll_routed_worker_responses();
+    assert!(app.paged_preview_for_current().is_none());
+    let sent = requests.try_recv().unwrap();
+    assert_eq!(sent.path, latest);
+    assert_eq!(sent.request_id, id);
+    assert!(requests.try_recv().is_err());
+    assert_eq!(app.shell.worker_bus.preview.pending_request_id, Some(id));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tc_221_unknown_file_epoch_reset_revokes_unclaimed_preview() {
+    let root = test_root("kind-preview-epoch");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    let (tx, requests) = bounded_request_channel(1);
+    app.shell.worker_bus.kind.tx = tx;
+    app.shell.ui.show_preview = true;
+    let path = root.join("pending.txt");
+    app.shell.runtime.committed_for_test_mut().results = vec![(path.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+    app.request_preview_for_current();
+    assert_eq!(requests.try_recv().unwrap().path, path);
+    assert!(app.shell.worker_bus.preview.offer.is_some());
+    app.reset_kind_resolution_state();
+    assert!(app.shell.worker_bus.preview.offer.is_none());
+    assert!(app
+        .shell
+        .worker_bus
+        .preview
+        .worker_inflight_request_id
+        .is_none());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn tc_221_unknown_file_kind_disconnect_releases_preview_before_next_selection() {
+    let root = test_root("kind-preview-disconnect");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    let (tx, requests) = bounded_request_channel(1);
+    let (replies, rx) = mpsc::channel();
+    app.shell.worker_bus.kind.tx = tx;
+    app.shell.worker_bus.kind.rx = rx;
+    let (preview_tx, previews) = mpsc::channel();
+    app.shell.worker_bus.preview.tx = preview_tx;
+    app.shell.ui.show_preview = true;
+    let path = root.join("pending.txt");
+    let next = root.join("known.txt");
+    app.shell.runtime.committed_for_test_mut().results =
+        vec![(path.clone(), 0.0), (next.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+    app.request_preview_for_current();
+    assert_eq!(requests.try_recv().unwrap().path, path);
+    drop(replies);
+    app.poll_kind_response();
+    assert!(!app.shell.indexing.kind_resolution_in_progress);
+    assert!(app.shell.worker_bus.preview.offer.is_none());
+    assert!(app
+        .shell
+        .worker_bus
+        .preview
+        .worker_inflight_request_id
+        .is_none());
+    assert_eq!(app.shell.runtime.preview, "<preview unavailable>");
+    app.set_entry_kind(&next, EntryKind::file());
+    app.shell.runtime.committed_for_test_mut().current_row = Some(1);
+    app.request_preview_for_current();
+    assert_eq!(previews.try_recv().unwrap().path, next);
+    let _ = fs::remove_dir_all(root);
 }

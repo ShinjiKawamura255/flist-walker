@@ -570,6 +570,7 @@ pub(in crate::app) fn spawn_catalog_worker(
 }
 
 pub(in crate::app) fn spawn_kind_resolver_worker(
+    offers: super::preview_handoff::Offers,
     shutdown: Arc<AtomicBool>,
     latest_epochs: Arc<Mutex<HashMap<u64, u64>>>,
 ) -> (
@@ -577,13 +578,32 @@ pub(in crate::app) fn spawn_kind_resolver_worker(
     Receiver<KindResolveResponse>,
     thread::JoinHandle<()>,
 ) {
-    spawn_kind_resolver_worker_with(shutdown, latest_epochs, Arc::new(resolve_entry_kind))
+    spawn_kind_resolver_worker_core(
+        shutdown,
+        latest_epochs,
+        Arc::new(resolve_entry_kind),
+        offers,
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn spawn_kind_resolver_worker_with(
     shutdown: Arc<AtomicBool>,
     latest_epochs: Arc<Mutex<HashMap<u64, u64>>>,
     resolve: SharedKindResolver,
+) -> (
+    BoundedSender<KindResolveRequest>,
+    Receiver<KindResolveResponse>,
+    thread::JoinHandle<()>,
+) {
+    spawn_kind_resolver_worker_core(shutdown, latest_epochs, resolve, Default::default())
+}
+
+fn spawn_kind_resolver_worker_core(
+    shutdown: Arc<AtomicBool>,
+    latest_epochs: Arc<Mutex<HashMap<u64, u64>>>,
+    resolve: SharedKindResolver,
+    offers: super::preview_handoff::Offers,
 ) -> (
     BoundedSender<KindResolveRequest>,
     Receiver<KindResolveResponse>,
@@ -627,6 +647,16 @@ pub(crate) fn spawn_kind_resolver_worker_with(
                     .map(|epochs| epochs.get(&req.tab_id).copied() == Some(req.epoch))
                     .unwrap_or(false);
                 let kind = if is_current { resolve(&req.path) } else { None };
+                let preview = if kind == Some(EntryKind::file()) {
+                    offers.matching_offer(&req, || {
+                        !shutdown.load(Ordering::Acquire)
+                            && latest_epochs
+                                .lock()
+                                .is_ok_and(|epochs| epochs.get(&req.tab_id) == Some(&req.epoch))
+                    })
+                } else {
+                    None
+                };
                 trace_worker_snapshot(
                     inflight.load(),
                     "kind_resolver",
@@ -665,6 +695,9 @@ pub(crate) fn spawn_kind_resolver_worker_with(
                         "worker response receiver closed"
                     );
                     break;
+                }
+                if let Some(offer) = preview {
+                    offer.dispatch();
                 }
             }
         })

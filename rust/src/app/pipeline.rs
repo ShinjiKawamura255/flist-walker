@@ -74,19 +74,15 @@ impl FlistWalkerApp {
         debug_assert_eq!(self.shell.indexing.build.pending_entries.capacity(), 0);
         self.shell.indexing.pending_entries_request_id = None;
         debug_assert!(self.shell.indexing.pending_finish.is_none());
-        if creation_only {
-            self.reset_kind_resolution_state();
-        } else {
+        if !creation_only {
             debug_assert_eq!(self.shell.indexing.build.pending_kind_paths.capacity(), 0);
             debug_assert_eq!(
                 self.shell.indexing.build.pending_kind_paths_set.capacity(),
                 0
             );
             debug_assert_eq!(self.shell.indexing.build.in_flight_kind_paths.capacity(), 0);
-            self.shell.indexing.kind_resolution_in_progress = false;
-            self.shell.indexing.kind_resolution_epoch =
-                self.shell.indexing.kind_resolution_epoch.saturating_add(1);
         }
+        self.reset_kind_resolution_state();
         if !creation_only || !self.shell.indexing.committed_snapshot_present() {
             self.shell.worker_bus.preview.pending_request_id = None;
             self.shell.worker_bus.preview.in_progress = false;
