@@ -1,4 +1,6 @@
 //! Validates and merges a persisted document without controlling worker admission.
+#[cfg(test)]
+use super::TestWorkerProgress;
 use super::{PendingUiStateWrite, UiStatePatch};
 use crate::fs_atomic::{acquire_sidecar_lock, write_text_atomic};
 use crate::persistence::schema::UiState;
@@ -98,13 +100,22 @@ pub(super) fn write_pending_ui_state(
     pending: &[PendingUiStateWrite],
     history_persist_disabled: bool,
     lock_timeout: Duration,
+    #[cfg(test)] progress: &TestWorkerProgress,
 ) -> std::io::Result<()> {
     debug_assert!(pending
         .windows(2)
         .all(|writes| writes[0].generation < writes[1].generation));
+    #[cfg(test)]
+    progress.set_phase(TestWorkerProgress::SIDECAR_LOCK);
     let _lock = acquire_sidecar_lock(path, lock_timeout)?;
+    #[cfg(test)]
+    progress.set_phase(TestWorkerProgress::BUILD_DOCUMENT);
     let document = build_ui_state_document(path, pending, None, history_persist_disabled)?;
+    #[cfg(test)]
+    progress.set_phase(TestWorkerProgress::SERIALIZE);
     let text = serde_json::to_string_pretty(&document).map_err(std::io::Error::other)?;
+    #[cfg(test)]
+    progress.set_phase(TestWorkerProgress::ATOMIC_WRITE);
     write_text_atomic(path, &text)
 }
 

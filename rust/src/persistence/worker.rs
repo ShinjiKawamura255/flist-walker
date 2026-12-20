@@ -58,6 +58,12 @@ struct TestWorkerProgress {
 
 #[cfg(test)]
 impl TestWorkerProgress {
+    const SIDECAR_LOCK: u8 = 7;
+    const BUILD_DOCUMENT: u8 = 8;
+    const SERIALIZE: u8 = 9;
+    const ATOMIC_WRITE: u8 = 10;
+    const PUBLISH_RESULT: u8 = 11;
+
     fn new() -> Self {
         Self {
             started: std::time::Instant::now(),
@@ -77,6 +83,11 @@ impl TestWorkerProgress {
             3 => "write-result",
             4 => "result-published",
             5 => "returning",
+            Self::SIDECAR_LOCK => "sidecar-lock",
+            Self::BUILD_DOCUMENT => "build-document",
+            Self::SERIALIZE => "serialize-document",
+            Self::ATOMIC_WRITE => "atomic-write",
+            Self::PUBLISH_RESULT => "publish-result",
             _ => "worker-body-returned",
         }
     }
@@ -775,6 +786,8 @@ fn run_ui_state_persistence_worker(
                 .map_err(|error| error.to_string())
             };
             let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
+            #[cfg(test)]
+            progress.set_phase(TestWorkerProgress::PUBLISH_RESULT);
             publish_write_result(&state, &mut pending, &outcome, true);
             let _ = response.send(SettingsCommitResponse { request_id, result });
             outcome
@@ -784,9 +797,18 @@ fn run_ui_state_persistence_worker(
             } else if pending.is_empty() {
                 Ok(())
             } else {
-                write_pending_ui_state(&path, &pending, history_persist_disabled, lock_timeout)
-                    .map_err(|error| error.to_string())
+                write_pending_ui_state(
+                    &path,
+                    &pending,
+                    history_persist_disabled,
+                    lock_timeout,
+                    #[cfg(test)]
+                    &progress,
+                )
+                .map_err(|error| error.to_string())
             };
+            #[cfg(test)]
+            progress.set_phase(TestWorkerProgress::PUBLISH_RESULT);
             publish_write_result(&state, &mut pending, &result, attempted);
             result
         };

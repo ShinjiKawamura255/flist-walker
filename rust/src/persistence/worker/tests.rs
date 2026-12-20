@@ -2124,3 +2124,24 @@ fn tc_168_dangling_saved_roots_link_is_never_an_empty_list() {
     assert!(!path.exists());
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn writer_timeout_distinguishes_lock_document_and_atomic_write() {
+    let base = temp_dir("writer-phases");
+    fs::create_dir_all(&base).unwrap();
+    let path = base.join("state.json");
+    let progress = TestWorkerProgress::new();
+    let write = || write_pending_ui_state(&path, &[], false, Duration::ZERO, &progress);
+    let lock = crate::fs_atomic::acquire_sidecar_lock(&path, Duration::from_secs(1)).unwrap();
+    assert_eq!(write().unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(progress.phase(), "sidecar-lock");
+    drop(lock);
+    fs::write(&path, b"{").unwrap();
+    assert!(write().is_err());
+    assert_eq!(progress.phase(), "build-document");
+    fs::remove_file(&path).unwrap();
+    write().unwrap();
+    assert_eq!(progress.phase(), "atomic-write");
+    assert!(path.is_file());
+    fs::remove_dir_all(base).unwrap();
+}
