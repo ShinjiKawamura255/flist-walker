@@ -87,6 +87,8 @@ impl Drop for TerminalPerfSendGuard<'_> {
 }
 
 struct MailboxResponseSink {
+    // The matcher dies on this worker even if a batch outlives the request.
+    filelist: std::sync::OnceLock<super::index_mailbox::FileListBuilder>,
     request_id: u64,
     root: PathBuf,
     tab_id: u64,
@@ -156,6 +158,7 @@ pub(super) fn mailbox_response_sink_for_test(
     shutdown: Arc<AtomicBool>,
 ) -> impl Fn(IndexResponse) -> Result<(), ()> {
     let sink = MailboxResponseSink {
+        filelist: Default::default(),
         request_id: req.request_id,
         root: req.root.clone(),
         tab_id: req.tab_id,
@@ -306,8 +309,27 @@ impl MailboxResponseSink {
         let mut full_retries = 0;
         #[cfg(test)]
         let observe = self.mailbox.perf_enabled();
+        // Compile and filter outside the mailbox lock, once even on Full.
+        let mut prepared = match &response {
+            IndexResponse::Started {
+                source: IndexSource::FileList(_),
+                ..
+            } => {
+                if let Some(builder) =
+                    super::index_mailbox::FileListBuilder::new(&self.mailbox, &self.root)
+                {
+                    let _ = self.filelist.set(builder);
+                }
+                None
+            }
+            IndexResponse::Batch { entries, .. } => match self.filelist.get() {
+                Some(builder) => builder.prepare(entries, || self.request_is_current())?,
+                None => None,
+            },
+            _ => None,
+        };
         loop {
-            match self.mailbox.try_publish(response) {
+            match self.mailbox.try_publish_prepared(response, &mut prepared) {
                 Ok(()) => {
                     #[cfg(test)]
                     if let Some(started) = full_wait_started {
@@ -1211,6 +1233,7 @@ fn spawn_index_workers_with_pool(
                     _processing_return.0 = Some(mailbox.perf_handle());
                 }
                 let tx_res_worker = MailboxResponseSink {
+                    filelist: Default::default(),
                     request_id: req.request_id,
                     root: req.root.clone(),
                     tab_id: req.tab_id,

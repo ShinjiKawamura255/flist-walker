@@ -17,6 +17,7 @@ fn request(id: u64) -> IndexRequest {
 }
 fn sink(req: &IndexRequest, shutdown: Arc<AtomicBool>) -> MailboxResponseSink {
     MailboxResponseSink {
+        filelist: Default::default(),
         request_id: req.request_id,
         root: req.root.clone(),
         tab_id: req.tab_id,

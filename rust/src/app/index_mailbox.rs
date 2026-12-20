@@ -1,13 +1,16 @@
 use super::IndexResponse;
+mod prepared;
+pub(super) use prepared::{FileListBuilder, PreparedBatch};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Condvar, Mutex};
 
 pub(super) const INDEX_MAILBOX_DATA_CAPACITY: usize = 8;
 
-struct SequencedResponse {
+pub(super) struct SequencedResponse {
+    pub(super) prepared: Option<Box<PreparedBatch>>,
     sequence: u64,
-    response: IndexResponse,
+    pub(super) response: IndexResponse,
 }
 
 #[cfg(test)]
@@ -124,7 +127,16 @@ pub(super) struct IndexResponseMailbox {
     pub(super) after_close: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FileListFilter {
+    pub(super) files: bool,
+    pub(super) dirs: bool,
+    pub(super) enabled: bool,
+    pub(super) ignore_case: bool,
+}
+
 pub(super) struct IgnorePlan {
+    pub(super) filelist_filter: Option<FileListFilter>,
     pub(super) previous: std::sync::Arc<crate::ignore_list::IgnoreRules>,
     pub(super) reload: bool,
     pub(super) inherited: bool,
@@ -411,9 +423,32 @@ impl IndexResponseMailbox {
         self.state.lock().ok()?.cache_rows.take()
     }
 
+    #[cfg(test)]
+    pub(super) fn first_prepared_path_for_test(&self) -> Option<*const u8> {
+        let state = self.state.lock().ok()?;
+        let batch = state.data.front()?.prepared.as_ref()?;
+        Some(
+            batch
+                .visible
+                .first()?
+                .path
+                .as_os_str()
+                .as_encoded_bytes()
+                .as_ptr(),
+        )
+    }
+
     pub(super) fn try_publish(
         &self,
         response: IndexResponse,
+    ) -> Result<(), IndexMailboxPublishError> {
+        self.try_publish_prepared(response, &mut None)
+    }
+
+    pub(super) fn try_publish_prepared(
+        &self,
+        response: IndexResponse,
+        prepared: &mut Option<Box<PreparedBatch>>,
     ) -> Result<(), IndexMailboxPublishError> {
         let Ok(mut state) = self.state.lock() else {
             return Err(IndexMailboxPublishError::Closed(response));
@@ -478,6 +513,7 @@ impl IndexResponseMailbox {
             }
         }
         let sequenced = SequencedResponse {
+            prepared: prepared.take(),
             sequence: state.next_sequence,
             response,
         };
@@ -519,12 +555,13 @@ impl IndexResponseMailbox {
     #[cfg(test)]
     pub(crate) fn try_recv(&self) -> Option<IndexResponse> {
         self.try_recv_with_terminal_admission(true)
+            .map(|msg| msg.response)
     }
 
     pub(super) fn try_recv_with_terminal_admission(
         &self,
         allow_terminal: bool,
-    ) -> Option<IndexResponse> {
+    ) -> Option<SequencedResponse> {
         let mut state = self.state.lock().ok()?;
         let mut next_kind = None;
         let mut next_sequence = u64::MAX;
@@ -558,7 +595,7 @@ impl IndexResponseMailbox {
             return None;
         }
         match next_kind? {
-            0 => state.started.take().map(|response| response.response),
+            0 => state.started.take(),
             1 => {
                 let was_full = state.data.len() == self.data_capacity;
                 let data = state.data.pop_front();
@@ -566,10 +603,10 @@ impl IndexResponseMailbox {
                 if was_full {
                     self.space_available.notify_one();
                 }
-                data.map(|response| response.response)
+                data
             }
-            2 => state.truncated.take().map(|response| response.response),
-            3 if allow_terminal => state.terminal.take().map(|response| response.response),
+            2 => state.truncated.take(),
+            3 if allow_terminal => state.terminal.take(),
             3 => None,
             _ => None,
         }

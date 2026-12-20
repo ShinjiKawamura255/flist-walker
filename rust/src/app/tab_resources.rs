@@ -256,6 +256,13 @@ impl RetiredIndexBuildResources {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn rejected_rows_for_test(&self) -> (&[IndexEntry], &[crate::entry::Entry]) {
+        (
+            &self.routing.stale_index_entries,
+            &self.build.incremental_filtered_entries,
+        )
+    }
     pub(super) fn set_stale_index_entries(&mut self, entries: Vec<IndexEntry>) {
         self.routing.stale_index_entries = entries;
     }

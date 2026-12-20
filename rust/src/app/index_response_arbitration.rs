@@ -6,6 +6,7 @@ pub(super) const WARM_MAILBOX_QUOTA: usize = 8;
 
 pub(super) struct ArbitratedIndexResponse {
     pub(super) response: IndexResponse,
+    pub(super) prepared: Option<Box<super::index_mailbox::PreparedBatch>>,
     #[cfg(test)]
     pub(super) from_shared_response_queue: bool,
 }
@@ -71,7 +72,8 @@ impl FrameMailboxArbitrator {
         #[cfg(test)]
         coordinator.record_mailbox_selection_for_test(selected.0);
         Some(ArbitratedIndexResponse {
-            response: selected.1,
+            response: selected.1.response,
+            prepared: selected.1.prepared,
             #[cfg(test)]
             from_shared_response_queue: false,
         })
@@ -80,7 +82,7 @@ impl FrameMailboxArbitrator {
     fn try_request_mailbox(
         coordinator: &IndexCoordinator,
         request_id: u64,
-    ) -> Option<IndexResponse> {
+    ) -> Option<super::index_mailbox::SequencedResponse> {
         let allow_terminal = coordinator.can_admit_mailbox_terminal(request_id);
         coordinator.try_recv_mailbox(request_id, allow_terminal)
     }
@@ -92,12 +94,14 @@ impl FrameMailboxArbitrator {
         if let Some(response) = coordinator.deferred_response.take() {
             return Some(ArbitratedIndexResponse {
                 response,
+                prepared: None,
                 from_shared_response_queue: false,
             });
         }
         if let Ok(response) = coordinator.rx.try_recv() {
             return Some(ArbitratedIndexResponse {
                 response,
+                prepared: None,
                 from_shared_response_queue: true,
             });
         }
@@ -106,6 +110,7 @@ impl FrameMailboxArbitrator {
             .pop_front()
             .map(|response| ArbitratedIndexResponse {
                 response,
+                prepared: None,
                 from_shared_response_queue: false,
             })
     }

@@ -729,7 +729,7 @@ impl IndexCoordinator {
         &self,
         request_id: u64,
         allow_terminal: bool,
-    ) -> Option<IndexResponse> {
+    ) -> Option<super::index_mailbox::SequencedResponse> {
         let mailbox = self
             .response_mailboxes
             .lock()
