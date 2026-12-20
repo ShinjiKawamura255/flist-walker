@@ -6,6 +6,7 @@ use crate::path_utils::{display_path_with_mode, normalize_windows_path};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use regex::{Regex, RegexBuilder};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -13,6 +14,7 @@ use std::path::Path;
 thread_local! {
     static QUERY_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IGNORE_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OWNED_DISPLAY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FULL_CANDIDATE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -107,6 +109,8 @@ fn filename_and_visible<'a>(normalized_path: &'a Path, scope: QueryScope<'_>) ->
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
+    #[cfg(test)]
+    OWNED_DISPLAY_COUNT.set(OWNED_DISPLAY_COUNT.get() + 1);
     let visible = display_path_with_mode(
         normalized_path,
         scope.root.unwrap_or_else(|| Path::new("")),
@@ -324,17 +328,47 @@ impl CompiledIgnoreTerms {
     pub fn matches_path(&self, path: &Path, scope: QueryScope<'_>) -> bool {
         // Ignore expressions only inspect the basename and slash-normalized
         // display path. No ranking, highlight offsets or field projections.
-        let normalized = normalize_windows_path(path);
-        let (filename, mut visible) = filename_and_visible(&normalized, scope);
+        // Windows verbatim prefixes and lossy native strings must undergo
+        // the same transformations as display_path_with_mode before slicing.
+        #[cfg(windows)]
+        if std::iter::once(path)
+            .chain(scope.root)
+            .any(|p| p.to_str().is_none_or(|s| s.contains(r"\\?\")))
+        {
+            let normalized = normalize_windows_path(path);
+            let (name, visible) = filename_and_visible(&normalized, scope);
+            return self.matches_display(name, Cow::Owned(visible), scope.ignore_case);
+        }
+        let visible = scope
+            .root
+            .filter(|_| scope.prefer_relative)
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default();
+        self.matches_display(name, visible.to_string_lossy(), scope.ignore_case)
+    }
+
+    fn matches_display<'a>(
+        &self,
+        name: &'a str,
+        mut visible: Cow<'a, str>,
+        ignore_case: bool,
+    ) -> bool {
         if visible.contains('\\') {
-            visible = visible.replace('\\', "/");
+            visible = Cow::Owned(visible.replace('\\', "/"));
         }
-        if scope.ignore_case {
-            visible.make_ascii_lowercase();
-            self.matches_name_and_path(&filename.to_ascii_lowercase(), &visible)
-        } else {
-            self.matches_name_and_path(filename, &visible)
+        let mut name = Cow::Borrowed(name);
+        if ignore_case {
+            for text in [&mut visible, &mut name] {
+                if text.bytes().any(|b| b.is_ascii_uppercase()) {
+                    text.to_mut().make_ascii_lowercase();
+                }
+            }
         }
+        self.matches_name_and_path(&name, &visible)
     }
 }
 
@@ -1316,6 +1350,65 @@ fn tc_155_ignore_path_skips_unrelated_search_fields() {
                         "{path:?} {term}"
                     );
                     assert_eq!(PreparedCandidate::full_preparation_count(), before);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_ignore_borrows_common_paths_and_preserves_display_scope() {
+    let root = Path::new("root");
+    for relative in [true, false] {
+        for ignore_case in [true, false] {
+            let scope = QueryScope {
+                root: Some(root),
+                prefer_relative: relative,
+                ignore_case,
+            };
+            for term in [
+                "^root/",
+                "^dir/",
+                "^name",
+                "a|b",
+                "日本語",
+                "end$",
+                "^name$",
+                "abc/end",
+            ] {
+                let compiled = CompiledIgnoreTerms::compile(&[term.into()], ignore_case);
+                for path in [
+                    root,
+                    Path::new("root/dir/name"),
+                    Path::new("root/./dir/name"),
+                    Path::new("root/日本語/a"),
+                    Path::new("root/ABC/END"),
+                    Path::new("other/abc/END"),
+                    Path::new(r"root/abc\END"),
+                ] {
+                    let expected =
+                        compiled.matches(&PreparedCandidate::from_path(path, scope, None, false));
+                    let before = OWNED_DISPLAY_COUNT.get();
+                    assert_eq!(
+                        compiled.matches_path(path, scope),
+                        expected,
+                        "{term} {path:?}"
+                    );
+                    assert_eq!(
+                        OWNED_DISPLAY_COUNT.get(),
+                        before,
+                        "avoid display allocation for ordinary paths"
+                    );
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    let path = Path::new(std::ffi::OsStr::from_bytes(b"root/dir/\xffEND"));
+                    assert_eq!(
+                        compiled.matches_path(path, scope),
+                        compiled.matches(&PreparedCandidate::from_path(path, scope, None, false))
+                    );
                 }
             }
         }

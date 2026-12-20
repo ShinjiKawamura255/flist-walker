@@ -448,7 +448,7 @@ fn tc_155_search_prefix_cache_isolates_semantic_scope_and_snapshot_lifetime() {
 fn tc_155_ignore_matcher_cache_compiles_once_per_terms_and_case_scope() {
     crate::query::reset_compile_counts();
     let mut cache = IgnoreMatcherCacheState::default();
-    let terms = Arc::new(vec!["target".to_string()].into());
+    let mut terms = Arc::new(vec!["target".to_string()].into());
 
     let first = cache.compiled(&terms, true);
     let second = cache.compiled(&terms, true);
@@ -458,6 +458,11 @@ fn tc_155_ignore_matcher_cache_compiles_once_per_terms_and_case_scope() {
     let case_sensitive = cache.compiled(&terms, false);
     assert!(!Arc::ptr_eq(&first, &case_sensitive));
     assert_eq!(crate::query::ignore_compile_count(), 2);
+    assert_eq!(Arc::strong_count(&terms), 1);
+    Arc::make_mut(&mut terms).legacy.push("extra".into());
+    let changed = cache.compiled(&terms, false);
+    assert!(!Arc::ptr_eq(&case_sensitive, &changed));
+    assert_eq!(crate::query::ignore_compile_count(), 3);
 }
 
 #[test]

@@ -1598,7 +1598,12 @@ impl FlistWalkerApp {
         self.shell.indexing.build.pending_entries.extend(entries);
     }
 
-    fn ingest_ordered_index_entry(&mut self, entry: Entry) {
+    fn ingest_ordered_index_entry(
+        &mut self,
+        entry: Entry,
+        track: bool,
+        ignore: Option<&crate::query::CompiledIgnoreTerms>,
+    ) {
         // A dedicated creation scan belongs to the writer. It must not
         // populate the displayed list's kind cache or search candidates.
         if self.collecting_filelist_only() {
@@ -1622,10 +1627,7 @@ impl FlistWalkerApp {
         {
             self.queue_kind_resolution(entry.path.clone());
         }
-        let compiled_ignore_terms = self.compiled_ignore_terms(false);
-        if self.should_track_incremental_filtered_entries()
-            && self.is_entry_visible_for_current_filter(&entry, compiled_ignore_terms.as_deref())
-        {
+        if track && self.is_entry_visible_for_current_filter(&entry, ignore) {
             self.shell
                 .indexing
                 .build
@@ -1725,6 +1727,11 @@ impl FlistWalkerApp {
                     .build
                     .incremental_filtered_entries
                     .is_empty());
+        // One drain has one display policy. Kind hints can change within
+        // the batch, so keep the per-entry kind decision after observe().
+        let track =
+            !self.collecting_filelist_only() && self.should_track_incremental_filtered_entries();
+        let mut ignore = None;
         let mut processed = 0usize;
         while processed < max_entries
             && deadline.is_none_or(|(start, budget)| start.elapsed() < budget)
@@ -1755,16 +1762,18 @@ impl FlistWalkerApp {
             let Some(entry) = next else {
                 break;
             };
-            self.ingest_ordered_index_entry(entry);
+            // Admit the first row before preparing its matcher. Even an
+            // expensive cache miss must make progress in a timed drain.
+            if processed == 0 && track {
+                ignore = self.compiled_ignore_terms(false);
+            }
+            self.ingest_ordered_index_entry(entry, track, ignore.as_deref());
             processed = processed.saturating_add(1);
         }
         if self.shell.indexing.build.pending_entries.is_empty() {
             self.shell.indexing.pending_entries_request_id = None;
         }
-        if !self.collecting_filelist_only()
-            && incremental_current
-            && self.should_track_incremental_filtered_entries()
-        {
+        if track && incremental_current {
             self.mark_incremental_entry_filter_current();
         }
         let mut owner_retired = false;
