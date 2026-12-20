@@ -26,7 +26,7 @@ pub(super) struct Cache {
     external: Option<PathBuf>,
 }
 
-fn read(file: &mut fs::File, dest: &mut [u8], cancel: &impl Fn() -> bool) -> Option<()> {
+fn read(file: &mut fs::File, dest: &mut [u8], cancel: &dyn Fn() -> bool) -> Option<()> {
     for chunk in dest.chunks_mut(CHUNK) {
         if cancel() {
             return None;
@@ -624,13 +624,14 @@ impl Frame {
 
 // Read sequentially in bounded windows. For sparse projections coalesce small
 // intervening gaps (one 4 KiB page) and seek past larger ones.
+// Erase the callback type so each caller shares the same parallel decoder.
 fn read_frames(
     file: &mut fs::File,
     mut frames: &[Frame],
     payload: usize,
     hit: &mut Hit,
     mode: ReadMode<'_>,
-    cancel: &impl Fn() -> bool,
+    cancel: &dyn Fn() -> bool,
 ) -> Option<()> {
     let kinds_only = matches!(mode, ReadMode::Kinds);
     let needed: usize = frames.iter().map(|f| f.range.len()).sum();
