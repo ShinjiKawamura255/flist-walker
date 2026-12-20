@@ -282,6 +282,27 @@ impl FlistWalkerApp {
         self.refresh_status_line();
     }
 
+    fn commit_tab_deactivation(&mut self) -> bool {
+        if !self.shell.tabs.commit_recent_inactive_transition() {
+            return false;
+        }
+        // The old slot still owns the payload here. A failed switch must
+        // restore its unsent preview requests too.
+        let previous = self.shell.tabs.active_tab_index();
+        if let Some(tab) = self.shell.tabs.get_mut(previous) {
+            let build = &mut tab.index_state.build;
+            if build.filelist_display_checks_only(tab.include_files, tab.include_dirs) {
+                // Display requests are bounded at admission. Remove by key
+                // rather than scanning a potentially large retained capacity.
+                while let Some(path) = build.pending_kind_paths.pop_front() {
+                    build.pending_kind_paths_set.remove(&path);
+                }
+                tab.index_state.refresh_kind_resolution_progress();
+            }
+        }
+        true
+    }
+
     fn deactivate_active_tab_for_transition(&mut self) -> usize {
         self.deactivate_active_tab_for_transition_at(Instant::now())
     }
@@ -1421,7 +1442,7 @@ impl FlistWalkerApp {
             self.set_notice("Waiting for background tab resource reclamation");
             return;
         }
-        if !self.shell.tabs.commit_recent_inactive_transition() {
+        if !self.commit_tab_deactivation() {
             let _ = self.load_tab_payload(previous_active);
             self.shell
                 .tabs
@@ -1548,7 +1569,7 @@ impl FlistWalkerApp {
             self.set_notice("Waiting for background tab resource reclamation");
             return;
         }
-        if !self.shell.tabs.commit_recent_inactive_transition() {
+        if !self.commit_tab_deactivation() {
             let _ = self.load_tab_payload(previous_active);
             self.set_notice("Waiting for background tab resource reclamation");
             return;
@@ -1825,7 +1846,7 @@ impl FlistWalkerApp {
             self.set_notice("Waiting for background tab resource reclamation");
             return;
         }
-        if !self.shell.tabs.commit_recent_inactive_transition() {
+        if !self.commit_tab_deactivation() {
             let _ = self.load_tab_payload(previous_active);
             self.set_notice("Waiting for background tab resource reclamation");
             return;

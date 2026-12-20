@@ -194,7 +194,7 @@ impl FlistWalkerApp {
                     self.shell
                         .runtime
                         .set_preview("Resolving entry type...".to_string());
-                    self.queue_kind_resolution(path);
+                    self.queue_preview_kind(path);
                     self.pump_kind_resolution_requests();
                     self.shell.worker_bus.preview.clear_request();
                     return;
@@ -209,7 +209,7 @@ impl FlistWalkerApp {
                         self.shell
                             .runtime
                             .set_preview("Resolving entry type...".to_string());
-                        self.queue_kind_resolution(path);
+                        self.queue_preview_kind(path);
                         self.pump_kind_resolution_requests();
                     } else {
                         self.shell

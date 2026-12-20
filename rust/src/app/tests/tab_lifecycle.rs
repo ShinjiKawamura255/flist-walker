@@ -562,8 +562,21 @@ fn tc_210_reclaimer_full_rolls_back_recent_and_active_engagement() {
             .expect("reserve all but one reclaimer slot");
     }
 
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    let pending = root.join("pending.txt");
+    app.queue_kind_resolution(pending.clone());
     app.switch_to_tab_index_at(2, activated_at + Duration::from_millis(20));
 
+    assert_eq!(
+        app.shell.indexing.build.pending_kind_paths.front(),
+        Some(&pending)
+    );
+    assert!(app
+        .shell
+        .indexing
+        .build
+        .pending_kind_paths_set
+        .contains(&pending));
     assert_eq!(app.current_tab_id(), Some(second_id));
     assert_eq!(app.shell.tabs.recent_inactive_tab_id(), Some(first_id));
     assert_eq!(

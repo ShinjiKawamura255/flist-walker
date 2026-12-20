@@ -1019,3 +1019,74 @@ fn tc_237_creation_scan_cannot_refilter_saved_links() {
     assert!(app.cached_filelist_filters_available());
     assert_eq!(*app.shell.runtime.entries, *all);
 }
+
+#[test]
+fn tc_229_hiding_a_filelist_keeps_live_filter_work() {
+    let scope = test_settings_scope("filelist-live-filter");
+    let root = test_root("filelist-live-filter");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.indexing.build.entry_kind_cache.hints.has_resolved = true;
+    app.shell.runtime.set_cached_filelist_filters(false);
+    app.shell.runtime.include_dirs = false;
+    assert!(app.kind_resolution_needed_for_filters());
+    let path = root.join("link");
+    app.queue_kind_resolution(path.clone());
+    app.switch_to_tab_index(0);
+    let hidden = &app.shell.tabs.get(1).unwrap().index_state.build;
+    assert_eq!(hidden.pending_kind_paths.front(), Some(&path));
+    assert!(hidden.pending_kind_paths_set.contains(&path));
+}
+
+#[test]
+fn tc_229_inherited_filelist_limits_display_checks_and_prioritizes_preview() {
+    let scope = test_settings_scope("filelist-inherited-rows");
+    let root = test_root("filelist-inherited-rows");
+    let mut app = scope.app(root.clone(), 1_000, String::new());
+    reset_index_request_state_for_test(&mut app);
+    app.shell
+        .indexing
+        .set_lifecycle_for_test(TabResourceLifecycle::Ready);
+    app.shell
+        .indexing
+        .set_committed_snapshot_present_for_test(true);
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    let entries = Arc::new(
+        (0..1_000)
+            .map(|n| unknown_entry(root.join(n.to_string())))
+            .collect(),
+    );
+    app.shell
+        .runtime
+        .install_entry_snapshots(Arc::clone(&entries), entries);
+    app.shell.ui.show_preview = true;
+    let (tx, rx) = bounded_request_channel(1);
+    tx.send(KindResolveRequest {
+        tab_id: app.current_tab_id().unwrap(),
+        epoch: 1,
+        path: root.join("busy"),
+    })
+    .unwrap();
+    app.shell.worker_bus.kind.tx = tx;
+
+    app.create_new_tab();
+    assert_eq!(app.shell.runtime.results.len(), 1_000);
+    assert_eq!(app.shell.indexing.build.pending_kind_paths.len(), 512);
+    app.shell.runtime.committed_for_test_mut().current_row = Some(999);
+    app.request_preview_for_current();
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.pending_kind_paths.front(), Some(&root.join("999")));
+    assert_eq!(build.pending_kind_paths.len(), 512);
+    assert_eq!(build.pending_kind_paths_set.len(), 512);
+
+    app.switch_to_tab_index(0);
+    let inactive = &app.shell.tabs.get(1).unwrap().index_state;
+    assert!(inactive.build.pending_kind_paths.is_empty());
+    assert!(inactive.build.pending_kind_paths_set.is_empty());
+    assert!(!inactive.kind_resolution_in_progress);
+    assert_eq!(rx.try_recv().unwrap().path, root.join("busy"));
+    app.switch_to_tab_index(1);
+    assert_eq!(rx.try_recv().unwrap().path, root.join("999"));
+}
