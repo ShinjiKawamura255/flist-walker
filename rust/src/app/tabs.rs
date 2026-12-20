@@ -1634,12 +1634,20 @@ impl FlistWalkerApp {
         // original tab's rules, even when both tabs share a search root.
         let reload_ignore = tab.ignore_rules.root.is_some();
         tab.reload_ignore = reload_ignore && requires_default_walk_reindex;
-        let previous_active = self.shell.tabs.active_tab_index();
-        self.deactivate_active_tab_for_transition();
+        // Apply the same sole-Warm handoff as a normal switch. Otherwise the
+        // cache budget can evict the accepted prefix while the request keeps
+        // publishing its remaining batches to the same tab.
+        let previous_was_indexing = self.shell.indexing.pending_request_id.is_some();
+        let future_warm = if previous_was_indexing {
+            active_tab_id
+        } else {
+            self.shell.indexing.warm_tab_id
+        };
+        let previous_active = self.deactivate_active_tab_for_transition();
         if !self
             .shell
             .tabs
-            .enforce_resource_budget(Some(id), self.shell.indexing.warm_tab_id)
+            .enforce_resource_budget(Some(id), future_warm)
         {
             self.shell.tabs.rollback_recent_inactive_transition();
             let _ = self.load_tab_payload(previous_active);
@@ -1650,6 +1658,9 @@ impl FlistWalkerApp {
             let _ = self.load_tab_payload(previous_active);
             self.set_notice("Waiting for background tab resource reclamation");
             return;
+        }
+        if previous_was_indexing {
+            self.shell.indexing.replace_warm_tab(active_tab_id);
         }
         self.shell.tabs.push(tab);
         self.shell

@@ -5226,3 +5226,80 @@ fn canceled_background_preview_settles_and_reloads_on_activation() {
     assert!(rx.try_iter().any(|request| request.path == path));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn tc_207_new_tab_under_hard_pressure_keeps_the_index_prefix_and_later_batches() {
+    let (_settings, root, mut app, id, mailbox) = handoff_test_app(true);
+    assert!(app.drain_queued_index_entries(id, 7));
+    handoff_assert_paths(&app.shell.indexing.build.index.entries, &root, 7);
+    let original = app.current_tab_id().unwrap();
+    // Exercise the same pressure as a large committed list plus a partial
+    // rebuild without constructing millions of paths on every CI run.
+    app.shell.runtime.committed_for_test_mut().preview =
+        String::with_capacity(TAB_RESOURCE_CACHE_HARD_MAX_WEIGHT + 1);
+    app.create_new_tab();
+    assert_ne!(app.current_tab_id(), Some(original));
+    mailbox
+        .try_publish(handoff_test_batch(&root, id, 7..10))
+        .unwrap();
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        })
+        .unwrap();
+    poll_background_index_until(&mut app, "new-tab index finished", |app| {
+        !app.shell.indexing.request_tabs.contains_key(&id)
+    });
+    app.switch_to_tab_index(0);
+    assert_eq!(app.current_tab_id(), Some(original));
+    handoff_assert_paths(&app.shell.runtime.all_entries, &root, 10);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_207_new_tab_retires_superseded_warm_finish_without_committing_it() {
+    let (_settings, root, mut app, id, mailbox) = handoff_test_app(true);
+    let old = Arc::new(vec![file_entry(root.join("previous.txt"))]);
+    app.shell.runtime.committed_for_test_mut().all_entries = Arc::clone(&old);
+    app.shell.runtime.committed_for_test_mut().entries = Arc::clone(&old);
+    assert!(app.drain_queued_index_entries(id, 7));
+    let reader = app.shell.indexing.build.lend_search_entries().unwrap();
+    let first = app.current_tab_id();
+    app.switch_to_tab_index(1);
+    assert_eq!(app.shell.indexing.warm_tab_id, first);
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        })
+        .unwrap();
+    app.poll_index_response();
+    assert!(app
+        .shell
+        .tabs
+        .get(0)
+        .unwrap()
+        .index_state
+        .pending_index_finish
+        .is_some());
+    let second = app.current_tab_id();
+    let next = app.shell.indexing.allocate_request_id(second);
+    app.shell.indexing.pending_request_id = Some(next);
+    app.shell.indexing.in_progress = true;
+    app.shell.indexing.inflight_requests.insert(next);
+    app.create_new_tab();
+    assert_eq!(app.shell.indexing.warm_tab_id, second);
+    assert!(app.shell.indexing.is_superseded_request(id));
+    drop(reader);
+    poll_background_index_until(&mut app, "old Warm retired", |app| {
+        !app.shell.indexing.request_tabs.contains_key(&id)
+    });
+    let tab = app.shell.tabs.get(0).unwrap();
+    assert!(tab.index_state.pending_index_finish.is_none());
+    assert!(Arc::ptr_eq(&tab.result_state.committed.all_entries, &old));
+    assert!(app.shell.indexing.request_tabs.contains_key(&next));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}

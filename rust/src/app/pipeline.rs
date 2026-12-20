@@ -1050,16 +1050,31 @@ impl FlistWalkerApp {
                     // A borrowed, unstaged terminal is already owned by this
                     // tab. Let admitted slots progress instead of requeuing it.
                     .filter(|pending| {
-                        !tab.index_state.build.search_prefix_in_use()
-                            && self
-                                .shell
-                                .indexing
-                                .background_finalizations
-                                .has_capacity_for(pending.request_id)
+                        self.shell
+                            .indexing
+                            .is_superseded_request(pending.request_id)
+                            || !tab.index_state.build.search_prefix_in_use()
+                                && self
+                                    .shell
+                                    .indexing
+                                    .background_finalizations
+                                    .has_capacity_for(pending.request_id)
                     })
                     .map(|pending| (index, pending.request_id, pending.source.clone()))
             });
         if let Some((tab_index, request_id, source)) = pending {
+            // A former Warm request can lose ownership after its terminal
+            // was consumed. A retry bypasses normal mailbox arbitration.
+            if self.shell.indexing.is_superseded_request(request_id)
+                && self
+                    .shell
+                    .tabs
+                    .get(tab_index)
+                    .is_some_and(|tab| tab.index_state.pending_index_request_id == Some(request_id))
+            {
+                self.try_reclaim_failed_background_index_build(tab_index, request_id);
+                return;
+            }
             self.handle_background_index_response(
                 tab_index,
                 IndexResponse::Finished { request_id, source },
