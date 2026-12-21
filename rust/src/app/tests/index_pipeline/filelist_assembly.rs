@@ -40,11 +40,11 @@ fn staged_filelist(
     for row in &mut sparse[49..] {
         row.path = req.root.join("hidden");
     }
-    assert!(
-        Assembly::start(&mailbox, &worker, &sparse, 131_072, || true)
-            .unwrap()
-            .is_none()
-    );
+    let partial = Assembly::start(&mailbox, &worker, &sparse, 131_072, || true)
+        .unwrap()
+        .unwrap();
+    assert!(partial.needs_page());
+    drop(partial);
     let mut job = Assembly::start(&mailbox, &worker, &entries, 131_072, || true)
         .unwrap()
         .unwrap();
@@ -73,6 +73,93 @@ fn staged_filelist(
     assert_eq!(app.shell.runtime.results[0].0, req.root.join("item-0"));
     drop(send);
     (app, req, mailbox, job)
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_fills_sparse_pages_without_skipping_rows() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-sparse-page");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    mailbox.record_cache_rows(131_072).unwrap();
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let rows = |start: usize, first: usize| {
+        (start..start + 1024)
+            .map(|n| IndexEntry {
+                path: req.root.join(if n < first {
+                    format!("hidden-{n}")
+                } else {
+                    format!("file-{n}")
+                }),
+                kind: EntryKind::filelist_hint(1).unwrap(),
+                kind_known: false,
+            })
+            .collect::<Vec<_>>()
+    };
+    let initial = rows(0, 999);
+    let mut job = Assembly::start(&mailbox, &worker, &initial, 131_072, || true)
+        .unwrap()
+        .unwrap();
+    send(IndexResponse::Batch {
+        request_id,
+        entries: initial,
+    })
+    .unwrap();
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    assert_eq!(app.shell.runtime.total_match_count, 25);
+    assert_eq!(app.shell.runtime.results.len(), 25);
+    assert!(app.shell.indexing.build.index.entries.capacity() < 131_072);
+
+    let next = rows(1024, 1050);
+    let batch = worker.prepare(&next, || true).unwrap().unwrap();
+    assert!(!job.append(batch, next.clone()).unwrap());
+    // The producer can get here while the second GUI batch is in transit.
+    app.poll_index_response();
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 1024);
+    assert_eq!(app.shell.runtime.total_match_count, 25);
+    assert!(!job.stop_requested());
+    send(IndexResponse::Batch {
+        request_id,
+        entries: next,
+    })
+    .unwrap();
+    let tail = rows(2048, 0);
+    let batch = worker.prepare(&tail, || true).unwrap().unwrap();
+    assert!(!job.append(batch, tail).unwrap());
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    assert_eq!(app.shell.indexing.build.live_len(), 2048);
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 3072);
+    assert_eq!(app.shell.runtime.total_match_count, 2047);
+    assert_eq!(app.shell.runtime.results.len(), 50);
+    assert_eq!(app.shell.runtime.results[24].0, req.root.join("file-1023"));
+    assert_eq!(app.shell.runtime.results[25].0, req.root.join("file-1050"));
+    transfer_staged_filelist(&mut app, job);
+    assert_eq!(app.shell.indexing.build.live_len(), 3072);
+    assert_eq!(app.shell.indexing.build.filtered_len(), 2047);
+    assert_eq!(
+        app.shell.indexing.build.filtered_entry(2046).path,
+        req.root.join("file-3071")
+    );
+    assert!(!mailbox.assembling());
+
+    // A long excluded run must not keep cloning batches without bound.
+    let hidden = rows(0, usize::MAX);
+    let mut sparse = Assembly::start(&mailbox, &worker, &hidden, 131_072, || true)
+        .unwrap()
+        .unwrap();
+    for n in 2..=4 {
+        let batch = worker.prepare(&hidden, || true).unwrap().unwrap();
+        assert_eq!(sparse.append(batch, hidden.clone()).unwrap(), n == 4);
+    }
 }
 
 #[test]
@@ -131,7 +218,8 @@ fn tc_151_prepared_filelist_assembly_declines_a_new_policy_without_losing_raw_ro
     app.shell.ui.ignore_list_enabled = false;
     app.poll_index_response();
     assert!(job.stop_requested());
-    let rows = job.finish(|| true).unwrap().unwrap();
+    let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    assert_eq!(sent, 1024);
     assert_eq!(rows.len(), 1027);
     assert_eq!(rows[1024].path, req.root.join("hidden"));
     assert_eq!(app.shell.indexing.build.live_len(), 1024);
@@ -144,7 +232,8 @@ fn tc_151_prepared_filelist_assembly_stops_on_demotion_and_does_not_publish_to_a
     app.create_new_tab();
     assert_ne!(app.current_tab_id(), Some(req.tab_id));
     assert!(job.stop_requested());
-    let rows = job.finish(|| true).unwrap().unwrap();
+    let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    assert_eq!(sent, 1024);
     assert_eq!(rows[1025].path, req.root.join("needle"));
     assert!(!mailbox.assembling());
     assert_ne!(entries_count_from_status(&app.status_line_text()), 1027);
@@ -191,7 +280,8 @@ fn transfer_staged_filelist(app: &mut FlistWalkerApp, job: Assembly) {
 fn tc_151_prepared_filelist_assembly_waits_for_the_reported_prefix_on_replay() {
     let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-replay");
     mailbox.decline_assembly();
-    let rows = job.finish(|| true).unwrap().unwrap();
+    let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    assert_eq!(sent, 1024);
     app.shell.runtime.query_state.query = "needle".into();
     app.update_results();
     assert!(
@@ -199,7 +289,7 @@ fn tc_151_prepared_filelist_assembly_waits_for_the_reported_prefix_on_replay() {
         "replay has not reached the reported rows yet"
     );
     assert!(!app.row_activation_enabled());
-    for (index, row) in rows.into_iter().enumerate().skip(1024) {
+    for (index, row) in rows.into_iter().enumerate().skip(sent) {
         mailbox
             .try_publish(IndexResponse::Batch {
                 request_id: req.request_id,

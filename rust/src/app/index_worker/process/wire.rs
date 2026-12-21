@@ -535,10 +535,12 @@ impl Protocol {
             return Ok(());
         };
         let rows = job.finish(sink)?;
-        let Some(rows) = rows else { return Ok(()) };
+        let Some((rows, sent)) = rows else {
+            return Ok(());
+        };
         // The page is already in the ordinary stream. All staged rows are
         // unprobed FileList records, so their hint codes are reversible.
-        let mut rows = rows.into_iter().skip(MAX_ENTRIES);
+        let mut rows = rows.into_iter().skip(sent);
         loop {
             if !sink.request_is_current() {
                 return Err("superseded".into());

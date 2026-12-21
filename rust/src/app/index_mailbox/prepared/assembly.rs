@@ -1,6 +1,6 @@
-//! The first page continues through the ordinary mailbox. When that page already
-//! covers the viewport, the producer can also build the complete arrays and
-//! publish their actual lengths. Only the producer waits for a transfer.
+//! Send the first page through the ordinary mailbox until the visible
+//! rows cover the viewport. The producer builds the complete arrays and
+//! publishes their actual lengths. Only the producer waits for a transfer.
 use super::*;
 use crate::app::tab_state::TabBuildPayload;
 use crate::app::ResultSortMode;
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 const FIRST: usize = crate::app::index_worker::FILELIST_BATCH_SIZE;
 const MIN_ROWS: usize = 128 * FIRST;
+// Bound the duplicated prefix even when the filter rejects every row.
+const MAX_PAGE_ROWS: usize = 4 * FIRST;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -21,6 +23,7 @@ pub(in crate::app::index_mailbox) struct Offer {
     plan: Arc<FileListPlan>,
     phase: Phase,
     raw: usize,
+    sent: usize,
     reported: usize,
     visible: usize,
     ready: Option<Box<TabBuildPayload>>,
@@ -29,6 +32,7 @@ pub(in crate::app::index_mailbox) struct Offer {
 pub(in crate::app) struct Assembly {
     mailbox: Arc<IndexResponseMailbox>,
     build: Box<TabBuildPayload>,
+    page_limit: usize,
 }
 
 // Only the producer owns the job, including while it awaits a handoff.
@@ -71,14 +75,11 @@ impl Assembly {
         let Some(batch) = builder.prepare(entries, current)? else {
             return Ok(None);
         };
-        let visible = if batch.plan.needs_candidates() {
-            batch.visible.len()
+        let (visible, page_limit) = if batch.plan.needs_candidates() {
+            (batch.visible.len(), limit)
         } else {
-            FIRST
+            (FIRST, 0)
         };
-        if visible < limit {
-            return Ok(None);
-        }
         let mut build = Box::<TabBuildPayload>::default();
         if build.index.entries.try_reserve_exact(rows).is_err() {
             return Ok(None);
@@ -95,6 +96,7 @@ impl Assembly {
             plan: builder.plan.clone(),
             phase: Phase::Building,
             raw: FIRST,
+            sent: FIRST,
             reported: FIRST,
             visible,
             ready: None,
@@ -102,7 +104,12 @@ impl Assembly {
         Ok(Some(Self {
             mailbox: mailbox.clone(),
             build,
+            page_limit,
         }))
+    }
+
+    pub(in crate::app) fn needs_page(&self) -> bool {
+        self.build.filtered_len() < self.page_limit
     }
 
     // A plain unfiltered stream only moves the decoded paths.
@@ -124,6 +131,7 @@ impl Assembly {
         entries: Vec<IndexEntry>,
     ) -> Result<bool, ()> {
         let mailbox = &self.mailbox;
+        let extend_page = self.needs_page();
         let track = batch.plan.needs_candidates();
         batch.append_rows(&mut self.build, track, entries);
         let mut state = mailbox.state.lock().map_err(|_| ())?;
@@ -138,6 +146,13 @@ impl Assembly {
             offer.raw
         };
         let requested = offer.phase != Phase::Building;
+        if extend_page {
+            // These rows also go straight to the ordinary mailbox. Do
+            // not report the new count until the GUI has consumed them.
+            offer.sent = offer.raw;
+            offer.reported = offer.raw;
+            return Ok(requested || (offer.sent >= MAX_PAGE_ROWS && self.needs_page()));
+        }
         let wake = state.take_repaint();
         drop(state);
         if let Some(ctx) = wake {
@@ -151,7 +166,7 @@ impl Assembly {
     pub(in crate::app) fn finish(
         mut self,
         current: impl Fn() -> bool,
-    ) -> Result<Option<Vec<Entry>>, ()> {
+    ) -> Result<Option<(Vec<Entry>, usize)>, ()> {
         let mailbox = &self.mailbox;
         let mut state = mailbox.state.lock().map_err(|_| ())?;
         let offer = state.assembly.as_mut().ok_or(())?;
@@ -178,7 +193,7 @@ impl Assembly {
             if offer.phase == Phase::Declined || start.elapsed() >= Duration::from_millis(100) {
                 offer.phase = Phase::Declined;
                 let build = offer.ready.as_mut().ok_or(())?;
-                return Ok(Some(std::mem::take(&mut build.index.entries)));
+                return Ok(Some((std::mem::take(&mut build.index.entries), offer.sent)));
             }
             // Same bounded cancellation check as a full mailbox.
             drop(
@@ -328,12 +343,12 @@ impl FlistWalkerApp {
         };
         let index = &self.shell.indexing;
         let build = &index.build;
-        if build.live_len() == 0 {
+        if build.live_len() < offer.sent {
             return;
         }
         let track = offer.plan.needs_candidates();
         if !offer.plan.compatible(self)
-            || build.live_len() != FIRST
+            || build.live_len() != offer.sent
             || build.search_prefix_in_use()
             || !build.prefix().is_empty()
             || build.filtered_prefix.is_some()
@@ -360,7 +375,7 @@ impl FlistWalkerApp {
             );
             offer.phase = Phase::Accepted;
             #[cfg(test)]
-            mailbox.update_perf(|p| p.entries_emitted += offer.raw - FIRST);
+            mailbox.update_perf(|p| p.entries_emitted += offer.raw - offer.sent);
             build.assembled_count = None;
             drop(state);
             mailbox.space_available.notify_one();
