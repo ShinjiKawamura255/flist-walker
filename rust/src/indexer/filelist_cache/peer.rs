@@ -104,10 +104,7 @@ impl Cache {
         let mut ascii = Sha256::new();
         let mut japanese = Sha256::new();
         let mut line = String::new();
-        let mut rows = hit
-            .ranges
-            .iter()
-            .map(|r| &hit.text[r.start as usize..r.end as usize]);
+        let mut rows = hit.raw_rows_from(0);
         let mut seen = std::collections::HashSet::new();
         for frame in blocks {
             if cancel() {

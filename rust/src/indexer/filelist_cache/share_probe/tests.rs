@@ -204,6 +204,26 @@ fn speculative_decoder_failure_is_contained_and_the_next_read_can_retry() -> Res
 }
 
 #[test]
+fn tc_237_sparse_directory_probe_retains_only_selected_path_storage() -> Result<()> {
+    with_list("share-sparse-paths", |_, list, source| {
+        seed(&list, source.as_bytes())?;
+        let (data, hit) = candidate(
+            &mut Source::open(&list)?,
+            Mode::Directory,
+            Some("改訂"),
+            &|| false,
+        )?;
+        let hit = hit.context("expected a sparse cache hit")?;
+        assert_eq!(data.len(), source.len());
+        assert_eq!(hit.row_count(), 1);
+        let block = &hit.blocks[0];
+        assert!(block.text.capacity() < BLOCK_BYTES / 2);
+        assert!(block.offsets.capacity() < BLOCK / 2);
+        Ok(())
+    })
+}
+
+#[test]
 fn directory_only_uses_verified_text_and_never_reads_a_path_frame() -> Result<()> {
     with_list("share-index-only", |_, list, source| {
         seed(&list, source.as_bytes())?;
