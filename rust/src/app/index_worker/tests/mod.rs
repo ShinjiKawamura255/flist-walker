@@ -2934,3 +2934,91 @@ fn tc_235_cache_capacity_reaches_the_projected_request_sink() {
     });
     std::fs::remove_dir_all(top).unwrap();
 }
+
+#[test]
+fn tc_235_cached_direct_writer_gets_only_flat_unlimited_roots_and_never_retries_an_error() {
+    use std::cell::Cell;
+    #[derive(Default)]
+    struct Capture {
+        announced: Cell<usize>,
+        flat: Cell<usize>,
+        ordinary: Cell<usize>,
+        fail: bool,
+    }
+    impl IndexResponseSink for Capture {
+        fn cache_capacity(&self, rows: usize) -> Result<(), ()> {
+            assert_eq!(self.announced.replace(rows), 0);
+            Ok(())
+        }
+        fn try_flat_cache(
+            &self,
+            cache: &crate::indexer::CachedFileList,
+            canceled: &dyn Fn() -> bool,
+        ) -> Result<bool, ()> {
+            assert!(!canceled());
+            assert_eq!(cache.row_count(), self.announced.get());
+            assert_eq!(self.flat.replace(cache.row_count()), 0);
+            if self.fail {
+                Err(())
+            } else {
+                Ok(true)
+            }
+        }
+        fn send(&self, message: IndexResponse) -> Result<(), ()> {
+            if let IndexResponse::Batch { entries, .. } = message {
+                self.ordinary.set(self.ordinary.get() + entries.len());
+            }
+            Ok(())
+        }
+    }
+    let temp = test_root("wire-cache");
+    let root = temp.join("data");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let mut paths: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("folder/sample-{i:06}.txt")))
+        .collect();
+    crate::indexer::with_test_filelist_cache(&temp.join("private"), || {
+        for nested in [false, true] {
+            if nested {
+                paths.push(root.join("child/FileList.txt"));
+            }
+            crate::indexer::write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+            for (limited, fail) in [(true, false), (false, false), (false, true)] {
+                let req = IndexRequest {
+                    request_id: 1,
+                    tab_id: 1,
+                    root: root.clone(),
+                    use_filelist: true,
+                    include_files: true,
+                    include_dirs: true,
+                    max_depth: if limited {
+                        MaxDepth::limited(3).unwrap()
+                    } else {
+                        MaxDepth::unlimited()
+                    },
+                    follow_links: false,
+                    complete_walker_snapshot: false,
+                };
+                let sink = Capture {
+                    fail,
+                    ..Default::default()
+                };
+                let result = build_index_request(
+                    &sink,
+                    &req,
+                    false,
+                    false,
+                    &AtomicBool::new(false),
+                    &Mutex::new(HashMap::from([(1, 1)])),
+                    &Path::to_path_buf,
+                );
+                let flat = !nested && !limited;
+                assert_eq!(sink.flat.get(), if flat { paths.len() } else { 0 });
+                assert_eq!(sink.ordinary.get(), if flat { 0 } else { paths.len() });
+                assert_eq!(result.is_err(), flat && fail);
+            }
+        }
+    });
+    std::fs::remove_dir_all(temp).unwrap();
+}

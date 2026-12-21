@@ -292,7 +292,7 @@ pub(super) fn read_hierarchy<C: Fn() -> bool>(
         root,
         &mut selection,
         max_depth,
-        batch_query,
+        batch_query.map(Projection::Query),
         &should_cancel,
         |row| row.collect_into(&mut entries),
     )? {
@@ -817,6 +817,18 @@ impl FileListRow {
     }
 }
 
+pub(crate) struct GuiRoot<'a> {
+    pub(crate) requested: &'a Path,
+    // Only a validated flat root may be sent directly. A declined offer
+    // hasn't written any rows. A failed write must never be replayed.
+    pub(crate) try_send: &'a dyn Fn(&super::CachedFileList) -> Result<bool>,
+}
+
+pub(super) enum Projection<'a> {
+    Query(&'a str),
+    Gui(GuiRoot<'a>),
+}
+
 pub(crate) struct FileListSelection {
     pub(super) kinds: (bool, bool),
     pub(super) header: Option<Vec<u8>>,
@@ -824,7 +836,6 @@ pub(crate) struct FileListSelection {
     required: Option<String>,
     folder_references: Option<Vec<PathBuf>>,
     report_capacity: bool,
-    cache_root: Option<PathBuf>,
 }
 
 impl FileListSelection {
@@ -850,7 +861,7 @@ impl FileListSelection {
     pub(crate) fn stream_gui_root(
         filelist_path: &Path,
         root: &Path,
-        requested: Option<&Path>,
+        gui: Option<GuiRoot<'_>>,
         kinds: (bool, bool),
         max_depth: MaxDepth,
         should_cancel: impl Fn() -> bool,
@@ -858,13 +869,12 @@ impl FileListSelection {
     ) -> Result<Self> {
         let mut selection = Self::hierarchy(kinds);
         selection.report_capacity = true;
-        selection.cache_root = requested.map(Path::to_owned);
         read_stream(
             filelist_path,
             root,
             &mut selection,
             max_depth,
-            None,
+            gui.map(Projection::Gui),
             should_cancel,
             on_entry,
         )?;
@@ -898,7 +908,6 @@ impl FileListSelection {
             managed_child: false,
             folder_references: None,
             report_capacity: false,
-            cache_root: None,
         }
     }
 
@@ -1000,11 +1009,16 @@ pub(super) fn read_stream(
     root: &Path,
     selection: &mut FileListSelection,
     max_depth: MaxDepth,
-    batch_query: Option<&str>,
+    target: Option<Projection<'_>>,
     should_cancel: impl Fn() -> bool,
     mut on_entry: impl FnMut(FileListRow),
 ) -> Result<Option<usize>> {
     use super::filelist_cache::{lookup, Lookup};
+    let (batch_query, gui) = match target {
+        Some(Projection::Query(query)) => (Some(query), None),
+        Some(Projection::Gui(gui)) => (None, Some(gui)),
+        None => (None, None),
+    };
     let both = selection.kinds == (true, true);
     selection.required = if both {
         None
@@ -1034,17 +1048,23 @@ pub(super) fn read_stream(
                     // Validated cache rows are nonempty, normalized descendants.
                     // Only a flat root can bypass physical paths: a child list
                     // would need the original namespace for hierarchy discovery.
-                    let direct = selection.cache_root.as_deref().filter(|requested| {
+                    let direct = gui.filter(|delivery| {
                         base.as_os_str() == root.as_os_str()
-                            && requested.is_absolute()
+                            && delivery.requested.is_absolute()
                             && !hit.has_child_candidate
                     });
                     on_entry(FileListRow::CacheCapacity {
                         rows: hit.row_count(),
                         projected: direct.is_some(),
                     });
-                    if let Some(requested) = direct {
-                        for (path, hint) in hit.rows(requested) {
+                    if let Some(delivery) = direct {
+                        if (delivery.try_send)(&hit)? {
+                            if should_cancel() {
+                                anyhow::bail!("superseded");
+                            }
+                            return Ok(Some(hit.row_count()));
+                        }
+                        for (path, hint) in hit.rows(delivery.requested) {
                             if should_cancel() {
                                 anyhow::bail!("superseded");
                             }

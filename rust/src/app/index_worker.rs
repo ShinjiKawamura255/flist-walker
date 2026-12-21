@@ -52,6 +52,14 @@ pub(crate) mod process;
 mod root_projection;
 
 trait IndexResponseSink {
+    fn try_flat_cache(
+        &self,
+        _cache: &crate::indexer::CachedFileList,
+        _canceled: &dyn Fn() -> bool,
+    ) -> Result<bool, ()> {
+        Ok(false)
+    }
+
     fn cache_capacity(&self, _rows: usize) -> Result<(), ()> {
         Ok(())
     }
@@ -695,7 +703,13 @@ fn stream_filelist_index(
     let selection = FileListSelection::stream_gui_root(
         &filelist,
         root,
-        Some(&req.root),
+        Some(crate::indexer::GuiRoot {
+            requested: &req.root,
+            try_send: &|cache| {
+                sink.try_flat_cache(cache, &should_cancel)
+                    .map_err(|_| anyhow::anyhow!("index receiver closed"))
+            },
+        }),
         kinds,
         req.max_depth,
         should_cancel,

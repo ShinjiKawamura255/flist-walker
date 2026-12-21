@@ -114,6 +114,77 @@ impl<W: Write> ChildWriter<W> {
         Ok(true)
     }
 
+    // Skip both the per-row PathBuf allocation and the second root scan.
+    // No bytes are published before the whole run passes the size guard.
+    pub(in super::super) fn try_write_flat_cache(
+        &mut self,
+        root: &std::path::Path,
+        cache: &crate::indexer::CachedFileList,
+        utf8_entries: bool,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<bool, ()> {
+        use crate::indexer::HierarchyEntry;
+        let count = cache.row_count();
+        if count < MAX_ENTRIES
+            || count != self.prefix_rows
+            || !root.is_absolute()
+            || (cfg!(windows) && root.to_str().is_none())
+        {
+            return Ok(false);
+        }
+        let prefix = root.as_os_str().as_encoded_bytes();
+        // Match Hit::paths, including an existing separator or a Windows
+        // verbatim prefix. Fall back if a join changes the requested root.
+        let joined = root.join("x");
+        let Some(base) = joined.as_os_str().as_encoded_bytes().strip_suffix(b"x") else {
+            return Ok(false);
+        };
+        let Some(separator) = base.strip_prefix(prefix) else {
+            return Ok(false);
+        };
+        let Some(limit) = (MAX_DATA / MAX_ENTRIES - RECORD).checked_sub(base.len()) else {
+            return Ok(false);
+        };
+        if !cache.fits_relative_limit(limit, canceled)? {
+            return Ok(false);
+        }
+        let direct = count - count % MAX_ENTRIES;
+        let mut data = vec![0; HEADER];
+        data[..4].copy_from_slice(PREFIX_MAGIC);
+        data.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+        data.extend_from_slice(prefix);
+        let header = data.len();
+        let mut n = 0;
+        for (relative, hint) in cache.relative_rows().take(direct) {
+            if canceled() {
+                return Err(());
+            }
+            data.extend_from_slice(&((separator.len() + relative.len()) as u32).to_le_bytes());
+            data.extend_from_slice(&[hint.map_or(0, Entry::kind_code), 0]);
+            data.extend_from_slice(separator);
+            data.extend_from_slice(relative.as_bytes());
+            n += 1;
+            if n == MAX_ENTRIES {
+                self.prefix_rows -= n;
+                self.write_binary_frame(&mut data, n, false)?;
+                data.truncate(header);
+                n = 0;
+            }
+        }
+        // Keep the ordinary encoding rules for the final partial frame.
+        if direct < count {
+            let mut remaining = Vec::with_capacity(count - direct);
+            for (path, hint) in cache.rows_from(root, direct) {
+                if canceled() {
+                    return Err(());
+                }
+                remaining.push(IndexEntry::from_filelist(path, hint));
+            }
+            self.write_binary_batch(remaining, false, utf8_entries, root)?;
+        }
+        Ok(true)
+    }
+
     fn write_binary_frame(
         &mut self,
         data: &mut [u8],
@@ -266,6 +337,99 @@ mod tests {
     use crate::app::index_worker::process::Decoder;
     use crate::entry::EntryKind;
     use std::path::PathBuf;
+
+    #[test]
+    fn tc_235_cached_direct_writer_matches_original_frames_and_native_spelling() {
+        use crate::indexer::{CachedFileList, HierarchyEntry};
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let volume = base.ancestors().last().unwrap().to_owned();
+        let long = base.join("cached-資料-folder");
+        for root in [volume, long.clone(), long.join("")] {
+            for (tail, portable) in [
+                (0, false),
+                (1, true),
+                (31, false),
+                (32, true),
+                (1023, false),
+            ] {
+                let rows = MAX_ENTRIES * 2 + tail;
+                let hit = CachedFileList::test_rows(
+                    (0..rows).map(|i| {
+                        let dir = if portable { "other/dir" } else { "dir" };
+                        (format!("{dir}/日本語-𠮷-{i}.txt"), (i % 6) as u8)
+                    }),
+                    portable,
+                );
+                let writer = || {
+                    let mut w = ChildWriter::new(Vec::new(), 1, 2);
+                    w.write_cache_capacity(rows, true).unwrap();
+                    w
+                };
+                let mut expected = writer();
+                let entries: Vec<_> = hit
+                    .rows_from(&root, 0)
+                    .map(|(path, k)| IndexEntry::from_filelist(path, k))
+                    .collect();
+                for chunk in entries.chunks(MAX_ENTRIES) {
+                    expected
+                        .write_binary_batch(chunk.to_vec(), false, true, &root)
+                        .unwrap();
+                }
+                let mut actual = writer();
+                assert!(actual
+                    .try_write_flat_cache(&root, &hit, true, &|| false)
+                    .unwrap());
+                assert_eq!(actual.prefix_rows, 0);
+                assert_eq!(actual.sequence, expected.sequence);
+                assert!(
+                    actual.output == expected.output,
+                    "root={root:?} tail={tail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tc_235_cached_direct_writer_declines_before_output_and_stops_on_cancel() {
+        use crate::indexer::CachedFileList;
+        let root = std::env::temp_dir().join("direct-flat-cache");
+        let n = MAX_ENTRIES * 3;
+        let fixture = |last| {
+            CachedFileList::test_rows(
+                (0..n).map(|i| {
+                    (
+                        "n".repeat(if i + 1 == n { last } else { 3 }) + &i.to_string(),
+                        0,
+                    )
+                }),
+                false,
+            )
+        };
+        let hit = fixture(3);
+        let mut w = ChildWriter::new(Vec::new(), 1, 2);
+        assert!(!w
+            .try_write_flat_cache(&root, &hit, true, &|| false)
+            .unwrap());
+        w.write_cache_capacity(n, true).unwrap();
+        let len = w.output.len();
+        assert!(!w
+            .try_write_flat_cache(&root, &fixture(1024), true, &|| false)
+            .unwrap());
+        assert_eq!(w.output.len(), len);
+        assert_eq!(w.prefix_rows, n);
+        assert!(w.try_write_flat_cache(&root, &hit, true, &|| true).is_err());
+        assert_eq!(w.output.len(), len);
+        let calls = std::cell::Cell::new(0);
+        assert!(w
+            .try_write_flat_cache(&root, &hit, true, &|| {
+                let k = calls.get() + 1;
+                calls.set(k);
+                k > MAX_ENTRIES + 10
+            })
+            .is_err());
+        assert_eq!(w.prefix_rows, n - MAX_ENTRIES);
+        assert!(w.output.len() > len);
+    }
 
     fn file(path: impl Into<PathBuf>) -> IndexEntry {
         IndexEntry {
