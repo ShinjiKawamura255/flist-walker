@@ -6,6 +6,7 @@ use crate::runtime_config::RuntimeConfig;
 use serde::{Deserialize, Serialize};
 
 mod binary;
+mod preparation;
 
 pub(super) const READ_SLICE: usize = 16 * 1024;
 pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -498,7 +499,7 @@ pub(super) struct Protocol {
     data_started: bool,
     cache_remaining: usize,
     pending_cache: Vec<IndexEntry>,
-    assembly: Option<Assembly>,
+    assembly: Option<preparation::Stream>,
     saturated_stream: bool,
     terminal: bool,
     snapshot: bool,
@@ -533,9 +534,7 @@ impl Protocol {
         let Some(job) = self.assembly.take() else {
             return Ok(());
         };
-        let rows = job
-            .finish(|| sink.request_is_current())
-            .map_err(|_| "superseded")?;
+        let rows = job.finish(sink)?;
         let Some(rows) = rows else { return Ok(()) };
         // The page is already in the ordinary stream. All staged rows are
         // unprobed FileList records, so their hint codes are reversible.
@@ -567,8 +566,10 @@ impl Protocol {
         }
     }
     pub(super) fn flush_cache(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
-        if self.assembly.as_ref().is_some_and(Assembly::stop_requested) {
-            self.finish_assembly(sink)?;
+        if let Some(stream) = &mut self.assembly {
+            if stream.flush(sink)? {
+                self.finish_assembly(sink)?;
+            }
         }
         self.saturated_stream = false;
         if !self.pending_cache.is_empty() {
@@ -765,7 +766,9 @@ impl Protocol {
                 let pair = can_hold && self.pending_cache.is_empty();
                 let mut rows = std::mem::take(&mut self.pending_cache);
                 rows.reserve_exact(
-                    if pair || (self.saturated_stream && rows.len() == 2 * MAX_ENTRIES) {
+                    if (pair && self.assembly.is_none())
+                        || (self.saturated_stream && rows.len() == 2 * MAX_ENTRIES)
+                    {
                         2 * MAX_ENTRIES
                     } else {
                         entries.len()
@@ -783,23 +786,22 @@ impl Protocol {
                             self.cache_remaining + rows.len(),
                             || sink.request_is_current(),
                         )
-                        .map_err(|_| "superseded")?;
+                        .map_err(|_| "superseded")?
+                        .map(|job| preparation::Stream::new(job, sink));
                     }
-                } else if self.assembly.is_some() {
-                    let prepared = sink
-                        .filelist
-                        .get()
-                        .ok_or("missing FileList worker")?
-                        .prepare(&rows, || sink.request_is_current())
-                        .map_err(|_| "superseded")?;
-                    if let (Some(stage), Some(batch)) = (&mut self.assembly, prepared) {
-                        let requested = stage.append(batch, rows).map_err(|_| "superseded")?;
-                        if requested || self.cache_remaining == 0 {
-                            self.finish_assembly(sink)?;
+                } else if let Some(stream) = &mut self.assembly {
+                    match stream.append(rows, sink)? {
+                        preparation::Append::Staged { stop } => {
+                            if stop || self.cache_remaining == 0 {
+                                self.finish_assembly(sink)?;
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
+                        preparation::Append::Unprepared(unprepared) => {
+                            self.finish_assembly(sink)?;
+                            rows = unprepared;
+                        }
                     }
-                    self.finish_assembly(sink)?;
                 }
                 let hold_short = self.saturated_stream && can_hold && rows.len() < 4 * MAX_ENTRIES;
                 let hold_pair = !self.saturated_stream

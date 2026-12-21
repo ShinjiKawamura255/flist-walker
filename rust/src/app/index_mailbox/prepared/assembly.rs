@@ -105,6 +105,11 @@ impl Assembly {
         }))
     }
 
+    // A plain unfiltered stream only moves the decoded paths.
+    pub(in crate::app) fn has_preparation_work(&self) -> bool {
+        self.build.filtered_len() != 0 || self.build.entry_kind_cache.hints.len() >= FIRST / 2
+    }
+
     pub(in crate::app) fn stop_requested(&self) -> bool {
         self.mailbox.state.lock().is_ok_and(|s| {
             s.assembly
@@ -204,6 +209,12 @@ impl IndexResponseMailbox {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn assembly_progress_for_test(&self) -> Option<(usize, usize)> {
+        let state = self.state.lock().ok()?;
+        state.assembly.as_ref().map(|a| (a.raw, a.visible))
     }
 
     #[cfg(test)]
