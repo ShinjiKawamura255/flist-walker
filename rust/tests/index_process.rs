@@ -208,11 +208,23 @@ fn required_filelist_worker_never_emits_walker_rows() {
 
 #[test]
 fn tc_235_binary_request_streams_native_path_with_control_sequence() {
+    assert_binary_path(false);
+}
+
+#[test]
+fn tc_235_binary_request_can_negotiate_lossless_utf8_paths() {
+    assert_binary_path(true);
+}
+
+fn assert_binary_path(utf8: bool) {
     let root = fixture("binary").canonicalize().unwrap();
     let path = root.join("資料.bin");
     std::fs::write(&path, []).unwrap();
     let mut req = request(10);
     req["binary_entries"] = true.into();
+    if utf8 {
+        req["utf8_entries"] = true.into();
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_flistwalker"))
         .arg("--internal-index-worker-v1")
         .arg(&root)
@@ -229,7 +241,8 @@ fn tc_235_binary_request_streams_native_path_with_control_sequence() {
         let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
         let frame = &bytes[4..4 + len];
         bytes = &bytes[4 + len..];
-        if frame.starts_with(b"FWB1") {
+        let magic = if utf8 { b"FWB2" } else { b"FWB1" };
+        if frame.starts_with(magic) {
             #[cfg(unix)]
             let native = {
                 use std::os::unix::ffi::OsStrExt;
@@ -244,7 +257,13 @@ fn tc_235_binary_request_streams_native_path_with_control_sequence() {
                     .collect::<Vec<_>>()
             };
             // Independent golden frame for one Walker file.
-            let mut expected = b"FWB1\0".to_vec();
+            let native = if utf8 {
+                path.to_str().unwrap().as_bytes().to_vec()
+            } else {
+                native
+            };
+            let mut expected = magic.to_vec();
+            expected.push(0);
             expected.extend(41u64.to_le_bytes());
             expected.extend(7u64.to_le_bytes());
             expected.extend(sequence.to_le_bytes());

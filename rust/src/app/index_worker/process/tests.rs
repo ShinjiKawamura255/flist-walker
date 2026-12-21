@@ -34,6 +34,7 @@ fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
     Arc::get_mut(&mut sink.mailbox).unwrap().require_filelist = true;
     let captured = Request::capture(&req, &sink.mailbox);
     assert!(captured.binary_entries);
+    assert_eq!(captured.utf8_entries, cfg!(windows));
     let snapshot = serde_json::to_string(&captured).unwrap();
     assert!(
         serde_json::from_str::<Request>(&snapshot)
@@ -639,7 +640,7 @@ fn tc_235_large_replace_all_splits_by_bytes_without_reordering() {
         };
         for entry in entries {
             assert_eq!(
-                entry.path.decode().unwrap(),
+                entry.decode().unwrap().path,
                 PathBuf::from(format!("{prefix}{count}"))
             );
             count += 1;
