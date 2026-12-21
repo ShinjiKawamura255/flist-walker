@@ -400,6 +400,9 @@ impl CompiledIgnoreTerms {
         self.unavailable
             || (!self.terms.is_empty() && self.matches_path(path, scope))
             || self.v2.as_ref().is_some_and(|patterns| {
+                if patterns.misses_literal_names(path, scope.ignore_case) {
+                    return false;
+                }
                 let root = scope.root.unwrap_or_else(|| Path::new(""));
                 patterns.matches(
                     ignore_relative_path(path, root, scratch),
@@ -1648,6 +1651,79 @@ fn tc_155_ignore_borrows_common_paths_and_preserves_display_scope() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_filelist_ignore_skips_normalization_for_literal_name_misses() {
+    let mut rules = crate::ignore_list::IgnoreRules::from(Vec::new());
+    let patterns = crate::ignore_list::Patterns::compile(&[
+        (r"(?:^|/)key\.txt$".into(), false),
+        (r"(?:^|/)S\+1$".into(), false),
+    ])
+    .unwrap()
+    .unwrap();
+    rules.patterns = Some(patterns.clone());
+    let root = Path::new("Root");
+    for ignore_case in [false, true] {
+        let matcher = CompiledIgnoreTerms::from_rules(&rules, ignore_case);
+        let scope = QueryScope {
+            root: Some(root),
+            prefer_relative: true,
+            ignore_case,
+        };
+        let matches = |path: &Path| {
+            matcher.matches_entry_buffered(path, scope, &mut String::new(), || {
+                panic!("file rule requested metadata")
+            })
+        };
+        let before = IGNORE_ROOT_WALKS.get();
+        assert!(!matches(Path::new("Root/src/other.txt")));
+        assert!(!matches(Path::new(r"Root\folder\not-key.txt")));
+        assert_eq!(IGNORE_ROOT_WALKS.get(), before);
+
+        let check = |path: &Path| {
+            let relative = ignore_relative_path(path, root, &mut String::new()).to_owned();
+            assert_eq!(
+                matches(path),
+                patterns.matches(&relative, ignore_case, || false),
+                "{path:?}, {relative:?}, fold={ignore_case}"
+            );
+        };
+        for path in [
+            "Root/key.txt",
+            "Root/KEY.TXT",
+            "Root/key.txt/",
+            "Root/key.txt/.",
+            "Root/key.txt/other",
+            "Root/./key.txt",
+            "Root/S+1",
+            "Root/ſ+1",
+            "Root/Key.txt",
+            "Root/../S+1",
+            "Root/日本語/key.txt",
+            "Root",
+            "",
+            r"mixed/path\key.txt",
+            r"C:key.txt",
+            r"\\?\C:\Root\key.txt",
+            r"\\server\share\key.txt",
+        ] {
+            check(Path::new(path));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            check(Path::new(std::ffi::OsStr::from_bytes(b"Root/\xff/key.txt")));
+            check(Path::new(std::ffi::OsStr::from_bytes(b"Root/\xfe.txt")));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_wide(&[0xd800]);
+            check(&root.join(bad).join("key.txt"));
         }
     }
 }

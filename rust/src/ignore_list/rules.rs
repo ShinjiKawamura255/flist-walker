@@ -31,6 +31,8 @@ pub(crate) enum IgnoreSource {
 
 #[derive(Debug)]
 pub(crate) struct Patterns {
+    // A cheap negative test for small sets of unanchored file names.
+    literal_names: Option<Box<[String]>>,
     sensitive: RegexSet,
     insensitive: RegexSet,
     // Each directory rule emits both a path prefix and a directory-only suffix.
@@ -39,6 +41,31 @@ pub(crate) struct Patterns {
 }
 
 impl Patterns {
+    fn literal_names(lines: &[(String, bool)]) -> Option<Box<[String]>> {
+        // Both the parser and IPC supply regexes. Recognize only the exact
+        // escaping produced by List::add; a wildcard or a directory prefix
+        // must still go through the full matcher.
+        if lines.len() > 8 {
+            return None;
+        }
+        lines
+            .iter()
+            .map(|(s, dir)| {
+                let body = s.strip_prefix("(?:^|/)")?.strip_suffix('$')?;
+                if *dir
+                    || body.is_empty()
+                    || body.len() > 256
+                    || !body.is_ascii()
+                    || body.contains('/')
+                {
+                    return None;
+                }
+                let name = body.replace('\\', "");
+                (regex::escape(&name) == body).then_some(name)
+            })
+            .collect()
+    }
+
     pub(crate) fn compile(lines: &[(String, bool)]) -> Result<Option<Arc<Self>>> {
         if lines.is_empty() {
             return Ok(None);
@@ -51,6 +78,7 @@ impl Patterns {
                 .context("Ignore List patterns exceed the matcher limit")
         };
         Ok(Some(Arc::new(Self {
+            literal_names: Self::literal_names(lines),
             sensitive: compile(false)?,
             insensitive: compile(true)?,
             has_directories: lines.iter().any(|(_, dir)| *dir),
@@ -73,6 +101,34 @@ impl Patterns {
             return true;
         }
         set.matches(path).iter().any(|i| !self.directory_only[i]) || is_dir()
+    }
+
+    pub(crate) fn misses_literal_names(&self, path: &Path, fold: bool) -> bool {
+        let Some(names) = &self.literal_names else {
+            return false;
+        };
+        // Relativizing can remove the entire name, but cannot introduce a
+        // match for a different final component. Leave trailing separators,
+        // dot components, Unicode folding and namespace rewrites to display.
+        let raw = path.as_os_str().as_encoded_bytes();
+        let leaf = raw
+            .rsplit(|c| matches!(c, b'/' | b'\\'))
+            .next()
+            .unwrap_or_default();
+        if leaf.is_empty() || matches!(leaf, b"." | b"..") || !leaf.is_ascii() {
+            return false;
+        }
+        #[cfg(windows)]
+        if leaf.contains(&b':') || raw.strip_prefix(br"\\?\").unwrap_or(raw).contains(&b'?') {
+            return false;
+        }
+        !names.iter().any(|name| {
+            if fold {
+                leaf.eq_ignore_ascii_case(name.as_bytes())
+            } else {
+                leaf == name.as_bytes()
+            }
+        })
     }
 
     pub(crate) fn has_directories(&self) -> bool {
@@ -438,6 +494,53 @@ mod wire_patterns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_literal_name_prefilter_requires_the_entire_pattern_set() {
+        let build = |input: &str| {
+            let list = List::parse(input, true).unwrap();
+            Patterns::compile(&list.patterns).unwrap().unwrap()
+        };
+        for rule in [
+            "*.log",
+            "a?",
+            "a/b",
+            "a/",
+            "/a",
+            "資料",
+            "a\nb\nc\nd\ne\nf\ng\nh",
+        ] {
+            let patterns = build(&format!("plain\n{rule}"));
+            assert!(
+                !patterns.misses_literal_names(Path::new("dir/other"), true),
+                "{rule}"
+            );
+        }
+        let patterns = build("key.txt\n\"a?\"\n\"a*\"\nS+1");
+        for name in [
+            "key.txt",
+            "a?",
+            "a*",
+            "S+1",
+            "KEY.TXT",
+            "ſ+1",
+            "Key.txt",
+            ".",
+            "..",
+            "",
+        ] {
+            let path = Path::new("dir").join(name);
+            assert!(!patterns.misses_literal_names(&path, true), "{name}");
+        }
+        assert!(patterns.misses_literal_names(Path::new("dir/other"), true));
+        assert!(patterns.misses_literal_names(Path::new("dir/KEY.TXT"), false));
+        // An escaped regular expression received over IPC need not have
+        // been emitted by the local list parser.
+        let custom = Patterns::compile(&[(r"(?:^|/)k.y$".into(), false)])
+            .unwrap()
+            .unwrap();
+        assert!(!custom.misses_literal_names(Path::new("dir/key"), true));
+    }
 
     #[test]
     fn v2_names_are_exact_and_directory_tests_are_lazy() {
