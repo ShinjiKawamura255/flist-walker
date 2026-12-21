@@ -283,7 +283,7 @@ pub struct CompiledIgnoreTerms {
 // Path::strip_prefix compares each root component. An exact textual
 // directory prefix can skip that walk for ordinary descendants. Let Path
 // handle dot components and redundant separators at the suffix boundaries.
-fn exact_ignore_child<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
+fn exact_relative_child<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
     let base = root.to_str()?;
     let text = path.to_str()?;
     #[cfg(windows)]
@@ -314,26 +314,26 @@ fn exact_ignore_child<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
     Some(tail)
 }
 
+#[cfg(windows)]
+fn display_input(path: &Path) -> Option<&Path> {
+    let raw = path.to_str()?;
+    let text = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if text.contains(r"\\?\")
+        || text
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
+    {
+        return None;
+    }
+    Some(Path::new(text))
+}
+
 // Borrow ordinary paths. Windows display normalization removes extended
 // prefixes before relativizing. UNC, embedded prefixes and lossy text use
 // the display implementation so ignore rules see exactly the same spelling.
 fn ignore_relative_path<'a>(path: &'a Path, root: &Path, scratch: &'a mut String) -> &'a str {
-    #[cfg(windows)]
-    fn display_input(path: &Path) -> Option<&Path> {
-        let raw = path.to_str()?;
-        let text = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-        if text.contains(r"\\?\")
-            || text
-                .get(..4)
-                .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
-        {
-            return None;
-        }
-        Some(Path::new(text))
-    }
-
     scratch.clear();
-    let Some(relative) = exact_ignore_child(path, root).or_else(|| {
+    let Some(relative) = exact_relative_child(path, root).or_else(|| {
         #[cfg(test)]
         IGNORE_ROOT_WALKS.set(IGNORE_ROOT_WALKS.get() + 1);
         #[cfg(windows)]
@@ -634,6 +634,54 @@ impl CompiledQuery {
         matches_compiled_query(self, text).then(|| score_entry(matcher, self, text))
     }
 
+    // For an ordinary path, the displayed basename is the exact suffix of
+    // the visible text. Fold ASCII case once for both fields, keeping the
+    // originals for inline regex flags. Other spellings use full display
+    // normalization below.
+    fn borrowed_rank_text<'a>(
+        &self,
+        path: &'a Path,
+        root: Option<&Path>,
+        prefer_relative: bool,
+        scratch: &'a mut [u8],
+        overflow: &'a mut String,
+    ) -> Option<MatchText<'a>> {
+        #[cfg(windows)]
+        let path = display_input(path)?;
+        let original_full = if let Some(root) = root.filter(|_| prefer_relative) {
+            #[cfg(windows)]
+            let root = display_input(root)?;
+            exact_relative_child(path, root)
+                .or_else(|| path.strip_prefix(root).unwrap_or(path).to_str())?
+        } else {
+            path.to_str()?
+        };
+        let original_name = path.file_name()?.to_str()?;
+        if !original_full.ends_with(original_name)
+            || (self.fold_kana && has_kana_mark(original_full))
+        {
+            return None;
+        }
+        let full = if !self.ignore_case {
+            original_full
+        } else if let Some(bytes) = scratch.get_mut(..original_full.len()) {
+            bytes.copy_from_slice(original_full.as_bytes());
+            bytes.make_ascii_lowercase();
+            std::str::from_utf8(bytes).ok()?
+        } else {
+            // A long display path still needs just one case-folded copy.
+            *overflow = original_full.to_ascii_lowercase();
+            overflow.as_str()
+        };
+        Some(MatchText {
+            name: &full[full.len() - original_name.len()..],
+            full,
+            original_name,
+            original_full,
+            prepared: None,
+        })
+    }
+
     pub(crate) fn rank_path_with_matcher(
         &self,
         path: &Path,
@@ -644,6 +692,15 @@ impl CompiledQuery {
         resolve_is_dir: impl FnOnce() -> bool,
     ) -> Option<f64> {
         if self.rank_projection == RankProjection::NameAndFull {
+            if let Some(text) = self.borrowed_rank_text(
+                path,
+                root,
+                prefer_relative,
+                &mut [0; 256],
+                &mut String::new(),
+            ) {
+                return self.rank_text(text, matcher);
+            }
             let scope = QueryScope {
                 root,
                 prefer_relative,
@@ -1399,6 +1456,92 @@ fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec
         return mapped;
     }
     spans.into_iter().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_rank_borrows_filelist_paths_with_the_same_scores_as_highlighting() {
+    #[cfg(windows)]
+    let root = Path::new(r"D:\Work\Project");
+    #[cfg(not(windows))]
+    let root = Path::new("/Work/Project");
+    let short = root.join("資料").join("Zeta-01.TXT");
+    let long = root.join(format!("{}_Zeta.txt", "表".repeat(120)));
+    let mut paths = vec![
+        short.clone(),
+        root.join("dir/./Zeta-02.TXT"),
+        root.join("テスト/か\u{3099}.txt"),
+        long.clone(),
+        root.join("obj//.hidden"),
+        root.join("."),
+        root.to_owned(),
+        root.with_file_name("Project2").join("Zeta-03.txt"),
+        Path::new(r"\\server\share\Zeta.TXT").to_owned(),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        paths.push(root.join(std::ffi::OsStr::from_bytes(b"Zeta-\xff.txt")));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        paths.push(root.join(std::ffi::OsString::from_wide(&[0xd800, 90])));
+        paths.push(r"\\?\D:\Work\Project\資料\Zeta-01.TXT".into());
+        paths.push(r"\\?\UNC\server\share\Zeta.TXT".into());
+        paths.push(root.join(r"dir\\?\C:\Zeta.txt"));
+    }
+    let matcher = SkimMatcherV2::default();
+    for (query, use_regex) in [
+        ("zeta", false),
+        ("'Zeta !vendor", false),
+        ("^ze|資料", false),
+        ("name:TXT$", false),
+        ("!Zeta", false),
+        ("が", false),
+        (r"name:(?-i:Zeta)-\d+", true),
+        (r"(?-i:Zeta)|資料", true),
+    ] {
+        for ignore_case in [true, false] {
+            let compiled = CompiledQuery::compile(
+                query,
+                QueryOptions {
+                    use_regex,
+                    ignore_case,
+                },
+            )
+            .unwrap();
+            for (root, relative) in [(Some(root), true), (Some(root), false), (None, true)] {
+                for path in &paths {
+                    let candidate =
+                        compiled.prepare_candidate_with_kind(path, root, relative, Some(false));
+                    let expected = compiled
+                        .evaluate(&candidate, EvidenceLevel::WithSpans)
+                        .map(|m| m.score);
+                    let before = OWNED_DISPLAY_COUNT.get();
+                    let score = compiled.rank_path_with_matcher(
+                        path,
+                        root,
+                        relative,
+                        Some(false),
+                        &matcher,
+                        || panic!("no probes"),
+                    );
+                    assert_eq!(
+                        score, expected,
+                        "{query} {ignore_case} {path:?} {root:?} {relative}"
+                    );
+                    if path == &short || path == &long {
+                        assert_eq!(
+                            OWNED_DISPLAY_COUNT.get(),
+                            before,
+                            "borrow the ordinary path"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
