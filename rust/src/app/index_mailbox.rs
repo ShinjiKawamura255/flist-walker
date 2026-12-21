@@ -62,7 +62,7 @@ pub(super) struct IndexPerfObservation {
 
 #[derive(Default)]
 struct MailboxState {
-    repaint_on_publish: Option<eframe::egui::Context>,
+    repaint_on_publish: Option<(eframe::egui::Context, usize)>,
     cache_rows: Option<usize>,
     next_sequence: u64,
     data: VecDeque<SequencedResponse>,
@@ -77,7 +77,11 @@ struct MailboxState {
 
 impl MailboxState {
     fn has_payload(&self) -> bool {
-        !self.data.is_empty()
+        self.ready_for_repaint(1)
+    }
+
+    fn ready_for_repaint(&self, batches: usize) -> bool {
+        self.data.len() >= batches
             || self.started.is_some()
             || self.truncated.is_some()
             || self.terminal.is_some()
@@ -395,16 +399,24 @@ impl IndexResponseMailbox {
 
     // Arm under the publication lock. A refill racing the end of the GUI
     // drain either finds the one-shot wake or is already visible here.
-    pub(super) fn repaint_on_progress(&self, ctx: &eframe::egui::Context) {
+    pub(super) fn repaint_on_progress(&self, ctx: &eframe::egui::Context, streaming: bool) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         if state.closed {
             return;
         }
-        if !state.has_payload() {
-            state.repaint_on_publish = Some(ctx.clone());
+        // Once rows are visible, let the GUI timer group small refills.
+        // Wake early with half the slots still available to the producer.
+        let batches = if streaming {
+            self.data_capacity.div_ceil(2)
         } else {
+            1
+        };
+        if !state.ready_for_repaint(batches) {
+            state.repaint_on_publish = Some((ctx.clone(), batches));
+        } else {
+            state.repaint_on_publish = None;
             drop(state);
             ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
         }
@@ -545,7 +557,11 @@ impl IndexResponseMailbox {
                 state.terminal = Some(sequenced);
             }
         }
-        if let Some(ctx) = state.repaint_on_publish.take() {
+        if let Some((_, batches)) = &state.repaint_on_publish {
+            if !state.ready_for_repaint(*batches) {
+                return Ok(());
+            }
+            let (ctx, _) = state.repaint_on_publish.take().unwrap();
             drop(state);
             ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
         }

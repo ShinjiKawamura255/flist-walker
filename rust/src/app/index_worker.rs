@@ -373,7 +373,7 @@ impl MailboxResponseSink {
 }
 
 fn flush_batch(
-    tx_res: &impl IndexResponseSink,
+    tx_res: &dyn IndexResponseSink,
     request_id: u64,
     buffer: &mut Vec<IndexEntry>,
 ) -> bool {
@@ -620,13 +620,15 @@ fn collect_filelist_entries_with_cancel(
 }
 
 fn stream_filelist_index(
-    tx_res: &impl IndexResponseSink,
+    sink: &impl IndexResponseSink,
     req: &IndexRequest,
     root: &Path,
     filelist: PathBuf,
     shutdown: &AtomicBool,
     latest_request_ids: &Mutex<HashMap<u64, u64>>,
 ) -> std::result::Result<IndexSource, String> {
+    let tx_res = &root_projection::RootProjectionSink::new(sink, root, &req.root);
+    let mut direct: Option<&dyn IndexResponseSink> = None;
     let source = IndexSource::FileList(filelist.clone());
     info!(
         flow = "index",
@@ -670,9 +672,10 @@ fn stream_filelist_index(
                 .and_then(|m| m.get(&req.tab_id).copied())
                 != Some(req.request_id)
     };
-    let selection = FileListSelection::stream_hierarchy_level(
+    let selection = FileListSelection::stream_gui_root(
         &filelist,
         root,
+        Some(&req.root),
         kinds,
         req.max_depth,
         should_cancel,
@@ -680,13 +683,19 @@ fn stream_filelist_index(
             if stream_err.is_some() {
                 return;
             }
-            if let FileListRow::CacheCapacity(rows) = row {
+            if let FileListRow::CacheCapacity { rows, projected } = row {
+                if projected {
+                    direct = Some(sink);
+                }
                 if tx_res.cache_capacity(rows).is_err() {
                     stream_err = Some("index receiver closed".to_string());
                 }
                 return;
             }
-            if !has_nested_filelist_candidate && row.is_nested_candidate(&filelist, root) {
+            if direct.is_none()
+                && !has_nested_filelist_candidate
+                && row.is_nested_candidate(&filelist, root)
+            {
                 has_nested_filelist_candidate = true;
                 if can_reuse_streamed_entries_for_nested {
                     streamed_entries_for_nested = Some(buffer.clone());
@@ -706,7 +715,7 @@ fn stream_filelist_index(
                 if !has_nested_filelist_candidate {
                     can_reuse_streamed_entries_for_nested = false;
                 }
-                if !flush_batch(tx_res, req.request_id, &mut buffer) {
+                if !flush_batch(direct.unwrap_or(tx_res), req.request_id, &mut buffer) {
                     stream_err = Some("index receiver closed".to_string());
                     return;
                 }
@@ -719,7 +728,7 @@ fn stream_filelist_index(
         return Err(err);
     }
 
-    if !flush_batch(tx_res, req.request_id, &mut buffer) {
+    if !flush_batch(direct.unwrap_or(tx_res), req.request_id, &mut buffer) {
         return Err("index receiver closed".to_string());
     }
 
@@ -1082,7 +1091,7 @@ fn build_index_request(
                     &both
                 }else{req};
                 stream_filelist_index(
-                    &root_projection::RootProjectionSink::new(sink, &root, &req.root),
+                    sink,
                     selected,
                     &root,
                     filelist,

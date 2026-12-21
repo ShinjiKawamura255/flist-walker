@@ -3456,3 +3456,78 @@ fn tc_151_filelist_progress_wakes_on_refill_or_ready_batch_at_120_hz() {
         "no spinning while the producer is idle"
     );
 }
+
+#[test]
+fn tc_151_filelist_coalesces_steady_progress_but_wakes_on_pressure_and_terminal() {
+    let (mut app, ctx, wake) = result_repaint_fixture("filelist-cadence");
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.request_index_refresh();
+    let id = rx.try_recv().unwrap().request_id;
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&id].clone();
+    app.shell.indexing.build.index.source =
+        IndexSource::FileList(app.shell.runtime.root.join("FileList.txt"));
+    let publish = || {
+        mailbox
+            .try_publish(IndexResponse::Batch {
+                request_id: id,
+                entries: vec![IndexEntry {
+                    path: PathBuf::from("visible"),
+                    kind: EntryKind::filelist_hint(1).unwrap(),
+                    kind_known: false,
+                }],
+            })
+            .unwrap()
+    };
+    let frame = |app: &mut FlistWalkerApp| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.schedule_frame_repaint(ui.ctx())
+        })
+        .viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+    };
+    publish();
+    app.poll_index_response();
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 1);
+    let delay = frame(&mut app);
+    app.shell.indexing.kind_resolution_in_progress = true;
+    for hz in [60., 240.] {
+        let concurrent = ctx
+            .run_ui(
+                egui::RawInput {
+                    predicted_dt: 1.0 / hz,
+                    ..Default::default()
+                },
+                |ui| app.schedule_frame_repaint(ui.ctx()),
+            )
+            .viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay;
+        assert_eq!(concurrent, std::time::Duration::from_millis(8), "{hz} Hz");
+    }
+    app.shell.indexing.kind_resolution_in_progress = false;
+    assert!(
+        !delay.is_zero() && delay <= std::time::Duration::from_millis(9),
+        "{delay:?}"
+    );
+    publish();
+    assert!(wake.try_recv().is_err());
+    assert!(
+        !frame(&mut app).is_zero(),
+        "a partial refill raced the GUI drain"
+    );
+    for _ in 1..4 {
+        publish();
+    }
+    assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+    app.poll_index_response();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    while wake.try_recv().is_ok() {}
+    publish();
+    assert!(wake.try_recv().is_err());
+    mailbox
+        .try_publish(IndexResponse::Canceled { request_id: id })
+        .unwrap();
+    assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+}

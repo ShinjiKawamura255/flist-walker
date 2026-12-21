@@ -297,7 +297,7 @@ impl ProcessPool {
                         decoder.push(bytes)?;
                         continue;
                     }
-                    Ok(None) => {}
+                    Ok(None) => protocol.flush_cache(sink)?,
                     Err(e) => return Err(format!("index process output failed: {e}")),
                 }
             }

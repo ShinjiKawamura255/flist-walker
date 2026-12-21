@@ -1566,3 +1566,54 @@ fn tc_237_cached_stream_skips_discovery_only_without_child_candidates() {
         }
     });
 }
+
+#[test]
+fn tc_235_flat_cache_builds_requested_paths_only_without_hierarchy() {
+    let temp = TempDir::new("direct-cache");
+    let root = temp.path().canonicalize().unwrap();
+    let requested = root.join("linked");
+    let list = root.join("FileList.txt");
+    let mut paths: Vec<_> = (0..12000)
+        .map(|i| root.join("資料").join(format!("entry-{i:06}-report.csv")))
+        .collect();
+    paths.push(list.clone());
+    paths.push(root.join("sub").join("copyfilelist.txt"));
+    cache::with_test_dir(&root.join("private"), || {
+        for nested in [false, true] {
+            if nested {
+                paths.push(root.join("sub").join("filelist.txt"));
+            }
+            write_filelist(&root, &paths, "FileList.txt", false).unwrap();
+            let mut seen = 0;
+            let mut direct = None;
+            FileListSelection::stream_gui_root(
+                &list,
+                &root,
+                Some(&requested),
+                (true, true),
+                MaxDepth::unlimited(),
+                || false,
+                |row| match row {
+                    FileListRow::CacheCapacity { rows, projected } => {
+                        assert_eq!(seen, 0);
+                        assert_eq!(rows, paths.len());
+                        assert!(direct.replace(projected).is_none());
+                    }
+                    FileListRow::Entry(path, _) => {
+                        let expected = if nested {
+                            paths[seen].clone()
+                        } else {
+                            requested.join(paths[seen].strip_prefix(&root).unwrap())
+                        };
+                        assert_eq!(path.as_os_str(), expected.as_os_str());
+                        seen += 1;
+                    }
+                    FileListRow::NestedReference => unreachable!(),
+                },
+            )
+            .unwrap();
+            assert_eq!(direct, Some(!nested));
+            assert_eq!(seen, paths.len());
+        }
+    });
+}

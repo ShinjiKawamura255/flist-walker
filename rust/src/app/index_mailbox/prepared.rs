@@ -132,6 +132,13 @@ impl PreparedBatch {
         let current = app.incremental_entry_filter_current();
         let build = &mut app.shell.indexing.build;
         let initial = build.live_len() == 0 && build.filtered_len() == 0;
+        // One cache frame arrives first, then pairs. Start with room for
+        // a pair so Vec growth doesn't double from 3072 up to 3M slots
+        // for a 2M-row list. Never reserve the full unfiltered count here.
+        if initial && !self.visible.is_empty() {
+            let slots = build.index.entries.capacity().min(2048);
+            let _ = build.incremental_filtered_entries.try_reserve_exact(slots);
+        }
         let base = build.live_len();
         let hints = &mut build.entry_kind_cache.hints;
         hints.filterable |= self.filterable;
