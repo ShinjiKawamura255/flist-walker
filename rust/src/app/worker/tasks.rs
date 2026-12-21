@@ -273,8 +273,11 @@ fn run_search_requests(
                 .expect("search perf observation")
                 .begin(req.entries.len(), cancellation_requested());
         }
+        let mut kinds = Vec::new();
         let work = if req.background {
             SearchWork::Background
+        } else if req.page_kinds.is_some() {
+            SearchWork::CachedWithKinds(&mut prefix_cache, &mut kinds)
         } else {
             SearchWork::Cached(&mut prefix_cache)
         };
@@ -352,6 +355,9 @@ fn run_search_requests(
         let Some(tx_res) = mailbox.lock().expect("search mailbox").responses.clone() else {
             break;
         };
+        if let Some(page) = req.page_kinds {
+            let _ = page.set(kinds);
+        }
         if tx_res
             .send(SearchResponse {
                 request_id: req.request_id,

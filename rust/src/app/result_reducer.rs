@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub(super) struct LiveScorePage {
     request_id: u64,
     confirmed: bool,
+    page_kinds: Option<super::worker::protocol::SearchPageKinds>,
     membership: super::active_filter::IncrementalFilterIdentity,
     source: IndexSource,
     query: Box<str>,
@@ -38,6 +39,7 @@ impl LiveScorePage {
         Some(Box::new(Self {
             request_id: req.request_id,
             confirmed,
+            page_kinds: req.page_kinds.clone(),
             membership: super::active_filter::IncrementalFilterIdentity::capture(app),
             source: build.index.source.clone(),
             query: req.query.as_str().into(),
@@ -45,6 +47,33 @@ impl LiveScorePage {
             limit: req.limit,
             scope: req.sort_scope,
         }))
+    }
+
+    pub(super) fn display_hint(
+        &self,
+        app: &FlistWalkerApp,
+        row: usize,
+        path: &std::path::Path,
+    ) -> Option<crate::entry::EntryKind> {
+        let kind = self
+            .page_kinds
+            .as_ref()?
+            .get()?
+            .get(row)
+            .copied()
+            .flatten()?;
+        // Cached confirmation of a previous page is not confirmation of
+        // an in-flight request. Only the accepted score page owns these rows.
+        (kind.needs_resolution()
+            && !app.shell.search.in_progress()
+            && self.matches(app)
+            && app
+                .shell
+                .runtime
+                .base_results
+                .get(row)
+                .is_some_and(|(base, _)| base == path))
+        .then_some(kind)
     }
 
     fn matches(&self, app: &FlistWalkerApp) -> bool {

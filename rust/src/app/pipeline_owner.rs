@@ -87,10 +87,25 @@ impl<'a> PipelineOwner<'a> {
             } else {
                 build.lend_search_entries()
             };
-            let Some(entries) = &live_entries else {
+            if live_entries.is_none() {
                 self.app.retry_live_search_after_cancel();
                 return;
-            };
+            }
+        }
+        self.start_search(live, live_entries, None);
+    }
+
+    pub(super) fn search_assembled_prefix(&mut self, entries: Arc<Vec<super::Entry>>) {
+        self.start_search(true, Some(entries), Some(Default::default()));
+    }
+
+    fn start_search(
+        &mut self,
+        live: bool,
+        live_entries: Option<Arc<Vec<super::Entry>>>,
+        page_kinds: Option<super::worker::protocol::SearchPageKinds>,
+    ) {
+        if let Some(entries) = &live_entries {
             let index = &mut self.app.shell.indexing;
             index.build.live_results_only = true;
             index.last_search_snapshot_len = entries.len();
@@ -104,7 +119,7 @@ impl<'a> PipelineOwner<'a> {
         let (request_id, cancel) = self.app.shell.search.begin_active_request(current_tab_id);
         self.app.refresh_status_line();
 
-        let req = self.build_active_search_request(request_id, cancel, live_entries);
+        let req = self.build_active_search_request(request_id, cancel, live_entries, page_kinds);
         self.app.shell.indexing.build.live_score = if live {
             result_reducer::LiveScorePage::requested(self.app, &req)
         } else {
@@ -376,6 +391,7 @@ impl<'a> PipelineOwner<'a> {
         SearchRequest {
             request_id,
             background: true,
+            page_kinds: None,
             query: tab.query_state.query.clone(),
             entries: Arc::clone(&tab.result_state.committed.entries),
             limit,
@@ -396,10 +412,12 @@ impl<'a> PipelineOwner<'a> {
         request_id: u64,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         live_entries: Option<Arc<Vec<super::Entry>>>,
+        page_kinds: Option<super::worker::protocol::SearchPageKinds>,
     ) -> SearchRequest {
         SearchRequest {
             request_id,
             background: false,
+            page_kinds,
             query: self.app.shell.runtime.query_state.query.clone(),
             entries: live_entries.unwrap_or_else(|| Arc::clone(&self.app.shell.runtime.entries)),
             limit: self.app.shell.runtime.limit,

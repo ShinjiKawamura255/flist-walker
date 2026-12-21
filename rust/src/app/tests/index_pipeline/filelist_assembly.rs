@@ -686,3 +686,323 @@ fn tc_151_prepared_filelist_assembly_reopens_displaced_warm_from_committed_rows(
         );
     }
 }
+
+fn dense_search_frame(
+    job: &mut Assembly,
+    worker: &FileListBuilder,
+    root: &std::path::Path,
+) -> bool {
+    let rows = (0..1024)
+        .map(|i| IndexEntry {
+            path: root.join(format!("keep-{i}")),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        })
+        .collect();
+    let (batch, rows) = worker.prepare_frame(rows, || true).unwrap();
+    job.append(batch, rows).unwrap()
+}
+
+fn dense_filelist(
+    name: &str,
+) -> (
+    FlistWalkerApp,
+    IndexRequest,
+    Arc<IndexResponseMailbox>,
+    Assembly,
+    FileListBuilder,
+) {
+    let (mut app, req, mailbox, mut job) = staged_filelist(name);
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    for _ in 0..20 {
+        assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    }
+    app.poll_index_response();
+    (app, req, mailbox, job, worker)
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_lends_filtered_candidates() {
+    let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-assembly-lend");
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(!app.row_activation_enabled());
+    app.poll_index_response();
+    assert!(
+        !dense_search_frame(&mut job, &worker, &req.root),
+        "continue assembling during search"
+    );
+    app.poll_index_response();
+    assert_eq!(
+        app.shell.indexing.last_search_snapshot_len,
+        1026 + 21 * 1024
+    );
+    assert!(mailbox.assembling());
+    assert_eq!(app.shell.indexing.build.live_len(), 1024);
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    app.poll_index_response();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.search.in_progress() {
+        assert!(Instant::now() < deadline);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.results.len(), 1);
+    assert_eq!(app.shell.runtime.results[0].0, req.root.join("needle"));
+    assert!(app.row_activation_enabled());
+    assert_eq!(
+        entries_count_from_status(&app.status_line_text()),
+        1027 + 22 * 1024
+    );
+    // The match lives beyond the GUI seed, but its first paint must
+    // already carry its saved kind. A live check still takes precedence.
+    let draw = |app: &mut FlistWalkerApp| {
+        let ctx = eframe::egui::Context::default();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            crate::app::render_panels::render_results_list(app, ui)
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                eframe::egui::Shape::Text(t) if t.galley.text().contains("needle") => {
+                    Some(t.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let label = draw(&mut app);
+    assert!(label.contains("DIR  needle"), "{label}");
+    app.set_entry_kind(&req.root.join("needle"), EntryKind::file());
+    assert!(draw(&mut app).contains("FILE needle"));
+    transfer_staged_filelist(&mut app, job);
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.live_len(), 1027 + 22 * 1024);
+    assert_eq!(build.filtered_len(), 1026 + 22 * 1024);
+    assert_eq!(build.filtered_entry(1024).path(), req.root.join("needle"));
+    assert_eq!(
+        build.filtered_entry(build.filtered_len() - 1).path(),
+        req.root.join("keep-1023")
+    );
+    assert_eq!(mailbox.perf_observation().batches, 1);
+    assert!(!app.shell.search.in_progress());
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_bounds_the_loan_and_includes_the_tail_on_edit() {
+    const LIMIT: usize = crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES;
+    let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-assembly-edit");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    app.resume_ready_filelist_search();
+    let first = searches.try_recv().unwrap();
+    let original = first.entries.as_ptr();
+    let n = first.entries.len();
+    for _ in 0..LIMIT / 1024 {
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    }
+    // A superseding generation interrupts even a reader that never releases.
+    assert!(job.wait_for_room(1, || false).is_err());
+    app.poll_index_response();
+    assert_eq!(
+        entries_count_from_status(&app.status_line_text()),
+        n + 1 + LIMIT
+    );
+    app.shell.runtime.query_state.query = "keep".into();
+    app.update_results();
+    assert!(first.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!app.row_activation_enabled());
+    assert!(!job.wait_for_room(1, || true).unwrap());
+    assert!(job.stop_requested());
+    assert!(searches.try_recv().is_err());
+    drop(first);
+    transfer_staged_filelist(&mut app, job);
+    let latest = searches.try_recv().unwrap();
+    assert_eq!(latest.entries.as_ptr(), original);
+    assert_eq!(latest.entries.len(), n + LIMIT);
+    assert_eq!(latest.query, "keep");
+    assert!(searches.try_recv().is_err());
+    assert_eq!(mailbox.perf_observation().batches, 1);
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_replays_only_raw_rows_when_loan_is_demoted() {
+    let (mut app, req, _mailbox, mut job, worker) = dense_filelist("tc-151-assembly-demote-loan");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    app.poll_index_response();
+    let reading = searches.try_recv().unwrap();
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    app.create_new_tab();
+    assert_ne!(app.current_tab_id(), Some(req.tab_id));
+    assert!(job.stop_requested());
+    let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    assert_eq!(rows.len(), 1027 + 22 * 1024);
+    assert_eq!(sent, 1024);
+    assert_eq!(rows[sent].path(), req.root.join("hidden"));
+    assert_eq!(reading.entries[1024].path(), req.root.join("needle"));
+    assert_ne!(
+        entries_count_from_status(&app.status_line_text()),
+        rows.len()
+    );
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_does_not_dispatch_an_obsolete_loan() {
+    let (mut app, req, _mailbox, mut job, worker) = dense_filelist("tc-151-assembly-latest");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    // Another edit before the frame polls the offer must cover both arrivals.
+    app.shell.runtime.query_state.query = "keep".into();
+    app.update_results();
+    app.poll_index_response();
+    assert!(job.stop_requested());
+    assert!(searches.try_recv().is_err());
+    transfer_staged_filelist(&mut app, job);
+    let latest = searches.try_recv().unwrap();
+    assert_eq!(latest.query, "keep");
+    assert_eq!(latest.entries.len(), 1026 + 22 * 1024);
+    assert!(searches.try_recv().is_err());
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_does_not_wait_for_another_frame_on_an_idle_pipe() {
+    let (mut app, _, _, job, _) = dense_filelist("tc-151-assembly-lend-idle");
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    // The idle-pipe flush has no further rows on which to offer a prefix.
+    assert!(job.stop_requested());
+    transfer_staged_filelist(&mut app, job);
+    assert_eq!(
+        app.shell.indexing.last_search_snapshot_len,
+        1026 + 20 * 1024
+    );
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_clearing_a_query_restores_all_counts() {
+    let (mut app, req, _, mut job, worker) = dense_filelist("tc-151-assembly-clear");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    app.poll_index_response();
+    let old = searches.try_recv().unwrap();
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    app.shell.runtime.query_state.query.clear();
+    app.update_results();
+    app.poll_index_response();
+    assert!(old.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(
+        entries_count_from_status(&app.status_line_text()),
+        1027 + 22 * 1024
+    );
+    assert_eq!(app.shell.runtime.total_match_count, 1026 + 22 * 1024);
+    assert_eq!(app.shell.runtime.results[0].0, req.root.join("item-0"));
+    assert!(!job.stop_requested());
+    drop(old);
+    assert!(job.wait_for_room(1024, || true).unwrap());
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    transfer_staged_filelist(&mut app, job);
+    assert_eq!(app.shell.runtime.total_match_count, 1026 + 23 * 1024);
+    assert!(searches.try_recv().is_err());
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_searches_the_tail_once_after_an_empty_page() {
+    let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-assembly-miss");
+    let path = req.root.join("last-only");
+    app.shell.indexing.perf_observe_aux = true;
+    app.shell.runtime.query_state.query = "last-only".into();
+    app.update_results();
+    assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    app.poll_index_response();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.search.in_progress() {
+        assert!(Instant::now() < deadline);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert!(app.shell.runtime.results.is_empty());
+    assert_eq!(app.shell.indexing.perf_search_bindings.len(), 1);
+    let (batch, rows) = worker
+        .prepare_frame(
+            vec![IndexEntry {
+                path: path.clone(),
+                kind: EntryKind::filelist_hint(1).unwrap(),
+                kind_known: false,
+            }],
+            || true,
+        )
+        .unwrap();
+    assert!(!job.append(batch, rows).unwrap());
+    transfer_staged_filelist(&mut app, job);
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id: req.request_id,
+            source: IndexSource::FileList(req.root.join("FileList.txt")),
+        })
+        .unwrap();
+    while app.shell.indexing.pending_request_id.is_some()
+        || app.shell.search.in_progress()
+        || app.active_entry_filter_pending()
+    {
+        assert!(Instant::now() < deadline, "terminal did not settle");
+        app.poll_search_response();
+        app.poll_active_entry_filter();
+        app.poll_index_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.results.len(), 1);
+    assert_eq!(app.shell.runtime.results[0].0, path);
+    let dispatches = app
+        .shell
+        .indexing
+        .perf_search_bindings
+        .iter()
+        .map(|d| d.candidates)
+        .collect::<Vec<_>>();
+    assert_eq!(dispatches, [1026 + 21 * 1024, 1027 + 21 * 1024]);
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_searches_an_unclaimed_loan_at_handoff() {
+    let (mut app, req, _, mut job, worker) = dense_filelist("tc-151-assembly-unclaimed");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    for _ in 0..2 {
+        assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    }
+    assert!(searches.try_recv().is_err());
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let wait = scope.spawn(move || {
+            job.finish(|| {
+                let _ = tx.send(());
+                true
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.resume_ready_filelist_search();
+        assert!(wait.join().unwrap().unwrap().is_none());
+    });
+    let latest = searches.try_recv().unwrap();
+    assert_eq!(latest.query, "needle");
+    assert_eq!(latest.entries.len(), 1026 + 22 * 1024);
+    assert!(searches.try_recv().is_err());
+}

@@ -9,7 +9,12 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+// A live page can arrive before the producer hands off its hint index.
+// Share only the ranked row kinds for this request, never the index itself.
+pub(in crate::app) type SearchPageKinds = Arc<std::sync::OnceLock<Vec<Option<EntryKind>>>>;
+
 pub(in crate::app) struct SearchRequest {
+    pub(in crate::app) page_kinds: Option<SearchPageKinds>,
     pub(in crate::app) background: bool,
     pub(in crate::app) request_id: u64,
     pub(in crate::app) query: String,

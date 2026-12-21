@@ -2,6 +2,7 @@
 //! rows cover the viewport. The producer builds the complete arrays and
 //! publishes their actual lengths. Only the producer waits for a transfer.
 use super::*;
+use crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES;
 use crate::app::tab_state::TabBuildPayload;
 use crate::app::ResultSortMode;
 use std::time::{Duration, Instant};
@@ -14,6 +15,10 @@ const MAX_PAGE_ROWS: usize = 4 * FIRST;
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Building,
+    // One edit can borrow the producer's complete filtered prefix. Later
+    // edits need a fresh prefix and therefore request the full handoff.
+    Lend,
+    Searching,
     Requested,
     Declined,
     Accepted,
@@ -25,6 +30,7 @@ pub(in crate::app::index_mailbox) struct Offer {
     raw: usize,
     sent: usize,
     reported: usize,
+    snapshot: Option<Arc<Vec<Entry>>>,
     visible: usize,
     ready: Option<Box<TabBuildPayload>>,
 }
@@ -93,6 +99,7 @@ impl Assembly {
             raw: FIRST,
             sent: FIRST,
             reported: FIRST,
+            snapshot: None,
             visible,
             ready: None,
         }));
@@ -112,11 +119,52 @@ impl Assembly {
         self.build.filtered_len() != 0 || self.build.entry_kind_cache.hints.len() >= FIRST / 2
     }
 
+    // Include frames already sent to the helper. The worker rejoins the
+    // allocation once the reader releases it. Never wait on a GUI frame.
+    pub(in crate::app) fn wait_for_room(
+        &mut self,
+        inflight: usize,
+        current: impl Fn() -> bool,
+    ) -> Result<bool, ()> {
+        if self.build.filtered_prefix.is_none() {
+            return Ok(true);
+        }
+        let start = Instant::now();
+        while !self.build.try_join_search_prefix()
+            && self.build.borrowed_tail_len() + inflight > MAX_PENDING_INDEX_ENTRIES
+        {
+            if !current() {
+                return Err(());
+            }
+            let state = self.mailbox.state.lock().map_err(|_| ())?;
+            if state.closed {
+                return Err(());
+            }
+            if state
+                .assembly
+                .as_ref()
+                .is_none_or(|o| !matches!(o.phase, Phase::Building | Phase::Searching))
+                || start.elapsed() >= Duration::from_millis(100)
+            {
+                return Ok(false);
+            }
+            drop(
+                self.mailbox
+                    .space_available
+                    .wait_timeout(state, Duration::from_millis(1))
+                    .map_err(|_| ())?,
+            );
+        }
+        Ok(true)
+    }
+
+    // An idle pipe may not deliver another batch on which to offer
+    // the prefix. Hand off what has already been assembled instead.
     pub(in crate::app) fn stop_requested(&self) -> bool {
         self.mailbox.state.lock().is_ok_and(|s| {
-            s.assembly
-                .as_ref()
-                .is_some_and(|a| a.phase != Phase::Building)
+            s.assembly.as_ref().is_some_and(|a| {
+                matches!(a.phase, Phase::Lend | Phase::Requested | Phase::Declined)
+            })
         })
     }
 
@@ -140,7 +188,31 @@ impl Assembly {
         } else {
             offer.raw
         };
-        let requested = offer.phase != Phase::Building;
+        if offer.phase == Phase::Lend {
+            // Keep room for the tail without growing the lent allocation.
+            // Near EOF it is cheaper to use the regular final handoff.
+            let candidates = &self.build.incremental_filtered_entries;
+            let remaining = self
+                .build
+                .index
+                .entries
+                .capacity()
+                .saturating_sub(offer.raw);
+            if !extend_page
+                && track
+                && self.build.filtered_prefix.is_none()
+                && remaining >= 2 * MAX_PENDING_INDEX_ENTRIES
+                && candidates.capacity() - candidates.len() >= MAX_PENDING_INDEX_ENTRIES
+            {
+                offer.snapshot = self.build.lend_filtered_entries();
+            }
+            offer.phase = if offer.snapshot.is_some() {
+                Phase::Searching
+            } else {
+                Phase::Requested
+            };
+        }
+        let requested = matches!(offer.phase, Phase::Requested | Phase::Declined);
         if extend_page {
             // These rows also go straight to the ordinary mailbox. Do
             // not report the new count until the GUI has consumed them.
@@ -162,9 +234,15 @@ impl Assembly {
         mut self,
         current: impl Fn() -> bool,
     ) -> Result<Option<(Vec<Entry>, usize)>, ()> {
+        self.build.try_join_search_prefix();
         let mailbox = &self.mailbox;
         let mut state = mailbox.state.lock().map_err(|_| ())?;
         let offer = state.assembly.as_mut().ok_or(())?;
+        // Only a dispatched loan can defer the next search to the terminal
+        // event. An unclaimed prefix must be searched at handoff instead.
+        if offer.snapshot.take().is_some() && offer.phase == Phase::Searching {
+            offer.phase = Phase::Requested;
+        }
         offer.ready = Some(std::mem::take(&mut self.build));
         let wake = state.take_repaint();
         drop(state);
@@ -235,18 +313,18 @@ impl IndexResponseMailbox {
 
 impl Offer {
     fn pending(&self) -> bool {
-        matches!(self.phase, Phase::Building | Phase::Requested)
+        !matches!(self.phase, Phase::Accepted | Phase::Declined)
     }
 
     // Coalesce producer updates between GUI polls. This is the normal
     // frame quota worth of completed work, with no queued row payload.
     pub(in crate::app::index_mailbox) fn progress_due(&self) -> bool {
-        self.phase == Phase::Building
-            && self.raw.saturating_sub(self.reported)
-                >= crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES
+        matches!(self.phase, Phase::Building | Phase::Searching)
+            && self.raw.saturating_sub(self.reported) >= MAX_PENDING_INDEX_ENTRIES
     }
     pub(in crate::app::index_mailbox) fn needs_wake(&self) -> bool {
-        self.ready.is_some() && self.pending()
+        (self.phase == Phase::Searching && self.snapshot.is_some())
+            || (self.ready.is_some() && self.pending())
     }
 }
 
@@ -291,7 +369,15 @@ impl FlistWalkerApp {
             let Some(offer) = state.assembly.as_mut().filter(|o| o.pending()) else {
                 return false;
             };
-            offer.phase = Phase::Requested;
+            offer.phase = if matches!(offer.phase, Phase::Building | Phase::Lend)
+                && offer.plan.needs_candidates()
+                && self.shell.runtime.result_sort_mode == ResultSortMode::Score
+                && !self.shell.runtime.query_state.query.trim().is_empty()
+            {
+                Phase::Lend
+            } else {
+                Phase::Requested
+            };
             true
         });
         if !requested && build.live_len() >= shown {
@@ -366,6 +452,13 @@ impl FlistWalkerApp {
             return;
         }
         let search = self.assembly_needs_search();
+        let score = self.shell.runtime.result_sort_mode == ResultSortMode::Score;
+        if !search && score && matches!(offer.phase, Phase::Lend | Phase::Searching) {
+            // Clearing the query restores the displayed first page. The
+            // producer still owns the prefix even if it wasn't dispatched.
+            offer.phase = Phase::Building;
+            offer.snapshot = None;
+        }
         let build = &mut self.shell.indexing.build;
         if let Some(ready) = offer.ready.as_mut() {
             std::mem::swap(&mut build.index.entries, &mut ready.index.entries);
@@ -377,6 +470,10 @@ impl FlistWalkerApp {
                 &mut build.entry_kind_cache.hints,
                 &mut ready.entry_kind_cache.hints,
             );
+            std::mem::swap(&mut build.filtered_prefix, &mut ready.filtered_prefix);
+            // An accepted search with zero matches has no visible page.
+            let searched =
+                offer.phase == Phase::Searching && !self.shell.indexing.search_resume_pending;
             offer.phase = Phase::Accepted;
             #[cfg(test)]
             mailbox.update_perf(|p| p.entries_emitted += offer.raw - offer.sent);
@@ -386,12 +483,35 @@ impl FlistWalkerApp {
             if track {
                 self.mark_incremental_entry_filter_current();
             }
-            if search {
+            if searched && search {
+                // A terminal event is normally next. Keep the visible page
+                // and let the terminal publisher search the complete index.
+                self.shell.indexing.last_incremental_results_refresh = Instant::now();
+                self.refresh_status_line();
+            } else if search {
                 self.enqueue_search_request();
             } else {
                 self.apply_incremental_empty_query_results();
             }
-        } else if search || self.shell.runtime.result_sort_mode != ResultSortMode::Score {
+        } else if search && score && matches!(offer.phase, Phase::Lend | Phase::Searching) {
+            if offer.phase == Phase::Lend {
+                return;
+            }
+            let snapshot = offer.snapshot.take();
+            let changed = offer.reported != offer.raw;
+            offer.reported = offer.raw;
+            build.assembled_count = Some((request_id, offer.raw));
+            let refresh_due = self.should_refresh_incremental_search_at(offer.visible);
+            drop(state);
+            if let Some(snapshot) = snapshot {
+                crate::app::pipeline_owner::PipelineOwner::new(self)
+                    .search_assembled_prefix(snapshot);
+            } else if refresh_due && !self.shell.search.in_progress() {
+                self.enqueue_search_request();
+            } else if changed {
+                self.refresh_status_line();
+            }
+        } else if search || !score {
             // A shown-only sort keeps the user's sorted page during indexing.
             // Only an all-match sort or a nonempty query needs a search.
             offer.phase = Phase::Requested;
