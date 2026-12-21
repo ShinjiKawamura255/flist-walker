@@ -22,6 +22,7 @@ impl FrameMailboxArbitrator {
         &mut self,
         coordinator: &mut IndexCoordinator,
         active_mailbox_blocked: bool,
+        prepared_limit: usize,
     ) -> Option<ArbitratedIndexResponse> {
         #[cfg(test)]
         if let Some(response) = Self::try_injected_response(coordinator) {
@@ -36,7 +37,7 @@ impl FrameMailboxArbitrator {
 
         let selected = if self.active_processed < ACTIVE_MAILBOX_QUOTA && !active_mailbox_blocked {
             active_request_id.and_then(|request_id| {
-                let limit = self.active_prepared_limit(coordinator, request_id);
+                let limit = self.active_prepared_limit(coordinator, request_id, prepared_limit);
                 coordinator
                     .try_recv_mailbox(request_id, limit)
                     .map(|response| {
@@ -85,15 +86,27 @@ impl FrameMailboxArbitrator {
         })
     }
 
-    fn active_prepared_limit(&self, coordinator: &mut IndexCoordinator, id: u64) -> usize {
+    fn active_prepared_limit(
+        &self,
+        coordinator: &mut IndexCoordinator,
+        id: u64,
+        frame_limit: usize,
+    ) -> usize {
+        if coordinator.superseded_request_ids.contains(&id) {
+            return usize::MAX;
+        }
         let build = &mut coordinator.build;
+        // Let drain_before_refill process older rows first. It can retry
+        // admission in this frame with the remaining budget.
+        if coordinator.pending_entries_request_id == Some(id) && !build.pending_entries.is_empty() {
+            return 0;
+        }
         let tail = build.borrowed_tail_len();
         if tail == 0
-            || coordinator.superseded_request_ids.contains(&id)
             || !matches!(build.index.source, super::IndexSource::FileList(_))
             || build.try_join_search_prefix()
         {
-            return usize::MAX;
+            return frame_limit;
         }
         // While search reads the prefix, spread the bounded suffix across
         // frames. Leave a batch that won't fit in its original mailbox slot:
@@ -102,7 +115,7 @@ impl FrameMailboxArbitrator {
         if self.active_processed > 0 {
             0
         } else {
-            super::pipeline::MAX_PENDING_INDEX_ENTRIES.saturating_sub(tail)
+            frame_limit.min(super::pipeline::MAX_PENDING_INDEX_ENTRIES.saturating_sub(tail))
         }
     }
 
