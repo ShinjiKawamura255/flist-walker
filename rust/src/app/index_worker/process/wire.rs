@@ -150,6 +150,8 @@ pub(super) struct Request {
     #[serde(default)]
     pub(super) binary_entries: bool,
     #[serde(default)]
+    pub(super) utf8_entries: bool,
+    #[serde(default)]
     pub(super) report_cache_capacity: bool,
     include_files: bool,
     include_dirs: bool,
@@ -174,6 +176,7 @@ impl Request {
             require_filelist: mailbox.require_filelist,
             snapshot_filter: mailbox.snapshot_filter,
             binary_entries: true,
+            utf8_entries: cfg!(windows),
             report_cache_capacity: true,
             include_files: r.include_files,
             include_dirs: r.include_dirs,
@@ -206,11 +209,41 @@ impl Request {
     }
 }
 
+// Only the binary decoder can supply a validated UTF-8 string. JSON keeps
+// its native-unit array (including non-Unicode filenames).
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, from = "NativePath")]
+enum EntryPath {
+    Native(NativePath),
+    #[serde(skip)]
+    Utf8(String),
+}
+
+impl From<NativePath> for EntryPath {
+    fn from(path: NativePath) -> Self {
+        Self::Native(path)
+    }
+}
+
+impl EntryPath {
+    fn compact(&self) -> bool {
+        match self {
+            Self::Native(path) => path.0.len() <= COMPACT_PATH_LIMIT,
+            Self::Utf8(path) => {
+                path.len() <= COMPACT_PATH_LIMIT
+                    || (cfg!(windows)
+                        && path.len() <= COMPACT_PATH_LIMIT * 3
+                        && path.encode_utf16().count() <= COMPACT_PATH_LIMIT)
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Entry {
     #[cfg_attr(test, serde(serialize_with = "observe_entry_serialization"))]
-    pub(super) path: NativePath,
+    path: EntryPath,
     kind: u8,
     kind_known: bool,
 }
@@ -220,7 +253,7 @@ thread_local! {
 }
 #[cfg(test)]
 fn observe_entry_serialization<S: serde::Serializer>(
-    path: &NativePath,
+    path: &EntryPath,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     SERIALIZED_ENTRIES.with(|count| count.set(count.get() + 1));
@@ -228,32 +261,34 @@ fn observe_entry_serialization<S: serde::Serializer>(
 }
 impl Entry {
     pub(super) fn encode(e: IndexEntry) -> Result<Self, String> {
-        let kind = match e.kind.display {
-            EntryDisplayKind::File if e.kind.is_dir.is_none() => 6,
-            EntryDisplayKind::Dir if e.kind.is_dir.is_none() => 7,
+        Ok(Self {
+            path: NativePath::from_path_buf(e.path)?.into(),
+            kind: Self::kind_code(e.kind),
+            kind_known: e.kind_known,
+        })
+    }
+    fn kind_code(kind: crate::entry::EntryKind) -> u8 {
+        match kind.display {
+            EntryDisplayKind::File if kind.is_dir.is_none() => 6,
+            EntryDisplayKind::Dir if kind.is_dir.is_none() => 7,
             EntryDisplayKind::File => 0,
             EntryDisplayKind::Dir => 1,
-            EntryDisplayKind::Link if e.kind.cached_link_is_dir.is_some() => {
-                if e.kind.cached_link_is_dir == Some(true) {
+            EntryDisplayKind::Link if kind.cached_link_is_dir.is_some() => {
+                if kind.cached_link_is_dir == Some(true) {
                     9
                 } else {
                     8
                 }
             }
-            EntryDisplayKind::Link => match e.kind.is_dir {
+            EntryDisplayKind::Link => match kind.is_dir {
                 Some(false) => 2,
                 Some(true) => 3,
                 None => 4,
             },
             EntryDisplayKind::Other => 5,
-        };
-        Ok(Self {
-            path: NativePath::from_path_buf(e.path)?,
-            kind,
-            kind_known: e.kind_known,
-        })
+        }
     }
-    fn decode(self) -> Result<IndexEntry, String> {
+    pub(super) fn decode(self) -> Result<IndexEntry, String> {
         let kind = match self.kind {
             0 => crate::entry::EntryKind::file(),
             1 => crate::entry::EntryKind::dir(),
@@ -273,7 +308,10 @@ impl Entry {
             _ => return Err("invalid index IPC entry kind".into()),
         };
         Ok(IndexEntry {
-            path: self.path.into_path()?,
+            path: match self.path {
+                EntryPath::Native(path) => path.into_path()?,
+                EntryPath::Utf8(path) => path.into(),
+            },
             kind,
             kind_known: self.kind_known,
         })
@@ -365,7 +403,9 @@ impl Decoder {
         }
         let payload = &self.bytes[4..len + 4];
         let frame = if let Some(body) = payload.strip_prefix(binary::MAGIC) {
-            binary::decode(body)?
+            binary::decode(body, false)?
+        } else if let Some(body) = payload.strip_prefix(binary::UTF8_MAGIC) {
+            binary::decode(body, true)?
         } else {
             serde_json::from_slice(payload).map_err(|e| format!("invalid index IPC frame: {e}"))?
         };
@@ -566,11 +606,9 @@ impl Protocol {
                 if self.pending_cache.len() == 2 * MAX_ENTRIES
                     && (!under_pressure
                         || entries.len() != MAX_ENTRIES
-                        || !entries.iter().all(|row| {
-                            !row.kind_known
-                                && row.kind == 0
-                                && row.path.0.len() <= COMPACT_PATH_LIMIT
-                        }))
+                        || !entries
+                            .iter()
+                            .all(|row| !row.kind_known && row.kind == 0 && row.path.compact()))
                 {
                     self.flush_cache(sink)?;
                 }

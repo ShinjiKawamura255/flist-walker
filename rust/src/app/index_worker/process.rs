@@ -437,6 +437,7 @@ struct ChildSink {
     root: PathBuf,
     patterns: OnceLock<Arc<crate::ignore_list::Patterns>>,
     binary_entries: bool,
+    utf8_entries: bool,
     report_cache_capacity: bool,
     walked_root: OnceLock<(crate::indexer::WalkedRoot, bool)>,
     writer: Mutex<ChildWriter<std::io::Stdout>>,
@@ -525,7 +526,7 @@ impl ChildSink {
         }
         let mut writer = self.writer.lock().map_err(|_| ())?;
         if self.binary_entries {
-            writer.write_binary_entries(entries, replace)
+            writer.write_binary_entries(entries, replace, self.utf8_entries)
         } else {
             writer.write_entries(entries, replace)
         }
@@ -598,6 +599,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         None
     };
     let binary_entries = request.binary_entries;
+    let utf8_entries = request.utf8_entries;
     let report_cache_capacity = request.report_cache_capacity;
     let require_filelist = request.require_filelist;
     let snapshot_filter = request.snapshot_filter;
@@ -606,6 +608,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         root: req.root.clone(),
         patterns: OnceLock::new(),
         binary_entries,
+        utf8_entries,
         report_cache_capacity,
         walked_root: OnceLock::new(),
         writer: Mutex::new(ChildWriter::new(
