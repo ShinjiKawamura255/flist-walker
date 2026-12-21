@@ -736,16 +736,18 @@ impl FlistWalkerApp {
         )
     }
 
-    fn schedule_filelist_progress(&self, ctx: &egui::Context) -> bool {
+    fn schedule_index_progress(&self, ctx: &egui::Context) -> bool {
         let indexing = &self.shell.indexing;
         let Some(id) = indexing.pending_request_id else {
             return false;
         };
+        // Started is a mailbox publication too. Arm before the source is
+        // known so a 16 ms poll cannot collapse to zero at 60 Hz.
         if indexing.build.filelist_reload
             || indexing.build.creation_only
             || !matches!(
                 indexing.build.index.source,
-                crate::indexer::IndexSource::FileList(_)
+                crate::indexer::IndexSource::None | crate::indexer::IndexSource::FileList(_)
             )
             || self.active_entry_filter_pending()
         {
@@ -796,7 +798,7 @@ impl FlistWalkerApp {
         self.shell.search.repaint.attach(ctx);
         self.shell.worker_bus.sort.repaint.attach(ctx);
         self.shell.worker_bus.preview.repaint.attach(ctx);
-        let waiting_for_filelist = self.schedule_filelist_progress(ctx);
+        let waiting_for_index = self.schedule_index_progress(ctx);
         let (background_poll, background_preview) = self.background_tab_polling();
         let memory_elapsed = self.shell.ui.last_memory_sample.elapsed();
         if memory_elapsed >= Self::MEMORY_SAMPLE_INTERVAL {
@@ -814,7 +816,7 @@ impl FlistWalkerApp {
                 predicted.saturating_add(std::time::Duration::from_millis(ms)),
             );
         };
-        if waiting_for_filelist {
+        if waiting_for_index {
             poll_after(8);
         } else if self.shell.indexing.in_progress
             || self.shell.indexing.pending_finish.is_some()
