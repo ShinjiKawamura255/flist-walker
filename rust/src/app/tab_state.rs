@@ -112,6 +112,9 @@ pub(super) struct TabBuildPayload {
     pub(super) filtered_prefix: Option<Arc<Vec<Entry>>>,
     pub(super) index: IndexBuildResult,
     pub(super) pending_entries: VecDeque<IndexEntry>,
+    // A declined handoff replays the same ordered rows. Retain only the
+    // count already shown for this request until ordinary ingestion catches up.
+    pub(super) assembled_count: Option<(u64, usize)>,
     pub(super) pending_kind_paths: VecDeque<PathBuf>,
     pub(super) pending_kind_paths_set: HashSet<PathBuf>,
     pub(super) in_flight_kind_paths: HashSet<PathBuf>,
@@ -141,6 +144,7 @@ impl Default for TabBuildPayload {
                 source: IndexSource::None,
             },
             pending_entries: VecDeque::new(),
+            assembled_count: None,
             pending_kind_paths: VecDeque::new(),
             pending_kind_paths_set: HashSet::new(),
             in_flight_kind_paths: HashSet::new(),
@@ -167,6 +171,12 @@ impl TabBuildPayload {
         [&self.search_prefix, &self.filtered_prefix]
             .into_iter()
             .any(|p| p.as_ref().is_some_and(|rows| Arc::strong_count(rows) > 1))
+    }
+
+    pub(super) fn assembled_rows(&self, request: Option<u64>) -> Option<usize> {
+        self.assembled_count
+            .filter(|(id, _)| Some(*id) == request)
+            .map(|(_, n)| n)
     }
 
     pub(super) fn live_len(&self) -> usize {
@@ -481,6 +491,15 @@ pub(crate) struct AppTabState {
 }
 
 impl TabIndexState {
+    pub(super) fn deferred_index_search(&self) -> bool {
+        self.search_resume_pending
+            && (self.pending_index_finish.is_some()
+                || self
+                    .build
+                    .assembled_rows(self.pending_index_request_id)
+                    .is_some())
+    }
+
     pub(super) const fn lifecycle(&self) -> TabResourceLifecycle {
         self.resource_state.lifecycle()
     }
@@ -738,6 +757,20 @@ impl TabResultState {
 }
 
 impl AppTabState {
+    // A displaced Warm request can lose the worker-built prefix while its
+    // earlier page still belongs to a different query. Restore from the
+    // committed catalog on activation, or guard that page until rediscovery.
+    pub(super) fn preserve_displaced_search(&mut self, next_request_id: u64) {
+        if !self.index_state.deferred_index_search() {
+            return;
+        }
+        if self.index_state.committed_snapshot_present() {
+            self.result_state.committed.provisional_entries = true;
+        } else {
+            self.query_state.activation_index_floor = next_request_id;
+        }
+    }
+
     pub(super) fn begin_search_request(&mut self, request_id: u64) {
         self.pending_request_id = Some(request_id);
         self.search_in_progress = true;

@@ -127,10 +127,8 @@ impl FlistWalkerApp {
                     .indexing
                     .pending_request_id
                     .is_some_and(|id| id >= floor));
-        let deferred_search = self.shell.indexing.pending_finish.is_some()
-            && self.shell.indexing.search_resume_pending;
         current_catalog
-            && !deferred_search
+            && !self.shell.indexing.deferred_index_search()
             && !(self.shell.search.in_progress()
                 || self.shell.search.pending_request_id().is_some()
                 || self.active_entry_filter_pending()

@@ -212,6 +212,13 @@ impl<'a> IndexResponseApplicationOwner<'a> {
         &mut self,
         response: IndexResponse,
     ) -> IndexResponseApplicationEffect {
+        if matches!(
+            &response,
+            IndexResponse::Failed { .. } | IndexResponse::Canceled { .. }
+        ) && self.app.shell.indexing.deferred_index_search()
+        {
+            self.app.guard_interrupted_results();
+        }
         match response {
             IndexResponse::Started { source, .. } => {
                 if !self.app.collecting_filelist_only() {

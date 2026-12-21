@@ -739,6 +739,12 @@ impl IndexCoordinator {
         mailbox.try_recv_admitted(allow_terminal, prepared_limit)
     }
 
+    pub(super) fn deferred_index_search(&self) -> bool {
+        self.search_resume_pending
+            && (self.pending_finish.is_some()
+                || self.build.assembled_rows(self.pending_request_id).is_some())
+    }
+
     pub(super) fn active_request_id(&self) -> Option<u64> {
         self.pending_request_id
     }

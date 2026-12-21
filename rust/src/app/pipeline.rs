@@ -206,8 +206,7 @@ impl FlistWalkerApp {
             || self.shell.search.pending_request_id().is_some()
             || self.shell.worker_bus.sort.in_progress
             || self.active_entry_filter_pending()
-            || (self.shell.indexing.pending_finish.is_some()
-                && self.shell.indexing.search_resume_pending)
+            || self.shell.indexing.deferred_index_search()
         {
             self.shell.runtime.query_state.activation_index_floor =
                 self.shell.indexing.next_request_id;
@@ -222,8 +221,7 @@ impl FlistWalkerApp {
                 || tab.pending_request_id.is_some()
                 || tab.result_state.sort_in_progress
                 || tab.index_state.build.active_filter.is_some()
-                || (tab.index_state.pending_index_finish.is_some()
-                    && tab.index_state.search_resume_pending)
+                || tab.index_state.deferred_index_search()
             {
                 tab.query_state.activation_index_floor = self.shell.indexing.next_request_id;
             }
@@ -707,6 +705,15 @@ impl FlistWalkerApp {
                 .ok()
                 .and_then(|m| m.get(&req.request_id).cloned())
             {
+                if active_tab_id == req.tab_id
+                    && !self.shell.indexing.build.filelist_reload
+                    && !self.collecting_filelist_only()
+                    && !inherited
+                    && self.shell.runtime.query_state.query.trim().is_empty()
+                    && self.shell.runtime.result_sort_mode == ResultSortMode::Score
+                {
+                    mailbox.allow_assembly(self.shell.runtime.limit);
+                }
                 let _ = mailbox.ignore_plan.set(super::index_mailbox::IgnorePlan {
                     filelist_filter: (active_tab_id == req.tab_id
                         && !self.shell.indexing.build.filelist_reload)
@@ -969,6 +976,19 @@ impl FlistWalkerApp {
             .tabs
             .get(tab_index)
             .is_some_and(|tab| tab.index_state.pending_index_request_id == Some(request_id));
+        if completion_notice_can_apply
+            && matches!(
+                &msg,
+                IndexResponse::Failed { .. } | IndexResponse::Canceled { .. }
+            )
+            && self
+                .shell
+                .tabs
+                .get(tab_index)
+                .is_some_and(|tab| tab.index_state.deferred_index_search())
+        {
+            self.guard_interrupted_tab_results(tab_index);
+        }
         let restore_completion_notice = matches!(
             &msg,
             IndexResponse::Finished { .. } | IndexResponse::Canceled { .. }
@@ -1269,6 +1289,9 @@ impl FlistWalkerApp {
             .map(|tab_index| {
                 let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
                 tab.index_state.build_reclaim_pending = true;
+                if superseded {
+                    tab.preserve_displaced_search(self.shell.indexing.next_request_id);
+                }
                 tab.take_index_build_resources()
             })
             .unwrap_or_else(super::tab_resources::RetiredIndexBuildResources::empty);
@@ -1633,6 +1656,7 @@ impl FlistWalkerApp {
             entries_left,
             MAX_POST_FINISH_INDEX_ENTRIES_PER_FRAME,
         );
+        self.poll_filelist_assembly();
         match completion {
             IndexFrameCompletionEffect::DispatchIndexQueue => self.dispatch_index_queue(),
         }

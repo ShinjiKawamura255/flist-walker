@@ -1393,3 +1393,129 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
     assert_eq!(run(true, 0, false, 9, Timeout), [1, 2, 2, 2, 2]);
     assert_eq!(run(true, 0, false, 9, Replace), [1, 2, 2, 2, 2, 0]);
 }
+
+#[test]
+fn tc_235_cached_assembly_progresses_past_the_mailbox_without_gui_row_work() {
+    use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
+    let mut req = request(1);
+    req.use_filelist = true;
+    let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
+    sink.mailbox = Arc::new(IndexResponseMailbox::new());
+    assert!(sink
+        .mailbox
+        .ignore_plan
+        .set(IgnorePlan {
+            filelist_filter: Some(FileListFilter {
+                files: true,
+                dirs: true,
+                enabled: false,
+                ignore_case: true,
+            }),
+            previous: Default::default(),
+            reload: false,
+            inherited: false,
+        })
+        .is_ok());
+    let mut protocol = Protocol::new();
+    let mut seq = 0;
+    let mut send = |event| {
+        let root = if matches!(&event, Event::Batch { .. }) {
+            Some(req.root.as_os_str().as_encoded_bytes().to_vec())
+        } else {
+            None
+        };
+        let frame = Frame {
+            shared_root: root,
+            version: 1,
+            request_id: 1,
+            tab_id: 1,
+            sequence: seq,
+            event,
+        };
+        seq += 1;
+        protocol.accept(frame, &req, &sink).unwrap();
+    };
+    send(Event::Started {
+        source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt"))).unwrap(),
+    });
+    send(Event::CacheCapacity { rows: 2_000_000 });
+    assert!(matches!(
+        sink.mailbox.try_recv(),
+        Some(IndexResponse::Started { .. })
+    ));
+    sink.mailbox.allow_assembly(50);
+    use eframe::egui;
+    let ctx = egui::Context::default();
+    for _ in 0..4 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    }
+    let (wake, wakes) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |e| {
+        if e.delay.is_zero() {
+            let _ = wake.send(e.viewport_id);
+        }
+    });
+    for chunk in 0..40 {
+        // Stop at the first unexpected data batch, never block the test on Full.
+        if chunk > 0 {
+            assert!(
+                !sink.mailbox.has_payload(),
+                "additional rows require GUI ingestion at {chunk}"
+            );
+        }
+        let entries = (0..1024)
+            .map(|row| {
+                wire::Entry::encode(IndexEntry {
+                    path: req.root.join(format!("{chunk}/{row}")),
+                    kind: if row == 1 {
+                        crate::entry::EntryKind::filelist_hint(2).unwrap()
+                    } else {
+                        crate::entry::EntryKind::file()
+                    },
+                    kind_known: false,
+                })
+                .unwrap()
+            })
+            .collect();
+        send(Event::Batch { entries });
+        if chunk == 0 {
+            let Some(IndexResponse::Batch { entries, .. }) = sink.mailbox.try_recv() else {
+                panic!("missing page")
+            };
+            assert_eq!(entries.len(), 1024);
+            sink.mailbox.repaint_on_progress(&ctx, true);
+        }
+        if chunk == 32 {
+            assert_eq!(wakes.try_recv().ok(), Some(egui::ViewportId::ROOT));
+        }
+        assert!(wakes.try_recv().is_err());
+    }
+    // A tab switch during a gap in IPC also resumes ordered publication.
+    sink.mailbox.decline_assembly();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| protocol.flush_cache(&sink));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut chunk = 1;
+        while !worker.is_finished() || sink.mailbox.has_payload() {
+            if Instant::now() >= deadline {
+                sink.mailbox.close();
+                panic!("stalled replay");
+            }
+            if let Some(IndexResponse::Batch { entries, .. }) = sink.mailbox.try_recv() {
+                assert_eq!(entries.len(), 1024);
+                assert_eq!(entries[0].path, req.root.join(format!("{chunk}/0")));
+                assert_eq!(
+                    entries[1].entry_kind(),
+                    crate::entry::EntryKind::filelist_hint(2)
+                );
+                assert_eq!(entries[2].entry_kind(), None);
+                assert_eq!(entries[1023].path, req.root.join(format!("{chunk}/1023")));
+                chunk += 1;
+            }
+            thread::yield_now();
+        }
+        worker.join().unwrap().unwrap();
+        assert_eq!(chunk, 40);
+    });
+    assert!(!sink.mailbox.assembling());
+}

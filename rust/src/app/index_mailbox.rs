@@ -1,6 +1,6 @@
 use super::IndexResponse;
 mod prepared;
-pub(super) use prepared::{FileListBuilder, PreparedBatch};
+pub(super) use prepared::{Assembly, FileListBuilder, PreparedBatch};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Condvar, Mutex};
@@ -71,6 +71,8 @@ struct MailboxState {
     repaint_on_publish: Option<(eframe::egui::Context, RepaintWhen)>,
     terminal_notified: bool,
     cache_rows: Option<usize>,
+    first_page: Option<usize>,
+    assembly: Option<Box<prepared::Offer>>,
     next_sequence: u64,
     data: VecDeque<SequencedResponse>,
     started: Option<SequencedResponse>,
@@ -89,13 +91,19 @@ impl MailboxState {
 
     fn ready_for_repaint(&self, when: RepaintWhen) -> bool {
         self.terminal.is_some()
+            || self.assembly.as_ref().is_some_and(|a| a.needs_wake())
             || matches!(when, RepaintWhen::Progress(batches)
                 if self.data.len() >= batches || self.started.is_some() || self.truncated.is_some())
     }
 
     fn take_repaint(&mut self) -> Option<eframe::egui::Context> {
         let (_, when) = self.repaint_on_publish.as_ref()?;
-        if !self.ready_for_repaint(*when) {
+        let progress = matches!(when, RepaintWhen::Progress(_))
+            && self
+                .assembly
+                .as_ref()
+                .is_some_and(|offer| offer.progress_due());
+        if !progress && !self.ready_for_repaint(*when) {
             return None;
         }
         self.terminal_notified = self.terminal.is_some();
@@ -463,7 +471,8 @@ impl IndexResponseMailbox {
     }
 
     pub(super) fn take_cache_rows(&self) -> Option<usize> {
-        self.state.lock().ok()?.cache_rows.take()
+        let mut state = self.state.lock().ok()?;
+        state.cache_rows.take().filter(|_| state.assembly.is_none())
     }
 
     #[cfg(test)]

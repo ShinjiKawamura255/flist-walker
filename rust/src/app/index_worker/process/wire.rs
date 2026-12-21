@@ -1,5 +1,6 @@
 //! Private, versioned IPC. Paths retain native units rather than lossy Unicode.
 use super::*;
+use crate::app::index_mailbox::Assembly;
 use crate::entry::EntryDisplayKind;
 use crate::runtime_config::RuntimeConfig;
 use serde::{Deserialize, Serialize};
@@ -9,7 +10,7 @@ mod binary;
 pub(super) const READ_SLICE: usize = 16 * 1024;
 pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_PATH_UNITS: usize = 65_536;
-pub(super) const MAX_ENTRIES: usize = 1024;
+pub(super) const MAX_ENTRIES: usize = super::super::FILELIST_BATCH_SIZE;
 // A third frame is only worthwhile for cheap, untyped rows. Bound both
 // native input units and the retained decoded paths of the waiting pair.
 const COMPACT_PATH_LIMIT: usize = 256;
@@ -497,6 +498,7 @@ pub(super) struct Protocol {
     data_started: bool,
     cache_remaining: usize,
     pending_cache: Vec<IndexEntry>,
+    assembly: Option<Assembly>,
     saturated_stream: bool,
     terminal: bool,
     snapshot: bool,
@@ -515,6 +517,7 @@ impl Protocol {
             data_started: false,
             cache_remaining: 0,
             pending_cache: Vec::new(),
+            assembly: None,
             saturated_stream: false,
             terminal: false,
             snapshot: false,
@@ -526,7 +529,47 @@ impl Protocol {
             pending_terminal: None,
         }
     }
+    fn finish_assembly(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
+        let Some(job) = self.assembly.take() else {
+            return Ok(());
+        };
+        let rows = job
+            .finish(|| sink.request_is_current())
+            .map_err(|_| "superseded")?;
+        let Some(rows) = rows else { return Ok(()) };
+        // The page is already in the ordinary stream. All staged rows are
+        // unprobed FileList records, so their hint codes are reversible.
+        let mut rows = rows.into_iter().skip(MAX_ENTRIES);
+        loop {
+            if !sink.request_is_current() {
+                return Err("superseded".into());
+            }
+            let entries = rows
+                .by_ref()
+                .take(MAX_ENTRIES)
+                .map(|e| IndexEntry {
+                    path: e.path,
+                    kind: e.kind.unwrap_or_else(crate::entry::EntryKind::file),
+                    kind_known: false,
+                })
+                .collect::<Vec<_>>();
+            if entries.is_empty() {
+                return Ok(());
+            }
+            sink.publish(
+                IndexResponse::Batch {
+                    request_id: sink.request_id,
+                    entries,
+                },
+                false,
+            )
+            .map_err(|_| "superseded")?;
+        }
+    }
     pub(super) fn flush_cache(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
+        if self.assembly.as_ref().is_some_and(Assembly::stop_requested) {
+            self.finish_assembly(sink)?;
+        }
         self.saturated_stream = false;
         if !self.pending_cache.is_empty() {
             sink.publish(
@@ -586,7 +629,11 @@ impl Protocol {
             return Err("incomplete Walker warning stream".into());
         }
         let first = !self.data_started;
+        if matches!(frame.event, Event::Failed { .. }) {
+            self.assembly = None;
+        }
         if !matches!(frame.event, Event::Batch { .. }) {
+            self.finish_assembly(sink)?;
             self.flush_cache(sink)?;
         }
         if matches!(frame.event, Event::ReplaceAll { .. }) {
@@ -684,6 +731,9 @@ impl Protocol {
                 return Err("index IPC data before start or excess entries".into())
             }
             Event::Batch { entries } => {
+                if self.assembly.is_some() && entries.len() > self.cache_remaining {
+                    self.finish_assembly(sink)?;
+                }
                 // A full queue means the producer outran a GUI frame. Keep
                 // packing similar short cache rows across GUI drains until
                 // a timeout, control message or ineligible frame breaks the run.
@@ -723,6 +773,33 @@ impl Protocol {
                 );
                 for entry in entries {
                     rows.push(entry.decode()?);
+                }
+                if first && frame.shared_root.is_some() {
+                    if let Some(builder) = sink.filelist.get() {
+                        self.assembly = Assembly::start(
+                            &sink.mailbox,
+                            builder,
+                            &rows,
+                            self.cache_remaining + rows.len(),
+                            || sink.request_is_current(),
+                        )
+                        .map_err(|_| "superseded")?;
+                    }
+                } else if self.assembly.is_some() {
+                    let prepared = sink
+                        .filelist
+                        .get()
+                        .ok_or("missing FileList worker")?
+                        .prepare(&rows, || sink.request_is_current())
+                        .map_err(|_| "superseded")?;
+                    if let (Some(stage), Some(batch)) = (&mut self.assembly, prepared) {
+                        let requested = stage.append(batch, rows).map_err(|_| "superseded")?;
+                        if requested || self.cache_remaining == 0 {
+                            self.finish_assembly(sink)?;
+                        }
+                        return Ok(());
+                    }
+                    self.finish_assembly(sink)?;
                 }
                 let hold_short = self.saturated_stream && can_hold && rows.len() < 4 * MAX_ENTRIES;
                 let hold_pair = !self.saturated_stream
