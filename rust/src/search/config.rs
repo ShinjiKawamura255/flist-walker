@@ -41,8 +41,17 @@ pub(super) fn search_parallel_chunk_size(candidate_count: usize) -> usize {
     target.clamp(SEARCH_PARALLEL_CHUNK_MIN, SEARCH_PARALLEL_CHUNK_MAX)
 }
 
+static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
+
+// Creating the first parallel workers with an active Windows GL context
+// can stall the next context switch even after ranking has completed.
+#[cfg(any(windows, test))]
+#[doc(hidden)]
+pub fn prepare_windows_gui_search_pool() {
+    let _ = search_thread_pool();
+}
+
 fn search_thread_pool() -> &'static Option<ThreadPool> {
-    static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = search_threads();
         if threads <= 1 {
@@ -73,5 +82,46 @@ pub(super) fn resolve_execution_mode(
             }
         }
         other => other,
+    }
+}
+
+#[test]
+fn tc_155_windows_gui_prepares_the_same_pool_used_by_parallel_search() {
+    // Exercise cold process-wide state regardless of parallel test order.
+    const CHILD: &str = "FLISTWALKER_TEST_SEARCH_POOL";
+    if std::env::var_os(CHILD).is_none() {
+        for threads in [1, 2, 32] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("search::config::tc_155_windows_gui_prepares_the_same_pool_used_by_parallel_search")
+                .env(CHILD, "1")
+                .env("FLISTWALKER_SEARCH_THREADS", threads.to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "threads={threads}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+    let threads = search_threads();
+    assert!(POOL.get().is_none());
+    prepare_windows_gui_search_pool();
+    let prepared = POOL
+        .get()
+        .expect("pool policy resolved before creating the graphics context");
+    prepare_windows_gui_search_pool();
+    assert!(std::ptr::eq(prepared, search_thread_pool()));
+    if threads == 1 {
+        assert!(prepared.is_none());
+    } else {
+        let pool = prepared.as_ref().expect("missing parallel search pool");
+        assert_eq!(pool.current_num_threads(), threads);
+        assert!(with_search_thread_pool(|| pool
+            .current_thread_index()
+            .is_some()));
     }
 }
