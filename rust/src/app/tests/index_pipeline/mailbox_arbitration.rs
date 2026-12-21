@@ -880,3 +880,50 @@ fn tc_151_prepared_filelist_pressure_batch_rechecks_policy_after_publication() {
     }
     assert!(build.incremental_filtered_entries.is_empty());
 }
+
+#[test]
+fn tc_151_prepared_filelist_dense_candidates_avoid_late_growth() {
+    const ROWS: usize = 262_144;
+    let (mut app, req, mailbox) = prepared_request("tc-151-dense-reserve");
+    let builder = crate::app::index_mailbox::FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let build = &mut app.shell.indexing.build;
+    build.index.source = IndexSource::FileList(req.root.join("FileList.txt"));
+    // Simulate the raw allocation made on the first verified cache batch.
+    build.index.entries.reserve_exact(ROWS);
+    let row = |name: &str| IndexEntry {
+        path: req.root.join(name),
+        kind: EntryKind::file(),
+        kind_known: false,
+    };
+    let add = |app: &mut FlistWalkerApp, count: usize, excluded: usize| {
+        let mut batch = vec![row("visible"); count];
+        batch[..excluded].fill(row("hidden"));
+        let prepared = builder.prepare(&batch, || true).unwrap().unwrap();
+        assert!(prepared.applicable(app, count));
+        prepared.append(app, batch);
+    };
+    add(&mut app, 1024, 3);
+    assert_eq!(
+        app.shell
+            .indexing
+            .build
+            .incremental_filtered_entries
+            .capacity(),
+        2048
+    );
+    for _ in 0..16 {
+        add(&mut app, 2048, 0);
+    }
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.live_len(), 33_792);
+    assert_eq!(build.filtered_len(), 33_789);
+    assert_eq!(build.incremental_filtered_entries.capacity(), ROWS - 3);
+    let ptr = build.incremental_filtered_entries.as_ptr();
+    for _ in 0..48 {
+        add(&mut app, 2048, 0);
+    }
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.incremental_filtered_entries.as_ptr(), ptr);
+    assert_eq!(build.live_len(), 132_096);
+    assert_eq!(build.filtered_len(), 132_093);
+}
