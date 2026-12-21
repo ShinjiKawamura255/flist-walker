@@ -102,6 +102,7 @@
 - MUST: Results描画はviewport内の行だけをwidget化し、offscreen pathのclone、highlight/layout、widget allocationを行ってはならない。offscreen current rowへのscroll、click/double-clickの絶対index、横方向layout、highlight、preview要求は維持する。描画回帰計測はprocess-global stateを使わずthread-localかつ1描画呼出し単位で隔離し、外部actionを起動せず絶対indexだけを記録する。
 - MUST: active indexing 中に空クエリ・フィルタなし状態へ戻す場合、表示更新のために蓄積済み index entries を `runtime.entries` へ全件 clone してはならない。
 - MUST: 索引作成中に検索語を再入力したときは、前回の検索後に取り込んだ候補も現在の絞り込み条件に従って検索対象に含める。自動再検索の件数・時間の閾値は明示的な入力には適用しない。検索中も候補の順序と重複を維持し、古い結果で新しい検索結果を上書きしない（[TC-151](../../rust/src/app/tests/empty_query_progress.rs)）。
+- 前面の FileList で取り込み済みの範囲を検索し、スコア順の結果が表示されているときは、同じ条件で全件を再検索する間も行と一致件数を表示する。検索結果を待つ間は表示行を実行できない。別の一覧への置き換えや検索条件の変更にはこの表示を引き継がない（[TC-151 の途中検索](../../rust/src/app/tests/empty_query_progress.rs)）。
 - MUST: indexing 中にフィルタ適用済みの増分 snapshot を保持している場合、`Finished` 後の terminal state 確定はその snapshot を再利用し、全候補を UI thread で再フィルタしてはならない。
 - MUST: kind filter 用の unknown path queue 構築は、対象 entry 全件の `PathBuf` 中間配列を UI thread 上で作ってはならない。entry 自体または cache で kind が既知の path と、既存 queue / in-flight の path を除外しながら直接 queue へ積まなければならない。
 - MUST: Walker の `Finished` 応答を受信した後、GUI は残り entry drain や terminal snapshot 確定を内部後処理として継続してよいが、status line の `Indexing...` 表示は停止しなければならない。

@@ -119,6 +119,9 @@ pub(super) struct TabBuildPayload {
     pub(super) incremental_filtered_entries: Vec<Entry>,
     pub(super) incremental_filter_identity: Option<super::active_filter::IncrementalFilterIdentity>,
     pub(super) live_results_only: bool,
+    // ReplaceAll retires this proof even if the replacement has the same length.
+    pub(super) provisional: Option<std::sync::Weak<Vec<Entry>>>,
+    pub(super) live_score: Option<Box<super::result_reducer::LiveScorePage>>,
     pub(super) creation_only: bool,
     // While streaming a replacement the build's kind cache still belongs
     // to the searchable, committed FileList.
@@ -145,6 +148,8 @@ impl Default for TabBuildPayload {
             incremental_filtered_entries: Vec::new(),
             incremental_filter_identity: None,
             live_results_only: false,
+            provisional: None,
+            live_score: None,
             creation_only: false,
             filelist_reload: false,
             enabling_filelist: false,
@@ -277,6 +282,8 @@ impl TabBuildPayload {
             && self.filtered_prefix.is_none()
             && self.active_filter.is_none()
             && self.incremental_filter_identity.is_none()
+            && self.provisional.is_none()
+            && self.live_score.is_none()
             && self.index.entries.capacity() == 0
             && self.pending_entries.capacity() == 0
             && self.pending_kind_paths.capacity() == 0

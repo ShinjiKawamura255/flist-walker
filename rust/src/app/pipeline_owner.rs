@@ -53,18 +53,27 @@ impl<'a> PipelineOwner<'a> {
             || (self.app.shell.ui.ignore_list_enabled && !runtime.ignore_list_terms.is_empty());
         // An explicit edit must include arrivals since the previous search,
         // independently of the timer used for automatic refresh.
-        if index.in_progress
+        let live = index.in_progress
             && !self.app.collecting_filelist_only()
             && index.build.live_len() != 0
-            && (index.build.live_results_only
-                || !self.app.incremental_entry_filter_current()
-                || index.build.filtered_len() != index.last_search_snapshot_len)
             && super::result_policy::needs_search_worker(
                 &runtime.query_state.query,
                 runtime.result_sort_mode,
                 runtime.result_sort_scope,
-            )
-        {
+            );
+        // A provisional array can outlive its build. Reuse only the one
+        // published by this build under the current policy, with no new matches.
+        let provisional = live
+            && !index.build.live_results_only
+            && runtime.provisional_entries
+            && self.app.incremental_entry_filter_current()
+            && index.build.filtered_len() == runtime.entries.len()
+            && index
+                .build
+                .provisional
+                .as_ref()
+                .is_some_and(|owner| owner.as_ptr() == Arc::as_ptr(&runtime.entries));
+        if live && !provisional {
             if filtered && !self.app.incremental_entry_filter_current() {
                 self.app.request_active_entry_filter(false);
                 return;
@@ -93,6 +102,11 @@ impl<'a> PipelineOwner<'a> {
         self.app.refresh_status_line();
 
         let req = self.build_active_search_request(request_id, cancel, live_entries);
+        self.app.shell.indexing.build.live_score = if live {
+            result_reducer::LiveScorePage::requested(self.app, &req)
+        } else {
+            None
+        };
         #[cfg(test)]
         self.app.shell.search.observe_perf_dispatch(
             request_id,
