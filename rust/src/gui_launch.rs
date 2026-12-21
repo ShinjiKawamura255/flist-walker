@@ -167,7 +167,10 @@ pub(crate) fn run(
     native_options.viewport = build_root_viewport(startup_size, icon);
 
     #[cfg(windows)]
-    flist_walker::search::prepare_windows_gui_search_pool();
+    {
+        flist_walker::search::prepare_windows_gui_search_pool();
+        FlistWalkerApp::prepare_windows_index_worker();
+    }
     trace_startup_phase(startup_start, "run_native_before");
     eframe::run_native(
         APP_TITLE,

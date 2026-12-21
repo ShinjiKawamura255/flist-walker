@@ -37,6 +37,17 @@ fn walker_entry_limit(complete_walker_snapshot: bool, configured_limit: usize) -
     }
 }
 
+mod preparation_thread;
+use preparation_thread::PreparationThread;
+
+#[cfg(windows)]
+impl super::FlistWalkerApp {
+    #[doc(hidden)]
+    pub fn prepare_windows_index_worker() {
+        PreparationThread::before_graphics();
+    }
+}
+
 pub(crate) mod process;
 mod root_projection;
 
@@ -87,6 +98,7 @@ impl Drop for TerminalPerfSendGuard<'_> {
 }
 
 struct MailboxResponseSink {
+    preparation: PreparationThread,
     // The matcher dies on this worker even if a batch outlives the request.
     filelist: std::sync::OnceLock<Arc<super::index_mailbox::FileListBuilder>>,
     request_id: u64,
@@ -158,6 +170,7 @@ pub(super) fn mailbox_response_sink_for_test(
     shutdown: Arc<AtomicBool>,
 ) -> impl Fn(IndexResponse) -> Result<(), ()> {
     let sink = MailboxResponseSink {
+        preparation: Default::default(),
         filelist: Default::default(),
         request_id: req.request_id,
         root: req.root.clone(),
@@ -1173,7 +1186,13 @@ fn spawn_index_workers_with_pool(
         pool
     });
 
+    let preparation = process_pool
+        .as_ref()
+        .map(|_| PreparationThread::for_pool(&mut handles))
+        .unwrap_or_default();
+
     for worker_index in 0..2 {
+        let preparation = preparation.clone();
         let rx_req_worker = Arc::clone(&rx_req);
         let latest_request_ids_worker = Arc::clone(&latest_request_ids);
         let response_mailboxes_worker = Arc::clone(&response_mailboxes);
@@ -1219,6 +1238,7 @@ fn spawn_index_workers_with_pool(
                     _processing_return.0 = Some(mailbox.perf_handle());
                 }
                 let tx_res_worker = MailboxResponseSink {
+                    preparation: preparation.clone(),
                     filelist: Default::default(),
                     request_id: req.request_id,
                     root: req.root.clone(),
