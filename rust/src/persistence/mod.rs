@@ -20,12 +20,12 @@ pub use worker::AsyncHistoryPersistence;
 #[cfg(test)]
 pub(crate) use worker::{
     canonicalize_last_root_for_persistence, finish_ui_state_persistence_for_test,
-    shutdown_ui_state_persistence_for_test, SettingsCommitReceipt, WriteGate,
+    shutdown_ui_state_persistence_for_test, ui_state_worker_id, SettingsCommitReceipt, WriteGate,
 };
 pub(crate) use worker::{
     enqueue_settings_commit, enqueue_ui_state_patch, flush_ui_state_persistence,
-    ui_state_persistence_status, SettingsCommitRequest, SettingsCommitResponse, UiStatePatch,
-    UiStatePersistenceStatus,
+    prepare_ui_state_writer, ui_state_persistence_status, SettingsCommitRequest,
+    SettingsCommitResponse, UiStatePatch, UiStatePersistenceStatus,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

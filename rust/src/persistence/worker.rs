@@ -509,6 +509,17 @@ pub(crate) fn enqueue_ui_state_patch(
     }
     Ok(generation)
 }
+
+/// Start the same per-path writer used by autosave, without submitting a
+/// generation or touching storage. Protected sessions must stay read-only.
+pub(crate) fn prepare_ui_state_writer(path: PathBuf) {
+    if let Ok(mut registry) = ui_state_persistence_registry().lock() {
+        if !registry.startup_failures.contains(&path) {
+            registry_sender(&mut registry, path);
+        }
+    }
+}
+
 fn persistence_sender_for_path(path: PathBuf) -> Result<PersistenceSender, String> {
     let mut registry = ui_state_persistence_registry()
         .lock()
@@ -570,6 +581,19 @@ pub(crate) fn flush_ui_state_persistence(path: &Path, timeout: Duration) -> Resu
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+pub(crate) fn ui_state_worker_id(path: &Path) -> Option<thread::ThreadId> {
+    let owner = ui_state_persistence_registry()
+        .lock()
+        .unwrap()
+        .test_workers
+        .get(path)?
+        .clone();
+    let worker = owner.lock().unwrap();
+    Some(worker.handle.as_ref()?.thread().id())
+}
+
 #[cfg(test)]
 pub(crate) fn shutdown_ui_state_persistence_for_test(path: &Path, timeout: Duration) {
     let _ = finish_ui_state_persistence_for_test(path, timeout);
@@ -697,7 +721,13 @@ fn run_ui_state_persistence_worker(
     loop {
         #[cfg(test)]
         progress.set_phase(1);
-        let command = rx.recv_timeout(UI_STATE_PERSISTENCE_RETRY_DELAY);
+        // Only failed writes need a timer. New commands (including shutdown)
+        // and disconnection wake an idle writer directly.
+        let command = if pending.is_empty() {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(UI_STATE_PERSISTENCE_RETRY_DELAY)
+        };
         let mut flush_reply = None;
         let mut shutdown_reply = None;
         let mut settings_commit = None;

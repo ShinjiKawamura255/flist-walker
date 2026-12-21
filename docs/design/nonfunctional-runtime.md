@@ -143,6 +143,7 @@
 - Emacs 風 keybindings は runtime config の `emacs_keybindings_enabled` で制御する。既定は `true` で既存操作を維持し、`false` のときは `consume_emacs_shortcut` と検索欄編集の Emacs 風処理を入口で無効化する。GUI の `ctrl_w_deletes_word_in_query` は既定 `false` とし、両設定が有効な検索欄・履歴検索フィルターだけで `Ctrl+W` をタブ終了より先に共有 text editing reducer へ渡す。reducer は空白と単語componentを後退し、直前が非空白・非単語separatorなら1 Unicode scalarを削除して停止を防ぐ。描画前 owner が key event の消費、TextEdit cursor 更新、query/history 再評価までを一度で完了し、後段 TextEdit との二重削除を防ぐ。IME 合成中の `Ctrl+W` は削除にも Windows/Linux のタブ終了にも流さない。macOS は `Ctrl+W` の編集と primary `Cmd+W` のタブ終了を分離する。TUI は競合がないため新設定に依存しない。
 - IME 合成中は履歴確定を抑止し、`CompositionEnd` 後に反映された確定文字列のみが履歴候補になるようにする。
 - `Ctrl+R` は履歴検索モードを開始し、同じ検索欄を履歴検索入力へ切り替える。履歴検索中は `Enter` / `Ctrl+J` / `Ctrl+M` で選択中履歴を query へ展開し、`Esc` / `Ctrl+G` で開始前 query を復元してキャンセルする。
+- GUI 初期化時に、保存先があり起動時の読込失敗で保護されていない場合は、そのパスのセッション保存ワーカーを準備する。初回自動保存のフレームでスレッドを作らず、保存要求が届くまで書き込みも定期的な起床も行わない。失敗した書き込みが残るときだけ再試行タイマーを使う（[TC-168](../../rust/src/app/tests/autosave.rs) `tc_168_first_autosave_reuses_idle_gui_writer_without_early_write`）。
 - 保存済みルートの初期読込失敗は一覧と区別して GUI と TUI に引き渡す。GUI は読込失敗時に一覧の保存要求を送らず、保存ワーカーもロック内で既存データが UTF-8 であることを検証してから置換する。
 - query 履歴は通常終了時の UI state に最大 100 件まで永続化し、次回起動時に後方互換を保って復元する。
 - runtime config の `history_persist_disabled` が有効なときは、UI state 読み書き時に query history フィールドを空として扱い、履歴の永続化だけを無効にする。

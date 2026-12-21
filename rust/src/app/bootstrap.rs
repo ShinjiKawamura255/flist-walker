@@ -514,6 +514,10 @@ impl FlistWalkerApp {
             #[cfg(test)]
             test_settings_paths: launch.test_settings_paths.clone(),
         };
+        // Keep thread creation out of the first autosave frame.
+        if let Some(path) = app.persistence_ui_state_file_path() {
+            crate::persistence::prepare_ui_state_writer(path);
+        }
         app.shell
             .runtime
             .install_preview_retirement(preview_retirement);
