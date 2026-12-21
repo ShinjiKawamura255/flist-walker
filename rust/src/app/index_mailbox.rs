@@ -60,9 +60,16 @@ pub(super) struct IndexPerfObservation {
     pub(super) skipped_closed_before_start: bool,
 }
 
+#[derive(Clone, Copy)]
+enum RepaintWhen {
+    Progress(usize),
+    Terminal,
+}
+
 #[derive(Default)]
 struct MailboxState {
-    repaint_on_publish: Option<(eframe::egui::Context, usize)>,
+    repaint_on_publish: Option<(eframe::egui::Context, RepaintWhen)>,
+    terminal_notified: bool,
     cache_rows: Option<usize>,
     next_sequence: u64,
     data: VecDeque<SequencedResponse>,
@@ -77,14 +84,22 @@ struct MailboxState {
 
 impl MailboxState {
     fn has_payload(&self) -> bool {
-        self.ready_for_repaint(1)
+        self.ready_for_repaint(RepaintWhen::Progress(1))
     }
 
-    fn ready_for_repaint(&self, batches: usize) -> bool {
-        self.data.len() >= batches
-            || self.started.is_some()
-            || self.truncated.is_some()
-            || self.terminal.is_some()
+    fn ready_for_repaint(&self, when: RepaintWhen) -> bool {
+        self.terminal.is_some()
+            || matches!(when, RepaintWhen::Progress(batches)
+                if self.data.len() >= batches || self.started.is_some() || self.truncated.is_some())
+    }
+
+    fn take_repaint(&mut self) -> Option<eframe::egui::Context> {
+        let (_, when) = self.repaint_on_publish.as_ref()?;
+        if !self.ready_for_repaint(*when) {
+            return None;
+        }
+        self.terminal_notified = self.terminal.is_some();
+        self.repaint_on_publish.take().map(|(ctx, _)| ctx)
     }
 }
 
@@ -405,15 +420,7 @@ impl IndexResponseMailbox {
         }
     }
 
-    // Arm under the publication lock. A refill racing the end of the GUI
-    // drain either finds the one-shot wake or is already visible here.
     pub(super) fn repaint_on_progress(&self, ctx: &eframe::egui::Context, streaming: bool) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if state.closed {
-            return;
-        }
         // Once rows are visible, let the GUI timer group small refills.
         // Wake early with half the slots still available to the producer.
         let batches = if streaming {
@@ -421,10 +428,26 @@ impl IndexResponseMailbox {
         } else {
             1
         };
-        if !state.ready_for_repaint(batches) {
-            state.repaint_on_publish = Some((ctx.clone(), batches));
-        } else {
-            state.repaint_on_publish = None;
+        self.arm_repaint(ctx, RepaintWhen::Progress(batches));
+    }
+
+    pub(super) fn repaint_on_terminal(&self, ctx: &eframe::egui::Context) {
+        self.arm_repaint(ctx, RepaintWhen::Terminal);
+    }
+
+    // Arm under the publication lock. A refill racing the end of the GUI
+    // drain either finds the one-shot wake or is already visible here.
+    fn arm_repaint(&self, ctx: &eframe::egui::Context, when: RepaintWhen) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        // The terminal may stay behind a batch that cannot fit the borrowed
+        // tail. Only the first observation should wake a paced consumer.
+        if state.closed || (matches!(when, RepaintWhen::Terminal) && state.terminal_notified) {
+            return;
+        }
+        state.repaint_on_publish = Some((ctx.clone(), when));
+        if let Some(ctx) = state.take_repaint() {
             drop(state);
             ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
         }
@@ -565,11 +588,7 @@ impl IndexResponseMailbox {
                 state.terminal = Some(sequenced);
             }
         }
-        if let Some((_, batches)) = &state.repaint_on_publish {
-            if !state.ready_for_repaint(*batches) {
-                return Ok(());
-            }
-            let (ctx, _) = state.repaint_on_publish.take().unwrap();
+        if let Some(ctx) = state.take_repaint() {
             drop(state);
             ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
         }
@@ -637,7 +656,10 @@ impl IndexResponseMailbox {
                 data
             }
             2 => state.truncated.take(),
-            3 if allow_terminal => state.terminal.take(),
+            3 if allow_terminal => {
+                state.terminal_notified = false;
+                state.terminal.take()
+            }
             3 => None,
             _ => None,
         }

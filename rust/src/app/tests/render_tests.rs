@@ -3458,6 +3458,118 @@ fn tc_151_filelist_progress_wakes_on_refill_or_ready_batch_at_120_hz() {
 }
 
 #[test]
+fn tc_151_filelist_progress_paces_batches_while_search_reads_the_prefix() {
+    for (before_frame, handoff) in [(false, false), (true, false), (false, true)] {
+        let (mut app, ctx, wake) = result_repaint_fixture("filelist-search-cadence");
+        let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+        app.shell.indexing.tx = tx;
+        app.request_index_refresh();
+        let id = rx.try_recv().unwrap().request_id;
+        let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&id].clone();
+        let root = app.shell.runtime.root.clone();
+        let build = &mut app.shell.indexing.build;
+        build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+        build.index.entries.push(file_entry(root.join("prefix")));
+        let borrowed = build.lend_search_entries().unwrap();
+        build.index.entries.push(file_entry(root.join("tail")));
+        if handoff {
+            app.shell
+                .indexing
+                .background_states
+                .entry(id)
+                .or_default()
+                .entries
+                .push_back(file_entry(root.join("promoted")));
+        }
+        for i in 0..4 {
+            mailbox
+                .try_publish(IndexResponse::Batch {
+                    request_id: id,
+                    entries: vec![IndexEntry {
+                        path: root.join(i.to_string()),
+                        kind: EntryKind::filelist_hint(1).unwrap(),
+                        kind_known: false,
+                    }],
+                })
+                .unwrap();
+        }
+        let frame = |app: &mut FlistWalkerApp, hz: f32| {
+            ctx.run_ui(
+                egui::RawInput {
+                    predicted_dt: 1.0 / hz,
+                    ..Default::default()
+                },
+                |ui| app.schedule_frame_repaint(ui.ctx()),
+            )
+            .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        };
+        if !before_frame {
+            for hz in [60., 120., 240.] {
+                assert_eq!(
+                    frame(&mut app, hz),
+                    std::time::Duration::from_millis(8),
+                    "{hz} Hz"
+                );
+            }
+            assert!(wake.try_recv().is_err(), "no wake just for pressure");
+        }
+        mailbox
+            .try_publish(IndexResponse::Canceled { request_id: id })
+            .unwrap();
+        if before_frame {
+            assert!(
+                frame(&mut app, 60.).is_zero(),
+                "terminal raced registration"
+            );
+        }
+        assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+        // egui schedules one follow-up pass for each immediate request.
+        // The terminal stays behind the data, with no further immediate wake.
+        assert!(frame(&mut app, 60.).is_zero());
+        assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+        for _ in 0..3 {
+            assert_eq!(frame(&mut app, 60.), std::time::Duration::from_millis(8));
+        }
+        assert!(wake.try_recv().is_err(), "the terminal only wakes once");
+        drop(borrowed);
+        assert!(frame(&mut app, 60.).is_zero(), "refill after search");
+    }
+}
+
+#[test]
+fn tc_151_filelist_progress_paces_terminal_drain_until_search_releases() {
+    let (mut app, ctx, wake) = result_repaint_fixture("filelist-borrowed-terminal");
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.request_index_refresh();
+    let request_id = rx.try_recv().unwrap().request_id;
+    let root = app.shell.runtime.root.clone();
+    let indexing = &mut app.shell.indexing;
+    let source = IndexSource::FileList(root.join("FileList.txt"));
+    indexing.build.index.source = source.clone();
+    indexing
+        .build
+        .index
+        .entries
+        .push(file_entry(root.join("prefix")));
+    let borrowed = indexing.build.lend_search_entries().unwrap();
+    indexing.pending_finish = Some(PendingActiveIndexFinish { request_id, source });
+    indexing.in_progress = false;
+    assert!(!app.try_finish_active_index_after_pending_drain());
+    let delay = ctx
+        .run_ui(egui::RawInput::default(), |ui| {
+            app.schedule_frame_repaint(ui.ctx())
+        })
+        .viewport_output[&egui::ViewportId::ROOT]
+        .repaint_delay;
+    assert_eq!(delay, std::time::Duration::from_millis(8));
+    assert!(wake.try_recv().is_err());
+    drop(borrowed);
+    assert!(app.try_finish_active_index_after_pending_drain());
+}
+
+#[test]
 fn tc_151_filelist_coalesces_steady_progress_but_wakes_on_pressure_and_terminal() {
     let (mut app, ctx, wake) = result_repaint_fixture("filelist-cadence");
     let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
