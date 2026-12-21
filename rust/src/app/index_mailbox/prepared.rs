@@ -59,6 +59,10 @@ impl FileListBuilder {
         })
     }
 
+    pub(in crate::app) fn can_prepare(row: &IndexEntry) -> bool {
+        !row.kind_known && !(row.kind.is_link() && row.kind.is_dir.is_some())
+    }
+
     pub(in crate::app) fn prepare(
         &self,
         entries: &[IndexEntry],
@@ -82,7 +86,7 @@ impl FileListBuilder {
             }
             // Probes can turn a directory marker back into an unresolved link.
             // Use the ordinary ingest path for those and live resolutions.
-            if row.kind_known || (row.kind.is_link() && row.kind.is_dir.is_some()) {
+            if !Self::can_prepare(row) {
                 return Ok(None);
             }
             if row.kind.needs_resolution() {

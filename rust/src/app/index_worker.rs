@@ -88,7 +88,7 @@ impl Drop for TerminalPerfSendGuard<'_> {
 
 struct MailboxResponseSink {
     // The matcher dies on this worker even if a batch outlives the request.
-    filelist: std::sync::OnceLock<super::index_mailbox::FileListBuilder>,
+    filelist: std::sync::OnceLock<Arc<super::index_mailbox::FileListBuilder>>,
     request_id: u64,
     root: PathBuf,
     tab_id: u64,
@@ -318,7 +318,7 @@ impl MailboxResponseSink {
                 if let Some(builder) =
                     super::index_mailbox::FileListBuilder::new(&self.mailbox, &self.root)
                 {
-                    let _ = self.filelist.set(builder);
+                    let _ = self.filelist.set(Arc::new(builder));
                 }
                 None
             }

@@ -1519,3 +1519,173 @@ fn tc_235_cached_assembly_progresses_past_the_mailbox_without_gui_row_work() {
     });
     assert!(!sink.mailbox.assembling());
 }
+
+#[test]
+fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
+    use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
+    enum End {
+        StaleSend,
+        Superseded,
+        Failed,
+        LongPath,
+        Demoted,
+    }
+    // Each pass must acquire the single helper again, including after an
+    // aborted request with two batches outstanding.
+    for end in [
+        End::StaleSend,
+        End::Superseded,
+        End::Failed,
+        End::LongPath,
+        End::Demoted,
+    ] {
+        let mut req = request(3);
+        req.use_filelist = true;
+        let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        sink.mailbox = Arc::new(IndexResponseMailbox::new());
+        assert!(sink
+            .mailbox
+            .ignore_plan
+            .set(IgnorePlan {
+                filelist_filter: Some(FileListFilter {
+                    files: true,
+                    dirs: true,
+                    enabled: true,
+                    ignore_case: true,
+                }),
+                previous: Arc::new(vec![String::from("skip-me")].into()),
+                reload: false,
+                inherited: false,
+            })
+            .is_ok());
+        let mut protocol = Protocol::new();
+        let mut seq = 0;
+        let mut send = |protocol: &mut Protocol, event| {
+            let root = matches!(event, Event::Batch { .. })
+                .then(|| req.root.as_os_str().as_encoded_bytes().to_vec());
+            let frame = Frame {
+                shared_root: root,
+                version: 1,
+                request_id: 3,
+                tab_id: 3,
+                sequence: seq,
+                event,
+            };
+            seq += 1;
+            protocol.accept(frame, &req, &sink).unwrap();
+        };
+        send(
+            &mut protocol,
+            Event::Started {
+                source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt")))
+                    .unwrap(),
+            },
+        );
+        send(&mut protocol, Event::CacheCapacity { rows: 2_000_000 });
+        assert!(matches!(
+            sink.mailbox.try_recv(),
+            Some(IndexResponse::Started { .. })
+        ));
+        sink.mailbox.allow_assembly(50);
+        let batch = |chunk: usize, long: bool| Event::Batch {
+            entries: (0..1024)
+                .map(|n| {
+                    let name = if n == 0 {
+                        String::from("skip-me")
+                    } else if long && n == 1 {
+                        "x".repeat(257)
+                    } else {
+                        format!("r-{chunk}-{n}")
+                    };
+                    wire::Entry::encode(IndexEntry {
+                        path: req.root.join(name),
+                        kind: crate::entry::EntryKind::filelist_hint(1).unwrap(),
+                        kind_known: false,
+                    })
+                    .unwrap()
+                })
+                .collect(),
+        };
+        send(&mut protocol, batch(0, false));
+        assert!(matches!(
+            sink.mailbox.try_recv(),
+            Some(IndexResponse::Batch { .. })
+        ));
+        let progress = || sink.mailbox.assembly_progress_for_test().unwrap();
+        assert_eq!(progress(), (1024, 1023));
+        // Read ahead, but do not count an in-flight frame as visible.
+        send(&mut protocol, batch(1, false));
+        assert_eq!(progress(), (1024, 1023));
+        protocol.flush_cache(&sink).unwrap();
+        assert_eq!(progress(), (2048, 2046));
+        if matches!(end, End::StaleSend) {
+            sink.latest_request_ids
+                .lock()
+                .unwrap()
+                .insert(req.tab_id, 4);
+            let next = Frame {
+                shared_root: Some(req.root.as_os_str().as_encoded_bytes().to_vec()),
+                version: 1,
+                request_id: req.request_id,
+                tab_id: req.tab_id,
+                sequence: seq,
+                event: batch(2, false),
+            };
+            assert_eq!(
+                protocol.accept(next, &req, &sink).unwrap_err(),
+                "superseded"
+            );
+            assert_eq!(progress(), (2048, 2046));
+            continue;
+        }
+        for i in 2..6 {
+            send(&mut protocol, batch(i, false));
+        }
+        assert_eq!(progress(), (4 * 1024, 4 * 1023));
+        let last = match end {
+            End::StaleSend => unreachable!(),
+            End::Superseded => {
+                sink.latest_request_ids
+                    .lock()
+                    .unwrap()
+                    .insert(req.tab_id, 4);
+                assert_eq!(protocol.flush_cache(&sink).unwrap_err(), "superseded");
+                drop(protocol);
+                assert!(!sink.mailbox.assembling());
+                assert!(!sink.mailbox.has_payload());
+                continue;
+            }
+            End::Failed => {
+                send(
+                    &mut protocol,
+                    Event::Failed {
+                        error: String::from("interrupted"),
+                    },
+                );
+                assert!(!sink.mailbox.assembling());
+                assert!(!sink.mailbox.has_payload());
+                continue;
+            }
+            End::LongPath => {
+                send(&mut protocol, batch(6, true));
+                assert_eq!(progress(), (7 * 1024, 7 * 1023));
+                6
+            }
+            End::Demoted => 5,
+        };
+        sink.mailbox.decline_assembly();
+        protocol.flush_cache(&sink).unwrap();
+        for i in 1..=last {
+            let Some(IndexResponse::Batch { entries, .. }) = sink.mailbox.try_recv() else {
+                panic!("missing replay batch {i}");
+            };
+            assert_eq!(entries[2].path, req.root.join(format!("r-{i}-2")));
+            assert_eq!(entries[0].path, req.root.join("skip-me"));
+            if i == 6 {
+                assert_eq!(entries[1].path, req.root.join("x".repeat(257)));
+            }
+        }
+        assert!(!sink.mailbox.has_payload());
+        assert!(!sink.mailbox.assembling());
+    }
+}
