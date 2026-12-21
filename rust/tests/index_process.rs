@@ -217,7 +217,10 @@ fn tc_235_binary_request_can_negotiate_lossless_utf8_paths() {
 }
 
 fn assert_binary_path(utf8: bool) {
-    let root = fixture("binary").canonicalize().unwrap();
+    // The two protocols can run concurrently on the same clock tick.
+    let root = fixture(if utf8 { "binary-utf8" } else { "binary-native" })
+        .canonicalize()
+        .unwrap();
     let path = root.join("資料.bin");
     std::fs::write(&path, []).unwrap();
     let mut req = request(10);
