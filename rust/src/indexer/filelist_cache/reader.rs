@@ -340,6 +340,7 @@ impl Cache {
             ranges: Vec::new(),
             kinds: Vec::new(),
             projected_total: None,
+            has_child_candidate: false,
         };
         let mut blocks = Vec::new();
         let (mut rows, mut raw, mut offset) = (0, 0, 0);
@@ -591,6 +592,15 @@ impl Block {
             if !paths::relative(path, hit.portable) {
                 return None;
             }
+            // Decide before streaming the first batch, including a child in
+            // the last frame. Portable caches can use either separator.
+            if path
+                .strip_suffix("FileList.txt")
+                .or_else(|| path.strip_suffix("filelist.txt"))
+                .is_some_and(|parent| parent.ends_with(['/', '\\']))
+            {
+                hit.has_child_candidate = true;
+            }
             let begin = hit.text.len();
             hit.text.push_str(path);
             hit.kinds.push(kind);
@@ -690,6 +700,7 @@ fn read_frames(
                     ranges: Vec::with_capacity(frame.block.count),
                     kinds: Vec::with_capacity(frame.block.count),
                     projected_total: None,
+                    has_child_candidate: false,
                 };
                 frame.decode_into(&mut part, data(frame))?;
                 Some(part)
@@ -699,6 +710,7 @@ fn read_frames(
                 if cancel() {
                     return None;
                 }
+                hit.has_child_candidate |= part.has_child_candidate;
                 hit.kinds.extend(part.kinds);
                 // Even a kinds-only lookup validates every path first.
                 if !kinds_only {
@@ -739,6 +751,7 @@ mod tests {
                 ranges: Vec::new(),
                 kinds: Vec::new(),
                 projected_total: None,
+                has_child_candidate: false,
             };
             let (front, packed) = paths::encode(&[path]);
             let block = Block {

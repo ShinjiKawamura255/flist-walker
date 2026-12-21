@@ -788,7 +788,7 @@ impl HierarchyEntry for PathBuf {
 
 pub(crate) enum FileListRow {
     // Initial allocation only. Nested overrides can change the final length.
-    CacheCapacity(usize),
+    CacheCapacity { rows: usize, projected: bool },
     Entry(PathBuf, Option<crate::entry::EntryKind>),
     // Notify streaming consumers as soon as a hidden child list is found
     // so they can retain the current batch for the eventual replacement.
@@ -798,7 +798,7 @@ pub(crate) enum FileListRow {
 impl FileListRow {
     pub(crate) fn is_nested_candidate(&self, filelist: &Path, root: &Path) -> bool {
         match self {
-            Self::CacheCapacity(_) => false,
+            Self::CacheCapacity { .. } => false,
             Self::NestedReference => true,
             Self::Entry(path, kind) => {
                 kind.and_then(|k| k.is_dir) != Some(true)
@@ -824,6 +824,7 @@ pub(crate) struct FileListSelection {
     required: Option<String>,
     folder_references: Option<Vec<PathBuf>>,
     report_capacity: bool,
+    cache_root: Option<PathBuf>,
 }
 
 impl FileListSelection {
@@ -835,8 +836,29 @@ impl FileListSelection {
         should_cancel: impl Fn() -> bool,
         on_entry: impl FnMut(FileListRow),
     ) -> Result<Self> {
+        Self::stream_gui_root(
+            filelist_path,
+            root,
+            None,
+            kinds,
+            max_depth,
+            should_cancel,
+            on_entry,
+        )
+    }
+
+    pub(crate) fn stream_gui_root(
+        filelist_path: &Path,
+        root: &Path,
+        requested: Option<&Path>,
+        kinds: (bool, bool),
+        max_depth: MaxDepth,
+        should_cancel: impl Fn() -> bool,
+        on_entry: impl FnMut(FileListRow),
+    ) -> Result<Self> {
         let mut selection = Self::hierarchy(kinds);
         selection.report_capacity = true;
+        selection.cache_root = requested.map(Path::to_owned);
         read_stream(
             filelist_path,
             root,
@@ -876,6 +898,7 @@ impl FileListSelection {
             managed_child: false,
             folder_references: None,
             report_capacity: false,
+            cache_root: None,
         }
     }
 
@@ -1008,7 +1031,30 @@ pub(super) fn read_stream(
                     && projection.is_none()
                     && hit.row_count() > 0
                 {
-                    on_entry(FileListRow::CacheCapacity(hit.row_count()));
+                    // Validated cache rows are nonempty, normalized descendants.
+                    // Only a flat root can bypass physical paths: a child list
+                    // would need the original namespace for hierarchy discovery.
+                    let direct = selection.cache_root.as_deref().filter(|requested| {
+                        base.as_os_str() == root.as_os_str()
+                            && requested.is_absolute()
+                            && !hit.has_child_candidate
+                    });
+                    on_entry(FileListRow::CacheCapacity {
+                        rows: hit.row_count(),
+                        projected: direct.is_some(),
+                    });
+                    if let Some(requested) = direct {
+                        for (path, hint) in hit.rows(requested) {
+                            if should_cancel() {
+                                anyhow::bail!("superseded");
+                            }
+                            on_entry(FileListRow::Entry(path, hint));
+                        }
+                        if should_cancel() {
+                            anyhow::bail!("superseded");
+                        }
+                        return Ok(Some(hit.row_count()));
+                    }
                 }
                 let mut in_scope = 0;
                 let mut has_child = false;

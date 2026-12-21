@@ -968,3 +968,74 @@ fn tc_235_cache_capacity_is_a_bounded_hint_before_the_first_batch() {
         }
     }
 }
+
+#[test]
+fn tc_235_cached_frames_pair_after_first_and_flush_before_replacement() {
+    let mut req = request(1);
+    req.use_filelist = true;
+    let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
+    sink.mailbox = Arc::new(IndexResponseMailbox::new());
+    let mut p = Protocol::new();
+    let mut sequence = 0;
+    let mut send = |p: &mut Protocol, event| {
+        let frame = Frame {
+            version: 1,
+            request_id: 1,
+            tab_id: 1,
+            sequence,
+            event,
+        };
+        sequence += 1;
+        p.accept(frame, &req, &sink).unwrap();
+    };
+    let batch = |name: &str| Event::Batch {
+        entries: (0..1024)
+            .map(|_| {
+                wire::Entry::encode(IndexEntry {
+                    path: name.into(),
+                    kind: crate::entry::EntryKind::file(),
+                    kind_known: false,
+                })
+                .unwrap()
+            })
+            .collect(),
+    };
+    send(
+        &mut p,
+        Event::Started {
+            source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt"))).unwrap(),
+        },
+    );
+    send(&mut p, Event::CacheCapacity { rows: 10000 });
+    assert!(matches!(
+        sink.mailbox.try_recv(),
+        Some(IndexResponse::Started { .. })
+    ));
+    let take = || match sink.mailbox.try_recv().unwrap() {
+        IndexResponse::Batch { entries, .. } => entries,
+        _ => panic!("expected batch"),
+    };
+    send(&mut p, batch("first"));
+    assert_eq!(take().len(), 1024);
+    send(&mut p, batch("second"));
+    send(&mut p, batch("third"));
+    let pair = take();
+    assert_eq!(pair.len(), 2048);
+    assert_eq!(pair[1023].path, Path::new("second"));
+    assert_eq!(pair[1024].path, Path::new("third"));
+    send(&mut p, batch("idle"));
+    assert!(sink.mailbox.try_recv().is_none());
+    p.flush_cache(&sink).unwrap();
+    assert_eq!(take()[0].path, Path::new("idle"));
+    p.flush_cache(&sink).unwrap();
+    assert!(sink.mailbox.try_recv().is_none());
+    send(&mut p, batch("fourth"));
+    send(&mut p, Event::ReplaceAll { entries: vec![] });
+    assert_eq!(take()[0].path, Path::new("fourth"));
+    assert!(matches!(
+        sink.mailbox.try_recv(),
+        Some(IndexResponse::ReplaceAll { .. })
+    ));
+    send(&mut p, batch("replacement"));
+    assert_eq!(take().len(), 1024);
+}

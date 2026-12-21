@@ -379,6 +379,8 @@ pub(super) struct Protocol {
     next_sequence: u64,
     source: Option<Source>,
     data_started: bool,
+    cache_remaining: usize,
+    pending_cache: Vec<IndexEntry>,
     terminal: bool,
     snapshot: bool,
     truncated: bool,
@@ -394,6 +396,8 @@ impl Protocol {
             next_sequence: 0,
             source: None,
             data_started: false,
+            cache_remaining: 0,
+            pending_cache: Vec::new(),
             terminal: false,
             snapshot: false,
             truncated: false,
@@ -404,6 +408,20 @@ impl Protocol {
             pending_terminal: None,
         }
     }
+    pub(super) fn flush_cache(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
+        if !self.pending_cache.is_empty() {
+            sink.publish(
+                IndexResponse::Batch {
+                    request_id: sink.request_id,
+                    entries: std::mem::take(&mut self.pending_cache),
+                },
+                false,
+            )
+            .map_err(|()| "superseded".to_string())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn accept(
         &mut self,
         frame: Frame,
@@ -440,6 +458,13 @@ impl Protocol {
         {
             return Err("incomplete Walker warning stream".into());
         }
+        let first = !self.data_started;
+        if !matches!(frame.event, Event::Batch { .. }) {
+            self.flush_cache(sink)?;
+        }
+        if matches!(frame.event, Event::ReplaceAll { .. }) {
+            self.cache_remaining = 0;
+        }
         if matches!(frame.event, Event::Batch { .. } | Event::ReplaceAll { .. }) {
             self.data_started = true;
         }
@@ -453,6 +478,7 @@ impl Protocol {
                 {
                     return Err("invalid FileList cache capacity".into());
                 }
+                self.cache_remaining = rows;
                 return Ok(());
             }
             Event::Ignore { rules } => {
@@ -530,13 +556,29 @@ impl Protocol {
             {
                 return Err("index IPC data before start or excess entries".into())
             }
-            Event::Batch { entries } => IndexResponse::Batch {
-                request_id: id,
-                entries: entries
-                    .into_iter()
-                    .map(Entry::decode)
-                    .collect::<Result<_, _>>()?,
-            },
+            Event::Batch { entries } => {
+                // A GUI draining eight 1024-row frames at 60 Hz tops out near
+                // 490k rows/s. Pair consecutive full cache frames on the worker,
+                // keeping the first frame immediate and the IPC limits intact.
+                self.cache_remaining = self.cache_remaining.saturating_sub(entries.len());
+                let pair = !first
+                    && self.pending_cache.is_empty()
+                    && self.cache_remaining >= MAX_ENTRIES
+                    && entries.len() == MAX_ENTRIES;
+                let mut rows = std::mem::take(&mut self.pending_cache);
+                rows.reserve_exact(if pair { 2 * MAX_ENTRIES } else { entries.len() });
+                for entry in entries {
+                    rows.push(entry.decode()?);
+                }
+                if pair {
+                    self.pending_cache = rows;
+                    return Ok(());
+                }
+                IndexResponse::Batch {
+                    request_id: id,
+                    entries: rows,
+                }
+            }
             Event::ReplaceAll { entries } => IndexResponse::ReplaceAll {
                 request_id: id,
                 entries: entries

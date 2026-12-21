@@ -779,3 +779,47 @@ fn tc_151_prepared_filelist_discards_partial_candidates_on_mid_batch_cancel() {
     let retry = builder.prepare(&rows, || true).unwrap().unwrap();
     assert_eq!(retry.visible.len(), rows.len());
 }
+
+#[test]
+fn tc_151_prepared_filelist_paired_batches_avoid_excess_candidate_capacity() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-cache-capacity");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    mailbox.record_cache_rows(8192).unwrap();
+    let mut count = 0;
+    for size in [1024, 2048, 2048, 2048, 1024] {
+        send(IndexResponse::Batch {
+            request_id,
+            entries: (count..count + size)
+                .map(|i| IndexEntry {
+                    path: req.root.join(format!("item-{i}")),
+                    kind: EntryKind::filelist_hint(1).unwrap(),
+                    kind_known: false,
+                })
+                .collect(),
+        })
+        .unwrap();
+        count += size;
+        app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+        assert_eq!(app.shell.indexing.build.filtered_len(), count);
+    }
+    // Starting with 1024 followed by pairs must not grow via 3072, 6144, 12288.
+    assert!(
+        app.shell
+            .indexing
+            .build
+            .incremental_filtered_entries
+            .capacity()
+            <= 8192
+    );
+}

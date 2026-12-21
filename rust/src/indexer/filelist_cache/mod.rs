@@ -535,6 +535,7 @@ pub(super) struct Hit {
     text: String,
     ranges: Vec<std::ops::Range<u32>>,
     pub(super) projected_total: Option<usize>,
+    pub(super) has_child_candidate: bool,
 }
 impl Hit {
     pub(super) fn row_count(&self) -> usize {
@@ -552,15 +553,32 @@ impl Hit {
         )
     }
     pub(super) fn paths<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        // PathBuf::push reparses a verbatim Windows root for every component.
+        // Get its joined spelling once. The decoder has already rejected
+        // absolute paths, prefixes, empty, dot and parent components.
+        #[cfg(windows)]
+        let prefix = root
+            .join("x")
+            .to_str()
+            .and_then(|p| p.strip_suffix('x'))
+            .map(str::to_owned);
         self.ranges.iter().map(move |r| {
             let relative = &self.text[r.start as usize..r.end as usize];
+            let relative = if self.portable {
+                shared::local_spelling(relative)
+            } else {
+                std::borrow::Cow::Borrowed(relative)
+            };
+            #[cfg(windows)]
+            if let Some(prefix) = &prefix {
+                let mut path = String::with_capacity(prefix.len() + relative.len());
+                path.push_str(prefix);
+                path.push_str(&relative);
+                return PathBuf::from(path);
+            }
             let mut path = PathBuf::with_capacity(root.as_os_str().len() + 1 + relative.len());
             path.push(root);
-            if self.portable {
-                path.push(shared::local_spelling(relative).as_ref());
-            } else {
-                path.push(relative);
-            }
+            path.push(relative.as_ref());
             path
         })
     }

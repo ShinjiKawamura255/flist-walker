@@ -736,10 +736,10 @@ impl FlistWalkerApp {
         )
     }
 
-    fn schedule_filelist_progress(&self, ctx: &egui::Context) {
+    fn schedule_filelist_progress(&self, ctx: &egui::Context) -> bool {
         let indexing = &self.shell.indexing;
         let Some(id) = indexing.pending_request_id else {
-            return;
+            return false;
         };
         if !indexing.in_progress
             || indexing.build.filelist_reload
@@ -751,7 +751,7 @@ impl FlistWalkerApp {
             || self.active_entry_filter_pending()
             || indexing.build.search_prefix_in_use()
         {
-            return;
+            return false;
         }
         let handoff = indexing.background_states.get(&id);
         if !indexing.build.pending_entries.is_empty()
@@ -767,16 +767,18 @@ impl FlistWalkerApp {
                 .ok()
                 .and_then(|boxes| boxes.get(&id).cloned());
             if let Some(mailbox) = mailbox {
-                mailbox.repaint_on_progress(ctx);
+                mailbox.repaint_on_progress(ctx, indexing.build.live_len() != 0);
+                return true;
             }
         }
+        false
     }
 
     pub(super) fn schedule_frame_repaint(&mut self, ctx: &egui::Context) {
         self.shell.search.repaint.attach(ctx);
         self.shell.worker_bus.sort.repaint.attach(ctx);
         self.shell.worker_bus.preview.repaint.attach(ctx);
-        self.schedule_filelist_progress(ctx);
+        let waiting_for_filelist = self.schedule_filelist_progress(ctx);
         let (background_poll, background_preview) = self.background_tab_polling();
         let memory_elapsed = self.shell.ui.last_memory_sample.elapsed();
         if memory_elapsed >= Self::MEMORY_SAMPLE_INTERVAL {
@@ -784,7 +786,19 @@ impl FlistWalkerApp {
         } else {
             ctx.request_repaint_after(Self::MEMORY_SAMPLE_INTERVAL - memory_elapsed);
         }
-        if self.shell.indexing.in_progress
+        // egui subtracts predicted_dt. Keep a real fallback interval even
+        // when a second operation (e.g. background indexing) also needs polling.
+        let poll_after = |ms| {
+            let predicted = ctx.input(|i| {
+                std::time::Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default()
+            });
+            ctx.request_repaint_after(
+                predicted.saturating_add(std::time::Duration::from_millis(ms)),
+            );
+        };
+        if waiting_for_filelist {
+            poll_after(8);
+        } else if self.shell.indexing.in_progress
             || self.shell.indexing.pending_finish.is_some()
             || self.shell.worker_bus.action.in_progress
             || self.shell.indexing.kind_resolution_in_progress
@@ -814,14 +828,7 @@ impl FlistWalkerApp {
             || self.shell.worker_bus.sort.in_progress
             || self.shell.tabs.has_pending_sort_routes()
         {
-            // egui subtracts predicted_dt. Leave a real fallback timer so an
-            // immediate completion can advance it, even on a 60 Hz display.
-            let predicted = ctx.input(|i| {
-                std::time::Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default()
-            });
-            ctx.request_repaint_after(
-                predicted.saturating_add(std::time::Duration::from_millis(16)),
-            );
+            poll_after(16);
         }
     }
 

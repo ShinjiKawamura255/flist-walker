@@ -2259,7 +2259,8 @@ mod filelist_worker_tests {
                     crate::indexer::MaxDepth::unlimited(),
                     || false,
                     |row| match row {
-                        crate::indexer::FileListRow::CacheCapacity(rows) => {
+                        crate::indexer::FileListRow::CacheCapacity { rows, projected } => {
+                            assert!(!projected);
                             assert!(hints.is_empty());
                             assert!(capacity.replace(rows).is_none());
                         }
