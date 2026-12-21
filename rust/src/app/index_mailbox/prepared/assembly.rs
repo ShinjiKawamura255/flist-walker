@@ -320,6 +320,15 @@ impl FlistWalkerApp {
         }
     }
 
+    // Input can request the prefix after the normal event poll. Let the
+    // worker run while widgets finish, then check once without waiting.
+    pub(in crate::app) fn resume_ready_filelist_search(&mut self) {
+        let index = &self.shell.indexing;
+        if index.search_resume_pending && index.build.assembled_count.is_some() {
+            self.poll_filelist_assembly();
+        }
+    }
+
     pub(in crate::app) fn poll_filelist_assembly(&mut self) {
         let Some((request_id, mailbox)) = self.assembly_mailbox() else {
             return;

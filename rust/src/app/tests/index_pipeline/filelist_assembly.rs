@@ -204,6 +204,50 @@ fn tc_151_prepared_filelist_assembly_transfers_order_hints_and_latest_search() {
 }
 
 #[test]
+fn tc_151_prepared_filelist_assembly_dispatches_ready_search_at_end_of_input_frame() {
+    let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-frame");
+    let (search_tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = search_tx;
+    let ctx = eframe::egui::Context::default();
+    app.shell.runtime.query_state.query = "old".into();
+    app.update_results();
+    // No ready arrays yet. The frame must complete without waiting.
+    let _ = ctx.run_ui(Default::default(), |ui| app.run_ui_frame(ui));
+    assert!(searches.try_recv().is_err());
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    thread::scope(|scope| {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = scope.spawn(move || {
+            // finish calls current outside the mailbox lock, after publishing.
+            let signaled = std::cell::Cell::new(false);
+            job.finish(|| {
+                if !signaled.replace(true) {
+                    ready_tx.send(()).unwrap();
+                    done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+                } else {
+                    true
+                }
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _ = ctx.run_ui(Default::default(), |ui| app.run_ui_frame(ui));
+        done_tx.send(()).unwrap();
+        let search = searches
+            .try_recv()
+            .expect("dispatch without another update cycle");
+        assert_eq!(search.query, "needle");
+        assert_eq!(search.entries.len(), 1026);
+        assert_eq!(search.entries[1024].path(), req.root.join("needle"));
+        assert!(worker.join().unwrap().unwrap().is_none());
+    });
+    assert!(!mailbox.assembling());
+    app.poll_index_response();
+    assert!(searches.try_recv().is_err());
+}
+
+#[test]
 fn tc_151_prepared_filelist_assembly_drops_aborted_generation() {
     let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-abort");
     drop(job);
