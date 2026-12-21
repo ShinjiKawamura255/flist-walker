@@ -1,12 +1,15 @@
 //! Binary data frames share the JSON control stream's length prefix and sequence.
 //! Little endian: magic, replace flag, request/tab/sequence (u64), count (u16),
 //! then [byte length (u32), kind, known, path bytes] for each entry.
+//! FWB3 inserts [length (u32), common bytes] after count; each row
+//! carries only the suffix. This is byte concatenation without path joins.
 use super::super::{ChildWriter, IndexEntry};
 use super::{Entry, EntryPath, Event, Frame, NativePath, NativeUnit, MAX_ENTRIES, MAX_PATH_UNITS};
 use std::io::Write;
 
 pub(super) const MAGIC: &[u8; 4] = b"FWB1";
 pub(super) const UTF8_MAGIC: &[u8; 4] = b"FWB2";
+pub(super) const PREFIX_MAGIC: &[u8; 4] = b"FWB3";
 const MAX_DATA: usize = 1024 * 1024;
 const HEADER: usize = MAGIC.len() + 1 + 3 * 8 + 2;
 const RECORD: usize = 4 + 2;
@@ -62,6 +65,52 @@ impl<W: Write> ChildWriter<W> {
         self.write_binary_frame(&mut data, count, replace)
     }
 
+    // Only the validated root cache can opt in. Preflight the whole batch
+    // before writing so the ordinary binary path can still split or fall back.
+    pub(in super::super) fn try_write_cached_prefix(
+        &mut self,
+        rows: &[IndexEntry],
+        root: &std::path::Path,
+    ) -> Result<bool, ()> {
+        let prefix = root.as_os_str().as_encoded_bytes();
+        if !(32..=MAX_ENTRIES).contains(&rows.len())
+            || !(16..=MAX_PATH_UNITS).contains(&prefix.len())
+            || (cfg!(windows) && root.to_str().is_none())
+        {
+            return Ok(false);
+        }
+        let mut expanded = 0;
+        for row in rows {
+            let path = row.path.as_os_str().as_encoded_bytes();
+            if path.len() > MAX_PATH_UNITS
+                || !path.starts_with(prefix)
+                || (cfg!(windows) && row.path.to_str().is_none())
+            {
+                return Ok(false);
+            }
+            expanded += RECORD + path.len();
+            if expanded > MAX_DATA {
+                return Ok(false);
+            }
+        }
+
+        let saved = (rows.len() - 1) * prefix.len();
+        let mut data = Vec::with_capacity(HEADER + 4 + expanded - saved);
+        data.resize(HEADER, 0);
+        data[..4].copy_from_slice(PREFIX_MAGIC);
+        data.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+        data.extend_from_slice(prefix);
+        for row in rows {
+            // Preserve the exact bytes, including any separators after root.
+            let suffix = &row.path.as_os_str().as_encoded_bytes()[prefix.len()..];
+            data.extend_from_slice(&(suffix.len() as u32).to_le_bytes());
+            data.extend_from_slice(&[Entry::kind_code(row.kind), u8::from(row.kind_known)]);
+            data.extend_from_slice(suffix);
+        }
+        self.write_binary_frame(&mut data, rows.len(), false)?;
+        Ok(true)
+    }
+
     fn write_binary_frame(
         &mut self,
         data: &mut [u8],
@@ -96,7 +145,23 @@ fn flag(data: &mut &[u8]) -> Result<bool, String> {
     }
 }
 
-pub(super) fn decode(mut data: &[u8], utf8: bool) -> Result<Frame, String> {
+pub(super) enum Format {
+    Native,
+    Utf8,
+    SharedRoot,
+}
+
+fn path_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
+    if prefix.is_empty() {
+        return suffix.to_vec();
+    }
+    let mut bytes = Vec::with_capacity(prefix.len() + suffix.len());
+    bytes.extend_from_slice(prefix);
+    bytes.extend_from_slice(suffix);
+    bytes
+}
+
+pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     let replace = flag(&mut data)?;
     let request_id = u64::from_le_bytes(take(&mut data)?);
     let tab_id = u64::from_le_bytes(take(&mut data)?);
@@ -105,13 +170,42 @@ pub(super) fn decode(mut data: &[u8], utf8: bool) -> Result<Frame, String> {
     if count > MAX_ENTRIES || (!replace && count == 0) || data.len() > MAX_DATA {
         return Err("invalid index data frame size".into());
     }
+    let utf8 = match format {
+        Format::Utf8 => true,
+        Format::Native => false,
+        Format::SharedRoot => cfg!(windows),
+    };
+    let prefix = if matches!(format, Format::SharedRoot) {
+        let len = u32::from_le_bytes(take(&mut data)?) as usize;
+        // Bound the expanded batch before reserving any row or path storage.
+        if replace
+            || count < 2
+            || len == 0
+            || len > MAX_PATH_UNITS
+            || len > data.len()
+            || data.len() + (count - 1) * len > MAX_DATA
+        {
+            return Err("invalid index data prefix".into());
+        }
+        let (prefix, rest) = data.split_at(len);
+        if prefix.contains(&0) {
+            return Err("NUL in index data prefix".into());
+        }
+        data = rest;
+        prefix
+    } else {
+        &[][..]
+    };
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let len = u32::from_le_bytes(take(&mut data)?) as usize;
         let [kind] = take(&mut data)?;
         let kind_known = flag(&mut data)?;
         let unit = if utf8 { 1 } else { size_of::<NativeUnit>() };
-        if !len.is_multiple_of(unit) || len / unit > MAX_PATH_UNITS || len > data.len() {
+        if !len.is_multiple_of(unit)
+            || len / unit > MAX_PATH_UNITS - prefix.len()
+            || len > data.len()
+        {
             return Err("invalid index data path length".into());
         }
         let (path, rest) = data.split_at(len);
@@ -120,10 +214,13 @@ pub(super) fn decode(mut data: &[u8], utf8: bool) -> Result<Frame, String> {
             if path.contains(&0) {
                 return Err("invalid UTF-8 IPC path".into());
             }
-            EntryPath::Utf8(String::from_utf8(path.to_vec()).map_err(|_| "invalid UTF-8 IPC path")?)
+            EntryPath::Utf8(
+                String::from_utf8(path_bytes(prefix, path))
+                    .map_err(|_| "invalid UTF-8 IPC path")?,
+            )
         } else {
             #[cfg(unix)]
-            let units = path.to_vec();
+            let units = path_bytes(prefix, path);
             #[cfg(windows)]
             let units = path
                 .as_chunks::<2>()
@@ -151,6 +248,7 @@ pub(super) fn decode(mut data: &[u8], utf8: bool) -> Result<Frame, String> {
         Event::Batch { entries }
     };
     Ok(Frame {
+        shared_root: (!prefix.is_empty()).then(|| prefix.to_vec()),
         version: 1,
         request_id,
         tab_id,
@@ -358,7 +456,194 @@ mod tests {
         overlong.extend(((MAX_PATH_UNITS + 1) as u32).to_le_bytes());
         overlong.extend([0, 1]);
         overlong.extend(vec![b'a'; MAX_PATH_UNITS + 1]);
-        assert!(decode(&overlong, true).is_err());
+        assert!(decode(&overlong, Format::Utf8).is_err());
+    }
+
+    #[test]
+    fn tc_235_cached_prefix_reconstructs_every_path_before_handoff() {
+        // Independent FWB3 frame, including a path with a repeated separator.
+        let root = "example/root/ディレクトリ";
+        let mut bytes = b"FWB3".to_vec();
+        bytes.push(0);
+        bytes.extend(41u64.to_le_bytes());
+        bytes.extend(7u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(32u16.to_le_bytes());
+        bytes.extend((root.len() as u32).to_le_bytes());
+        bytes.extend(root.as_bytes());
+        for i in 0..32 {
+            let suffix = format!("//d/./名前{i}.txt");
+            bytes.extend((suffix.len() as u32).to_le_bytes());
+            bytes.extend([6, 0]);
+            bytes.extend(suffix.as_bytes());
+        }
+        let mut d = Decoder::default();
+        d.push(&(bytes.len() as u32).to_le_bytes()).unwrap();
+        let (last, head) = bytes.split_last().unwrap();
+        for chunk in head.chunks(17) {
+            d.push(chunk).unwrap();
+            assert!(d.next().unwrap().is_none());
+        }
+        d.push(&[*last]).unwrap();
+        let frame = d.next().unwrap().unwrap();
+        assert_eq!((frame.request_id, frame.tab_id, frame.sequence), (41, 7, 1));
+        let Event::Batch { entries } = frame.event else {
+            panic!("not an append")
+        };
+        assert_eq!(entries.len(), 32);
+        for (i, entry) in entries.into_iter().enumerate() {
+            let entry = entry.decode().unwrap();
+            let want = PathBuf::from(format!("{root}//d/./名前{i}.txt"));
+            assert_eq!(entry.path.as_os_str(), want.as_os_str());
+            assert_eq!(entry.kind, EntryKind::filelist_hint(1).unwrap());
+            assert!(!entry.kind_known);
+        }
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn tc_235_cached_prefix_is_limited_to_announced_rows_and_stops_on_replace() {
+        let root = PathBuf::from("example/long-cached-path");
+        for enabled in [false, true] {
+            let mut writer = ChildWriter::new(Vec::new(), 1, 2);
+            let batch = |writer: &mut ChildWriter<Vec<u8>>, replace, in_root| {
+                let path = if in_root {
+                    root.join("a")
+                } else {
+                    "other".into()
+                };
+                let offset = writer.output.len();
+                writer
+                    .write_binary_batch(vec![file(path); 32], replace, cfg!(windows), &root)
+                    .unwrap();
+                &writer.output[offset + 4..offset + 8] == PREFIX_MAGIC
+            };
+            assert!(!batch(&mut writer, false, true));
+            writer.write_cache_capacity(64, enabled).unwrap();
+            assert!(!batch(&mut writer, false, false));
+            assert_eq!(batch(&mut writer, false, true), enabled);
+            assert!(!batch(&mut writer, false, true));
+            writer.write_cache_capacity(96, enabled).unwrap();
+            assert_eq!(batch(&mut writer, false, true), enabled);
+            assert!(!batch(&mut writer, true, true));
+            assert!(!batch(&mut writer, false, true));
+            assert_eq!(writer.sequence, 9);
+        }
+    }
+
+    #[test]
+    fn tc_235_cached_prefix_checks_the_combined_path_length() {
+        let mut body = vec![0; HEADER - MAGIC.len()];
+        let count = body.len() - 2;
+        body[count..].copy_from_slice(&2u16.to_le_bytes());
+        let prefix = b"0123456789abcdef";
+        body.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+        body.extend_from_slice(prefix);
+        let first = body.len();
+        let suffix = MAX_PATH_UNITS - prefix.len();
+        body.extend_from_slice(&(suffix as u32).to_le_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body.resize(body.len() + suffix, b'x');
+        let second = body.len();
+        body.extend_from_slice(&[0; RECORD]);
+        assert!(decode(&body, Format::SharedRoot).is_ok());
+        body[first..first + 4].copy_from_slice(&((suffix + 1) as u32).to_le_bytes());
+        body.insert(second, b'x');
+        assert!(decode(&body, Format::SharedRoot).is_err());
+        body.truncate(first);
+        body[count..count + 2].copy_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&[0; RECORD]);
+        assert!(decode(&body, Format::SharedRoot).is_err());
+    }
+
+    #[test]
+    fn tc_235_cached_prefix_bounds_expansion_and_falls_back_without_writing() {
+        let root = PathBuf::from("cache/long-shared-prefix");
+        let bytes = root.as_os_str().len();
+        let mut writer = ChildWriter::new(Vec::new(), 1, 2);
+        let mut rows = vec![file(root.join("ok")); MAX_ENTRIES];
+        let mut rejected = |rows: &[IndexEntry]| {
+            assert!(!writer.try_write_cached_prefix(rows, &root).unwrap());
+            assert!(writer.output.is_empty());
+            assert_eq!(writer.sequence, 0);
+        };
+        rejected(&rows[..1]);
+        rows[1] = file("elsewhere");
+        rejected(&rows);
+        rows[1] = file(root.join("a".repeat(MAX_PATH_UNITS)));
+        rejected(&rows);
+
+        let limit = MAX_DATA / MAX_ENTRIES - RECORD;
+        rows.fill(file(root.join("a".repeat(limit - bytes - 1))));
+        rows[0].path.as_mut_os_string().push("b");
+        rejected(&rows);
+        rows[0] = rows[1].clone();
+        assert!(writer.try_write_cached_prefix(&rows, &root).unwrap());
+        assert_eq!(&writer.output[4..8], b"FWB3");
+        assert_eq!(
+            writer.output.len(),
+            4 + HEADER + 4 + MAX_DATA - bytes * (MAX_ENTRIES - 1)
+        );
+        let valid = &writer.output[4..];
+        let parse = |body: &[u8]| {
+            let mut d = Decoder::default();
+            d.push(&(body.len() as u32).to_le_bytes()).unwrap();
+            d.push(body).unwrap();
+            d.next()
+        };
+        assert!(parse(valid).unwrap().is_some());
+        // A single extra byte fits over the wire, but would exceed the
+        // expanded limit. Increasing the prefix alone can do the same.
+        let mut extra = valid.to_vec();
+        extra.push(b'a');
+        assert!(parse(&extra).is_err());
+        for len in [0, bytes + 1, MAX_PATH_UNITS + 1, u32::MAX as usize] {
+            let mut forged = valid.to_vec();
+            forged[HEADER..HEADER + 4].copy_from_slice(&(len as u32).to_le_bytes());
+            assert!(parse(&forged).is_err());
+        }
+        for offset in [4, HEADER + 4] {
+            let mut bad = valid.to_vec();
+            bad[offset] = if offset == 4 { 1 } else { 0 };
+            assert!(parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn tc_235_cached_prefix_preserves_native_names_or_uses_native_fallback() {
+        let root = PathBuf::from("cache/long-shared-prefix");
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff])
+        };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+        let rows = vec![file(root.join(name)); 64];
+        let mut writer = ChildWriter::new(Vec::new(), 1, 2);
+        let prefixed = writer.try_write_cached_prefix(&rows, &root).unwrap();
+        assert_eq!(prefixed, cfg!(unix));
+        if !prefixed {
+            writer
+                .write_binary_entries(rows.clone(), false, true)
+                .unwrap();
+            assert_eq!(&writer.output[4..8], MAGIC);
+        }
+        let mut decoder = Decoder::default();
+        decoder.push(&writer.output).unwrap();
+        let Event::Batch { entries } = decoder.next().unwrap().unwrap().event else {
+            panic!("missing native names");
+        };
+        assert_eq!(entries.len(), rows.len());
+        for (entry, row) in entries.into_iter().zip(rows) {
+            assert_eq!(
+                entry.decode().unwrap().path.as_os_str(),
+                row.path.as_os_str()
+            );
+        }
     }
 
     #[test]
@@ -369,9 +654,9 @@ mod tests {
             .unwrap();
         let body = &writer.output[4 + MAGIC.len()..];
         for end in 0..body.len() {
-            assert!(decode(&body[..end], false).is_err());
+            assert!(decode(&body[..end], Format::Native).is_err());
         }
-        let invalid = |bytes: &[u8]| match decode(bytes, false) {
+        let invalid = |bytes: &[u8]| match decode(bytes, Format::Native) {
             Err(_) => true,
             Ok(Frame {
                 event: Event::Batch { entries },
@@ -396,15 +681,15 @@ mod tests {
         }
         let mut trailing = body.to_vec();
         trailing.push(0);
-        assert!(decode(&trailing, false).is_err());
+        assert!(decode(&trailing, Format::Native).is_err());
         trailing.resize(record + MAX_DATA + 1, 0);
-        assert!(decode(&trailing, false).is_err());
+        assert!(decode(&trailing, Format::Native).is_err());
         #[cfg(windows)]
         {
             let mut odd = body.to_vec();
             odd[record] = 1;
             odd.pop();
-            assert!(decode(&odd, false).is_err());
+            assert!(decode(&odd, Format::Native).is_err());
         }
     }
 }

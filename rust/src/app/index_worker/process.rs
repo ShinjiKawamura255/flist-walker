@@ -351,6 +351,7 @@ struct ChildWriter<W> {
     request_id: u64,
     tab_id: u64,
     sequence: u64,
+    prefix_rows: usize,
     baseline: Option<(Source, FileObservation)>,
 }
 impl<W: Write> ChildWriter<W> {
@@ -360,12 +361,14 @@ impl<W: Write> ChildWriter<W> {
             request_id,
             tab_id,
             sequence: 0,
+            prefix_rows: 0,
             baseline: None,
         }
     }
 
     fn serialize_event(&self, event: Event) -> Result<Vec<u8>, ()> {
         serde_json::to_vec(&Frame {
+            shared_root: None,
             version: 1,
             request_id: self.request_id,
             tab_id: self.tab_id,
@@ -385,6 +388,31 @@ impl<W: Write> ChildWriter<W> {
             .map_err(|_| ())?;
         self.output.write_all(data).map_err(|_| ())?;
         self.output.flush().map_err(|_| ())
+    }
+
+    fn write_cache_capacity(&mut self, rows: usize, prefix_entries: bool) -> Result<(), ()> {
+        let data = self.serialize_event(Event::CacheCapacity { rows })?;
+        self.write_frame(&data)?;
+        self.prefix_rows = if prefix_entries { rows } else { 0 };
+        Ok(())
+    }
+
+    fn write_binary_batch(
+        &mut self,
+        entries: Vec<IndexEntry>,
+        replace: bool,
+        utf8_entries: bool,
+        root: &std::path::Path,
+    ) -> Result<(), ()> {
+        if replace {
+            self.prefix_rows = 0;
+        }
+        let cached = entries.len() <= self.prefix_rows;
+        self.prefix_rows = self.prefix_rows.saturating_sub(entries.len());
+        if cached && self.try_write_cached_prefix(&entries, root)? {
+            return Ok(());
+        }
+        self.write_binary_entries(entries, replace, utf8_entries)
     }
 
     fn begin_data_frame(&self, replace: bool) -> Result<Vec<u8>, ()> {
@@ -442,6 +470,7 @@ struct ChildSink {
     patterns: OnceLock<Arc<crate::ignore_list::Patterns>>,
     binary_entries: bool,
     utf8_entries: bool,
+    prefix_entries: bool,
     report_cache_capacity: bool,
     walked_root: OnceLock<(crate::indexer::WalkedRoot, bool)>,
     writer: Mutex<ChildWriter<std::io::Stdout>>,
@@ -530,7 +559,7 @@ impl ChildSink {
         }
         let mut writer = self.writer.lock().map_err(|_| ())?;
         if self.binary_entries {
-            writer.write_binary_entries(entries, replace, self.utf8_entries)
+            writer.write_binary_batch(entries, replace, self.utf8_entries, &self.root)
         } else {
             writer.write_entries(entries, replace)
         }
@@ -539,7 +568,10 @@ impl ChildSink {
 impl IndexResponseSink for ChildSink {
     fn cache_capacity(&self, rows: usize) -> Result<(), ()> {
         if self.report_cache_capacity {
-            self.emit(Event::CacheCapacity { rows })?;
+            self.writer
+                .lock()
+                .map_err(|_| ())?
+                .write_cache_capacity(rows, self.prefix_entries)?;
         }
         Ok(())
     }
@@ -604,6 +636,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
     };
     let binary_entries = request.binary_entries;
     let utf8_entries = request.utf8_entries;
+    let prefix_entries = request.prefix_entries && binary_entries && (cfg!(unix) || utf8_entries);
     let report_cache_capacity = request.report_cache_capacity;
     let require_filelist = request.require_filelist;
     let snapshot_filter = request.snapshot_filter;
@@ -613,6 +646,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         patterns: OnceLock::new(),
         binary_entries,
         utf8_entries,
+        prefix_entries,
         report_cache_capacity,
         walked_root: OnceLock::new(),
         writer: Mutex::new(ChildWriter::new(
