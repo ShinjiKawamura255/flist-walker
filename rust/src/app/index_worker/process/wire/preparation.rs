@@ -2,6 +2,7 @@
 //! frames. Only the index worker owns this stream, never the GUI or mailbox.
 use super::*;
 use crate::app::index_mailbox::{FileListBuilder, PreparedBatch};
+use crate::app::index_worker::preparation_thread::Completion;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 type Rows = Vec<IndexEntry>;
@@ -118,7 +119,7 @@ impl Stream {
 struct Channels {
     work: SyncSender<Rows>,
     results: Receiver<(PreparedBatch, Vec<crate::app::Entry>)>,
-    handle: JoinHandle<()>,
+    handle: Completion,
 }
 
 struct Preparer {
@@ -138,24 +139,21 @@ impl Preparer {
         let latest = Arc::clone(&sink.latest_request_ids);
         let shutdown = Arc::clone(&sink.shutdown);
         let (tab, id) = (sink.tab_id, sink.request_id);
-        let handle = thread::Builder::new()
-            .name("flistwalker-cache-prepare".into())
-            .spawn(move || {
-                let _lease = lease;
-                let current = || {
-                    !shutdown.load(Ordering::Relaxed)
-                        && latest.lock().is_ok_and(|map| map.get(&tab) == Some(&id))
+        let handle = sink.preparation.run(move || {
+            let _lease = lease;
+            let current = || {
+                !shutdown.load(Ordering::Relaxed)
+                    && latest.lock().is_ok_and(|map| map.get(&tab) == Some(&id))
+            };
+            while let Ok(rows) = rx.recv() {
+                let Ok((batch, rows)) = builder.prepare_frame(rows, current) else {
+                    break;
                 };
-                while let Ok(rows) = rx.recv() {
-                    let Ok((batch, rows)) = builder.prepare_frame(rows, current) else {
-                        break;
-                    };
-                    if tx.send((batch, rows)).is_err() {
-                        break;
-                    }
+                if tx.send((batch, rows)).is_err() {
+                    break;
                 }
-            })
-            .ok()?;
+            }
+        })?;
         Some(Self {
             channels: Some(Channels {
                 work,
@@ -204,7 +202,7 @@ impl Drop for Preparer {
             // malformed frame or cancellation with a full reply queue.
             drop(c.work);
             drop(c.results);
-            let _ = c.handle.join();
+            c.handle.join();
         }
     }
 }
