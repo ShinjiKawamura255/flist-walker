@@ -1118,12 +1118,14 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
     use crate::entry::EntryKind;
     let mut req = request(1);
     req.use_filelist = true;
-    use End::{Drain, Quiet, Replace, Saturated, Timeout};
+    use End::{Drain, HintSwitch, Hinted, Quiet, Replace, Saturated, Timeout};
     enum End {
         Timeout,
         Replace,
         Drain,
         Saturated,
+        Hinted,
+        HintSwitch,
         Quiet,
     }
     let run = |prepared: bool, special: usize, long: bool, count: usize, end: End| {
@@ -1178,9 +1180,17 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
             if frame == 10 && matches!(end, Drain) {
                 drained.push(sink.mailbox.try_recv().unwrap());
             }
-            if frame == 21 && matches!(end, Saturated | Quiet) {
-                // Eight slots filled at frame 19. The next frame has seen
-                // saturation before the GUI consumes the queue in one pass.
+            if frame == 17 && matches!(end, HintSwitch) {
+                // Leave the mailbox under pressure when frame 18 loses its hints.
+                for _ in 0..2 {
+                    drained.push(sink.mailbox.try_recv().unwrap());
+                }
+            }
+            if (frame == 21 && matches!(end, Saturated | Quiet))
+                || (frame == 17 && matches!(end, Hinted))
+            {
+                // Eight slots filled at frame 19 (15 with hints). The next
+                // frame saw saturation before the GUI drains the queue.
                 while let Some(response) = sink.mailbox.try_recv() {
                     drained.push(response);
                 }
@@ -1194,7 +1204,9 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
             } else {
                 frame.to_string()
             };
-            let kind = if !long && frame == special {
+            let kind = if matches!(end, Hinted) || (matches!(end, HintSwitch) && frame < 18) {
+                EntryKind::filelist_hint(1 + (frame % 5) as u8).unwrap()
+            } else if !long && frame == special {
                 EntryKind::filelist_hint(1).unwrap()
             } else {
                 EntryKind::file()
@@ -1229,6 +1241,13 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
                     sizes.push(entries.len() / 1024);
                     for frame in entries.chunks(1024) {
                         assert_eq!(frame.len(), 1024);
+                        if matches!(end, Hinted) {
+                            assert_eq!(
+                                frame[0].kind,
+                                EntryKind::filelist_hint(1 + (next % 5) as u8).unwrap()
+                            );
+                            assert!(!frame[0].kind_known);
+                        }
                         if !long || next != special {
                             assert_eq!(frame[0].path, PathBuf::from(next.to_string()));
                         }
@@ -1249,6 +1268,14 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
         sizes[8..].to_vec()
     };
     assert_eq!(after_full(0, false, 27), [4, 4]);
+    assert_eq!(
+        run(true, 0, false, 23, Hinted),
+        [1, 2, 2, 2, 2, 2, 2, 2, 4, 4]
+    );
+    assert_eq!(
+        run(true, 0, false, 18, HintSwitch),
+        [1, 2, 2, 2, 2, 2, 2, 2, 2, 1]
+    );
     assert_eq!(&run(true, 0, false, 24, Quiet)[8..], &[1, 2, 2]);
     assert_eq!(after_full(0, false, 22), [3]);
     for long in [true, false] {

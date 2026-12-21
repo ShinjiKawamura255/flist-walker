@@ -304,6 +304,30 @@ impl Entry {
             EntryDisplayKind::Other => 5,
         }
     }
+    // Do not mix plain cache frames and frames that require a hint index.
+    // In particular, a lone hint must not expand an ordinary waiting pair.
+    fn short_cache_frame(entries: &[Self], pending: &[IndexEntry]) -> bool {
+        if entries.len() != MAX_ENTRIES {
+            return false;
+        }
+        let hinted = entries[0].kind != 0;
+        if pending
+            .first()
+            .is_some_and(|row| row.kind.needs_resolution() != hinted)
+        {
+            return false;
+        }
+        entries.iter().all(|row| {
+            !row.kind_known
+                && row.path.short()
+                && if hinted {
+                    matches!(row.kind, 4 | 6..=9)
+                } else {
+                    row.kind == 0
+                }
+        })
+    }
+
     pub(super) fn decode(self) -> Result<IndexEntry, String> {
         let kind = match self.kind {
             0 => crate::entry::EntryKind::file(),
@@ -640,7 +664,7 @@ impl Protocol {
             }
             Event::Batch { entries } => {
                 // A full queue means the producer outran a GUI frame. Keep
-                // packing short, untyped cache rows across GUI drains until
+                // packing similar short cache rows across GUI drains until
                 // a timeout, control message or ineligible frame breaks the run.
                 if full
                     && self.pending_cache.is_empty()
@@ -650,13 +674,12 @@ impl Protocol {
                     self.saturated_stream = true;
                 }
                 self.saturated_stream = self.saturated_stream
-                    && entries.len() == MAX_ENTRIES
-                    && entries
-                        .iter()
-                        .all(|row| !row.kind_known && row.kind == 0 && row.path.short());
+                    && Entry::short_cache_frame(&entries, &self.pending_cache);
                 if !self.saturated_stream
                     && self.pending_cache.len() >= 2 * MAX_ENTRIES
                     && (self.pending_cache.len() > 2 * MAX_ENTRIES
+                        // A held pair of hints cannot take a plain third frame.
+                        || self.pending_cache[0].kind.needs_resolution()
                         || !under_pressure
                         || entries.len() != MAX_ENTRIES
                         || !entries

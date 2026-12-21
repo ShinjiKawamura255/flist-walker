@@ -167,6 +167,7 @@ impl PreparedBatch {
         }
         let hints = &mut build.entry_kind_cache.hints;
         hints.filterable |= self.filterable;
+        hints.prepare_filelist_batch(build.index.entries.capacity(), base, self.hints.len());
         for (key, offset) in self.hints {
             hints.insert_key(key, base + offset);
         }
