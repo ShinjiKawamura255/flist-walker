@@ -191,7 +191,7 @@ fn probe(
         match hit {
             Some(hit) => {
                 drop(text);
-                let mut paths = Vec::with_capacity(hit.ranges.len());
+                let mut paths = Vec::with_capacity(hit.row_count());
                 for path in hit.paths(root) {
                     ensure!(!cancel(), "canceled");
                     paths.push(path);
@@ -331,12 +331,17 @@ fn select_from_text(
         }
         let input = body.get(frame.raw_start..frame.raw_start + frame.block.len)?;
         let mut rows = input.strip_suffix(b"\n")?.split(|&b| b == b'\n');
+        let mut part = frame.block.prepare();
         for i in 0..frame.block.count {
-            frame.block.select(&mut hit, i, rows.next()?, 0)?;
+            frame
+                .block
+                .select(&mut part, hit.portable, i, rows.next()?, 0)?;
         }
         if rows.next().is_some() {
             return None;
         }
+        frame.block.compact_selection(&mut part);
+        hit.append_block(part, ReadMode::Rows(query));
     }
     Some(hit)
 }

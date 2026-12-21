@@ -332,12 +332,7 @@ impl Cache {
             header: self.bytes[self.prefix.clone()].to_vec(),
             portable: self.external.is_some()
                 || (!self.prefix.is_empty() && self.sections.is_some()),
-            text: String::with_capacity(if projected || matches!(mode, ReadMode::Kinds) {
-                0
-            } else {
-                decoded_size
-            }),
-            ranges: Vec::new(),
+            blocks: Vec::new(),
             kinds: Vec::new(),
             projected_total: None,
             has_child_candidate: false,
@@ -362,17 +357,17 @@ impl Cache {
             }
             rows += count;
             raw += len;
-            let mode = take(&mut src, 1)?[0];
-            let packing = match mode & !1 {
+            let encoding = take(&mut src, 1)?[0];
+            let packing = match encoding & !1 {
                 0 => KindPacking::Absent,
                 2 => KindPacking::Legacy,
                 6 => KindPacking::Targets,
                 _ => return None,
             };
-            if (mode >= 2) != (flags & KINDS != 0) {
+            if (encoding >= 2) != (flags & KINDS != 0) {
                 return None;
             }
-            let front = mode & 1 != 0;
+            let front = encoding & 1 != 0;
             let (ascii_range, japanese_range, masks) = if let Some(sections) = &self.sections {
                 let a = sections.ascii.block(&mut a_offset, number(&mut src)?)?;
                 let j = sections.japanese.block(&mut j_offset, number(&mut src)?)?;
@@ -423,7 +418,8 @@ impl Cache {
                 }
                 offset += packed;
             } else if needed {
-                block.append(&mut hit, &unpack(&mut src)?, &[])?;
+                let part = block.decode(hit.portable, &unpack(&mut src)?, &[])?;
+                hit.append_block(part, mode);
             } else {
                 codec::skip(&mut src)?;
             }
@@ -565,8 +561,35 @@ struct Block {
     masks: Vec<u64>,
 }
 
+struct DecodedBlock {
+    paths: PathBlock,
+    kinds: Vec<u8>,
+    has_child_candidate: bool,
+}
+
+impl Hit {
+    fn append_block(&mut self, part: DecodedBlock, mode: ReadMode<'_>) {
+        self.has_child_candidate |= part.has_child_candidate;
+        self.kinds.extend(part.kinds);
+        // Kinds-only reads still validate every path, but retain none.
+        if matches!(mode, ReadMode::Rows(_)) {
+            self.blocks.push(part.paths);
+        }
+    }
+}
+
 impl Block {
-    fn append(&self, hit: &mut Hit, raw: &[u8], kinds: &[u8]) -> Option<()> {
+    fn prepare(&self) -> DecodedBlock {
+        // The validated block length includes a delimiter per row.
+        DecodedBlock {
+            paths: PathBlock::new(self.len - self.count, self.count),
+            kinds: Vec::with_capacity(self.count),
+            has_child_candidate: false,
+        }
+    }
+
+    fn decode(&self, portable: bool, raw: &[u8], kinds: &[u8]) -> Option<DecodedBlock> {
+        let mut part = self.prepare();
         let mut len = 0;
         paths::decode(raw, self.count, self.front, |i, path| {
             len += path.len() + 1;
@@ -581,31 +604,49 @@ impl Block {
             if code > 5 {
                 return None;
             }
-            self.select(hit, i, path, code)
+            self.select(&mut part, portable, i, path, code)
         })?;
-        (len == self.len).then_some(())
+        if len != self.len {
+            return None;
+        }
+        self.compact_selection(&mut part);
+        Some(part)
     }
 
-    fn select(&self, hit: &mut Hit, i: usize, path: &[u8], kind: u8) -> Option<()> {
-        if self.masks.is_empty() || self.masks[i / 64] & (1 << (i % 64)) != 0 {
-            let path = std::str::from_utf8(path).ok()?;
-            if !paths::relative(path, hit.portable) {
-                return None;
-            }
-            // Decide before streaming the first batch, including a child in
-            // the last frame. Portable caches can use either separator.
-            if path
-                .strip_suffix("FileList.txt")
-                .or_else(|| path.strip_suffix("filelist.txt"))
-                .is_some_and(|parent| parent.ends_with(['/', '\\']))
-            {
-                hit.has_child_candidate = true;
-            }
-            let begin = hit.text.len();
-            hit.text.push_str(path);
-            hit.kinds.push(kind);
-            hit.ranges.push(begin as u32..hit.text.len() as u32);
+    fn compact_selection(&self, part: &mut DecodedBlock) {
+        if !self.masks.is_empty() {
+            // A sparse query can select just one path from a large block.
+            part.paths.text.shrink_to_fit();
+            part.paths.offsets.shrink_to_fit();
         }
+    }
+
+    fn select(
+        &self,
+        part: &mut DecodedBlock,
+        portable: bool,
+        i: usize,
+        path: &[u8],
+        code: u8,
+    ) -> Option<()> {
+        if !self.masks.is_empty() && self.masks[i / 64] & (1 << (i % 64)) == 0 {
+            return Some(());
+        }
+        let path = std::str::from_utf8(path).ok()?;
+        if !paths::relative(path, portable) {
+            return None;
+        }
+        // Decide before streaming the first batch, including a child in
+        // the last frame. Portable caches can use either separator.
+        if path
+            .strip_suffix("FileList.txt")
+            .or_else(|| path.strip_suffix("filelist.txt"))
+            .is_some_and(|parent| parent.ends_with(['/', '\\']))
+        {
+            part.has_child_candidate = true;
+        }
+        part.paths.push(path)?;
+        part.kinds.push(code);
         Some(())
     }
 }
@@ -621,7 +662,7 @@ struct Frame {
 }
 
 impl Frame {
-    fn decode_into(&self, hit: &mut Hit, mut data: &[u8]) -> Option<()> {
+    fn decode(&self, portable: bool, mut data: &[u8]) -> Option<DecodedBlock> {
         if Sha256::digest(data)[..] != self.digest {
             return None;
         }
@@ -629,7 +670,7 @@ impl Frame {
         if data.len() != self.block.packing.len(self.block.count) {
             return None;
         }
-        self.block.append(hit, &raw, data)
+        self.block.decode(portable, &raw, data)
     }
 }
 
@@ -683,45 +724,17 @@ fn read_frames(
                     if cancel() {
                         return None;
                     }
-                    frame.decode_into(hit, data(frame))?;
-                    if kinds_only {
-                        hit.text.clear();
-                        hit.ranges.clear();
-                    }
+                    hit.append_block(frame.decode(hit.portable, data(frame))?, mode);
                 }
                 continue;
             }
             let portable = hit.portable;
-            let parts = parallel::ordered(batch, |frame| {
-                let mut part = Hit {
-                    header: Vec::new(),
-                    portable,
-                    text: String::with_capacity(frame.block.len),
-                    ranges: Vec::with_capacity(frame.block.count),
-                    kinds: Vec::with_capacity(frame.block.count),
-                    projected_total: None,
-                    has_child_candidate: false,
-                };
-                frame.decode_into(&mut part, data(frame))?;
-                Some(part)
-            });
+            let parts = parallel::ordered(batch, |frame| frame.decode(portable, data(frame)));
             for part in parts {
-                let part = part?;
                 if cancel() {
                     return None;
                 }
-                hit.has_child_candidate |= part.has_child_candidate;
-                hit.kinds.extend(part.kinds);
-                // Even a kinds-only lookup validates every path first.
-                if !kinds_only {
-                    let base = hit.text.len() as u32;
-                    hit.text.push_str(&part.text);
-                    hit.ranges.extend(
-                        part.ranges
-                            .into_iter()
-                            .map(|r| base + r.start..base + r.end),
-                    );
-                }
+                hit.append_block(part?, mode);
             }
         }
         frames = &frames[count..];
@@ -747,8 +760,7 @@ mod tests {
             let mut hit = Hit {
                 header: Vec::new(),
                 portable: true,
-                text: String::new(),
-                ranges: Vec::new(),
+                blocks: Vec::new(),
                 kinds: Vec::new(),
                 projected_total: None,
                 has_child_candidate: false,
@@ -761,9 +773,11 @@ mod tests {
                 len: path.len() + 1,
                 masks: Vec::new(),
             };
-            let result = block.append(&mut hit, &unpack(&mut packed.as_slice()).unwrap(), &[]);
+            let result = block
+                .decode(hit.portable, &unpack(&mut packed.as_slice()).unwrap(), &[])
+                .map(|part| hit.append_block(part, ReadMode::Rows(None)));
             if path.contains("..") {
-                assert!(result.is_none() && hit.ranges.is_empty());
+                assert!(result.is_none() && hit.blocks.is_empty());
             } else {
                 assert!(result.is_some());
                 assert!(hit

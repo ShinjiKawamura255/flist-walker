@@ -84,11 +84,7 @@ fn product(share: &Share) -> Result<()> {
                 seal(&list, text.as_bytes(), image, &|| false).unwrap(),
             )?;
             let hit = load(&list, &root, None, &|| false)?.unwrap();
-            ensure!(hit
-                .ranges
-                .iter()
-                .map(|r| &hit.text[r.start as usize..r.end as usize])
-                .eq(text.lines()));
+            ensure!(hit.raw_rows_from(0).eq(text.lines()));
         }
         println!(
             "PRODUCT,{},{},{},{},{},{scan_ms:.3},{total:.3}",

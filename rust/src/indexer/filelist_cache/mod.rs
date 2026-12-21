@@ -253,7 +253,7 @@ pub(super) fn preserved_kinds(list: &Path, cancel: &impl Fn() -> bool) -> Option
         return None;
     };
     #[cfg(test)]
-    KIND_PATH_BYTES.set(hit.text.capacity());
+    KIND_PATH_BYTES.set(hit.blocks.iter().map(|b| b.text.capacity()).sum());
     hit.kinds.iter().any(|&code| code != 0).then_some(hit.kinds)
 }
 
@@ -526,39 +526,81 @@ fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<
     crate::fs_atomic::write_bytes_atomic(path, bytes).ok()
 }
 
-// A single compact allocation, rather than keeping an extra PathBuf for
-// every entry while streaming to the GUI. Ranges are checked UTF-8 lines.
+// Preserve the decoder's blocks in input order. A row shares its end
+// offset with the next row, and every offset is local to at most 40 KiB.
+const _: () = assert!(BLOCK_BYTES <= u16::MAX as usize);
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+struct PathBlock {
+    text: String,
+    offsets: Vec<u16>,
+    longest: usize,
+}
+
+impl PathBlock {
+    fn new(bytes: usize, count: usize) -> Self {
+        let mut offsets = Vec::with_capacity(count + 1);
+        offsets.push(0);
+        Self {
+            text: String::with_capacity(bytes),
+            offsets,
+            longest: 0,
+        }
+    }
+
+    fn push(&mut self, path: &str) -> Option<()> {
+        let end = u16::try_from(self.text.len() + path.len()).ok()?;
+        self.text.push_str(path);
+        self.offsets.push(end);
+        self.longest = self.longest.max(path.len());
+        Some(())
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+
+    fn rows_from(&self, start: usize) -> impl Iterator<Item = &str> {
+        self.offsets[start..]
+            .windows(2)
+            .map(|pair| &self.text[pair[0] as usize..pair[1] as usize])
+    }
+}
+
 pub(crate) struct Hit {
     pub(super) header: Vec<u8>,
     portable: bool,
     kinds: Vec<u8>,
-    text: String,
-    ranges: Vec<std::ops::Range<u32>>,
+    blocks: Vec<PathBlock>,
     pub(super) projected_total: Option<usize>,
     pub(super) has_child_candidate: bool,
 }
 impl Hit {
     pub(crate) fn row_count(&self) -> usize {
-        self.ranges.len()
+        self.blocks.iter().map(PathBlock::len).sum()
     }
 
     #[cfg(test)]
     pub(crate) fn test_rows(rows: impl Iterator<Item = (String, u8)>, portable: bool) -> Self {
-        let mut text = String::new();
+        let mut blocks = Vec::new();
         let mut kinds = Vec::new();
-        let mut ranges = Vec::new();
+        let mut block = PathBlock::new(0, 0);
         for (name, code) in rows {
-            let start = text.len() as u32;
-            text.push_str(&name);
-            ranges.push(start..text.len() as u32);
+            if block.len() == BLOCK || block.text.len() + name.len() > BLOCK_BYTES {
+                blocks.push(block);
+                block = PathBlock::new(0, 0);
+            }
+            block.push(&name).unwrap();
             kinds.push(code);
+        }
+        if block.len() != 0 {
+            blocks.push(block);
         }
         Self {
             header: Vec::new(),
             portable,
             kinds,
-            text,
-            ranges,
+            blocks,
             projected_total: None,
             has_child_candidate: false,
         }
@@ -569,22 +611,31 @@ impl Hit {
         limit: usize,
         canceled: &dyn Fn() -> bool,
     ) -> Result<bool, ()> {
-        if self.ranges.len() != self.kinds.len() {
+        if self.row_count() != self.kinds.len() {
             return Err(());
         }
-        for chunk in self.ranges.chunks(1024) {
+        for block in &self.blocks {
             if canceled() {
                 return Err(());
             }
-            if chunk.iter().any(|r| r.len() > limit) {
+            if block.longest > limit {
                 return Ok(false);
             }
         }
         Ok(true)
     }
 
-    fn relative(&self, r: &std::ops::Range<u32>) -> std::borrow::Cow<'_, str> {
-        let relative = &self.text[r.start as usize..r.end as usize];
+    fn raw_rows_from(&self, mut start: usize) -> impl Iterator<Item = &str> {
+        // The GUI may only need a final partial frame after streaming
+        // millions of rows. Skip by block even when a query selected a subset.
+        self.blocks.iter().flat_map(move |block| {
+            let skip = start.min(block.len());
+            start -= skip;
+            block.rows_from(skip)
+        })
+    }
+
+    fn relative<'a>(&self, relative: &'a str) -> std::borrow::Cow<'a, str> {
         if self.portable {
             shared::local_spelling(relative)
         } else {
@@ -595,7 +646,7 @@ impl Hit {
     pub(crate) fn relative_rows(
         &self,
     ) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, Option<crate::entry::EntryKind>)> {
-        self.ranges.iter().zip(&self.kinds).map(|(r, &code)| {
+        self.raw_rows_from(0).zip(&self.kinds).map(|(r, &code)| {
             (
                 self.relative(r),
                 crate::entry::EntryKind::filelist_hint(code),
@@ -639,7 +690,7 @@ impl Hit {
             .to_str()
             .and_then(|p| p.strip_suffix('x'))
             .map(str::to_owned);
-        self.ranges[start..].iter().map(move |r| {
+        self.raw_rows_from(start).map(move |r| {
             let relative = self.relative(r);
             #[cfg(windows)]
             if let Some(prefix) = &prefix {

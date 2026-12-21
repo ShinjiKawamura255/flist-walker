@@ -197,13 +197,64 @@ fn measure_pipeline() {
             publish_inner(&list, input, &|| false, None, None, &kinds).unwrap();
             let read = median(|| {
                 let hit = load(&list, &root, None, &|| false).unwrap().unwrap();
-                assert_eq!(hit.ranges.len(), n);
+                assert_eq!(hit.row_count(), n);
                 assert_eq!(hit.kinds, kinds);
             });
             eprintln!(
                 "rows={n} threads={threads} create_us={create} build_us={build} read_us={read}"
             );
         }
+    });
+}
+
+#[test]
+fn tc_237_cached_rows_keep_bounded_path_storage_and_suffix_order() {
+    fn storage(hit: &Hit) -> (usize, usize) {
+        let largest = hit
+            .blocks
+            .iter()
+            .map(|block| block.text.len())
+            .max()
+            .unwrap();
+        let positions = hit
+            .blocks
+            .iter()
+            .map(|block| std::mem::size_of_val(block.offsets.as_slice()))
+            .sum();
+        (largest, positions)
+    }
+
+    let tmp = TempDir::new("cache-suffix");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let count = 24_037;
+    let text = fixture("mixed", count);
+    let kinds: Vec<_> = (0..count).map(|i| (i % 6) as u8).collect();
+    fs::write(&list, &text).unwrap();
+    with_test_dir(&root.join("profile"), || {
+        publish_inner(&list, text.as_bytes(), &|| false, None, None, &kinds).unwrap();
+        let hit = load(&list, &root, None, &|| false).unwrap().unwrap();
+        assert_eq!(hit.row_count(), count);
+        for start in [0, 1, BLOCK - 1, BLOCK, BLOCK + 1, count - 1, count] {
+            let expected = text
+                .lines()
+                .zip(&kinds)
+                .skip(start)
+                .map(|(s, &code)| (root.join(s), crate::entry::EntryKind::filelist_hint(code)));
+            assert!(hit.rows_from(&root, start).eq(expected), "{start}");
+        }
+        let longest = text.lines().map(str::len).max().unwrap();
+        assert!(hit.fits_relative_limit(longest, &|| false).unwrap());
+        assert!(!hit.fits_relative_limit(longest - 1, &|| false).unwrap());
+        let (largest, positions) = storage(&hit);
+        assert!(
+            largest <= BLOCK_BYTES,
+            "retained one path string of {largest} bytes"
+        );
+        assert!(
+            positions <= 3 * count,
+            "retained {positions} bytes of row positions"
+        );
     });
 }
 
@@ -229,9 +280,8 @@ fn tc_237_ordered_blocks_match_serial_and_cancel_before_publication() {
             let load_rows = || load(&list, &root, query, &|| false).unwrap().unwrap();
             let baseline = parallel::serial_for_test(load_rows);
             let result = load_rows();
-            assert!(!result.ranges.is_empty());
-            assert_eq!(result.text, baseline.text);
-            assert_eq!(result.ranges, baseline.ranges);
+            assert!(result.row_count() > 0);
+            assert_eq!(result.blocks, baseline.blocks);
             assert_eq!(result.kinds, baseline.kinds);
         }
         let calls = std::cell::Cell::new(0);
