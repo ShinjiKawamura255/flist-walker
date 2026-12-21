@@ -931,7 +931,7 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 app,
                 ui,
                 rect,
-                &path,
+                (i, &path),
                 is_current,
                 prefer_relative,
                 text_center,
@@ -1209,7 +1209,7 @@ fn render_result_row(
     app: &mut FlistWalkerApp,
     ui: &egui::Ui,
     rect: egui::Rect,
-    path: &Path,
+    (row, path): (usize, &Path),
     is_current: bool,
     prefer_relative: bool,
     text_center: f32,
@@ -1222,9 +1222,16 @@ fn render_result_row(
             && (indexing.in_progress || indexing.pending_finish.is_some())
         {
             build
-                .entry_kind_cache
-                .hints
-                .get_split(path, build.prefix(), &build.index.entries)
+                .live_score
+                .as_ref()
+                .and_then(|page| page.display_hint(app, row, path))
+                .or_else(|| {
+                    build.entry_kind_cache.hints.get_split(
+                        path,
+                        build.prefix(),
+                        &build.index.entries,
+                    )
+                })
         } else {
             build
                 .entry_kind_cache
@@ -1389,7 +1396,7 @@ mod preview_render_tests {
                         egui::pos2(0., 20. + i as f32 * 28.),
                         egui::vec2(280., 26.),
                     );
-                    render_result_row(app, ui, rect, path, false, true, rect.center().y);
+                    render_result_row(app, ui, rect, (i, path), false, true, rect.center().y);
                 }
             });
             out.shapes
@@ -1439,7 +1446,7 @@ mod preview_render_tests {
                     &mut app,
                     ui,
                     row,
-                    &root.join("Report.md"),
+                    (0, &root.join("Report.md")),
                     true,
                     true,
                     center,
@@ -1743,7 +1750,7 @@ fn tc_237_visible_text_only_rows_queue_live_kind_checks() {
         crate::indexer::IndexSource::FileList(root.join("FileList.txt"));
     let _ = egui::Context::default().run_ui(Default::default(), |ui| {
         let rect = ui.max_rect();
-        render_result_row(&mut app, ui, rect, &path, false, true, rect.center().y);
+        render_result_row(&mut app, ui, rect, (0, &path), false, true, rect.center().y);
     });
     assert!(app.shell.indexing.build.pending_kind_paths.contains(&path));
 }
@@ -1781,8 +1788,8 @@ fn tc_229_filelist_row_checks_follow_the_visible_tab() {
     let paint = |app: &mut FlistWalkerApp, rows: &[std::path::PathBuf]| {
         let _ = egui::Context::default().run_ui(Default::default(), |ui| {
             let rect = ui.max_rect();
-            for path in rows {
-                render_result_row(app, ui, rect, path, false, true, rect.center().y);
+            for (i, path) in rows.iter().enumerate() {
+                render_result_row(app, ui, rect, (i, path), false, true, rect.center().y);
             }
         });
     };

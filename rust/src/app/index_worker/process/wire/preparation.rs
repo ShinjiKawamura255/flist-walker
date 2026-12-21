@@ -36,6 +36,14 @@ impl Stream {
         rows: Rows,
         sink: &MailboxResponseSink,
     ) -> Result<Append, String> {
+        let inflight = rows.len() + self.helper.as_ref().map_or(0, |h| h.pending * MAX_ENTRIES);
+        if !self
+            .job
+            .wait_for_room(inflight, || sink.request_is_current())
+            .map_err(|_| "superseded")?
+        {
+            return Ok(Append::Unprepared(rows));
+        }
         if self.job.needs_page()
             && (rows.len() != MAX_ENTRIES
                 || rows

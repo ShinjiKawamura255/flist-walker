@@ -197,6 +197,10 @@ pub fn rank_search_results_uncached(
 
 pub(crate) enum SearchWork<'a> {
     Cached(&'a mut SearchPrefixCache),
+    CachedWithKinds(
+        &'a mut SearchPrefixCache,
+        &'a mut Vec<Option<crate::entry::EntryKind>>,
+    ),
     Uncached,
     Background,
 }
@@ -221,9 +225,10 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     }
     let query_trimmed = query.trim().to_string();
     let background = matches!(work, SearchWork::Background);
-    let mut prefix_cache = match work {
-        SearchWork::Cached(cache) => Some(cache),
-        SearchWork::Uncached | SearchWork::Background => None,
+    let (mut prefix_cache, page_kinds) = match work {
+        SearchWork::Cached(cache) => (Some(cache), None),
+        SearchWork::CachedWithKinds(cache, kinds) => (Some(cache), Some(kinds)),
+        SearchWork::Uncached | SearchWork::Background => (None, None),
     };
     let cached_candidates = if use_regex {
         None
@@ -326,6 +331,14 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
         }
         _ => top_ranked_scores(scored_matches.scored, limit),
     };
+    if let Some(kinds) = page_kinds {
+        kinds.extend(
+            ranked
+                .iter()
+                .take(limit)
+                .filter_map(|score| entries.get(score.index).map(|entry| entry.borrow().kind)),
+        );
+    }
     let results = scored_indices_to_paths(
         entries,
         &ranked,

@@ -2654,6 +2654,10 @@ impl FlistWalkerApp {
             } else {
                 build.filtered_len()
             };
+        self.should_refresh_incremental_search_at(current_len)
+    }
+
+    pub(super) fn should_refresh_incremental_search_at(&self, current_len: usize) -> bool {
         let delta = current_len.saturating_sub(self.shell.indexing.last_search_snapshot_len);
         if delta == 0 {
             return false;
