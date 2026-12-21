@@ -13,6 +13,7 @@ use std::path::Path;
 #[cfg(test)]
 thread_local! {
     static QUERY_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static IGNORE_ROOT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IGNORE_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OWNED_DISPLAY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FULL_CANDIDATE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -279,6 +280,40 @@ pub struct CompiledIgnoreTerms {
     terms: Vec<AlternativeSet>,
 }
 
+// Path::strip_prefix compares each root component. An exact textual
+// directory prefix can skip that walk for ordinary descendants. Let Path
+// handle dot components and redundant separators at the suffix boundaries.
+fn exact_ignore_child<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
+    let base = root.to_str()?;
+    let text = path.to_str()?;
+    #[cfg(windows)]
+    {
+        // Only ordinary drive paths (with or without a verbatim prefix).
+        // UNC and embedded namespace prefixes need display normalization.
+        let drive = base.strip_prefix(r"\\?\").unwrap_or(base).as_bytes();
+        if !matches!(drive, [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..])
+            || text
+                .strip_prefix(r"\\?\")
+                .unwrap_or(text)
+                .as_bytes()
+                .contains(&b'?')
+        {
+            return None;
+        }
+    }
+    if base.is_empty() {
+        return None;
+    }
+    let tail = text
+        .strip_prefix(base)?
+        .strip_prefix(std::path::is_separator)?;
+    let boundary = |c| c == '.' || std::path::is_separator(c);
+    if tail.is_empty() || tail.starts_with(boundary) || tail.ends_with(boundary) {
+        return None;
+    }
+    Some(tail)
+}
+
 // Borrow ordinary paths. Windows display normalization removes extended
 // prefixes before relativizing. UNC, embedded prefixes and lossy text use
 // the display implementation so ignore rules see exactly the same spelling.
@@ -297,15 +332,14 @@ fn ignore_relative_path<'a>(path: &'a Path, root: &Path, scratch: &'a mut String
         Some(Path::new(text))
     }
 
-    #[cfg(windows)]
-    let inputs = display_input(path).zip(display_input(root));
-    #[cfg(not(windows))]
-    let inputs = Some((path, root));
-
     scratch.clear();
-    let Some(relative) =
-        inputs.and_then(|(path, root)| path.strip_prefix(root).unwrap_or(path).to_str())
-    else {
+    let Some(relative) = exact_ignore_child(path, root).or_else(|| {
+        #[cfg(test)]
+        IGNORE_ROOT_WALKS.set(IGNORE_ROOT_WALKS.get() + 1);
+        #[cfg(windows)]
+        let (path, root) = (display_input(path)?, display_input(root)?);
+        path.strip_prefix(root).unwrap_or(path).to_str()
+    }) else {
         scratch.push_str(&display_path_with_mode(path, root, true).replace('\\', "/"));
         return scratch;
     };
@@ -1468,6 +1502,58 @@ fn tc_155_ignore_borrows_common_paths_and_preserves_display_scope() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_filelist_ignore_skips_exact_root_walk_and_preserves_component_boundaries() {
+    #[cfg(windows)]
+    let root = Path::new(r"D:\work\projects\Root");
+    #[cfg(not(windows))]
+    let root = Path::new("/work/projects/Root");
+    let mut scratch = String::new();
+    let before = IGNORE_ROOT_WALKS.get();
+    let child = root.join("docs").join("資料.txt");
+    assert_eq!(
+        ignore_relative_path(&child, root, &mut scratch),
+        "docs/資料.txt"
+    );
+    assert_eq!(IGNORE_ROOT_WALKS.get(), before);
+
+    let check = |path: &Path, root: &Path| {
+        assert_eq!(
+            ignore_relative_path(path, root, &mut String::new()),
+            display_path_with_mode(path, root, true).replace('\\', "/"),
+            "{root:?} {path:?}"
+        );
+    };
+    for tail in [
+        "",
+        "2/file",
+        "/",
+        "//dir/item",
+        "/./file",
+        "/dir/.",
+        "/dir/item/",
+        "/../file",
+        "/.hidden",
+        "/x//y/./z",
+        "/.//dir/../a.",
+        r"/sub\folder\file",
+    ] {
+        check(Path::new(&format!("{}{tail}", root.display())), root);
+    }
+    #[cfg(windows)]
+    for (dir, path) in [
+        (r"\\?\C:\Root", r"\\?\C:\Root\dir\file"),
+        (r"C:\Root", r"C:\Root\dir\\?\D:\file"),
+        (r"C:\Root", r"C:\Root\dir\."),
+        (r"C:\Root", r"C:\Root\\child"),
+        (r"\\server\share", r"\\server\share\child"),
+        (r"C:relative", r"C:relative\dir\file"),
+    ] {
+        check(Path::new(path), Path::new(dir));
     }
 }
 
