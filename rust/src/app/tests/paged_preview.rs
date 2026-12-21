@@ -1987,13 +1987,8 @@ fn complete_index_for_preview_test(app: &mut FlistWalkerApp, paths: &[PathBuf]) 
     app.shell.indexing.rx = rx;
     app.shell.indexing.pending_request_id = Some(7001);
     app.shell.indexing.in_progress = true;
-    app.shell.indexing.build.index.entries = paths
-        .iter()
-        .map(|path| Entry {
-            path: path.clone(),
-            kind: Some(EntryKind::file()),
-        })
-        .collect();
+    app.shell.indexing.build.index.entries =
+        paths.iter().map(|path| Entry::file(path.clone())).collect();
     tx.send(IndexResponse::Finished {
         request_id: 7001,
         source: IndexSource::Walker,
@@ -2397,10 +2392,8 @@ fn index_completion_backpressure_restores_preview_and_page_error() {
     app.shell.tabs.pause_resource_reclaimer();
     for n in 0..super::super::tab_resources::TAB_RESOURCE_RECLAIMER_CAPACITY {
         let mut queued = app.capture_active_tab_state(9_000 + n as u64);
-        queued.result_state.committed.all_entries = Arc::new(vec![Entry {
-            path: root.join(format!("queued-{n}")),
-            kind: Some(EntryKind::file()),
-        }]);
+        queued.result_state.committed.all_entries =
+            Arc::new(vec![Entry::file(root.join(format!("queued-{n}")))]);
         app.shell
             .tabs
             .retire_tab_resources_for_test(queued.take_heavy_resources())
@@ -2411,10 +2404,7 @@ fn index_completion_backpressure_restores_preview_and_page_error() {
         request_id: 7001,
         source: IndexSource::Walker,
     });
-    app.shell.indexing.build.index.entries = vec![Entry {
-        path: path.clone(),
-        kind: Some(EntryKind::file()),
-    }];
+    app.shell.indexing.build.index.entries = vec![Entry::file(path.clone())];
     assert!(!app.try_finish_active_index_after_pending_drain());
     assert!(Arc::ptr_eq(
         app.paged_preview_for_current().unwrap(),
@@ -2465,10 +2455,7 @@ fn background_index_completion_revalidates_on_return_without_losing_loaded_pages
                     super::super::tab_state::TabResourceTransition::Success,
                 );
                 tab.index_state.pending_index_request_id = Some(7002);
-                tab.index_state.build.index.entries = vec![Entry {
-                    path: path.clone(),
-                    kind: Some(EntryKind::file()),
-                }];
+                tab.index_state.build.index.entries = vec![Entry::file(path.clone())];
                 app.handle_background_index_response(
                     0,
                     IndexResponse::Finished {

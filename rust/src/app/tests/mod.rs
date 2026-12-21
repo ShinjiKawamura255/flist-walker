@@ -20,6 +20,7 @@ pub(super) use crate::app::worker::channel::bounded_request_channel;
 pub(super) use crate::app::worker::protocol::{
     KindResolveRequest, KindResolveResponse, UpdateRequestKind,
 };
+pub(super) use crate::app::Entry;
 pub(super) use crate::app::{clear_process_shutdown_request, process_shutdown_requested};
 pub(super) use crate::app::{
     egui, ActionRequest, ActionResponse, AppRuntimeState, AppShellState, CacheStateBundle,
@@ -33,7 +34,6 @@ pub(super) use crate::app::{
     TabSessionState, UpdateRequest, UpdateResponse, WorkerBus, WorkerRuntime,
 };
 pub(super) use crate::app::{render_tabs, request_process_shutdown, spawn_kind_resolver_worker};
-pub(super) use crate::entry::Entry;
 pub(super) use crate::path_utils::{normalize_windows_path_buf, path_key};
 pub(super) use crate::search::SearchPrefixCache;
 pub(super) use crate::ui_model::normalize_path_for_display;

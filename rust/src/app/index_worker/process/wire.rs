@@ -549,8 +549,8 @@ impl Protocol {
                 .by_ref()
                 .take(MAX_ENTRIES)
                 .map(|e| IndexEntry {
-                    path: e.path,
                     kind: e.kind.unwrap_or_else(crate::entry::EntryKind::file),
+                    path: e.into_path(),
                     kind_known: false,
                 })
                 .collect::<Vec<_>>();

@@ -2792,7 +2792,7 @@ fn tc_237_nested_cache_hints_survive_replacement() {
 
 #[test]
 fn root_ignore_v2_keeps_cached_filelist_filters() {
-    use crate::entry::Entry;
+    use crate::app::Entry;
     let root = test_root("ignore-hints");
     std::fs::create_dir_all(root.join(".git")).unwrap();
     std::fs::create_dir_all(root.join("nested")).unwrap();

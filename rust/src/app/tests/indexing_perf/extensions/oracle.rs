@@ -98,9 +98,9 @@ impl ExtendedOracle {
                 .iter()
                 .map(|r| {
                     if r.is_dir {
-                        Entry::dir(r.path.clone())
+                        crate::entry::Entry::dir(r.path.clone())
                     } else {
-                        Entry::file(r.path.clone())
+                        crate::entry::Entry::file(r.path.clone())
                     }
                 })
                 .collect(),

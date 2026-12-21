@@ -2,9 +2,20 @@ use crate::entry::Entry;
 use crate::japanese_bitmap::{JapaneseBitmap, JapaneseQuery};
 use crate::path_bitmap::{supported, Bitmap, BLOCK};
 use crate::path_utils::{normalize_windows_path, path_key};
+use std::borrow::Borrow;
 use std::collections::VecDeque;
+use std::panic::RefUnwindSafe;
 use std::path::Path;
 use std::sync::{Arc, Weak};
+
+// Identity only. The cache must never keep either kind of snapshot alive.
+type SnapshotOwner = Weak<dyn Send + Sync + RefUnwindSafe>;
+
+fn snapshot_owner<T: Send + Sync + RefUnwindSafe + 'static>(
+    entries: &Arc<Vec<T>>,
+) -> SnapshotOwner {
+    Arc::<Vec<T>>::downgrade(entries)
+}
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct SearchEntriesSnapshotKey {
@@ -13,7 +24,7 @@ pub(crate) struct SearchEntriesSnapshotKey {
 }
 
 impl SearchEntriesSnapshotKey {
-    pub(crate) fn from_entries(entries: &Arc<Vec<Entry>>) -> Self {
+    pub(crate) fn from_entries<T>(entries: &Arc<Vec<T>>) -> Self {
         Self {
             ptr: Arc::as_ptr(entries) as usize,
             len: entries.len(),
@@ -24,7 +35,7 @@ impl SearchEntriesSnapshotKey {
 #[derive(Clone, Debug)]
 pub(crate) struct SearchPrefixCacheEntry {
     snapshot: SearchEntriesSnapshotKey,
-    snapshot_owner: Weak<Vec<Entry>>,
+    snapshot_owner: SnapshotOwner,
     root_key: String,
     ignore_case: bool,
     prefer_relative: bool,
@@ -68,7 +79,7 @@ impl SearchPrefixCache {
 
     pub(crate) fn lookup_candidates(
         &mut self,
-        entries: &Arc<Vec<Entry>>,
+        entries: &Arc<Vec<impl Send + Sync + RefUnwindSafe + 'static>>,
         root: &Path,
         ignore_case: bool,
         prefer_relative: bool,
@@ -79,7 +90,7 @@ impl SearchPrefixCache {
         }
 
         let snapshot = SearchEntriesSnapshotKey::from_entries(entries);
-        let owner = Arc::downgrade(entries);
+        let owner = snapshot_owner(entries);
         let root_key = path_key(&normalize_windows_path(root));
         let mut best_idx = None;
         let mut best_len = 0usize;
@@ -113,7 +124,7 @@ impl SearchPrefixCache {
 
     pub(crate) fn maybe_store(
         &mut self,
-        entries: &Arc<Vec<Entry>>,
+        entries: &Arc<Vec<impl Send + Sync + RefUnwindSafe + 'static>>,
         root: &Path,
         ignore_case: bool,
         prefer_relative: bool,
@@ -128,7 +139,7 @@ impl SearchPrefixCache {
         }
 
         let snapshot = SearchEntriesSnapshotKey::from_entries(entries);
-        let snapshot_owner = Arc::downgrade(entries);
+        let snapshot_owner = snapshot_owner(entries);
         let root_key = path_key(&normalize_windows_path(root));
         let query = query.trim().to_string();
         let approx_bytes = query.len().saturating_add(
@@ -182,7 +193,7 @@ impl SearchPrefixCache {
 // Wait for reuse before spending time on a transient partial index.
 #[derive(Default)]
 struct SnapshotBitmap {
-    owner: Weak<Vec<Entry>>,
+    owner: Option<SnapshotOwner>,
     blocks: Vec<Bitmap>,
     japanese: Vec<JapaneseBitmap>,
 }
@@ -190,7 +201,7 @@ struct SnapshotBitmap {
 impl SearchPrefixCache {
     pub(super) fn bitmap_candidates(
         &mut self,
-        entries: &Arc<Vec<Entry>>,
+        entries: &Arc<Vec<impl Borrow<Entry> + Send + Sync + RefUnwindSafe + 'static>>,
         query: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Option<Arc<Vec<usize>>> {
@@ -202,10 +213,14 @@ impl SearchPrefixCache {
             return None;
         }
         let state = &mut self.bitmap;
-        let owner = Arc::downgrade(entries);
-        if !Weak::ptr_eq(&state.owner, &owner) {
+        let owner = snapshot_owner(entries);
+        if state
+            .owner
+            .as_ref()
+            .is_none_or(|prev| !Weak::ptr_eq(prev, &owner))
+        {
             *state = SnapshotBitmap {
-                owner,
+                owner: Some(owner),
                 ..Default::default()
             };
             return None;
@@ -247,7 +262,7 @@ impl SearchPrefixCache {
 // A full native path is a superset of the characters in its filename
 // and relative display. Keep the existing bound on individual path lengths.
 fn build_maps<T>(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry> + Sync],
     cancel: &dyn Fn() -> bool,
     new: fn(usize) -> T,
     add: fn(&mut T, usize, &Path),
@@ -259,6 +274,7 @@ fn build_maps<T>(
         }
         let mut map = new(chunk.len());
         for (i, entry) in chunk.iter().enumerate() {
+            let entry = entry.borrow();
             let raw = entry.path().as_os_str().as_encoded_bytes();
             if raw.len() > 4096 || (i % 64 == 0 && cancel()) {
                 return None;

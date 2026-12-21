@@ -106,7 +106,7 @@ impl Stream {
     pub(super) fn finish(
         mut self,
         sink: &MailboxResponseSink,
-    ) -> Result<Option<(Vec<crate::entry::Entry>, usize)>, String> {
+    ) -> Result<Option<(Vec<crate::app::Entry>, usize)>, String> {
         self.flush(sink)?;
         drop(self.helper);
         self.job
@@ -117,7 +117,7 @@ impl Stream {
 
 struct Channels {
     work: SyncSender<Rows>,
-    results: Receiver<(PreparedBatch, Rows)>,
+    results: Receiver<(PreparedBatch, Vec<crate::app::Entry>)>,
     handle: JoinHandle<()>,
 }
 
@@ -147,7 +147,7 @@ impl Preparer {
                         && latest.lock().is_ok_and(|map| map.get(&tab) == Some(&id))
                 };
                 while let Ok(rows) = rx.recv() {
-                    let Ok(Some(batch)) = builder.prepare(&rows, current) else {
+                    let Ok((batch, rows)) = builder.prepare_frame(rows, current) else {
                         break;
                     };
                     if tx.send((batch, rows)).is_err() {

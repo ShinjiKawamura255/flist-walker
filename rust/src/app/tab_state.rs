@@ -4,13 +4,20 @@ use super::{
     PendingIndexRefreshMode, ResultSortMode, ResultSortScope, SavedTabState, TabAccentColor,
 };
 use crate::app::worker::protocol::IndexEntry;
-use crate::entry::{Entry, EntryKind};
-use crate::indexer::{IndexBuildResult, IndexSource};
+use crate::app::Entry;
+use crate::entry::EntryKind;
+use crate::indexer::IndexSource;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub(super) struct LiveIndex {
+    pub(super) entries: Vec<Entry>,
+    pub(super) source: IndexSource,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum TabResourceLifecycle {
@@ -110,7 +117,7 @@ pub(super) struct TabBuildPayload {
     // While borrowed, index.entries contains only newly ingested rows.
     search_prefix: Option<Arc<Vec<Entry>>>,
     pub(super) filtered_prefix: Option<Arc<Vec<Entry>>>,
-    pub(super) index: IndexBuildResult,
+    pub(super) index: LiveIndex,
     pub(super) pending_entries: VecDeque<IndexEntry>,
     // A declined handoff replays the same ordered rows. Retain only the
     // count already shown for this request until ordinary ingestion catches up.
@@ -139,7 +146,7 @@ impl Default for TabBuildPayload {
             active_filter: None,
             search_prefix: None,
             filtered_prefix: None,
-            index: IndexBuildResult {
+            index: LiveIndex {
                 entries: Vec::new(),
                 source: IndexSource::None,
             },
@@ -933,8 +940,7 @@ impl AppTabState {
         let base_results = entries
             .iter()
             .take(shell.shell.runtime.limit)
-            .cloned()
-            .map(|entry| (entry.path, 0.0))
+            .map(|entry| (entry.path.clone(), 0.0))
             .collect::<Vec<_>>();
         let current_row = (!base_results.is_empty()).then_some(0);
         Self {
@@ -959,7 +965,7 @@ impl AppTabState {
                     shell.shell.indexing.committed_snapshot_present(),
                 ),
                 build: TabBuildPayload {
-                    index: IndexBuildResult {
+                    index: LiveIndex {
                         entries: Vec::new(),
                         source: shell.shell.indexing.build.index.source.clone(),
                     },

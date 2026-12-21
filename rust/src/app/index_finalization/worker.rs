@@ -149,11 +149,11 @@ impl PendingBackgroundIndexFinalize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Entry;
     use crate::app::{
         BackgroundIndexFinalizeIdentity, BackgroundIndexFinalizeInputs,
         BackgroundIndexFinalizePolicy,
     };
-    use crate::entry::Entry;
     use crate::indexer::IndexSource;
 
     fn pending(id: u64) -> PendingBackgroundIndexFinalize {

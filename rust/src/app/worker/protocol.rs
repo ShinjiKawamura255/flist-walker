@@ -1,5 +1,6 @@
+use crate::app::Entry;
 use crate::app::{ResultSortMode, ResultSortScope, SortMetadata};
-use crate::entry::{Entry, EntryKind};
+use crate::entry::EntryKind;
 use crate::indexer::IndexSource;
 use crate::indexer::MaxDepth;
 use crate::search_catalog::{SearchCatalog, SearchPreset};
@@ -57,7 +58,7 @@ impl IndexEntry {
     }
 }
 
-impl From<IndexEntry> for Entry {
+impl From<IndexEntry> for crate::entry::Entry {
     fn from(value: IndexEntry) -> Self {
         let kind = value.entry_kind();
         Self::new(value.path, kind)

@@ -900,7 +900,7 @@ fn tc_237_cached_filters_coalesce_and_search_the_last_snapshot() {
                 .hints
                 .observe(&path, i, k);
         }
-        entries.push(crate::entry::Entry::new(path, kind));
+        entries.push(crate::app::Entry::new(path, kind));
     }
     let all = Arc::new(entries);
     app.shell
@@ -970,7 +970,7 @@ fn tc_237_creation_scan_cannot_refilter_saved_links() {
     app.shell.runtime.include_files = false;
     app.shell.runtime.include_dirs = true;
     let path = root.join("link");
-    let all = Arc::new(vec![crate::entry::Entry::new(
+    let all = Arc::new(vec![crate::app::Entry::new(
         path.clone(),
         EntryKind::filelist_hint(5),
     )]);
@@ -1256,8 +1256,8 @@ fn tc_237_inherited_filter_uses_pending_kind_selection() {
     app.shell.runtime.use_filelist = true;
     app.shell.ui.ignore_list_enabled = false;
     let mut rows =
-        vec![crate::entry::Entry::new(root.join("directory"), EntryKind::filelist_hint(2)); 99_999];
-    rows.push(crate::entry::Entry::new(
+        vec![crate::app::Entry::new(root.join("directory"), EntryKind::filelist_hint(2)); 99_999];
+    rows.push(crate::app::Entry::new(
         root.join("tail.txt"),
         EntryKind::filelist_hint(1),
     ));

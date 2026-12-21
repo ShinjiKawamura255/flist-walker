@@ -64,7 +64,7 @@ fn staged_filelist(
             kind_known: false,
         })
         .collect::<Vec<_>>();
-    let prepared = worker.prepare(&extra, || true).unwrap().unwrap();
+    let (prepared, extra) = worker.prepare_frame(extra, || true).unwrap();
     assert!(!job.append(prepared, extra).unwrap());
     app.poll_index_response();
     assert_eq!(app.shell.indexing.build.live_len(), 1024);
@@ -73,6 +73,117 @@ fn staged_filelist(
     assert_eq!(app.shell.runtime.results[0].0, req.root.join("item-0"));
     drop(send);
     (app, req, mailbox, job)
+}
+
+#[test]
+fn tc_151_prepared_filelist_shares_dense_paths_only_with_the_matching_rows() {
+    let (_app, req, mailbox) = prepared_request("tc-151-frame-ownership");
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let rows = |keep: usize, short: bool| {
+        (0..1024)
+            .map(|i| {
+                // Repeated names, alternating hints and differing native spelling
+                // must remain independent rows in their original order.
+                let path = if i >= keep {
+                    req.root.join("hidden")
+                } else if short {
+                    PathBuf::from("f")
+                } else {
+                    req.root.join(format!(
+                        "{}/{}file-{}",
+                        "d".repeat(72),
+                        if i % 2 == 0 { "./" } else { "" },
+                        i % 5
+                    ))
+                };
+                IndexEntry {
+                    path,
+                    kind: EntryKind::filelist_hint(1 + (i % 2) as u8).unwrap(),
+                    kind_known: false,
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let ptr = |p: &Path| p.as_os_str().as_encoded_bytes().as_ptr();
+    for (keep, short, share) in [
+        (1000, false, true),
+        (1, false, false),
+        (1024, true, false),
+        (0, false, false),
+    ] {
+        let frame = rows(keep, short);
+        let expected: Vec<_> = frame
+            .iter()
+            .map(|r| (r.path.clone(), r.entry_kind(), ptr(&r.path)))
+            .collect();
+        let (batch, raw) = worker.prepare_frame(frame, || true).unwrap();
+        assert_eq!(raw.len(), 1024);
+        assert_eq!(batch.visible.len(), keep);
+        for (i, (path, kind, address)) in expected.iter().enumerate() {
+            let original = &raw[i];
+            assert_eq!(ptr(&original.path), *address);
+            assert_eq!(original.path.as_os_str(), path.as_os_str());
+            assert_eq!(original.kind, *kind);
+            if i < keep {
+                let candidate = &batch.visible[i];
+                assert_eq!(candidate.path.as_os_str(), path.as_os_str());
+                assert_eq!(candidate.kind, *kind);
+                assert_eq!(
+                    ptr(&candidate.path) == *address,
+                    share,
+                    "keep={keep}, row={i}"
+                );
+            }
+        }
+        drop(raw);
+        for (i, candidate) in batch.visible.iter().enumerate() {
+            assert_eq!(candidate.path.as_os_str(), expected[i].0.as_os_str());
+            assert_eq!(candidate.kind, expected[i].1);
+        }
+    }
+    assert!(worker.prepare_frame(rows(1024, false), || false).is_err());
+    assert_eq!(size_of::<Entry>(), size_of::<crate::entry::Entry>());
+}
+
+#[test]
+fn tc_155_shared_filelist_paths_do_not_merge_search_snapshot_identities() {
+    let (_app, req, mailbox) = prepared_request("tc-155-frame-cache");
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let rows = (0..1024)
+        .map(|i| IndexEntry {
+            path: req.root.join(format!("{}-{i}", "name".repeat(20))),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        })
+        .collect();
+    let (batch, raw) = worker.prepare_frame(rows, || true).unwrap();
+    let original = Arc::new(raw);
+    let mut candidates = batch.visible;
+    candidates.reverse();
+    let reversed = Arc::new(candidates);
+    let mut cache = crate::search::SearchPrefixCache::default();
+    cache.maybe_store(&original, &req.root, true, true, "name", vec![0, 1]);
+    assert!(cache
+        .lookup_candidates(&reversed, &req.root, true, true, "name2")
+        .is_none());
+    assert_eq!(
+        cache
+            .lookup_candidates(&original, &req.root, true, true, "name2")
+            .unwrap()
+            .as_slice(),
+        &[0, 1]
+    );
+    let weak = Arc::downgrade(&original);
+    drop(original);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(
+        reversed[0].path,
+        req.root.join(format!("{}-1023", "name".repeat(20)))
+    );
+    let public = Arc::new(vec![crate::entry::Entry::unknown(req.root.join("name2"))]);
+    assert!(cache
+        .lookup_candidates(&public, &req.root, true, true, "name2")
+        .is_none());
 }
 
 #[test]
@@ -338,7 +449,7 @@ fn tc_151_prepared_filelist_assembly_waits_for_the_reported_prefix_on_replay() {
             .try_publish(IndexResponse::Batch {
                 request_id: req.request_id,
                 entries: vec![IndexEntry {
-                    path: row.path,
+                    path: row.path.clone(),
                     kind: row.kind.unwrap(),
                     kind_known: false,
                 }],

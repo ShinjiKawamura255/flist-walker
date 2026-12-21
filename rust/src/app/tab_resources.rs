@@ -152,13 +152,13 @@ struct RetiredRoutingPayload {
 }
 
 impl RetiredIndexBuildResources {
-    pub(super) fn from_incremental_filter(entries: Vec<crate::entry::Entry>) -> Self {
+    pub(super) fn from_incremental_filter(entries: Vec<crate::app::Entry>) -> Self {
         let mut resources = Self::empty();
         resources.build.incremental_filtered_entries = entries;
         resources
     }
 
-    pub(super) fn take_incremental_filter(&mut self) -> Vec<crate::entry::Entry> {
+    pub(super) fn take_incremental_filter(&mut self) -> Vec<crate::app::Entry> {
         std::mem::take(&mut self.build.incremental_filtered_entries)
     }
 
@@ -257,7 +257,7 @@ impl RetiredIndexBuildResources {
     }
 
     #[cfg(test)]
-    pub(super) fn rejected_rows_for_test(&self) -> (&[IndexEntry], &[crate::entry::Entry]) {
+    pub(super) fn rejected_rows_for_test(&self) -> (&[IndexEntry], &[crate::app::Entry]) {
         (
             &self.routing.stale_index_entries,
             &self.build.incremental_filtered_entries,
