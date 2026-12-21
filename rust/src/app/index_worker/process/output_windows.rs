@@ -23,6 +23,17 @@ use windows_sys::Win32::{
     },
 };
 
+// Observe exit without taking the status away from the supervisor. In
+// particular, a short Sleep can still consume an entire Windows timer tick.
+pub(super) fn wait_after_eof(child: &std::process::Child, _first: bool, timeout: Duration) {
+    let ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: the Child owns its process handle throughout this bounded wait.
+    let result = unsafe { WaitForSingleObject(child.as_raw_handle(), ms) };
+    if !matches!(result, WAIT_OBJECT_0 | WAIT_TIMEOUT) {
+        std::thread::sleep(timeout);
+    }
+}
+
 struct ReadOp {
     state: OVERLAPPED,
     bytes: [u8; READ_SIZE],
