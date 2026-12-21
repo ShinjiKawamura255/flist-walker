@@ -310,6 +310,19 @@ impl<'a> HintKeys<'a> {
     }
 }
 
+// Keep all 64 bits while avoiding alignment padding next to the u32 row.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HintKey([u8; 8]);
+
+impl std::hash::Hash for HintKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(u64::from_ne_bytes(self.0));
+    }
+}
+
+// The identity hasher requires exactly one integer write per key.
+impl nohash_hasher::IsEnabled for HintKey {}
+
 // Index into the owned snapshot instead of cloning every FileList path.
 // Check the original path after lookup so a collision can only omit a hint.
 #[derive(Debug, Default)]
@@ -322,7 +335,7 @@ pub(super) struct KindHints {
     // A single resize at ~1.8M paths used to exceed an entire frame.
     // Route by the existing randomized path digest, without storing paths twice.
     // Allocate the directory only for tabs that actually receive hints.
-    rows: Vec<nohash_hasher::IntMap<u64, u32>>,
+    rows: Vec<nohash_hasher::IntMap<HintKey, u32>>,
     count: usize,
 }
 impl KindHints {
@@ -391,7 +404,10 @@ impl KindHints {
                 self.rows.resize_with(Self::BASE_SHARDS, Default::default);
             }
             let shard = self.shard(key);
-            if self.rows[shard].insert(key, i).is_none() {
+            if self.rows[shard]
+                .insert(HintKey(key.to_ne_bytes()), i)
+                .is_none()
+            {
                 self.count += 1;
             }
         }
@@ -406,7 +422,10 @@ impl KindHints {
         entries: &[crate::entry::Entry],
     ) -> Option<EntryKind> {
         let key = Self::key(path);
-        let i = *self.rows.get(self.shard(key))?.get(&key)? as usize;
+        let i = *self
+            .rows
+            .get(self.shard(key))?
+            .get(&HintKey(key.to_ne_bytes()))? as usize;
         let entry = if i < prefix.len() {
             &prefix[i]
         } else {
@@ -488,6 +507,40 @@ fn tc_151_filelist_progress_reuses_a_shared_ancestor_across_directories() {
     assert_eq!(second, KindHints::key(&paths[1]));
     assert_eq!(batch.key(&paths[2]), KindHints::key(&paths[2]));
     assert_eq!(batch.key(&paths[3]), second);
+}
+
+#[test]
+fn tc_151_filelist_progress_packs_hint_keys_without_truncating_the_digest() {
+    use std::hash::BuildHasher;
+    fn row_bytes<K, V>(_: &nohash_hasher::IntMap<K, V>) -> usize {
+        size_of::<(K, V)>()
+    }
+
+    let mut hints = KindHints::default();
+    let digests = [0, 1, 1 << 40, 1 << 63, u64::MAX];
+    for (i, key) in digests.into_iter().enumerate() {
+        hints.insert_key(key, i);
+    }
+    hints.insert_key(1 << 63, 99);
+    assert_eq!(hints.len(), digests.len());
+    let mut actual = hints
+        .rows
+        .iter()
+        .flat_map(|shard| {
+            shard
+                .iter()
+                .map(|(key, &row)| (shard.hasher().hash_one(key), row))
+        })
+        .collect::<Vec<_>>();
+    actual.sort_unstable();
+    assert_eq!(
+        actual,
+        [(0, 0), (1, 1), (1 << 40, 2), (1 << 63, 99), (u64::MAX, 4)]
+    );
+    assert_eq!(
+        row_bytes(&hints.rows[0]),
+        size_of::<u64>() + size_of::<u32>()
+    );
 }
 
 #[test]
