@@ -336,12 +336,13 @@ pub(super) struct KindHints {
     // Route by the existing randomized path digest, without storing paths twice.
     // Allocate the directory only for tabs that actually receive hints.
     rows: Vec<nohash_hasher::IntMap<HintKey, u32>>,
-    // One strictly increasing range of hinted rows can index itself.
-    // Hash keys cover the initial page and any later unordered tail.
-    ordered: std::ops::Range<usize>,
+    // Strictly increasing runs can index themselves. A small fixed cap
+    // bounds the number of binary searches per result on the GUI.
+    ordered: Vec<std::ops::Range<usize>>,
     count: usize,
 }
 impl KindHints {
+    pub(super) const MAX_ORDERED_RUNS: usize = 8;
     const BASE_SHARDS: usize = 256;
     const HINTS_PER_SHARD: usize = 3072;
 
@@ -388,17 +389,20 @@ impl KindHints {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.count + self.ordered.len()
+        self.count + self.ordered.iter().map(|run| run.len()).sum::<usize>()
     }
 
     pub(super) fn extend_ordered(&mut self, entries: &[crate::app::Entry], base: usize) -> bool {
-        if self.ordered.is_empty() {
-            self.ordered = base..entries.len();
-        } else if self.ordered.end == base && entries[base - 1].path() < entries[base].path() {
-            self.ordered.end = entries.len();
-        } else {
+        if let Some(last) = self.ordered.last_mut() {
+            if last.end == base && entries[base - 1].path() < entries[base].path() {
+                last.end = entries.len();
+                return true;
+            }
+        }
+        if self.ordered.len() == Self::MAX_ORDERED_RUNS {
             return false;
         }
+        self.ordered.push(base..entries.len());
         true
     }
 
@@ -436,7 +440,7 @@ impl KindHints {
         prefix: &[crate::app::Entry],
         entries: &[crate::app::Entry],
     ) -> Option<EntryKind> {
-        if self.len() == 0 {
+        if self.count == 0 && self.ordered.is_empty() {
             return None;
         }
         let get = |i: usize| {
@@ -452,10 +456,18 @@ impl KindHints {
             .get(self.shard(key))
             .and_then(|shard| shard.get(&HintKey(key.to_ne_bytes())))
             .map(|&row| row as usize);
-        // Last duplicate wins. Only an earlier hashed row can be
-        // superseded by a match in the ordered range.
-        if !self.ordered.is_empty() && hashed.is_none_or(|i| i < self.ordered.start) {
-            let mut range = self.ordered.clone();
+        // Later duplicates win, whether hashed or in another run. Most
+        // runs are disjoint, so reject out-of-range paths at the endpoints.
+        for run in self.ordered.iter().rev() {
+            if hashed.is_some_and(|i| i >= run.start) {
+                break;
+            }
+            if self.ordered.len() > 1
+                && (path < get(run.start)?.path() || path > get(run.end - 1)?.path())
+            {
+                continue;
+            }
+            let mut range = run.clone();
             while !range.is_empty() {
                 let mid = range.start + range.len() / 2;
                 let row = get(mid)?;
@@ -497,6 +509,30 @@ impl KindHints {
     fn largest_hint_table(&self) -> usize {
         self.rows.iter().map(HashMap::len).max().unwrap_or_default()
     }
+}
+
+#[test]
+fn tc_151_filelist_progress_caps_ordered_runs_and_prefers_later_hashes() {
+    let mut hints = KindHints::default();
+    let mut rows = vec![];
+    let path = Path::new("duplicate");
+    for i in 0..KindHints::MAX_ORDERED_RUNS {
+        let kind = EntryKind::filelist_hint(1 + (i % 4) as u8).unwrap();
+        rows.push(crate::app::Entry::new(path.to_owned(), Some(kind)));
+        assert!(hints.extend_ordered(&rows, i));
+        assert_eq!(hints.get(path, &rows), Some(kind));
+    }
+    let base = rows.len();
+    let later = EntryKind::filelist_hint(5).unwrap();
+    rows.push(crate::app::Entry::new(PathBuf::from("tail"), Some(later)));
+    assert!(hints.extend_ordered(&rows, base));
+    rows.push(crate::app::Entry::new(path.to_owned(), Some(later)));
+    assert!(!hints.extend_ordered(&rows, base + 1));
+    hints.observe(path, base + 1, later);
+    assert_eq!(hints.get(path, &rows), Some(later));
+    assert_eq!(hints.get(Path::new("tail"), &rows), Some(later));
+    assert_eq!(hints.len(), rows.len());
+    assert_eq!(hints.hashed_rows(), 1);
 }
 
 #[test]

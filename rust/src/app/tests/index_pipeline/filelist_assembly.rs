@@ -325,6 +325,86 @@ fn tc_151_prepared_filelist_assembly_reuses_ordered_hints_across_frames_and_spli
 }
 
 #[test]
+fn tc_151_prepared_filelist_resumes_ordered_hints_after_a_mixed_frame() {
+    let (mut app, req, mailbox, mut job) = staged_filelist("tc-151-mixed-order");
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let path = |i| req.root.join(format!("file-{i:05}"));
+    let mut expected = std::collections::HashMap::new();
+    for chunk in 0..6 {
+        let rows = (0..1024)
+            .map(|j| {
+                // One inversion inside a frame, a later duplicate at a frame
+                // boundary, and newer duplicates in both storage forms.
+                let pos = match (chunk, j) {
+                    (1, 127) => 2,
+                    (3, 0) => 3,
+                    (4, 100) => 4,
+                    (5, 0) => 2,
+                    _ => chunk * 1024 + j,
+                };
+                let kind = EntryKind::filelist_hint(1 + (chunk % 5) as u8).unwrap();
+                expected.insert(path(pos), kind);
+                IndexEntry {
+                    path: path(pos),
+                    kind,
+                    kind_known: false,
+                }
+            })
+            .collect();
+        let (batch, rows) = worker.prepare_frame(rows, || true).unwrap();
+        assert!(!job.append(batch, rows).unwrap());
+    }
+    transfer_staged_filelist(&mut app, job);
+    let build = &app.shell.indexing.build;
+    let entries = &build.index.entries;
+    let hints = &build.entry_kind_cache.hints;
+    assert_eq!(entries.len(), 1027 + 6 * 1024);
+    for split in [0, 1027, 3077, 4444, entries.len()] {
+        let (prefix, tail) = entries.split_at(split);
+        for (path, kind) in &expected {
+            assert_eq!(
+                hints.get_split(path, prefix, tail),
+                Some(*kind),
+                "{path:?} at {split}"
+            );
+        }
+        assert_eq!(hints.get_split(&path(99999), prefix, tail), None);
+    }
+    assert!(
+        hints.hashed_rows() <= 1027 + 2 * 1024,
+        "only the two interrupted frames need hash keys"
+    );
+}
+
+#[test]
+fn tc_151_prepared_filelist_limits_failed_order_checks_independently_of_runs() {
+    let (mut app, req, mailbox, mut job) = staged_filelist("tc-151-unordered-stream");
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    for chunk in 0..9 {
+        let mut rows = (0..32)
+            .map(|i| IndexEntry {
+                path: req.root.join(format!("mixed-{chunk}-{i:02}")),
+                kind: EntryKind::filelist_hint(1).unwrap(),
+                kind_known: false,
+            })
+            .collect::<Vec<_>>();
+        if chunk < 8 {
+            rows.swap(30, 31);
+        }
+        let (batch, rows) = worker.prepare_frame(rows, || true).unwrap();
+        assert!(!job.append(batch, rows).unwrap());
+    }
+    transfer_staged_filelist(&mut app, job);
+    let build = &app.shell.indexing.build;
+    let hints = &build.entry_kind_cache.hints;
+    assert_eq!(hints.hashed_rows(), hints.len());
+    assert_eq!(
+        hints.get(&req.root.join("mixed-8-31"), &build.index.entries),
+        EntryKind::filelist_hint(1)
+    );
+}
+
+#[test]
 fn tc_151_prepared_filelist_assembly_transfers_order_hints_and_latest_search() {
     let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-query");
     app.shell.runtime.query_state.query = "old".into();
