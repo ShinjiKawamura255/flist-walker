@@ -157,6 +157,8 @@ pub(super) struct Request {
     #[serde(default)]
     pub(super) utf8_entries: bool,
     #[serde(default)]
+    pub(super) prefix_entries: bool,
+    #[serde(default)]
     pub(super) report_cache_capacity: bool,
     include_files: bool,
     include_dirs: bool,
@@ -182,6 +184,7 @@ impl Request {
             snapshot_filter: mailbox.snapshot_filter,
             binary_entries: true,
             utf8_entries: cfg!(windows),
+            prefix_entries: r.use_filelist,
             report_cache_capacity: true,
             include_files: r.include_files,
             include_dirs: r.include_dirs,
@@ -414,6 +417,10 @@ pub(super) struct Frame {
     pub(super) request_id: u64,
     pub(super) tab_id: u64,
     pub(super) sequence: u64,
+    // Only binary decoding may attach a shared prefix. Keep it until the
+    // owning request has checked the exact root and remaining cache rows.
+    #[serde(skip)]
+    pub(super) shared_root: Option<Vec<u8>>,
     pub(super) event: Event,
 }
 
@@ -467,9 +474,11 @@ impl Decoder {
         }
         let payload = &self.bytes[4..len + 4];
         let frame = if let Some(body) = payload.strip_prefix(binary::MAGIC) {
-            binary::decode(body, false)?
+            binary::decode(body, binary::Format::Native)?
         } else if let Some(body) = payload.strip_prefix(binary::UTF8_MAGIC) {
-            binary::decode(body, true)?
+            binary::decode(body, binary::Format::Utf8)?
+        } else if let Some(body) = payload.strip_prefix(binary::PREFIX_MAGIC) {
+            binary::decode(body, binary::Format::SharedRoot)?
         } else {
             serde_json::from_slice(payload).map_err(|e| format!("invalid index IPC frame: {e}"))?
         };
@@ -545,6 +554,14 @@ impl Protocol {
             || self.terminal
         {
             return Err("index IPC version, identity or ordering mismatch".into());
+        }
+        if let Some(root) = frame.shared_root.as_deref() {
+            if !req.use_filelist
+                || root != req.root.as_os_str().as_encoded_bytes()
+                || !matches!(&frame.event, Event::Batch { entries } if entries.len() <= self.cache_remaining)
+            {
+                return Err("unexpected index IPC cache prefix".into());
+            }
         }
         self.next_sequence = self
             .next_sequence

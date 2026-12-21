@@ -35,6 +35,14 @@ fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
     let captured = Request::capture(&req, &sink.mailbox);
     assert!(captured.binary_entries);
     assert_eq!(captured.utf8_entries, cfg!(windows));
+    assert!(captured.prefix_entries);
+    let mut legacy = serde_json::to_value(&captured).unwrap();
+    legacy.as_object_mut().unwrap().remove("prefix_entries");
+    assert!(
+        !serde_json::from_value::<Request>(legacy)
+            .unwrap()
+            .prefix_entries
+    );
     let snapshot = serde_json::to_string(&captured).unwrap();
     assert!(
         serde_json::from_str::<Request>(&snapshot)
@@ -42,6 +50,7 @@ fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
             .require_filelist
     );
     let start = Frame {
+        shared_root: None,
         version: 1,
         request_id: req.request_id,
         tab_id: req.tab_id,
@@ -130,6 +139,7 @@ fn tc_235_decoder_bounds_fragmentation_and_native_roundtrip() {
     d.push(&[0xff, 0xff, 0xff, 0x7f]).unwrap();
     assert!(d.next().is_err());
     let frame = Frame {
+        shared_root: None,
         version: 1,
         request_id: 1,
         tab_id: 1,
@@ -166,6 +176,7 @@ fn tc_235_protocol_rejects_wrong_identity_order_and_invalid_kind() {
     let req = request(1);
     let sink = sink(&req, shutdown);
     let frame = |id, sequence, event| Frame {
+        shared_root: None,
         version: 1,
         request_id: id,
         tab_id: 1,
@@ -295,6 +306,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
         cancels.push(sink.latest_request_ids.clone());
         started.push(Arc::clone(&sink.mailbox));
         let frame = Frame {
+            shared_root: None,
             version: 1,
             request_id: id,
             tab_id: id,
@@ -353,6 +365,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
     let mut bytes = Vec::new();
     for (sequence, event) in events.into_iter().enumerate() {
         let b = serde_json::to_vec(&Frame {
+            shared_root: None,
             version: 1,
             request_id: 103,
             tab_id: 103,
@@ -371,6 +384,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
     assert_eq!(outcome.label(), "completed");
     assert!(s.mailbox.has_terminal_response());
     let failed_frame = Frame {
+        shared_root: None,
         version: 1,
         request_id: 103,
         tab_id: 103,
@@ -454,6 +468,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
     let mut bytes = Vec::new();
     for (sequence, event) in events.into_iter().enumerate() {
         let b = serde_json::to_vec(&Frame {
+            shared_root: None,
             version: 1,
             request_id: 105,
             tab_id: 105,
@@ -576,6 +591,7 @@ fn assert_v1_data_frames(entries: Vec<IndexEntry>, replace: bool, counts: &[usiz
             Event::Batch { entries: batch }
         };
         let data = serde_json::to_vec(&Frame {
+            shared_root: None,
             version: 1,
             request_id: u64::MAX,
             tab_id: 123,
@@ -740,6 +756,7 @@ fn walker_reuse_requires_an_untruncated_full_request_across_ipc() {
         let mut sequence = 0;
         let mut send = |event| {
             let frame = Frame {
+                shared_root: None,
                 version: 1,
                 request_id: 5,
                 tab_id: 5,
@@ -799,6 +816,7 @@ fn tc_165_partial_ipc_only_accepts_scoped_creation_warnings() {
         let mut send = |sequence, event| {
             protocol.accept(
                 Frame {
+                    shared_root: None,
                     version: 1,
                     request_id: 5,
                     tab_id: 5,
@@ -858,6 +876,7 @@ fn tc_165_warning_frames_are_complete_bounded_and_final() {
         let mut bytes = 0;
         let mut send = |event| {
             let frame = Frame {
+                shared_root: None,
                 version: 1,
                 request_id: 5,
                 tab_id: 5,
@@ -981,6 +1000,81 @@ fn tc_235_quiet_pipe_can_be_reclaimed_while_writer_is_open() {
 }
 
 #[test]
+fn tc_235_cached_prefix_rejects_unexpected_root_or_batch_before_publication() {
+    for case in [
+        "wrong root",
+        "disabled",
+        "unannounced",
+        "overflow",
+        "replaced",
+        "valid",
+    ] {
+        let mut req = request(1);
+        req.root = PathBuf::from("base/long-directory-name");
+        req.use_filelist = case != "disabled";
+        let sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        let mut protocol = Protocol::new();
+        let mut writer = ChildWriter::new(Vec::new(), 1, 1);
+        let mut decoder = Decoder::default();
+        let start = Event::Started {
+            source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt"))).unwrap(),
+        };
+        writer
+            .write_frame(&writer.serialize_event(start).unwrap())
+            .unwrap();
+        if case != "unannounced" {
+            writer
+                .write_cache_capacity(if case == "overflow" { 31 } else { 64 }, true)
+                .unwrap();
+        }
+        if case == "replaced" {
+            writer
+                .write_binary_entries(vec![data_entry("replacement")], true, false)
+                .unwrap();
+        }
+        decoder
+            .consume(
+                &writer.output,
+                || true,
+                |frame| protocol.accept(frame, &req, &sink),
+            )
+            .unwrap();
+        assert!(matches!(
+            sink.mailbox.try_recv(),
+            Some(IndexResponse::Started { .. })
+        ));
+        if case == "replaced" {
+            assert!(matches!(
+                sink.mailbox.try_recv(),
+                Some(IndexResponse::ReplaceAll { .. })
+            ));
+        }
+        writer.output.clear();
+        let rows = vec![data_entry(req.root.join("file")); 32];
+        assert!(writer.try_write_cached_prefix(&rows, &req.root).unwrap());
+        if case == "wrong root" {
+            let offset = writer.output.windows(4).position(|w| w == b"base").unwrap();
+            writer.output[offset] = b'c';
+        }
+        let result = decoder.consume(
+            &writer.output,
+            || true,
+            |frame| protocol.accept(frame, &req, &sink),
+        );
+        if case == "valid" {
+            result.unwrap();
+            assert!(
+                matches!(sink.mailbox.try_recv(), Some(IndexResponse::Batch { entries, .. }) if entries.len() == 32)
+            );
+        } else {
+            assert!(result.is_err(), "accepted {case}");
+            protocol.flush_cache(&sink).unwrap();
+            assert!(sink.mailbox.try_recv().is_none(), "published {case}");
+        }
+    }
+}
+
+#[test]
 fn tc_235_cache_capacity_is_a_bounded_hint_before_the_first_batch() {
     let mut req = request(1);
     req.use_filelist = true;
@@ -995,6 +1089,7 @@ fn tc_235_cache_capacity_is_a_bounded_hint_before_the_first_batch() {
         let sink = sink(&req, Arc::new(AtomicBool::new(false)));
         let mut p = Protocol::new();
         let frame = |sequence, event| Frame {
+            shared_root: None,
             version: 1,
             request_id: 1,
             tab_id: 1,
@@ -1051,6 +1146,7 @@ fn tc_235_cached_frames_pair_after_first_and_flush_before_replacement() {
     let mut sequence = 0;
     let mut send = |p: &mut Protocol, event| {
         let frame = Frame {
+            shared_root: None,
             version: 1,
             request_id: 1,
             tab_id: 1,
@@ -1152,6 +1248,7 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
         let mut sequence = 0;
         let mut send = |protocol: &mut Protocol, event| {
             let frame = Frame {
+                shared_root: None,
                 version: 1,
                 request_id: 1,
                 tab_id: 1,
