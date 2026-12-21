@@ -1014,8 +1014,19 @@ pub(super) fn render_results_list(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             ));
         }
     });
-    #[cfg(not(test))]
-    let _ = scroll_output;
+    if app.shell.indexing.in_progress
+        && matches!(
+            app.shell.indexing.build.index.source,
+            crate::indexer::IndexSource::FileList(_)
+        )
+        && scroll_output.content_size.y > scroll_output.inner_rect.height().ceil()
+    {
+        // Complete only the results bar fade. Reuse the vertical animation
+        // ID from egui ScrollArea so the initial overflow cannot spin the
+        // GUI while FileList progress and search already schedule updates.
+        ui.ctx()
+            .animate_bool_with_time(scroll_output.id.with("v"), true, 0.0);
+    }
     app.shell.ui.painted_selection = app.current_tab_id().map(|tab| (tab, painted_current));
     if pointer_released {
         ui.ctx()
