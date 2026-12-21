@@ -17,7 +17,7 @@
 - 検索要求は入力ごとに発行しつつ、ワーカーでキューを集約して最新要求のみ処理する。同一 GUI tab または TUI current request の新要求は旧要求の token を cancel し、検索 collect loop は 256 候補ごとに停止判定して partial result を publish しない。
 - interactive CLI の候補 snapshot は種別付きの immutable Entry batch を共有し、増分 append で既存 path 全件を複製しない。同じ batch identity と root/ignore scope の検索では worker-local の projected `Arc<Vec<Entry>>` を再利用し、prefix cache の source identity を維持する。
 - interactive CLI の event loop は worker 応答を 1 iteration 最大 64 件だけ反映する。backlog 中は次回 poll timeout を 0 にするが、各 iteration の key polling は省略しない。
-- 検索要求は query を1回だけ `CompiledQuery` に変換し、各 path を1回だけ `PreparedCandidate` に変換する。rank-only 評価は match/score だけを返し、UI は query/options scope に保持した同じ compiled representation から可視行だけ span 付き評価する。
+- 検索要求ごとに query を1回だけ `CompiledQuery` に変換し、順位付けと表示中のハイライトで同じ照合規則を使う。順位付けで名前と表示パスだけを使う場合は、通常のパスを参照し、英字の大小を区別しないときは表示パスを1回だけ小文字化してファイル名にも同じ領域を使う。256バイトまでは固定の作業領域、それより長いパスは1個の文字列を使う。濁点の合成や特殊な表示変換が必要な場合などは従来の表記に変換する。ディレクトリ・拡張子など追加の項目が必要な検索では候補ごとに `PreparedCandidate` を構築する。順位付けは一致とスコアだけを返し、UI は可視行だけ強調位置を計算する（[TC-155 `tc_155_rank_borrows_filelist_paths_with_the_same_scores_as_highlighting`](../../rust/src/query/compiled.rs)）。
 - prefix cache は raw query の単調延長だけでなく、`ignore_case`、`prefer_relative`、正規化 root、live snapshot identity が一致する場合だけ候補 index を再利用する。
 - regex の照合と span 生成には大小文字を保持した同一の field 表現を渡す。大小文字の判定は regex engine に委ね、通常語とスコア用の正規化から分離する。
 - TUI は結果が256件を超えると search worker で最初の出現位置を path ごとに記録し、結果と同じ解放 guard に載せる。256件以下は直接探索する。描画用の compiled query と失敗結果は現在の query・regex・case に限って保持する。
