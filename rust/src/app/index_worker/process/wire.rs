@@ -572,7 +572,7 @@ impl Protocol {
             && self
                 .assembly
                 .as_ref()
-                .is_some_and(preparation::Stream::has_helper)
+                .is_some_and(preparation::Stream::can_pack)
     }
 
     fn finish_assembly(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
