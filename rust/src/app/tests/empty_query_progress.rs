@@ -48,6 +48,165 @@ fn ingest_files(app: &mut FlistWalkerApp, root: &Path, request_id: u64, count: u
 }
 
 #[test]
+fn tc_151_filelist_resume_lends_the_first_prefix_without_cloning_the_catalog() {
+    for mode in [0, 1, 2] {
+        let (mut app, root, id) = restored_index_app(mode);
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        assert!(app.shell.indexing.search_resume_pending);
+        ingest_files(&mut app, &root, id, 2048);
+        let build = &app.shell.indexing.build;
+        let expected = if mode == 0 {
+            build.index.entries.as_ptr()
+        } else {
+            build.incremental_filtered_entries.as_ptr()
+        };
+        app.maybe_refresh_incremental_search();
+        assert!(!app.active_entry_filter_pending(), "mode={mode}");
+        let first = rx.try_recv().expect("first live search");
+        assert_eq!(first.query, "file");
+        assert_eq!(first.entries.len(), 2048);
+        assert_eq!(first.entries.as_ptr(), expected);
+        assert!(!app.shell.runtime.provisional_entries);
+        assert!(!app.shell.indexing.search_resume_pending);
+        ingest_files(&mut app, &root, id, 32);
+        assert_eq!(first.entries.len(), 2048);
+        assert_eq!(app.shell.indexing.build.live_len(), 2080);
+        if mode == 0 {
+            // Legacy rows before the first query keep their scratch for
+            // off-thread retirement. New rows no longer grow it.
+            assert_eq!(app.shell.indexing.build.filtered_len(), 2048);
+        }
+        app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        });
+        app.shell.indexing.in_progress = false;
+        assert!(!app.try_finish_active_index_after_pending_drain());
+        drop(first);
+        assert!(app.try_finish_active_index_after_pending_drain());
+        let complete = rx.try_recv().unwrap();
+        assert_eq!(complete.entries.len(), 2080);
+        assert_eq!(complete.entries[2048].path, root.join("file-0.txt"));
+        assert_eq!(app.shell.runtime.all_entries.len(), 2080);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn tc_151_filelist_resume_transfers_prepared_unfiltered_batches_without_scratch() {
+    for overlap in [false, true] {
+        let root = test_root("tc-151-resume-prepared");
+        let mut app = FlistWalkerApp::new(root.clone(), 50, "file".into());
+        let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+        app.shell.indexing.tx = tx;
+        reset_index_request_state_for_test(&mut app);
+        app.shell.runtime.use_filelist = true;
+        app.shell.runtime.include_dirs = true;
+        app.shell.runtime.include_files = true;
+        app.shell.ui.ignore_list_enabled = false;
+        app.request_index_refresh();
+        let req = rx.try_recv().unwrap();
+        let id = req.request_id;
+        let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&id].clone();
+        let send = crate::app::index_worker::mailbox_response_sink_for_test(
+            &req,
+            mailbox.clone(),
+            app.shell.indexing.latest_request_ids.clone(),
+            Arc::new(false.into()),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        let previous = overlap.then(|| {
+            app.update_results();
+            rx.try_recv()
+                .expect("query submitted before the first batch")
+        });
+        send(IndexResponse::Started {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        })
+        .unwrap();
+        mailbox.record_cache_rows(10_000).unwrap();
+        send(IndexResponse::Batch {
+            request_id: id,
+            entries: (0..2048)
+                .map(|i| IndexEntry {
+                    path: root.join(format!("file-{i}")),
+                    kind: EntryKind::filelist_hint(1).unwrap(),
+                    kind_known: false,
+                })
+                .collect(),
+        })
+        .unwrap();
+        app.poll_index_response_with_budget_for_test(Duration::from_secs(2));
+        if let Some(previous) = previous {
+            assert!(rx.try_recv().is_err());
+            assert!(app.shell.indexing.search_rerun_pending);
+            assert!(crate::app::result_reducer::apply_active_search_response(
+                &mut app,
+                SearchResponse {
+                    request_id: previous.request_id,
+                    results: vec![],
+                    total_match_count: 0,
+                    sort_mode: previous.sort_mode,
+                    sort_scope: previous.sort_scope,
+                    error: None
+                }
+            ));
+        }
+        let first = rx
+            .try_recv()
+            .expect("resume without any more index batches");
+        assert!(!app.shell.indexing.search_resume_pending);
+        assert!(!app.shell.indexing.search_rerun_pending);
+        assert_eq!(first.entries.len(), 2048);
+        assert_eq!(
+            first.entries.as_ptr(),
+            app.shell.indexing.build.prefix().as_ptr()
+        );
+        assert_eq!(
+            app.shell
+                .indexing
+                .build
+                .incremental_filtered_entries
+                .capacity(),
+            0
+        );
+        assert!(first.entries.capacity() >= 10_000);
+        assert!(app.shell.indexing.build.pending_entries.is_empty());
+        assert_eq!(app.shell.indexing.build.entry_kind_cache.hints.len(), 2048);
+    }
+}
+
+#[test]
+fn tc_151_filelist_resume_searches_empty_filtered_prefix_and_rechecks_edits() {
+    let (mut app, root, id) = restored_index_app(2);
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["file".into()].into());
+    ingest_files(&mut app, &root, id, 2048);
+    app.maybe_refresh_incremental_search();
+    let first = rx.try_recv().unwrap();
+    assert!(first.entries.is_empty());
+    assert!(!app.shell.indexing.search_resume_pending);
+    drop(first);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["hidden".into()].into());
+    app.shell.runtime.query_state.query = "file-1".into();
+    app.update_results();
+    for _ in 0..64 {
+        if !app.active_entry_filter_pending() {
+            break;
+        }
+        app.poll_active_entry_filter();
+    }
+    let second = rx.try_recv().unwrap();
+    assert_eq!(second.entries.len(), 2048);
+    assert_eq!(second.query, "file-1");
+    assert!(!app.row_activation_enabled());
+}
+
+#[test]
 fn tc_151_restored_query_clear_retires_obsolete_preparation_and_keeps_ingesting() {
     for mode in 0..3 {
         let (mut app, root, request_id) = restored_index_app(mode);

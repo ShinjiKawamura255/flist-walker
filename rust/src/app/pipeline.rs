@@ -1906,6 +1906,15 @@ impl FlistWalkerApp {
         processed > 0 || owner_retired
     }
 
+    pub(super) fn resuming_filelist_search(&self) -> bool {
+        let index = &self.shell.indexing;
+        index.in_progress
+            && index.search_resume_pending
+            && !index.build.filelist_reload
+            && !self.collecting_filelist_only()
+            && matches!(index.build.index.source, IndexSource::FileList(_))
+    }
+
     pub(super) fn should_track_incremental_filtered_entries(&self) -> bool {
         (!self.shell.indexing.build.live_results_only
             && !self.shell.runtime.query_state.query.trim().is_empty())

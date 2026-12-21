@@ -401,13 +401,17 @@ pub(super) fn apply_active_search_response(
         // not lost when the finish-time snapshot was stale.
         app.queue_unknown_kind_paths_for_visible_results();
     }
+    // An edit sent before discovery can still be running when the first
+    // FileList rows arrive. Resume that first page without the timer or
+    // another batch, including an unfiltered build with no candidate copy.
+    let first_page = app.resuming_filelist_search() && app.shell.indexing.build.live_len() != 0;
     if app.shell.indexing.search_rerun_pending
         && !app.shell.runtime.query_state.query.trim().is_empty()
         && app.shell.indexing.in_progress
-        && app.should_refresh_incremental_search()
+        && (first_page || app.should_refresh_incremental_search())
     {
         app.shell.indexing.search_rerun_pending = false;
-        app.shell.indexing.search_resume_pending = false;
+        app.shell.indexing.search_resume_pending = first_page;
         if !app.active_entry_filter_pending() {
             app.maybe_refresh_incremental_search();
         }
