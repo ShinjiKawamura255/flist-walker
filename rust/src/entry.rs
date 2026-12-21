@@ -138,7 +138,15 @@ impl Entry {
     }
 
     pub(crate) fn matches_filelist_filter(&self, files: bool, dirs: bool) -> bool {
-        match self.kind.and_then(EntryKind::snapshot_is_dir) {
+        Self::kind_matches_filelist_filter(self.kind, files, dirs)
+    }
+
+    pub(crate) fn kind_matches_filelist_filter(
+        kind: Option<EntryKind>,
+        files: bool,
+        dirs: bool,
+    ) -> bool {
+        match kind.and_then(EntryKind::snapshot_is_dir) {
             Some(true) => dirs,
             Some(false) => files,
             None => files && dirs,
