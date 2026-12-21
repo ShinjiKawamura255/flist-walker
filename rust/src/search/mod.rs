@@ -11,6 +11,9 @@ use std::time::Instant;
 use tracing::{debug, warn};
 
 pub use cache::SearchPrefixCache;
+#[cfg(windows)]
+#[doc(hidden)]
+pub use config::prepare_windows_gui_search_pool;
 use config::{resolve_execution_mode, SearchExecutionMode};
 use execute::{
     collect_entries_parallel, collect_entries_sequential, collect_parallel, collect_sequential,
