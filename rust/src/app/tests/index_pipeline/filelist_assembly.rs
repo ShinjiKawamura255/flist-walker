@@ -1,0 +1,443 @@
+use super::mailbox_arbitration::prepared_request;
+use super::*;
+use crate::app::index_mailbox::{Assembly, FileListBuilder, IndexResponseMailbox};
+
+fn staged_filelist(
+    name: &str,
+) -> (
+    FlistWalkerApp,
+    IndexRequest,
+    Arc<IndexResponseMailbox>,
+    Assembly,
+) {
+    let (mut app, req, mailbox) = prepared_request(name);
+    mailbox.enable_perf_observation();
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    mailbox.record_cache_rows(131_072).unwrap();
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let entries = (0..1024)
+        .map(|i| IndexEntry {
+            path: req.root.join(format!("item-{i}")),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        })
+        .collect::<Vec<_>>();
+    assert!(Assembly::start(&mailbox, &worker, &entries, 1024, || true)
+        .unwrap()
+        .is_none());
+    let mut sparse = entries.clone();
+    for row in &mut sparse[49..] {
+        row.path = req.root.join("hidden");
+    }
+    assert!(
+        Assembly::start(&mailbox, &worker, &sparse, 131_072, || true)
+            .unwrap()
+            .is_none()
+    );
+    let mut job = Assembly::start(&mailbox, &worker, &entries, 131_072, || true)
+        .unwrap()
+        .unwrap();
+    send(IndexResponse::Batch {
+        request_id,
+        entries,
+    })
+    .unwrap();
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 1024);
+    assert!(app.shell.indexing.build.index.entries.capacity() < 131_072);
+    let extra = ["hidden", "needle", "item-0"]
+        .into_iter()
+        .map(|name| IndexEntry {
+            path: req.root.join(name),
+            kind: EntryKind::filelist_hint(2).unwrap(),
+            kind_known: false,
+        })
+        .collect::<Vec<_>>();
+    let prepared = worker.prepare(&extra, || true).unwrap().unwrap();
+    assert!(!job.append(prepared, extra).unwrap());
+    app.poll_index_response();
+    assert_eq!(app.shell.indexing.build.live_len(), 1024);
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 1027);
+    assert_eq!(app.shell.runtime.total_match_count, 1026);
+    assert_eq!(app.shell.runtime.results[0].0, req.root.join("item-0"));
+    drop(send);
+    (app, req, mailbox, job)
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_transfers_order_hints_and_latest_search() {
+    let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-query");
+    app.shell.runtime.query_state.query = "old".into();
+    app.update_results();
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(!app.shell.search.in_progress());
+    assert!(app.shell.indexing.search_resume_pending);
+    assert!(!app.row_activation_enabled());
+    assert!(!app.selection_activation_enabled());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    transfer_staged_filelist(&mut app, job);
+    assert!(!mailbox.assembling());
+    let observation = mailbox.perf_observation();
+    assert_eq!(observation.batches, 1);
+    assert_eq!(observation.entries_emitted, 1027);
+    let build = &app.shell.indexing.build;
+    assert!(build.index.entries.capacity() >= 131_072);
+    assert_eq!(build.live_len(), 1027);
+    assert_eq!(build.filtered_len(), 1026);
+    assert_eq!(build.live_entry(1024).path, req.root.join("hidden"));
+    assert_eq!(build.filtered_entry(1024).path, req.root.join("needle"));
+    assert_eq!(
+        build
+            .entry_kind_cache
+            .hints
+            .get(&req.root.join("item-0"), &build.index.entries),
+        EntryKind::filelist_hint(2)
+    );
+    assert_eq!(app.shell.indexing.last_search_snapshot_len, 1026);
+    while app.shell.search.in_progress() {
+        assert!(Instant::now() < deadline);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.results.len(), 1);
+    assert_eq!(app.shell.runtime.results[0].0, req.root.join("needle"));
+    assert!(app.row_activation_enabled());
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_drops_aborted_generation() {
+    let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-abort");
+    drop(job);
+    assert!(!mailbox.assembling());
+    app.shell.indexing.pending_request_id = Some(req.request_id + 1);
+    assert_eq!(entries_count_from_status(&app.status_line_text()), 1024);
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_declines_a_new_policy_without_losing_raw_rows() {
+    let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-decline");
+    app.shell.ui.ignore_list_enabled = false;
+    app.poll_index_response();
+    assert!(job.stop_requested());
+    let rows = job.finish(|| true).unwrap().unwrap();
+    assert_eq!(rows.len(), 1027);
+    assert_eq!(rows[1024].path, req.root.join("hidden"));
+    assert_eq!(app.shell.indexing.build.live_len(), 1024);
+    assert!(!mailbox.assembling());
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_stops_on_demotion_and_does_not_publish_to_another_tab() {
+    let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-demote");
+    app.create_new_tab();
+    assert_ne!(app.current_tab_id(), Some(req.tab_id));
+    assert!(job.stop_requested());
+    let rows = job.finish(|| true).unwrap().unwrap();
+    assert_eq!(rows[1025].path, req.root.join("needle"));
+    assert!(!mailbox.assembling());
+    assert_ne!(entries_count_from_status(&app.status_line_text()), 1027);
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_checks_cancellation_and_close_during_handoff() {
+    for close in [true, false] {
+        let (mut app, req, mailbox, job) = staged_filelist(if close {
+            "tc-151-assembly-close"
+        } else {
+            "tc-151-assembly-stop"
+        });
+        app.shell
+            .indexing
+            .superseded_request_ids
+            .insert(req.request_id);
+        app.shell.runtime.query_state.query = "needle".into();
+        assert!(!app.request_assembly_for_search());
+        assert!(!job.stop_requested());
+        if close {
+            mailbox.close();
+        }
+        assert!(job.finish(|| close).is_err());
+        assert!(!mailbox.assembling());
+        assert_eq!(app.shell.indexing.build.live_len(), 1024);
+    }
+}
+
+fn transfer_staged_filelist(app: &mut FlistWalkerApp, job: Assembly) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| job.finish(|| true));
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline);
+            app.poll_index_response();
+            thread::yield_now();
+        }
+        assert!(worker.join().unwrap().unwrap().is_none());
+    });
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_waits_for_the_reported_prefix_on_replay() {
+    let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-replay");
+    mailbox.decline_assembly();
+    let rows = job.finish(|| true).unwrap().unwrap();
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(
+        !app.shell.search.in_progress(),
+        "replay has not reached the reported rows yet"
+    );
+    assert!(!app.row_activation_enabled());
+    for (index, row) in rows.into_iter().enumerate().skip(1024) {
+        mailbox
+            .try_publish(IndexResponse::Batch {
+                request_id: req.request_id,
+                entries: vec![IndexEntry {
+                    path: row.path,
+                    kind: row.kind.unwrap(),
+                    kind_known: false,
+                }],
+            })
+            .unwrap();
+        app.poll_index_response();
+        if index < 1026 {
+            assert!(!app.shell.search.in_progress());
+            assert!(!app.row_activation_enabled());
+        }
+        assert_eq!(entries_count_from_status(&app.status_line_text()), 1027);
+    }
+    assert_eq!(app.shell.indexing.last_search_snapshot_len, 1026);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.search.in_progress() {
+        assert!(Instant::now() < deadline);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.results.len(), 1);
+    assert_eq!(app.shell.runtime.results[0].0, req.root.join("needle"));
+    assert!(app.row_activation_enabled());
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_preserves_a_shown_only_sort() {
+    let (mut app, _req, _mailbox, job) = staged_filelist("tc-151-assembly-shown");
+    app.set_result_sort_scope(ResultSortScope::ShownResults);
+    app.set_result_sort_mode(ResultSortMode::NameDesc);
+    let sorted = app.shell.runtime.results.clone();
+    assert_eq!(sorted.len(), 50);
+    app.poll_index_response();
+    transfer_staged_filelist(&mut app, job);
+    assert!(!app.shell.search.in_progress());
+    assert_eq!(app.shell.indexing.build.live_len(), 1027);
+    assert_eq!(app.shell.runtime.results, sorted);
+    assert!(app.row_activation_enabled());
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_protects_interrupted_search_in_either_tab() {
+    for background in [false, true] {
+        let (mut app, req, _mailbox, _job) = staged_filelist(if background {
+            "tc-151-assembly-int-bg"
+        } else {
+            "tc-151-assembly-int-fg"
+        });
+        app.shell.runtime.query_state.query = "needle".into();
+        app.update_results();
+        if background {
+            app.create_new_tab();
+            let old = app.find_tab_index_by_id(req.tab_id).unwrap();
+            app.stop_all_indexing();
+            assert!(
+                app.shell
+                    .tabs
+                    .get(old)
+                    .unwrap()
+                    .query_state
+                    .activation_index_floor
+                    > req.request_id
+            );
+        } else {
+            app.stop_all_indexing();
+            assert!(app.shell.runtime.query_state.activation_index_floor > req.request_id);
+        }
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_blocks_the_old_row_after_failure_or_stop() {
+    for background in [false, true] {
+        for fail in [false, true] {
+            let (mut app, req, mailbox, job) =
+                staged_filelist(&format!("tc-151-assembly-terminal-{background}-{fail}"));
+            let request_id = req.request_id;
+            app.shell.runtime.query_state.query = "needle".into();
+            app.update_results();
+            if background {
+                app.create_new_tab();
+            }
+            drop(job);
+            mailbox
+                .try_publish(if fail {
+                    IndexResponse::Failed {
+                        request_id,
+                        error: "interrupted".into(),
+                    }
+                } else {
+                    IndexResponse::Canceled { request_id }
+                })
+                .unwrap();
+            app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+            if background {
+                let tab = app.shell.tabs.get(0).unwrap();
+                assert!(tab.index_state.pending_index_request_id.is_none());
+                assert!(tab.query_state.activation_index_floor > req.request_id);
+            } else {
+                assert!(app.shell.indexing.pending_request_id.is_none());
+                assert!(!app.row_activation_enabled());
+            }
+        }
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_reissues_deferred_search_when_reopening() {
+    for background in [false, true] {
+        let (mut app, req, _mailbox, job) =
+            staged_filelist(&format!("tc-151-assembly-restore-{background}"));
+        let id = app.shell.tabs.take_next_tab_id();
+        let other = crate::app::AppTabState::new_tab_from_shell(&app, id);
+        app.shell.tabs.insert(1, other);
+        let (index_tx, index_rx) = bounded_request_channel::<IndexRequest>(4);
+        app.shell.indexing.tx = index_tx;
+        let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = search_tx;
+        app.shell.runtime.query_state.query = "needle".into();
+        app.update_results();
+        if background {
+            app.switch_to_tab_index(1);
+        }
+        assert!(search_rx.try_recv().is_err());
+        app.close_tab_index(0);
+        assert_eq!(app.shell.tabs.len(), 1);
+        drop(job);
+        app.restore_recently_closed_tab();
+        assert_eq!(app.shell.runtime.query_state.query, "needle");
+        assert!(!app.row_activation_enabled(), "old row must stay guarded");
+        let current = app.current_tab_id().unwrap();
+        assert_ne!(current, req.tab_id);
+        assert!(std::iter::from_fn(|| index_rx.try_recv().ok())
+            .any(|next| next.tab_id == current && next.request_id > req.request_id));
+        assert!(search_rx.try_iter().any(|r| r.query == "needle"));
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_superseded_warm_cannot_reactivate_an_old_row() {
+    for terminal in [false, true] {
+        for committed in [false, true] {
+            let (mut app, req, _mailbox, job) =
+                staged_filelist(&format!("tc-151-assembly-warm-{terminal}-{committed}"));
+            if committed {
+                let catalog = Arc::new(vec![file_entry(req.root.join("needle"))]);
+                app.shell
+                    .runtime
+                    .install_entry_snapshots(catalog.clone(), catalog);
+            }
+            app.shell
+                .indexing
+                .set_committed_snapshot_present_for_test(committed);
+            app.shell.runtime.query_state.query = "needle".into();
+            app.update_results();
+            app.create_new_tab();
+            assert_eq!(app.shell.indexing.warm_tab_id, Some(req.tab_id));
+            let other = app.current_tab_id();
+            app.shell.indexing.replace_warm_tab(other);
+            assert!(app.shell.indexing.is_superseded_request(req.request_id));
+            drop(job);
+            if terminal {
+                assert!(app.stage_stale_terminal_reclaim(req.request_id));
+            }
+            let (index_tx, index_rx) = bounded_request_channel::<IndexRequest>(4);
+            app.shell.indexing.tx = index_tx;
+            let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
+            app.shell.search.tx = search_tx;
+            app.switch_to_tab_index(0);
+            assert_eq!(app.current_tab_id(), Some(req.tab_id));
+            assert!(
+                !app.row_activation_enabled(),
+                "interrupted query guarded at activation"
+            );
+            if committed {
+                assert!(
+                    index_rx.try_recv().is_err(),
+                    "avoid unnecessary I/O for a committed catalog"
+                );
+                let r = search_rx.try_recv().unwrap();
+                assert_eq!(r.query, "needle");
+                assert_eq!(r.entries.len(), 1);
+                assert_eq!(r.entries[0].path, req.root.join("needle"));
+            } else {
+                assert_eq!(index_rx.try_recv().unwrap().tab_id, req.tab_id);
+                assert!(app.shell.indexing.search_resume_pending);
+            }
+        }
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_reopens_displaced_warm_from_committed_rows() {
+    for terminal in [false, true] {
+        let (mut app, req, _mailbox, job) =
+            staged_filelist(&format!("tc-151-assembly-reopen-warm-{terminal}"));
+        let path = req.root.join("needle");
+        let catalog = Arc::new(vec![file_entry(path.clone())]);
+        app.shell
+            .runtime
+            .install_entry_snapshots(catalog.clone(), catalog);
+        app.shell
+            .indexing
+            .set_committed_snapshot_present_for_test(true);
+        app.shell.runtime.query_state.query = "needle".into();
+        app.update_results();
+        app.create_new_tab();
+        assert_eq!(app.shell.indexing.warm_tab_id, Some(req.tab_id));
+        let other = app.current_tab_id();
+        app.shell.indexing.replace_warm_tab(other);
+        assert!(app.shell.indexing.is_superseded_request(req.request_id));
+        drop(job);
+        if terminal {
+            assert!(app.stage_stale_terminal_reclaim(req.request_id));
+        }
+        let (index_tx, index_rx) = bounded_request_channel::<IndexRequest>(4);
+        app.shell.indexing.tx = index_tx;
+        app.close_tab_index(0);
+        assert_eq!(app.shell.tabs.len(), 1);
+        app.restore_recently_closed_tab();
+        assert_eq!(app.shell.runtime.query_state.query, "needle");
+        assert!(index_rx.try_recv().is_err(), "use the committed rows");
+        assert!(!app.row_activation_enabled());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.shell.search.in_progress() {
+            assert!(Instant::now() < deadline);
+            app.poll_search_response();
+            thread::yield_now();
+        }
+        assert_eq!(app.shell.runtime.results.len(), 1);
+        assert_eq!(app.shell.runtime.results[0].0, path);
+        assert!(
+            app.row_activation_enabled(),
+            "restored result is usable (terminal={terminal})"
+        );
+    }
+}

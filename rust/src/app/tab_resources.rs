@@ -689,12 +689,11 @@ impl FlistWalkerApp {
             .iter()
             .map(|(_, mailbox)| Arc::clone(mailbox))
             .collect::<Vec<_>>();
-        let mut resources = self
-            .shell
-            .tabs
-            .get_mut(tab_index)
-            .expect("validated tab")
-            .take_index_build_resources();
+        let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
+        if pending_request_id.is_some_and(|id| self.shell.indexing.is_superseded_request(id)) {
+            tab.preserve_displaced_search(self.shell.indexing.next_request_id);
+        }
+        let mut resources = tab.take_index_build_resources();
         resources.set_background_states(background_states);
         resources.set_background_finalizations(background_finalizations);
         resources.set_mailboxes(mailboxes);

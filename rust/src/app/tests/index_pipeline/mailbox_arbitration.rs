@@ -473,7 +473,9 @@ fn tc_206_cache_capacity_reserves_only_for_the_active_generation_without_countin
     );
 }
 
-fn prepared_request(name: &str) -> (FlistWalkerApp, IndexRequest, Arc<IndexResponseMailbox>) {
+pub(super) fn prepared_request(
+    name: &str,
+) -> (FlistWalkerApp, IndexRequest, Arc<IndexResponseMailbox>) {
     let root = test_root(name);
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     let (tx, rx) = bounded_request_channel::<IndexRequest>(2);

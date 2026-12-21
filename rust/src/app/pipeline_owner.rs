@@ -28,6 +28,9 @@ impl<'a> PipelineOwner<'a> {
     }
 
     pub(super) fn enqueue_search_request(&mut self) {
+        if self.app.request_assembly_for_search() {
+            return;
+        }
         // The current query is retained in runtime; preparation completion
         // submits it with the authoritative candidate snapshot exactly once.
         if self.app.active_entry_filter_pending() {

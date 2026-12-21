@@ -342,6 +342,17 @@ impl FlistWalkerApp {
         // restore its unsent preview requests too.
         let previous = self.shell.tabs.active_tab_index();
         if let Some(tab) = self.shell.tabs.get_mut(previous) {
+            if let Some(mailbox) = tab.index_state.pending_index_request_id.and_then(|id| {
+                self.shell
+                    .indexing
+                    .response_mailboxes
+                    .lock()
+                    .ok()?
+                    .get(&id)
+                    .cloned()
+            }) {
+                mailbox.decline_assembly();
+            }
             let build = &mut tab.index_state.build;
             if build.filelist_display_checks_only(tab.include_files, tab.include_dirs) {
                 // Display requests are bounded at admission. Remove by key
@@ -1783,6 +1794,15 @@ impl FlistWalkerApp {
                 .get(index)
                 .is_some_and(|tab| tab.index_state.pending_index_finish.is_some())
         };
+        // Retirement clears the request flags before the tab is removed.
+        let deferred_search = if closing_active {
+            self.shell.indexing.deferred_index_search()
+        } else {
+            self.shell
+                .tabs
+                .get(index)
+                .is_some_and(|tab| tab.index_state.deferred_index_search())
+        };
         let interrupted_index_before_close = if closing_active {
             self.shell.indexing.pending_request_id.is_some()
                 || self.shell.indexing.in_progress
@@ -1910,7 +1930,16 @@ impl FlistWalkerApp {
                     | super::TabResourceLifecycle::Refreshing
                     | super::TabResourceLifecycle::Evicted
             );
-        let search_refresh_pending = removed.search_in_progress;
+        // A displaced Warm request can have its committed catalog restored
+        // without issuing another index generation. The filter/search itself
+        // guards activation until the restored results have been published.
+        let awaiting_new_index = deferred_search
+            && !(removed.result_state.committed.provisional_entries
+                && removed.index_state.committed_snapshot_present());
+        let search_refresh_pending = removed.search_in_progress || awaiting_new_index;
+        if awaiting_new_index {
+            removed.query_state.activation_index_floor = self.shell.indexing.next_request_id;
+        }
         let sort_refresh_pending = removed.result_state.sort_in_progress;
         self.clear_closed_tab_state(removed.id);
         Self::trim_inactive_tab_preview(&mut removed);

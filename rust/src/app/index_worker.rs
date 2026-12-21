@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-const FILELIST_BATCH_SIZE: usize = 1024;
+pub(super) const FILELIST_BATCH_SIZE: usize = 1024;
 const WALKER_BATCH_SIZE: usize = 256;
 const INDEX_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -323,7 +323,9 @@ impl MailboxResponseSink {
                 None
             }
             IndexResponse::Batch { entries, .. } => match self.filelist.get() {
-                Some(builder) => builder.prepare(entries, || self.request_is_current())?,
+                Some(builder) => builder
+                    .prepare(entries, || self.request_is_current())?
+                    .map(Box::new),
                 None => None,
             },
             _ => None,

@@ -63,7 +63,7 @@ impl FileListBuilder {
         &self,
         entries: &[IndexEntry],
         current: impl Fn() -> bool,
-    ) -> Result<Option<Box<PreparedBatch>>, ()> {
+    ) -> Result<Option<PreparedBatch>, ()> {
         let p = self.plan.filter;
         let filter = self.plan.needs_candidates();
         let mut visible = Vec::with_capacity(if filter { entries.len() } else { 0 });
@@ -104,12 +104,12 @@ impl FileListBuilder {
                 }
             }
         }
-        Ok(Some(Box::new(PreparedBatch {
+        Ok(Some(PreparedBatch {
             plan: self.plan.clone(),
             visible,
             hints,
             filterable,
-        })))
+        }))
     }
 }
 
@@ -138,35 +138,51 @@ fn dense_candidate_target(
         .then_some(target)
 }
 
-impl PreparedBatch {
-    pub(in crate::app) fn applicable(&self, app: &FlistWalkerApp, count: usize) -> bool {
+impl FileListPlan {
+    fn compatible(&self, app: &FlistWalkerApp) -> bool {
         let runtime = &app.shell.runtime;
         let build = &app.shell.indexing.build;
-        let p = &self.plan;
         !build.filelist_reload
             && !app.collecting_filelist_only()
             && build.pending_entries.is_empty()
-            && build.borrowed_tail_len().saturating_add(count)
-                <= super::super::pipeline::MAX_PENDING_INDEX_ENTRIES
             && matches!(build.index.source, IndexSource::FileList(_))
             && !build.entry_kind_cache.hints.has_resolved
-            && p.root == runtime.root
-            && p.filter.files == runtime.include_files
-            && p.filter.dirs == runtime.include_dirs
-            && p.filter.ignore_case == runtime.ignore_case
-            && p.rules.as_ptr() == Arc::as_ptr(&runtime.ignore_list_terms)
-            && p.uses_ignore
+            && self.root == runtime.root
+            && self.filter.files == runtime.include_files
+            && self.filter.dirs == runtime.include_dirs
+            && self.filter.ignore_case == runtime.ignore_case
+            && self.rules.as_ptr() == Arc::as_ptr(&runtime.ignore_list_terms)
+            && self.uses_ignore
                 == (app.shell.ui.ignore_list_enabled && !runtime.ignore_list_terms.is_empty())
             // A restored query can borrow these rows on the first frame
             // without allocating a second, identical candidate array.
-            && (app.should_track_incremental_filtered_entries() == p.needs_candidates()
-                || (!p.needs_candidates() && app.resuming_filelist_search()))
+            && (app.should_track_incremental_filtered_entries() == self.needs_candidates()
+                || (!self.needs_candidates() && app.resuming_filelist_search()))
+    }
+}
+
+mod assembly;
+pub(in crate::app) use assembly::Assembly;
+pub(super) use assembly::Offer;
+
+impl PreparedBatch {
+    pub(in crate::app) fn applicable(&self, app: &FlistWalkerApp, count: usize) -> bool {
+        self.plan.compatible(app)
+            && app
+                .shell
+                .indexing
+                .build
+                .borrowed_tail_len()
+                .saturating_add(count)
+                <= super::super::pipeline::MAX_PENDING_INDEX_ENTRIES
     }
 
-    pub(in crate::app) fn append(mut self, app: &mut FlistWalkerApp, entries: Vec<IndexEntry>) {
-        let track = self.plan.needs_candidates();
-        let current = app.incremental_entry_filter_current();
-        let build = &mut app.shell.indexing.build;
+    fn append_rows(
+        mut self,
+        build: &mut crate::app::tab_state::TabBuildPayload,
+        current: bool,
+        entries: Vec<IndexEntry>,
+    ) {
         let base = build.live_len();
         let initial = base == 0 && build.filtered_len() == 0;
         // Seed the first pair without guessing the final filter ratio.
@@ -199,6 +215,13 @@ impl PreparedBatch {
             }
         }
         build.incremental_filtered_entries.append(&mut self.visible);
+    }
+    pub(in crate::app) fn append(self, app: &mut FlistWalkerApp, entries: Vec<IndexEntry>) {
+        let track = self.plan.needs_candidates();
+        let current = app.incremental_entry_filter_current();
+        let build = &mut app.shell.indexing.build;
+        let initial = build.live_len() == 0 && build.filtered_len() == 0;
+        self.append_rows(build, current, entries);
         if track && (initial || current) {
             app.mark_incremental_entry_filter_current();
         }
