@@ -255,6 +255,61 @@ impl SortMetadataCacheState {
     }
 }
 
+// Limit retained state to the last directory and its parent in this batch.
+// Siblings share both levels. Files in adjacent subdirectories still share
+// the upper level, even when every file has a different immediate parent.
+#[derive(Default)]
+pub(super) struct HintKeys<'a> {
+    parent: HintPrefix<'a>,
+    ancestor: HintPrefix<'a>,
+}
+
+type HintPrefix<'a> = Option<(&'a Path, std::hash::DefaultHasher)>;
+
+impl<'a> HintKeys<'a> {
+    fn extend(
+        prefix: &mut HintPrefix<'a>,
+        path: &'a Path,
+        start: impl FnOnce(&'a Path) -> std::hash::DefaultHasher,
+    ) -> std::hash::DefaultHasher {
+        use std::hash::Hash;
+
+        let mut components = path.components();
+        let Some(std::path::Component::Normal(name)) = components.next_back() else {
+            return HintKeys::start(path);
+        };
+        let parent = components.as_path();
+        let mut hash = match prefix.as_ref() {
+            Some((previous, hash)) if previous.as_os_str() == parent.as_os_str() => hash.clone(),
+            _ => {
+                let hash = start(parent);
+                *prefix = Some((parent, hash.clone()));
+                hash
+            }
+        };
+        name.hash(&mut hash);
+        hash
+    }
+
+    fn start(path: &Path) -> std::hash::DefaultHasher {
+        use std::hash::{BuildHasher, Hash};
+        static HASH: std::sync::LazyLock<std::hash::RandomState> =
+            std::sync::LazyLock::new(Default::default);
+        let mut hash = HASH.build_hasher();
+        path.has_root().hash(&mut hash);
+        path.hash(&mut hash);
+        hash
+    }
+
+    pub(super) fn key(&mut self, path: &'a Path) -> u64 {
+        use std::hash::Hasher;
+        Self::extend(&mut self.parent, path, |p| {
+            Self::extend(&mut self.ancestor, p, Self::start)
+        })
+        .finish()
+    }
+}
+
 // Index into the owned snapshot instead of cloning every FileList path.
 // Check the original path after lookup so a collision can only omit a hint.
 #[derive(Debug, Default)]
@@ -328,10 +383,7 @@ impl KindHints {
         self.insert_key(Self::key(path), row);
     }
     pub(super) fn key(path: &Path) -> u64 {
-        use std::hash::BuildHasher;
-        static HASH: std::sync::LazyLock<std::hash::RandomState> =
-            std::sync::LazyLock::new(Default::default);
-        HASH.hash_one(path)
+        HintKeys::default().key(path)
     }
     pub(super) fn insert_key(&mut self, key: u64, row: usize) {
         if let Ok(i) = u32::try_from(row) {
@@ -386,6 +438,98 @@ impl EntryKindCacheState {
 impl KindHints {
     fn largest_hint_table(&self) -> usize {
         self.rows.iter().map(HashMap::len).max().unwrap_or_default()
+    }
+}
+
+#[test]
+fn tc_151_filelist_progress_reuses_only_the_matching_hint_parent() {
+    let paths = [
+        PathBuf::from("docs/α"),
+        PathBuf::from("docs/β"),
+        PathBuf::from("docs/./α"),
+        PathBuf::from("other/α"),
+        PathBuf::from("other/α/"),
+        PathBuf::from("."),
+        PathBuf::from(".."),
+        PathBuf::from("docs/../α"),
+    ];
+    let mut batch = HintKeys::default();
+    let first = batch.key(&paths[0]);
+    assert_eq!(batch.key(&paths[1]), KindHints::key(&paths[1]));
+    let parent = batch.parent.as_ref().expect("reuse the first directory").0;
+    assert!(std::ptr::eq(parent, paths[0].parent().unwrap()));
+    for path in &paths {
+        assert_eq!(batch.key(path), KindHints::key(path));
+    }
+    assert_eq!(first, batch.key(&paths[2]));
+    assert_eq!(batch.key(&paths[3]), batch.key(&paths[4]));
+}
+
+#[test]
+fn tc_151_filelist_progress_reuses_a_shared_ancestor_across_directories() {
+    let paths = [
+        PathBuf::from("root/a/first"),
+        PathBuf::from("root/b/second"),
+        PathBuf::from("other/b/second"),
+        PathBuf::from("root//b/./second/"),
+    ];
+    let mut batch = HintKeys::default();
+    assert_eq!(batch.key(&paths[0]), KindHints::key(&paths[0]));
+    let second = batch.key(&paths[1]);
+    let ancestor = batch
+        .ancestor
+        .as_ref()
+        .expect("reuse the shared ancestor")
+        .0;
+    assert!(std::ptr::eq(
+        ancestor,
+        paths[0].parent().unwrap().parent().unwrap()
+    ));
+    assert_eq!(second, KindHints::key(&paths[1]));
+    assert_eq!(batch.key(&paths[2]), KindHints::key(&paths[2]));
+    assert_eq!(batch.key(&paths[3]), second);
+}
+
+#[test]
+fn tc_151_filelist_progress_keeps_native_hint_identity() {
+    #[cfg(unix)]
+    let (name, parents) = {
+        use std::os::unix::ffi::OsStringExt;
+        (
+            std::ffi::OsString::from_vec(vec![0xff]),
+            [("/a/b", "/a//./b")],
+        )
+    };
+    #[cfg(windows)]
+    let (name, parents) = {
+        use std::os::windows::ffi::OsStringExt;
+        (
+            std::ffi::OsString::from_wide(&[0xd800]),
+            [
+                (r"C:\a\b", r"C:/a/./b"),
+                (r"\\host\share\a\b", r"\\host\share\a/b"),
+                (r"\\?\C:\a\b", r"\\?\C:\a\b"),
+                (r"\\?\UNC\host\share\a", r"\\?\UNC\host\share\a"),
+            ],
+        )
+    };
+    for (dir, alias) in parents {
+        let original = Path::new(dir).join(&name);
+        let duplicate = Path::new(alias).join(&name);
+        assert_eq!(original, duplicate);
+        let entries = [
+            crate::entry::Entry::new(original.clone(), EntryKind::filelist_hint(1)),
+            crate::entry::Entry::new(duplicate, EntryKind::filelist_hint(2)),
+        ];
+        let mut batch = HintKeys::default();
+        let mut hints = KindHints::default();
+        for (i, entry) in entries.iter().enumerate() {
+            let key = batch.key(entry.path());
+            assert_eq!(key, KindHints::key(entry.path()));
+            hints.insert_key(key, i);
+        }
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints.get(&original, &entries), entries[1].kind);
     }
 }
 
