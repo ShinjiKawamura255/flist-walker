@@ -106,6 +106,31 @@ impl FileListBuilder {
     }
 }
 
+// On a growth boundary, use the remaining raw slots as an upper bound for
+// additional candidates. Ignore sparse prefixes and avoid speculating far
+// ahead of actual demand, even when the cache advertises millions of rows.
+fn dense_candidate_target(
+    raw_capacity: usize,
+    seen: usize,
+    retained: usize,
+    capacity: usize,
+) -> Option<usize> {
+    const EXTRA_SLOTS: usize = (64 * 1024 * 1024) / size_of::<Entry>();
+    // A normal doubling of the raw vector needs no matching speculation.
+    if retained <= capacity
+        || retained > seen
+        || retained < seen - seen / 8
+        || raw_capacity <= seen.saturating_mul(2)
+    {
+        return None;
+    }
+    let remaining = raw_capacity.checked_sub(seen)?;
+    let target = retained.checked_add(remaining)?;
+    let normal = capacity.saturating_mul(2);
+    (target > normal && target <= retained.saturating_mul(8) && target - normal <= EXTRA_SLOTS)
+        .then_some(target)
+}
+
 impl PreparedBatch {
     pub(in crate::app) fn applicable(&self, app: &FlistWalkerApp, count: usize) -> bool {
         let runtime = &app.shell.runtime;
@@ -133,15 +158,13 @@ impl PreparedBatch {
         let track = app.should_track_incremental_filtered_entries();
         let current = app.incremental_entry_filter_current();
         let build = &mut app.shell.indexing.build;
-        let initial = build.live_len() == 0 && build.filtered_len() == 0;
-        // One cache frame arrives first, then pairs. Start with room for
-        // a pair so Vec growth doesn't double from 3072 up to 3M slots
-        // for a 2M-row list. Never reserve the full unfiltered count here.
+        let base = build.live_len();
+        let initial = base == 0 && build.filtered_len() == 0;
+        // Seed the first pair without guessing the final filter ratio.
         if initial && !self.visible.is_empty() {
             let slots = build.index.entries.capacity().min(2048);
             let _ = build.incremental_filtered_entries.try_reserve_exact(slots);
         }
-        let base = build.live_len();
         let hints = &mut build.entry_kind_cache.hints;
         hints.filterable |= self.filterable;
         for (key, offset) in self.hints {
@@ -151,9 +174,47 @@ impl PreparedBatch {
             .index
             .entries
             .extend(entries.into_iter().map(Entry::from));
+        // A borrowed prefix owns its original allocation. Never size a
+        // temporary tail for the entire list.
+        if current && build.filtered_prefix.is_none() && build.prefix().is_empty() {
+            let candidates = &mut build.incremental_filtered_entries;
+            if let Some(target) = dense_candidate_target(
+                build.index.entries.capacity(),
+                build.index.entries.len(),
+                candidates.len() + self.visible.len(),
+                candidates.capacity(),
+            ) {
+                // A failed speculative reservation falls back to normal growth.
+                let _ = candidates.try_reserve_exact(target - candidates.len());
+            }
+        }
         build.incremental_filtered_entries.append(&mut self.visible);
         if track && (initial || current) {
             app.mark_incremental_entry_filter_current();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_151_prepared_filelist_limits_candidate_reservation() {
+    let n = 32_768;
+    // Don't reserve on a small sample, or until growth is actually needed.
+    assert_eq!(dense_candidate_target(8 * n + 1, n, n, n / 2), None);
+    assert_eq!(dense_candidate_target(8 * n, n, n, n), None);
+    assert_eq!(dense_candidate_target(8 * n, n, n, n / 2), Some(8 * n));
+    // Filtered-out rows never count towards the target. Avoid guessing
+    // for sparse lists and for normally growing, unreserved input.
+    assert_eq!(
+        dense_candidate_target(4 * n, n, 7 * n / 8, n / 2),
+        Some(4 * n - n / 8)
+    );
+    assert_eq!(dense_candidate_target(4 * n, n, 7 * n / 8 - 1, n / 2), None);
+    assert_eq!(dense_candidate_target(4 * n, n, 0, 0), None);
+    assert_eq!(dense_candidate_target(2 * n, n, n, n / 2), None);
+    let limit = 64 * 1024 * 1024 / size_of::<Entry>();
+    assert_eq!(
+        dense_candidate_target(3 * limit, limit, limit, limit / 2),
+        None
+    );
 }
