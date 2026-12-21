@@ -12,6 +12,10 @@ pub(super) const MAX_ENTRIES: usize = 1024;
 // A third frame is only worthwhile for cheap, untyped rows. Bound both
 // native input units and the retained decoded paths of the waiting pair.
 const COMPACT_PATH_LIMIT: usize = 256;
+// Even with space for a fourth frame of IndexEntry values, holding three
+// short frames requires fewer path bytes + row slots than two compact frames:
+// 3 * 144 + 4 * 32 < 2 * (256 + 32) on 64-bit, excluding string spare capacity.
+const SHORT_PATH_LIMIT: usize = 144;
 // Even 256 maximally escaped 4,608-byte warnings fit an 8 MiB frame.
 pub(super) const WARNING_CHUNK: usize = 256;
 
@@ -226,6 +230,17 @@ impl From<NativePath> for EntryPath {
 }
 
 impl EntryPath {
+    fn short(&self) -> bool {
+        match self {
+            Self::Utf8(path) => path.len() <= SHORT_PATH_LIMIT,
+            // A Windows native unit can expand to three WTF-8 bytes.
+            Self::Native(path) => {
+                let max_bytes_per_unit = if cfg!(windows) { 3 } else { 1 };
+                path.0.len() <= SHORT_PATH_LIMIT / max_bytes_per_unit
+            }
+        }
+    }
+
     fn compact(&self) -> bool {
         match self {
             Self::Native(path) => path.0.len() <= COMPACT_PATH_LIMIT,
@@ -424,6 +439,7 @@ pub(super) struct Protocol {
     data_started: bool,
     cache_remaining: usize,
     pending_cache: Vec<IndexEntry>,
+    saturated_stream: bool,
     terminal: bool,
     snapshot: bool,
     truncated: bool,
@@ -441,6 +457,7 @@ impl Protocol {
             data_started: false,
             cache_remaining: 0,
             pending_cache: Vec::new(),
+            saturated_stream: false,
             terminal: false,
             snapshot: false,
             truncated: false,
@@ -452,6 +469,7 @@ impl Protocol {
         }
     }
     pub(super) fn flush_cache(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
+        self.saturated_stream = false;
         if !self.pending_cache.is_empty() {
             sink.publish(
                 IndexResponse::Batch {
@@ -483,7 +501,7 @@ impl Protocol {
             .next_sequence
             .checked_add(1)
             .ok_or("index IPC sequence overflow")?;
-        let under_pressure = sink.mailbox.record_worker_activity();
+        let (under_pressure, full) = sink.mailbox.record_worker_activity();
         let id = req.request_id;
         if self.walker_complete
             && !matches!(
@@ -600,11 +618,25 @@ impl Protocol {
                 return Err("index IPC data before start or excess entries".into())
             }
             Event::Batch { entries } => {
-                // Keep the first frame immediate. Normally pair full cache
-                // frames. Once the early repaint threshold is reached, allow
-                // one extra compact frame while the GUI waits for vsync.
-                if self.pending_cache.len() == 2 * MAX_ENTRIES
-                    && (!under_pressure
+                // A full queue means the producer outran a GUI frame. Keep
+                // packing short, untyped cache rows across GUI drains until
+                // a timeout, control message or ineligible frame breaks the run.
+                if full
+                    && self.pending_cache.is_empty()
+                    && self.cache_remaining > 0
+                    && sink.filelist.get().is_some()
+                {
+                    self.saturated_stream = true;
+                }
+                self.saturated_stream = self.saturated_stream
+                    && entries.len() == MAX_ENTRIES
+                    && entries
+                        .iter()
+                        .all(|row| !row.kind_known && row.kind == 0 && row.path.short());
+                if !self.saturated_stream
+                    && self.pending_cache.len() >= 2 * MAX_ENTRIES
+                    && (self.pending_cache.len() > 2 * MAX_ENTRIES
+                        || !under_pressure
                         || entries.len() != MAX_ENTRIES
                         || !entries
                             .iter()
@@ -617,11 +649,19 @@ impl Protocol {
                     !first && self.cache_remaining >= MAX_ENTRIES && entries.len() == MAX_ENTRIES;
                 let pair = can_hold && self.pending_cache.is_empty();
                 let mut rows = std::mem::take(&mut self.pending_cache);
-                rows.reserve_exact(if pair { 2 * MAX_ENTRIES } else { entries.len() });
+                rows.reserve_exact(
+                    if pair || (self.saturated_stream && rows.len() == 2 * MAX_ENTRIES) {
+                        2 * MAX_ENTRIES
+                    } else {
+                        entries.len()
+                    },
+                );
                 for entry in entries {
                     rows.push(entry.decode()?);
                 }
-                let hold_pair = can_hold
+                let hold_short = self.saturated_stream && can_hold && rows.len() < 4 * MAX_ENTRIES;
+                let hold_pair = !self.saturated_stream
+                    && can_hold
                     && under_pressure
                     && rows.len() == 2 * MAX_ENTRIES
                     && sink.filelist.get().is_some()
@@ -630,7 +670,7 @@ impl Protocol {
                             && row.kind == crate::entry::EntryKind::file()
                             && row.path.as_os_str().len() <= COMPACT_PATH_LIMIT
                     });
-                if pair || hold_pair {
+                if pair || hold_short || hold_pair {
                     self.pending_cache = rows;
                     return Ok(());
                 }
@@ -774,6 +814,18 @@ impl Protocol {
             .map_err(|()| "superseded".to_string())?;
         Ok(outcome)
     }
+}
+
+#[test]
+fn tc_235_cached_short_frames_bound_path_and_reserved_row_storage() {
+    let stride = size_of::<IndexEntry>();
+    assert!(3 * SHORT_PATH_LIMIT + 4 * stride <= 2 * (COMPACT_PATH_LIMIT + stride));
+    let name = "文".repeat(SHORT_PATH_LIMIT / 3);
+    assert!(EntryPath::Utf8(name.clone()).short());
+    assert!(!EntryPath::Utf8(name + "x").short());
+    let n = SHORT_PATH_LIMIT / if cfg!(windows) { 3 } else { 1 };
+    assert!(EntryPath::Native(NativePath(vec![65; n])).short());
+    assert!(!EntryPath::Native(NativePath(vec![65; n + 1])).short());
 }
 
 #[test]

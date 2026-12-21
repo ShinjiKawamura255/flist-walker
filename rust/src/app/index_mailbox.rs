@@ -361,14 +361,18 @@ impl IndexResponseMailbox {
         }
     }
 
-    // Snapshot pressure under the existing lock. This is a batching hint,
-    // never a reservation: publication still checks capacity and closure.
-    pub(super) fn record_worker_activity(&self) -> bool {
+    // Both thresholds are hints, never reservations. Only publication
+    // decides whether space is still available or the receiver has closed.
+    pub(super) fn record_worker_activity(&self) -> (bool, bool) {
         let Ok(mut state) = self.state.lock() else {
-            return false;
+            return (false, false);
         };
         state.worker_activity = Some(std::time::Instant::now());
-        state.data.len() >= self.data_capacity.div_ceil(2)
+        let queued = state.data.len();
+        (
+            queued >= self.data_capacity.div_ceil(2),
+            queued == self.data_capacity,
+        )
     }
 
     pub(super) fn worker_phase(&self) -> Option<(String, std::time::Duration)> {

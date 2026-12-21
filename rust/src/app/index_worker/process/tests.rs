@@ -1047,11 +1047,13 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
     use crate::entry::EntryKind;
     let mut req = request(1);
     req.use_filelist = true;
-    use End::{Drain, Replace, Timeout};
+    use End::{Drain, Quiet, Replace, Saturated, Timeout};
     enum End {
         Timeout,
         Replace,
         Drain,
+        Saturated,
+        Quiet,
     }
     let run = |prepared: bool, special: usize, long: bool, count: usize, end: End| {
         let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
@@ -1075,7 +1077,7 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
         }
         let mut protocol = Protocol::new();
         let mut sequence = 0;
-        let mut send = |event| {
+        let mut send = |protocol: &mut Protocol, event| {
             let frame = Frame {
                 version: 1,
                 request_id: 1,
@@ -1086,20 +1088,35 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
             sequence += 1;
             protocol.accept(frame, &req, &sink).unwrap();
         };
-        send(Event::Started {
-            source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt"))).unwrap(),
-        });
-        send(Event::CacheCapacity { rows: 30_000 });
+        send(
+            &mut protocol,
+            Event::Started {
+                source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt")))
+                    .unwrap(),
+            },
+        );
+        send(&mut protocol, Event::CacheCapacity { rows: 30_000 });
         assert!(matches!(
             sink.mailbox.try_recv(),
             Some(IndexResponse::Started { .. })
         ));
-        let mut drained = None;
+        let mut drained = Vec::new();
         for frame in 1..=count {
             // Four batches are queued and frames 8 and 9 are held. The GUI
             // takes the first batch before the next compact frame arrives.
             if frame == 10 && matches!(end, Drain) {
-                drained = Some(sink.mailbox.try_recv().unwrap());
+                drained.push(sink.mailbox.try_recv().unwrap());
+            }
+            if frame == 21 && matches!(end, Saturated | Quiet) {
+                // Eight slots filled at frame 19. The next frame has seen
+                // saturation before the GUI consumes the queue in one pass.
+                while let Some(response) = sink.mailbox.try_recv() {
+                    drained.push(response);
+                }
+                assert_eq!(drained.len(), 8);
+                if matches!(end, Quiet) {
+                    protocol.flush_cache(&sink).unwrap();
+                }
             }
             let path = if long && frame == special {
                 "x".repeat(1024)
@@ -1116,20 +1133,26 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
                 kind,
                 kind_known: false,
             };
-            send(Event::Batch {
-                entries: (0..1024)
-                    .map(|_| wire::Entry::encode(row.clone()).unwrap())
-                    .collect(),
-            });
+            send(
+                &mut protocol,
+                Event::Batch {
+                    entries: (0..1024)
+                        .map(|_| wire::Entry::encode(row.clone()).unwrap())
+                        .collect(),
+                },
+            );
         }
         if matches!(end, Replace) {
-            send(Event::ReplaceAll { entries: vec![] });
+            send(&mut protocol, Event::ReplaceAll { entries: vec![] });
         } else {
             protocol.flush_cache(&sink).unwrap();
         }
         let mut sizes = Vec::new();
         let mut next = 1;
-        while let Some(msg) = drained.take().or_else(|| sink.mailbox.try_recv()) {
+        for msg in drained
+            .into_iter()
+            .chain(std::iter::from_fn(|| sink.mailbox.try_recv()))
+        {
             match msg {
                 IndexResponse::Batch { entries, .. } => {
                     sizes.push(entries.len() / 1024);
@@ -1148,6 +1171,21 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
         assert_eq!(next, count + 1);
         sizes
     };
+    let first = [1, 2, 2, 2, 3, 3, 3, 3];
+    let after_full = |special, long, count| {
+        let sizes = run(true, special, long, count, Saturated);
+        assert_eq!(&sizes[..8], &first);
+        sizes[8..].to_vec()
+    };
+    assert_eq!(after_full(0, false, 27), [4, 4]);
+    assert_eq!(&run(true, 0, false, 24, Quiet)[8..], &[1, 2, 2]);
+    assert_eq!(after_full(0, false, 22), [3]);
+    for long in [true, false] {
+        for special in 20..=22 {
+            assert_eq!(after_full(special, long, 23), [2, 2]);
+        }
+        assert_eq!(after_full(23, long, 23), [3, 1]);
+    }
     // First four occupied slots reach the early repaint threshold.
     assert_eq!(run(true, 0, false, 13, Timeout), [1, 2, 2, 2, 3, 3]);
     assert_eq!(run(false, 0, false, 13, Timeout), [1, 2, 2, 2, 2, 2, 2]);
