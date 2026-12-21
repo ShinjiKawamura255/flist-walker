@@ -578,13 +578,14 @@ impl IndexResponseMailbox {
 
     #[cfg(test)]
     pub(crate) fn try_recv(&self) -> Option<IndexResponse> {
-        self.try_recv_with_terminal_admission(true)
+        self.try_recv_admitted(true, usize::MAX)
             .map(|msg| msg.response)
     }
 
-    pub(super) fn try_recv_with_terminal_admission(
+    pub(super) fn try_recv_admitted(
         &self,
         allow_terminal: bool,
+        prepared_limit: usize,
     ) -> Option<SequencedResponse> {
         let mut state = self.state.lock().ok()?;
         let mut next_kind = None;
@@ -621,6 +622,12 @@ impl IndexResponseMailbox {
         match next_kind? {
             0 => state.started.take(),
             1 => {
+                let next = state.data.front()?;
+                if next.prepared.is_some()
+                    && matches!(&next.response, IndexResponse::Batch { entries, .. } if entries.len() > prepared_limit)
+                {
+                    return None;
+                }
                 let was_full = state.data.len() == self.data_capacity;
                 let data = state.data.pop_front();
                 drop(state);
