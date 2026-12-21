@@ -8,6 +8,9 @@ pub(super) struct TabQueryState {
     // A retained catalog cannot satisfy a later filter change or interrupted search.
     // Keep this with the requested policy, across replacement of the result payload.
     pub(super) activation_index_floor: u64,
+    // Until this query publishes its first page the visible paths belong
+    // to the previous query. The cursor can outlive that page at Finished.
+    pub(super) pending_query_row: Option<usize>,
     // Sorting may leave the previous query's rows visible after a worker failure.
     pub(super) sort_failed: bool,
     pub(super) search_error: Option<(String, String)>,
@@ -50,6 +53,7 @@ impl TabQueryState {
     pub(super) fn new(query: String, query_history: VecDeque<String>) -> Self {
         Self {
             activation_index_floor: 0,
+            pending_query_row: None,
             sort_failed: false,
             search_error: None,
             query,

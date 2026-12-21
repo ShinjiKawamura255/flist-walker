@@ -243,13 +243,16 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn set_current_row(&mut self, row: Option<usize>) {
+        if self.shell.runtime.current_row == row {
+            return;
+        }
         self.shell.runtime.set_current_row(row);
-        // Navigation on retained rows supersedes the selection captured at
-        // publication. A query edit clears the restoration intent instead.
-        if self.shell.runtime.evicted_selected_path.is_some()
-            && !self.shell.indexing.in_progress
-            && (self.shell.search.in_progress() || self.shell.worker_bus.sort.in_progress)
-        {
+        if self.shell.runtime.query_state.pending_query_row.is_some() {
+            self.shell.runtime.query_state.pending_query_row = row;
+        }
+        // Explicit navigation supersedes a pending restoration, even on
+        // partial results. Reducers set the provisional cursor directly.
+        if self.shell.runtime.evicted_selected_path.is_some() {
             self.shell.runtime.evicted_selected_path = row
                 .and_then(|i| self.shell.runtime.results.get(i))
                 .map(|(path, _)| path.clone());

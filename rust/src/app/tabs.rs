@@ -292,7 +292,9 @@ impl FlistWalkerApp {
         {
             return;
         }
-        self.request_index_refresh();
+        // Dropping a large snapshot keeps the tab's sort intent. Carry
+        // it through the replacement generation, including deferred starts.
+        self.resume_index_refresh(super::PendingIndexRefreshMode::PreserveSort);
     }
 
     fn activate_background_tab_after_transition(
@@ -438,6 +440,7 @@ impl FlistWalkerApp {
         slot.result_state.clear_sort_request_state();
         slot.result_state.pinned_paths.clear();
         slot.result_state.evicted_selected_path = None;
+        slot.query_state.pending_query_row = None;
         // Retire the worker route only after the payload transfer succeeds.
         // A later tab switch must not route old rows into the new snapshot.
         self.shell.search.clear_for_tab(slot.id);
@@ -509,6 +512,7 @@ impl FlistWalkerApp {
         tab.result_state.clear_sort_request_state();
         tab.result_state.pinned_paths.clear();
         tab.result_state.evicted_selected_path = None;
+        tab.query_state.pending_query_row = None;
         self.shell.search.clear_for_tab(tab.id);
         tab.clear_search_request_state();
         tab.clear_preview_request_state();
@@ -826,6 +830,7 @@ impl FlistWalkerApp {
                 tab.result_state.clear_sort_request_state();
                 tab.result_state.pinned_paths.clear();
                 tab.result_state.evicted_selected_path = None;
+                tab.query_state.pending_query_row = None;
                 tab.clear_search_request_state();
                 tab.clear_preview_request_state();
                 tab.clear_action_request_state();
@@ -1068,29 +1073,7 @@ impl FlistWalkerApp {
             tab.result_state.results_compacted = false;
             if install_results_now {
                 tab.query_state.sort_failed = false;
-                let evicted_selected_path = tab.result_state.evicted_selected_path.take();
-                if tab.result_state.committed.results.is_empty() {
-                    tab.result_state.committed.current_row = None;
-                    tab.result_state.committed.preview.clear();
-                    tab.clear_preview_request_state();
-                } else if let Some(selected) = evicted_selected_path {
-                    tab.result_state.committed.current_row = tab
-                        .result_state
-                        .committed
-                        .results
-                        .iter()
-                        .position(|(path, _)| *path == selected)
-                        .or(Some(0));
-                } else {
-                    let max_index = tab.result_state.committed.results.len().saturating_sub(1);
-                    tab.result_state.committed.current_row = Some(
-                        tab.result_state
-                            .committed
-                            .current_row
-                            .unwrap_or(0)
-                            .min(max_index),
-                    );
-                }
+                result_reducer::restore_tab_result_selection(tab, false);
             }
         } else {
             tab.result_state.results_compacted = false;
@@ -2041,10 +2024,8 @@ impl FlistWalkerApp {
             true,
         );
         if let Some((mode, scope)) = interrupted_result_sort {
-            // A replacement index refresh resets sorting to Score. Restore the
-            // interrupted result request's intent before reissuing it so both
-            // the retained snapshot and the final index snapshot use the same
-            // user-selected ordering contract.
+            // A queued explicit refresh can still reset the mode. Reissue
+            // interrupted work with the tab's original ordering contract.
             self.shell.runtime.result_sort_mode = mode;
             self.shell.runtime.result_sort_scope = scope;
         }

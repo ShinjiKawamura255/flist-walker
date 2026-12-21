@@ -67,7 +67,7 @@ impl FlistWalkerApp {
             return;
         }
         if self.shell.runtime.query_state.query != previous_query {
-            self.invalidate_result_sort(true);
+            self.invalidate_edited_query();
         }
         self.update_results();
         self.ensure_results_cursor_visible();
@@ -87,7 +87,7 @@ impl FlistWalkerApp {
             return;
         };
         if self.shell.runtime.query_state.query != previous_query {
-            self.invalidate_result_sort(true);
+            self.invalidate_edited_query();
         }
         self.update_results();
         self.ensure_results_cursor_visible();
@@ -116,6 +116,13 @@ impl FlistWalkerApp {
         self.shell.tabs.mark_active_tab_meaningfully_engaged();
     }
 
+    pub(super) fn invalidate_edited_query(&mut self) {
+        // An explicit edit starts a new selection context even if the
+        // previous query's saved path has not appeared in a partial page.
+        self.shell.runtime.begin_query_selection();
+        self.invalidate_result_sort(true);
+    }
+
     pub(in crate::app) fn mark_query_edited(&mut self) {
         // A new edit supersedes an outstanding preedit even when the strings
         // happen to match. The IME widget updates its own draft separately.
@@ -131,7 +138,7 @@ impl FlistWalkerApp {
         self.shell.tabs.mark_active_tab_meaningfully_engaged();
         self.reset_query_history_navigation();
         self.set_query_history_dirty_since(Some(Instant::now()));
-        self.invalidate_result_sort(true);
+        self.invalidate_edited_query();
     }
 
     pub(in crate::app) fn commit_query_history_if_needed(&mut self, force: bool) {

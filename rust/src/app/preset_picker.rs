@@ -820,6 +820,9 @@ impl FlistWalkerApp {
         let sort_mode = runtime_sort_mode(preset.sort);
         let sort_scope = self.shell.runtime.result_sort_scope;
 
+        if self.shell.runtime.query_state.query != preset.query {
+            self.shell.runtime.begin_query_selection();
+        }
         self.shell.runtime.query_state.query = preset.query.clone();
         self.shell.runtime.use_filelist = use_filelist;
         self.shell.runtime.use_regex = preset.regex;

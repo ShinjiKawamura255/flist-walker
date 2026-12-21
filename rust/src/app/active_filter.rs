@@ -746,13 +746,17 @@ impl FlistWalkerApp {
                     self.shell.runtime.set_total_match_count(count)
                 }
                 super::result_reducer::ResultSortApplyOutcome::Pending => {
-                    self.shell.worker_bus.sort.pending_total_match_count = Some(count)
+                    self.shell.worker_bus.sort.pending_total_match_count = Some(count);
+                    return;
                 }
-                super::result_reducer::ResultSortApplyOutcome::Failed => {}
+                super::result_reducer::ResultSortApplyOutcome::Failed => return,
             }
         } else {
             self.shell.runtime.set_total_match_count(count);
             self.replace_results_snapshot(results, keep_scroll);
+        }
+        if !self.shell.indexing.in_progress && self.shell.indexing.pending_finish.is_none() {
+            super::result_reducer::clear_unrestored_evicted_selection(self);
         }
     }
 }
