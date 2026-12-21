@@ -13,10 +13,10 @@ pub(super) const MAX_ENTRIES: usize = 1024;
 // A third frame is only worthwhile for cheap, untyped rows. Bound both
 // native input units and the retained decoded paths of the waiting pair.
 const COMPACT_PATH_LIMIT: usize = 256;
-// Even with space for a fourth frame of IndexEntry values, holding three
-// short frames requires fewer path bytes + row slots than two compact frames:
+// Limit each full frame by its total path bytes, so a few longer names
+// can use space left by short ones. Three waiting frames plus row slots:
 // 3 * 144 + 4 * 32 < 2 * (256 + 32) on 64-bit, excluding string spare capacity.
-const SHORT_PATH_LIMIT: usize = 144;
+const SHORT_PATH_MEAN_LIMIT: usize = 144;
 // Even 256 maximally escaped 4,608-byte warnings fit an 8 MiB frame.
 pub(super) const WARNING_CHUNK: usize = 256;
 
@@ -231,14 +231,11 @@ impl From<NativePath> for EntryPath {
 }
 
 impl EntryPath {
-    fn short(&self) -> bool {
+    fn decoded_byte_bound(&self) -> usize {
         match self {
-            Self::Utf8(path) => path.len() <= SHORT_PATH_LIMIT,
+            Self::Utf8(path) => path.len(),
             // A Windows native unit can expand to three WTF-8 bytes.
-            Self::Native(path) => {
-                let max_bytes_per_unit = if cfg!(windows) { 3 } else { 1 };
-                path.0.len() <= SHORT_PATH_LIMIT / max_bytes_per_unit
-            }
+            Self::Native(path) => path.0.len() * if cfg!(windows) { 3 } else { 1 },
         }
     }
 
@@ -317,9 +314,16 @@ impl Entry {
         {
             return false;
         }
+        // Charge the frame by actual bytes (conservatively for UTF-16).
+        // A single path must still fit the compact per-row bound.
+        let mut remaining = MAX_ENTRIES * SHORT_PATH_MEAN_LIMIT;
         entries.iter().all(|row| {
+            let bytes = row.path.decoded_byte_bound();
+            if bytes > COMPACT_PATH_LIMIT || bytes > remaining {
+                return false;
+            }
+            remaining -= bytes;
             !row.kind_known
-                && row.path.short()
                 && if hinted {
                     matches!(row.kind, 4 | 6..=9)
                 } else {
@@ -861,15 +865,47 @@ impl Protocol {
 }
 
 #[test]
+fn tc_235_cached_short_frames_budget_uneven_path_lengths_in_bytes() {
+    let path = |n: usize| EntryPath::Utf8("x".repeat(n));
+    for kind in [0, 6] {
+        let mut rows: Vec<_> = (0..MAX_ENTRIES)
+            .map(|_| Entry {
+                path: EntryPath::Utf8("文".repeat(48)),
+                kind,
+                kind_known: false,
+            })
+            .collect();
+        rows[0].path = path(256);
+        rows[MAX_ENTRIES - 1].path = path(32);
+        assert!(Entry::short_cache_frame(&rows, &[]));
+        rows[MAX_ENTRIES - 1].path = path(33);
+        assert!(!Entry::short_cache_frame(&rows, &[]));
+        rows[MAX_ENTRIES - 1].path = path(31);
+        rows[0].path = path(257);
+        assert!(!Entry::short_cache_frame(&rows, &[]));
+        rows[0].path = path(240);
+        rows[1].kind = 6 - kind;
+        assert!(!Entry::short_cache_frame(&rows, &[]));
+        rows[1].kind = kind;
+        rows[1].kind_known = true;
+        assert!(!Entry::short_cache_frame(&rows, &[]));
+        rows[1].kind_known = false;
+        rows.reverse();
+        assert!(Entry::short_cache_frame(&rows, &[]));
+    }
+}
+
+#[test]
 fn tc_235_cached_short_frames_bound_path_and_reserved_row_storage() {
     let stride = size_of::<IndexEntry>();
-    assert!(3 * SHORT_PATH_LIMIT + 4 * stride <= 2 * (COMPACT_PATH_LIMIT + stride));
-    let name = "文".repeat(SHORT_PATH_LIMIT / 3);
-    assert!(EntryPath::Utf8(name.clone()).short());
-    assert!(!EntryPath::Utf8(name + "x").short());
-    let n = SHORT_PATH_LIMIT / if cfg!(windows) { 3 } else { 1 };
-    assert!(EntryPath::Native(NativePath(vec![65; n])).short());
-    assert!(!EntryPath::Native(NativePath(vec![65; n + 1])).short());
+    assert!(3 * SHORT_PATH_MEAN_LIMIT + 4 * stride <= 2 * (COMPACT_PATH_LIMIT + stride));
+    let short = |path: EntryPath| path.decoded_byte_bound() <= SHORT_PATH_MEAN_LIMIT;
+    let name = "文".repeat(SHORT_PATH_MEAN_LIMIT / 3);
+    assert!(short(EntryPath::Utf8(name.clone())));
+    assert!(!short(EntryPath::Utf8(name + "x")));
+    let n = SHORT_PATH_MEAN_LIMIT / if cfg!(windows) { 3 } else { 1 };
+    assert!(short(EntryPath::Native(NativePath(vec![65; n]))));
+    assert!(!short(EntryPath::Native(NativePath(vec![65; n + 1]))));
 }
 
 #[test]
