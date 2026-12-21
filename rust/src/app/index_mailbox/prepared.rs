@@ -2,14 +2,14 @@
 //! publication. The original rows remain authoritative across policy changes,
 //! stale routing and Active/Warm handoffs. Both travel in one mailbox slot.
 use super::IndexResponseMailbox;
-use crate::app::cache::HintKeys;
+use crate::app::cache::{HintKeys, KindHints};
 use crate::app::Entry;
 use crate::app::{FlistWalkerApp, IndexEntry, IndexSource};
 use crate::entry::{EntryKind, EntryView};
 use crate::ignore_list::IgnoreRules;
 use crate::query::{CompiledIgnoreTerms, QueryScope};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 impl EntryView for IndexEntry {
@@ -29,18 +29,20 @@ struct FileListPlan {
     uses_ignore: bool,
     // A performance hint only. Each frame and boundary is checked even
     // if the helper hasn't seen the producer stop the ordered run yet.
-    try_ordered: AtomicBool,
+    order_misses: AtomicUsize,
 }
 
 impl FileListPlan {
     fn ordered_hints(&self, rows: &[impl EntryView]) -> bool {
-        if !self.try_ordered.load(Ordering::Relaxed) {
+        if self.order_misses.load(Ordering::Relaxed) >= KindHints::MAX_ORDERED_RUNS {
             return false;
         }
         if rows.len() >= 32 && increasing_hints(rows) {
             return true;
         }
-        self.try_ordered.store(false, Ordering::Relaxed);
+        // A single out-of-order path only disqualifies its own frame.
+        // Bound unsuccessful scans on a repeatedly disordered stream.
+        self.order_misses.fetch_add(1, Ordering::Relaxed);
         false
     }
 
@@ -79,7 +81,7 @@ impl FileListBuilder {
                 rules: Arc::downgrade(&rules),
                 filter,
                 uses_ignore,
-                try_ordered: AtomicBool::new(true),
+                order_misses: AtomicUsize::new(0),
             }),
             ignore: uses_ignore
                 .then(|| CompiledIgnoreTerms::from_rules(&rules, filter.ignore_case)),
@@ -342,9 +344,11 @@ impl PreparedBatch {
             .entries
             .extend(entries.into_iter().map(Into::into));
         if self.ordered && !hints.extend_ordered(&build.index.entries, base) {
-            // An inversion between two internally ordered frames. Hash
-            // just this frame (and any already in flight) on the producer.
-            self.plan.try_ordered.store(false, Ordering::Relaxed);
+            // All run slots are in use. Hash this frame (and any already
+            // in flight) here, then use normal helper hashing for the rest.
+            self.plan
+                .order_misses
+                .store(KindHints::MAX_ORDERED_RUNS, Ordering::Relaxed);
             let mut keys = HintKeys::default();
             for (offset, entry) in build.index.entries[base..].iter().enumerate() {
                 hints.insert_key(keys.key(entry.path()), base + offset);
