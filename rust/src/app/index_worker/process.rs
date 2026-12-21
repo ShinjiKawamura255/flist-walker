@@ -2,7 +2,6 @@
 use super::{IndexEntry, IndexRequest, IndexResponse, IndexResponseSink, MailboxResponseSink};
 use crate::app::freshness::{observe_file, FileObservation, SnapshotFreshness};
 use crate::indexer::IndexSource;
-use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -604,6 +603,20 @@ impl IndexResponseSink for ChildSink {
         }
     }
 }
+// A private child serves a single immutable request. Only the parent
+// can supersede it and the supervisor still checks every read and kills
+// stale children. Do not lock and hash a one-element map for each path.
+struct ChildGeneration {
+    tab_id: u64,
+    request_id: u64,
+}
+
+impl super::RequestGeneration for ChildGeneration {
+    fn matches(&self, req: &IndexRequest) -> bool {
+        self.tab_id == req.tab_id && self.request_id == req.request_id
+    }
+}
+
 /// Dispatch before tracing, updater, persisted settings or normal CLI parsing.
 pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
     let mut args = std::env::args_os().skip(1);
@@ -656,7 +669,10 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         )),
     };
     let shutdown = AtomicBool::new(false);
-    let latest = Mutex::new(HashMap::from([(req.tab_id, req.request_id)]));
+    let latest = ChildGeneration {
+        tab_id: req.tab_id,
+        request_id: req.request_id,
+    };
     let patterns = if reload_ignore {
         let _ = sink.phase("Reading Ignore List");
         let rules = crate::ignore_list::IgnoreSource::Auto

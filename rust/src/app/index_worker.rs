@@ -621,13 +621,24 @@ fn collect_filelist_entries_with_cancel(
     Ok((entries, selection))
 }
 
+trait RequestGeneration: Sync {
+    fn matches(&self, req: &IndexRequest) -> bool;
+}
+
+impl RequestGeneration for Mutex<HashMap<u64, u64>> {
+    fn matches(&self, req: &IndexRequest) -> bool {
+        self.lock()
+            .is_ok_and(|latest| latest.get(&req.tab_id) == Some(&req.request_id))
+    }
+}
+
 fn stream_filelist_index(
     sink: &impl IndexResponseSink,
     req: &IndexRequest,
     root: &Path,
     filelist: PathBuf,
     shutdown: &AtomicBool,
-    latest_request_ids: &Mutex<HashMap<u64, u64>>,
+    generation: &impl RequestGeneration,
 ) -> std::result::Result<IndexSource, String> {
     let tx_res = &root_projection::RootProjectionSink::new(sink, root, &req.root);
     let mut direct: Option<&dyn IndexResponseSink> = None;
@@ -666,14 +677,7 @@ fn stream_filelist_index(
     let mut stream_err: Option<String> = None;
     let mut has_nested_filelist_candidate = false;
     let kinds = (req.include_files, req.include_dirs);
-    let should_cancel = || {
-        shutdown.load(Ordering::Relaxed)
-            || latest_request_ids
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&req.tab_id).copied())
-                != Some(req.request_id)
-    };
+    let should_cancel = || shutdown.load(Ordering::Relaxed) || !generation.matches(req);
     let selection = FileListSelection::stream_gui_root(
         &filelist,
         root,
@@ -711,8 +715,10 @@ fn stream_filelist_index(
                 entries.push(entry.clone());
             }
             buffer.push(entry);
+            // Direct rows are already decoded in memory. Time spent
+            // validating the cache must not split the first page.
             if buffer.len() >= FILELIST_BATCH_SIZE
-                || last_flush.elapsed() >= INDEX_BATCH_FLUSH_INTERVAL
+                || (direct.is_none() && last_flush.elapsed() >= INDEX_BATCH_FLUSH_INTERVAL)
             {
                 if !has_nested_filelist_candidate {
                     can_reuse_streamed_entries_for_nested = false;
@@ -822,19 +828,14 @@ fn stream_walker_index(
     req: &IndexRequest,
     root: &Path,
     shutdown: &AtomicBool,
-    latest_request_ids: &Mutex<HashMap<u64, u64>>,
+    generation: &impl RequestGeneration,
 ) -> std::result::Result<IndexSource, String> {
     // Walker skips unreadable descendants, but an unreadable root must not
     // replace the last committed snapshot with an empty successful index.
     // Keep this probe after source selection so a readable root FileList does
     // not acquire an additional directory-listing permission requirement.
-    if shutdown.load(Ordering::Relaxed)
-        || latest_request_ids
-            .lock()
-            .ok()
-            .and_then(|ids| ids.get(&req.tab_id).copied())
-            != Some(req.request_id)
-    {
+    let should_cancel = || shutdown.load(Ordering::Relaxed) || !generation.matches(req);
+    if should_cancel() {
         return Err("superseded".into());
     }
     std::fs::read_dir(root)
@@ -876,16 +877,6 @@ fn stream_walker_index(
     let max_entries = walker_entry_limit(req.complete_walker_snapshot, settings.max_entries);
     let mut truncated = false;
     let mut metrics = WalkerMetrics::new(settings.backend);
-    let should_cancel = || {
-        if shutdown.load(Ordering::Relaxed) {
-            return true;
-        }
-        latest_request_ids
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&req.tab_id).copied())
-            != Some(req.request_id)
-    };
     let mut stream_err: Option<String> = None;
 
     // Capture before enumeration so a retargeted alias cannot authorize a write.
@@ -933,16 +924,6 @@ fn stream_walker_index(
         true
     };
 
-    let should_cancel_for_walk = || {
-        if shutdown.load(Ordering::Relaxed) {
-            return true;
-        }
-        latest_request_ids
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&req.tab_id).copied())
-            != Some(req.request_id)
-    };
     let mut adaptive_metrics = walk_adaptive_with_options(
         root,
         settings.adaptive_max_limit,
@@ -954,7 +935,7 @@ fn stream_walker_index(
             follow_links: req.follow_links,
         },
         |entry: AdaptiveWalkerEntry| handle_entry(entry.path, entry.file_type),
-        should_cancel_for_walk,
+        should_cancel,
     );
     let failures = std::mem::take(&mut adaptive_metrics.failures);
     metrics.record_adaptive(adaptive_metrics);
@@ -1054,17 +1035,10 @@ fn build_index_request(
     require_filelist: bool,
     snapshot_filter: bool,
     shutdown: &AtomicBool,
-    latest_request_ids: &Mutex<HashMap<u64, u64>>,
+    generation: &impl RequestGeneration,
     resolve_root: &dyn Fn(&Path) -> PathBuf,
 ) -> Result<IndexSource, String> {
-    let request_is_current = || {
-        !shutdown.load(Ordering::Relaxed)
-            && latest_request_ids
-                .lock()
-                .ok()
-                .and_then(|latest| latest.get(&req.tab_id).copied())
-                == Some(req.request_id)
-    };
+    let request_is_current = || !shutdown.load(Ordering::Relaxed) && generation.matches(req);
     if !request_is_current() {
         return Err("superseded".into());
     }
@@ -1098,17 +1072,17 @@ fn build_index_request(
                     &root,
                     filelist,
                     shutdown,
-                    latest_request_ids,
+                    generation,
                 )
             }
             Ok(None) if !request_is_current() => Err("superseded".into()),
             Ok(None) if require_filelist => Err(
                 "FileList was required but none was found in the root. Restore it and use Refresh Index.".into()
             ),
-            Ok(None) => stream_walker_index(sink, req, &root, shutdown, latest_request_ids),
+            Ok(None) => stream_walker_index(sink, req, &root, shutdown, generation),
         }
     } else {
-        stream_walker_index(sink, req, &root, shutdown, latest_request_ids)
+        stream_walker_index(sink, req, &root, shutdown, generation)
     }
 }
 
