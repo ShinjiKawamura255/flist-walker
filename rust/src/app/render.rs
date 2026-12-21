@@ -741,37 +741,55 @@ impl FlistWalkerApp {
         let Some(id) = indexing.pending_request_id else {
             return false;
         };
-        if !indexing.in_progress
-            || indexing.build.filelist_reload
+        if indexing.build.filelist_reload
             || indexing.build.creation_only
             || !matches!(
                 indexing.build.index.source,
                 crate::indexer::IndexSource::FileList(_)
             )
             || self.active_entry_filter_pending()
-            || indexing.build.search_prefix_in_use()
         {
             return false;
         }
-        let handoff = indexing.background_states.get(&id);
-        if !indexing.build.pending_entries.is_empty()
-            || handoff.is_some_and(|state| !state.entries.is_empty())
-        {
-            ctx.request_repaint();
-        } else if handoff.is_none() {
+        let borrowed = indexing.build.search_prefix_in_use();
+        if !indexing.in_progress {
+            // Finished can precede the return of the search snapshot.
+            return borrowed
+                && indexing
+                    .pending_finish
+                    .as_ref()
+                    .is_some_and(|finish| finish.request_id == id);
+        }
+        if !borrowed {
+            let handoff = indexing.background_states.get(&id);
+            if !indexing.build.pending_entries.is_empty()
+                || handoff.is_some_and(|state| !state.entries.is_empty())
+            {
+                ctx.request_repaint();
+                return false;
+            }
             // An empty handoff still blocks newer batches until the reclaimer
             // accepts it. Keep the normal timer in that case.
-            let mailbox = indexing
-                .response_mailboxes
-                .lock()
-                .ok()
-                .and_then(|boxes| boxes.get(&id).cloned());
-            if let Some(mailbox) = mailbox {
-                mailbox.repaint_on_progress(ctx, indexing.build.live_len() != 0);
-                return true;
+            if handoff.is_some() {
+                return false;
             }
         }
-        false
+        let mailbox = indexing
+            .response_mailboxes
+            .lock()
+            .ok()
+            .and_then(|boxes| boxes.get(&id).cloned());
+        if let Some(mailbox) = mailbox {
+            if borrowed {
+                // Pace the bounded tail, including a promoted tab. Search
+                // results and terminal messages can still wake us immediately.
+                mailbox.repaint_on_terminal(ctx);
+            } else {
+                mailbox.repaint_on_progress(ctx, indexing.build.live_len() != 0);
+            }
+            return true;
+        }
+        borrowed
     }
 
     pub(super) fn schedule_frame_repaint(&mut self, ctx: &egui::Context) {
