@@ -35,6 +35,7 @@ pub(crate) struct Patterns {
     insensitive: RegexSet,
     // Each directory rule emits both a path prefix and a directory-only suffix.
     directory_only: Vec<bool>,
+    has_directories: bool,
 }
 
 impl Patterns {
@@ -52,6 +53,7 @@ impl Patterns {
         Ok(Some(Arc::new(Self {
             sensitive: compile(false)?,
             insensitive: compile(true)?,
+            has_directories: lines.iter().any(|(_, dir)| *dir),
             directory_only: lines.iter().map(|(_, dir)| *dir).collect(),
         })))
     }
@@ -62,12 +64,15 @@ impl Patterns {
         } else {
             &self.sensitive
         };
+        if !self.has_directories {
+            return set.is_match(path);
+        }
         let hits = set.matches(path);
         hits.matched_any() && (hits.iter().any(|i| !self.directory_only[i]) || is_dir())
     }
 
     pub(crate) fn has_directories(&self) -> bool {
-        self.directory_only.contains(&true)
+        self.has_directories
     }
 
     pub(crate) fn lines(&self) -> Vec<(String, bool)> {
@@ -135,16 +140,21 @@ impl IgnoreRules {
     }
 
     pub(crate) fn is_directory(&self, entry: &crate::entry::Entry) -> bool {
-        entry
-            .kind
-            .and_then(|k| k.snapshot_is_dir())
-            .unwrap_or_else(|| {
-                self.probed_dirs.upgrade().is_some_and(|dirs| {
-                    dirs.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(entry.path())
-                })
+        self.is_directory_parts(entry.path(), entry.kind)
+    }
+
+    pub(crate) fn is_directory_parts(
+        &self,
+        path: &Path,
+        kind: Option<crate::entry::EntryKind>,
+    ) -> bool {
+        kind.and_then(|k| k.snapshot_is_dir()).unwrap_or_else(|| {
+            self.probed_dirs.upgrade().is_some_and(|dirs| {
+                dirs.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(path)
             })
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {

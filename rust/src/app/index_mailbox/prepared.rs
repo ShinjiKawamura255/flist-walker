@@ -63,6 +63,12 @@ impl FileListBuilder {
         let mut visible = Vec::with_capacity(if filter { entries.len() } else { 0 });
         let mut hints = Vec::new();
         let mut filterable = false;
+        let mut scratch = String::new();
+        let scope = QueryScope {
+            root: Some(&self.plan.root),
+            prefer_relative: true,
+            ignore_case: p.ignore_case,
+        };
         for (offset, row) in entries.iter().enumerate() {
             if offset % 128 == 0 && !current() {
                 return Err(());
@@ -77,21 +83,17 @@ impl FileListBuilder {
                 filterable |= row.kind.snapshot_is_dir().is_some();
             }
             if filter {
-                let entry = Entry::from(row.clone());
-                if entry.matches_filelist_filter(p.files, p.dirs)
+                // Keep the original row for policy changes. Only accepted
+                // candidates need a second owned path.
+                let kind = row.entry_kind();
+                if Entry::kind_matches_filelist_filter(kind, p.files, p.dirs)
                     && !self.ignore.as_ref().is_some_and(|ignore| {
-                        ignore.matches_entry(
-                            entry.path(),
-                            QueryScope {
-                                root: Some(&self.plan.root),
-                                prefer_relative: true,
-                                ignore_case: p.ignore_case,
-                            },
-                            || self.rules.is_directory(&entry),
-                        )
+                        ignore.matches_entry_buffered(&row.path, scope, &mut scratch, || {
+                            self.rules.is_directory_parts(&row.path, kind)
+                        })
                     })
                 {
-                    visible.push(entry);
+                    visible.push(Entry::new(row.path.clone(), kind));
                 }
             }
         }

@@ -279,6 +279,49 @@ pub struct CompiledIgnoreTerms {
     terms: Vec<AlternativeSet>,
 }
 
+// Borrow ordinary paths. Windows display normalization removes extended
+// prefixes before relativizing. UNC, embedded prefixes and lossy text use
+// the display implementation so ignore rules see exactly the same spelling.
+fn ignore_relative_path<'a>(path: &'a Path, root: &Path, scratch: &'a mut String) -> &'a str {
+    #[cfg(windows)]
+    fn display_input(path: &Path) -> Option<&Path> {
+        let raw = path.to_str()?;
+        let text = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+        if text.contains(r"\\?\")
+            || text
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(r"UNC\"))
+        {
+            return None;
+        }
+        Some(Path::new(text))
+    }
+
+    #[cfg(windows)]
+    let inputs = display_input(path).zip(display_input(root));
+    #[cfg(not(windows))]
+    let inputs = Some((path, root));
+
+    scratch.clear();
+    let Some(relative) =
+        inputs.and_then(|(path, root)| path.strip_prefix(root).unwrap_or(path).to_str())
+    else {
+        scratch.push_str(&display_path_with_mode(path, root, true).replace('\\', "/"));
+        return scratch;
+    };
+    if !relative.contains('\\') {
+        return relative;
+    }
+    let mut rest = relative;
+    while let Some((part, tail)) = rest.split_once('\\') {
+        scratch.push_str(part);
+        scratch.push('/');
+        rest = tail;
+    }
+    scratch.push_str(rest);
+    scratch
+}
+
 impl CompiledIgnoreTerms {
     pub fn compile(terms: &[String], ignore_case: bool) -> Self {
         #[cfg(test)]
@@ -306,12 +349,25 @@ impl CompiledIgnoreTerms {
         scope: QueryScope<'_>,
         is_dir: impl FnOnce() -> bool,
     ) -> bool {
+        self.matches_entry_buffered(path, scope, &mut String::new(), is_dir)
+    }
+
+    pub(crate) fn matches_entry_buffered(
+        &self,
+        path: &Path,
+        scope: QueryScope<'_>,
+        scratch: &mut String,
+        is_dir: impl FnOnce() -> bool,
+    ) -> bool {
         self.unavailable
             || (!self.terms.is_empty() && self.matches_path(path, scope))
             || self.v2.as_ref().is_some_and(|patterns| {
-                let relative =
-                    display_path_with_mode(path, scope.root.unwrap_or_else(|| Path::new("")), true);
-                patterns.matches(&relative.replace('\\', "/"), scope.ignore_case, is_dir)
+                let root = scope.root.unwrap_or_else(|| Path::new(""));
+                patterns.matches(
+                    ignore_relative_path(path, root, scratch),
+                    scope.ignore_case,
+                    is_dir,
+                )
             })
     }
 
@@ -1411,6 +1467,124 @@ fn tc_155_ignore_borrows_common_paths_and_preserves_display_scope() {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_filelist_ignore_reuses_slash_buffer_and_preserves_relative_display() {
+    let root = std::env::temp_dir().join("Root");
+    let mut scratch = String::with_capacity(512);
+    let buf = scratch.as_ptr();
+    for path in [
+        root.join("plain.txt"),
+        root.join("folder").join("日本語.txt"),
+        root.join(r"mixed\slash/Example.TXT"),
+        root.join("dir/./file"),
+        root.join("nested/../file"),
+        root.clone(),
+        root.with_file_name("Root-other").join("sibling.txt"),
+    ] {
+        let expected = display_path_with_mode(&path, &root, true).replace('\\', "/");
+        let got = ignore_relative_path(&path, &root, &mut scratch);
+        assert_eq!(got, expected);
+        assert_eq!(scratch.as_ptr(), buf);
+    }
+    let leaf = root.join("plain.txt");
+    assert_eq!(
+        ignore_relative_path(&leaf, &root, &mut scratch).as_ptr(),
+        leaf.file_name().unwrap().to_str().unwrap().as_ptr()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = root.join(std::ffi::OsStr::from_bytes(b"dir/\xff.bin"));
+        assert_eq!(
+            ignore_relative_path(&path, &root, &mut scratch),
+            "dir/\u{fffd}.bin"
+        );
+    }
+    #[cfg(windows)]
+    for (dir, file) in [
+        (r"\\?\D:\Root", r"\\?\D:\Root\sub\file"),
+        (r"\\?\UNC\host\share", r"\\?\UNC\host\share\sub\file"),
+        (r"\\?\D:\Root", r"D:\Root\sub\file"),
+        (r"D:\Root", r"\\?\D:\Root\sub\file"),
+        (r"\\?\D:\Root", r"\\?\D:\Root\.\file"),
+        (r"D:\Root", r"E:\outside"),
+    ] {
+        let (root, path) = (Path::new(dir), Path::new(file));
+        assert_eq!(
+            ignore_relative_path(path, root, &mut scratch),
+            display_path_with_mode(path, root, true).replace('\\', "/")
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_filelist_ignore_reuses_buffer_across_v2_rules_and_probes_only_directories() {
+    let mut rules = crate::ignore_list::IgnoreRules::from(vec!["legacy".into()]);
+    rules.patterns = crate::ignore_list::Patterns::compile(&[
+        (r"(?:^|/)zeta\.txt$".into(), false),
+        (r"^sub/dir$".into(), true),
+        (r"^sub/dir/".into(), false),
+    ])
+    .unwrap();
+    let root = std::env::temp_dir().join("Root");
+    let mut scratch = String::new();
+    for fold in [true, false] {
+        let matcher = CompiledIgnoreTerms::from_rules(&rules, fold);
+        let scope = QueryScope {
+            root: Some(&root),
+            prefer_relative: true,
+            ignore_case: fold,
+        };
+        for (relative, dir, expected, probe) in [
+            ("LEGACY.txt", false, fold, false),
+            ("dir/legacy.txt", false, true, false),
+            ("sub/Zeta.txt", true, fold, false),
+            ("sub/dir", false, false, true),
+            ("sub/dir", true, true, true),
+            ("sub/dir/deep", false, true, false),
+            ("sub/dir2", true, false, false),
+            ("sub/zeta.txt", false, true, false),
+        ] {
+            let mut called = false;
+            let got =
+                matcher.matches_entry_buffered(&root.join(relative), scope, &mut scratch, || {
+                    called = true;
+                    dir
+                });
+            assert_eq!((got, called), (expected, probe), "{relative}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_filelist_ignore_path_only_set_skips_kind_lookup() {
+    let patterns = crate::ignore_list::Patterns::compile(&[
+        (r"(?:^|/)zeta\.txt$".into(), false),
+        (r"^docs/[^/]*\.md$".into(), false),
+    ])
+    .unwrap()
+    .unwrap();
+    assert!(!patterns.has_directories());
+    for fold in [false, true] {
+        for (name, expected) in [
+            ("日本語/Zeta.txt", fold),
+            ("zeta.txt", true),
+            ("azeta.txt", false),
+            ("docs/説明.md", true),
+            ("docs/sub/file.md", false),
+            ("zeta.txt.bak", false),
+        ] {
+            assert_eq!(
+                patterns.matches(name, fold, || panic!("unexpected probe")),
+                expected
+            );
         }
     }
 }

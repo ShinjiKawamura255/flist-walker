@@ -47,21 +47,19 @@ impl IndexEntry {
             rules.record_dir(self.path.clone());
         }
     }
+
+    pub(in crate::app) fn entry_kind(&self) -> Option<EntryKind> {
+        if !self.kind_known && self.kind.is_dir == Some(true) {
+            return self.kind.is_link().then(EntryKind::link_unknown);
+        }
+        (self.kind_known || self.kind.is_link() || self.kind.needs_resolution())
+            .then_some(self.kind)
+    }
 }
 
 impl From<IndexEntry> for Entry {
     fn from(value: IndexEntry) -> Self {
-        if !value.kind_known && value.kind.is_dir == Some(true) {
-            return Self::new(
-                value.path,
-                value.kind.is_link().then(EntryKind::link_unknown),
-            );
-        }
-        let kind = if value.kind_known || value.kind.is_link() || value.kind.needs_resolution() {
-            Some(value.kind)
-        } else {
-            None
-        };
+        let kind = value.entry_kind();
         Self::new(value.path, kind)
     }
 }

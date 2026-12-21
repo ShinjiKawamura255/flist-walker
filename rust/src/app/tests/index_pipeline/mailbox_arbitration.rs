@@ -547,6 +547,14 @@ fn tc_151_prepared_filelist_batches_follow_the_active_policy() {
             .get(&root.join("last"), &build.index.entries),
         EntryKind::filelist_hint(2)
     );
+    // Rejected rows still own their hints if the ignore policy changes.
+    assert_eq!(
+        build
+            .entry_kind_cache
+            .hints
+            .get(&root.join("HIDDEN"), &build.index.entries),
+        EntryKind::filelist_hint(1)
+    );
     assert!(app.incremental_entry_filter_current());
     send(batch()).unwrap();
     assert!(mailbox.first_prepared_path_for_test().is_some());
