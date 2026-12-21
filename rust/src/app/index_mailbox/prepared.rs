@@ -2,7 +2,7 @@
 //! publication. The original rows remain authoritative across policy changes,
 //! stale routing and Active/Warm handoffs. Both travel in one mailbox slot.
 use super::IndexResponseMailbox;
-use crate::app::cache::KindHints;
+use crate::app::cache::HintKeys;
 use crate::app::{FlistWalkerApp, IndexEntry, IndexSource};
 use crate::entry::Entry;
 use crate::ignore_list::IgnoreRules;
@@ -68,6 +68,7 @@ impl FileListBuilder {
         let filter = self.plan.needs_candidates();
         let mut visible = Vec::with_capacity(if filter { entries.len() } else { 0 });
         let mut hints = Vec::new();
+        let mut keys = HintKeys::default();
         let mut filterable = false;
         let mut scratch = String::new();
         let scope = QueryScope {
@@ -85,7 +86,7 @@ impl FileListBuilder {
                 return Ok(None);
             }
             if row.kind.needs_resolution() {
-                hints.push((KindHints::key(&row.path), offset));
+                hints.push((keys.key(&row.path), offset));
                 filterable |= row.kind.snapshot_is_dir().is_some();
             }
             if filter {
