@@ -30,6 +30,7 @@ pub(in crate::app::index_mailbox) struct Offer {
     raw: usize,
     sent: usize,
     reported: usize,
+    last_count_update: Option<Instant>,
     snapshot: Option<Arc<Vec<Entry>>>,
     visible: usize,
     ready: Option<Box<TabBuildPayload>>,
@@ -99,6 +100,7 @@ impl Assembly {
             raw: FIRST,
             sent: FIRST,
             reported: FIRST,
+            last_count_update: None,
             snapshot: None,
             visible,
             ready: None,
@@ -311,17 +313,45 @@ impl IndexResponseMailbox {
     }
 }
 
+// At cache speeds the worker can finish several quotas per display
+// refresh. Only pace repeat count wakes. The first page, a search
+// snapshot, completed arrays and terminal messages have their own wakes.
+fn count_repaint_due(unreported: usize, since_report: Option<Duration>) -> bool {
+    unreported >= MAX_PENDING_INDEX_ENTRIES
+        && since_report.is_none_or(|elapsed| elapsed >= Duration::from_millis(4))
+}
+
+#[test]
+fn tc_151_prepared_filelist_coalesces_only_repeat_count_wakes() {
+    const BATCH: usize = MAX_PENDING_INDEX_ENTRIES;
+    assert!(count_repaint_due(BATCH, None));
+    assert!(!count_repaint_due(
+        BATCH - 1,
+        Some(Duration::from_millis(8))
+    ));
+    assert!(!count_repaint_due(
+        2 * BATCH,
+        Some(Duration::from_micros(3999))
+    ));
+    assert!(count_repaint_due(BATCH, Some(Duration::from_millis(4))));
+}
+
 impl Offer {
     fn pending(&self) -> bool {
         !matches!(self.phase, Phase::Accepted | Phase::Declined)
     }
 
-    // Coalesce producer updates between GUI polls. This is the normal
-    // frame quota worth of completed work, with no queued row payload.
     pub(in crate::app::index_mailbox) fn progress_due(&self) -> bool {
-        matches!(self.phase, Phase::Building | Phase::Searching)
-            && self.raw.saturating_sub(self.reported) >= MAX_PENDING_INDEX_ENTRIES
+        let unreported = self.raw.saturating_sub(self.reported);
+        match self.phase {
+            Phase::Building => {
+                count_repaint_due(unreported, self.last_count_update.map(|at| at.elapsed()))
+            }
+            Phase::Searching => unreported >= MAX_PENDING_INDEX_ENTRIES,
+            _ => false,
+        }
     }
+
     pub(in crate::app::index_mailbox) fn needs_wake(&self) -> bool {
         (self.phase == Phase::Searching && self.snapshot.is_some())
             || (self.ready.is_some() && self.pending())
@@ -520,6 +550,7 @@ impl FlistWalkerApp {
                 || self.shell.runtime.total_match_count != offer.visible)
         {
             offer.reported = offer.raw;
+            offer.last_count_update = Some(Instant::now());
             build.assembled_count = Some((request_id, offer.raw));
             let visible = offer.visible;
             drop(state);
