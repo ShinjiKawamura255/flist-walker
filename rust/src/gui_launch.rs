@@ -171,6 +171,8 @@ pub(crate) fn run(
         flist_walker::search::prepare_windows_gui_search_pool();
         FlistWalkerApp::prepare_windows_index_worker();
     }
+    let create_app =
+        FlistWalkerApp::prepare_launch(root, limit, query, root_explicit, max_depth, follow_links);
     trace_startup_phase(startup_start, "run_native_before");
     eframe::run_native(
         APP_TITLE,
@@ -241,21 +243,14 @@ pub(crate) fn run(
             macos_menu::disable_native_quit_shortcut()?;
             configure_egui_fonts(&cc.egui_ctx);
             trace_startup_phase(startup_start, "fonts_configured");
-            let mut app = FlistWalkerApp::from_launch(
-                root,
-                limit,
-                query,
-                root_explicit,
-                max_depth,
-                follow_links,
-            );
+            let mut app = create_app();
             match startup {
                 StartupUpdate::RecoveryRequired(message) => app.block_updates_for_recovery(message),
                 StartupUpdate::Ready(Some(message)) => app.set_previous_update_failure(message),
                 StartupUpdate::Ready(None) => {}
             }
             trace_startup_phase(startup_start, "app_created");
-            Ok(Box::new(app))
+            Ok(app)
         }),
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;

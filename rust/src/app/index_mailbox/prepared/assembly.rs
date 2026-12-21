@@ -251,7 +251,7 @@ impl Assembly {
         if let Some(ctx) = wake {
             ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
         }
-        let start = Instant::now();
+        let mut exchange_start = None;
         loop {
             if !current() {
                 return Err(());
@@ -260,12 +260,17 @@ impl Assembly {
             if state.closed {
                 return Err(());
             }
+            // The native window may not have a consumer yet. As with a
+            // full mailbox, cancellation and closure stay live throughout.
+            let timed_out = !state.awaiting_first_poll
+                && exchange_start.get_or_insert_with(Instant::now).elapsed()
+                    >= Duration::from_millis(100);
             let offer = state.assembly.as_mut().ok_or(())?;
             if offer.phase == Phase::Accepted {
                 // The worker drops the small buffers returned by the GUI.
                 return Ok(None);
             }
-            if offer.phase == Phase::Declined || start.elapsed() >= Duration::from_millis(100) {
+            if offer.phase == Phase::Declined || timed_out {
                 offer.phase = Phase::Declined;
                 let build = offer.ready.as_mut().ok_or(())?;
                 return Ok(Some((std::mem::take(&mut build.index.entries), offer.sent)));
@@ -282,9 +287,15 @@ impl Assembly {
 }
 
 impl IndexResponseMailbox {
-    pub(in crate::app) fn allow_assembly(&self, limit: usize) {
+    #[cfg(test)]
+    pub(in crate::app) fn awaiting_first_poll(&self) -> bool {
+        self.state.lock().unwrap().awaiting_first_poll
+    }
+
+    pub(in crate::app) fn allow_assembly(&self, limit: usize, pending_window: bool) {
         if let Ok(mut state) = self.state.lock() {
             state.first_page = Some(limit);
+            state.awaiting_first_poll = pending_window;
         }
     }
 

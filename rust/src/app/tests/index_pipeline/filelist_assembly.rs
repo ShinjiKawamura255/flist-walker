@@ -563,6 +563,95 @@ fn transfer_staged_filelist(app: &mut FlistWalkerApp, job: Assembly) {
 }
 
 #[test]
+fn tc_151_prepared_filelist_startup_window_arms_the_mailbox_before_dispatch() {
+    for pending in [false, true] {
+        let mut app = FlistWalkerApp::new(test_root("startup-dispatch"), 50, String::new());
+        reset_index_request_state_for_test(&mut app);
+        app.pending_window = pending;
+        let (tx, rx) = bounded_request_channel::<IndexRequest>(1);
+        app.shell.indexing.tx = tx;
+        let mailboxes = Arc::clone(&app.shell.indexing.response_mailboxes);
+        app.shell.indexing.after_index_send = Some(Box::new(move || {
+            let request = rx.try_recv().unwrap();
+            let mailbox = mailboxes.lock().unwrap()[&request.request_id].clone();
+            assert_eq!(mailbox.awaiting_first_poll(), pending);
+            assert!(mailbox.try_recv().is_none());
+            assert!(!mailbox.awaiting_first_poll());
+        }));
+        app.request_index_refresh();
+        assert!(app.shell.indexing.after_index_send.is_none());
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_startup_window_keeps_completed_arrays_until_the_first_poll() {
+    let (mut app, _, mailbox, job) = staged_filelist("pending-native-window");
+    // The fixture already polled its first page. Model the same ready
+    // arrays before a native window is available.
+    app.pending_window = true;
+    mailbox.allow_assembly(app.shell.runtime.limit, true);
+    let create = app.into_window_creator();
+    thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let ready = std::cell::Cell::new(Some(tx));
+            job.finish(|| {
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(());
+                }
+                Instant::now() < deadline
+            })
+        });
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Native startup can take longer than the normal exchange timeout.
+        thread::sleep(Duration::from_millis(150));
+        let mut app = create();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !worker.is_finished() && Instant::now() < deadline {
+            app.poll_index_response();
+            thread::yield_now();
+        }
+        if !worker.is_finished() {
+            mailbox.close();
+        }
+        assert!(
+            worker.join().unwrap().unwrap().is_none(),
+            "startup forced a full replay"
+        );
+        assert_eq!(app.shell.indexing.build.live_len(), 1027);
+        assert_eq!(app.shell.runtime.total_match_count, 1026);
+    });
+}
+
+#[test]
+fn tc_151_prepared_filelist_startup_window_release_restores_normal_replay_and_cancellation() {
+    for abandon in [false, true] {
+        let (mut app, _, mailbox, job) = staged_filelist("startup-assembly-release");
+        app.pending_window = true;
+        mailbox.allow_assembly(app.shell.runtime.limit, true);
+        let shutdown = app.shell.worker_runtime.as_ref().unwrap().shutdown_token();
+        let create = app.into_window_creator();
+        if abandon {
+            drop(create);
+            assert!(job
+                .finish(|| !shutdown.load(std::sync::atomic::Ordering::Acquire))
+                .is_err());
+        } else {
+            let app = create();
+            assert!(!app.pending_window);
+            assert!(mailbox.try_recv().is_none());
+            // A consumer that has started polling and then stalls gets
+            // the same bounded replay as a later folder change.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (rows, sent) = job.finish(|| Instant::now() < deadline).unwrap().unwrap();
+            assert_eq!((rows.len(), sent), (1027, 1024));
+        }
+        assert!(!mailbox.assembling());
+    }
+}
+
+#[test]
 fn tc_151_prepared_filelist_assembly_waits_for_the_reported_prefix_on_replay() {
     let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-replay");
     mailbox.decline_assembly();

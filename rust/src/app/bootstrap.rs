@@ -123,7 +123,7 @@ impl FlistWalkerApp {
             query,
             launch,
             None,
-            crate::indexer::MaxDepth::unlimited(),
+            crate::indexer::MaxDepth::unlimited().into(),
             false,
         )
     }
@@ -151,7 +151,7 @@ impl FlistWalkerApp {
             query,
             launch,
             None,
-            crate::indexer::MaxDepth::unlimited(),
+            crate::indexer::MaxDepth::unlimited().into(),
             false,
         )
     }
@@ -163,6 +163,7 @@ impl FlistWalkerApp {
         root_explicit: bool,
         max_depth: crate::indexer::MaxDepth,
         follow_links: bool,
+        pending_window: bool,
     ) -> Self {
         let launch = Self::load_launch_settings();
         let restore_tabs_enabled = Self::restore_tabs_enabled();
@@ -192,17 +193,28 @@ impl FlistWalkerApp {
             saved_last_root,
             saved_default,
         );
-        let mut app = Self::new_with_launch(
+        Self::new_with_launch(
             chosen_root,
             limit,
             query,
             launch,
             restore_session,
-            max_depth,
-            follow_links,
-        );
-        app.request_startup_update_check();
-        app
+            crate::indexer::WalkOptions {
+                max_depth,
+                follow_links,
+            },
+            pending_window,
+        )
+    }
+
+    pub(super) fn into_window_creator(self) -> impl FnOnce() -> Box<Self> {
+        debug_assert!(self.pending_window);
+        let mut app = Box::new(self);
+        move || {
+            app.pending_window = false;
+            app.shell.ui.last_ui_state_save = std::time::Instant::now();
+            app
+        }
     }
 
     pub(super) fn restore_session_allowed(
@@ -405,8 +417,8 @@ impl FlistWalkerApp {
         query: String,
         launch: LaunchSettings,
         restore_session: Option<(Vec<SavedTabState>, usize)>,
-        max_depth: crate::indexer::MaxDepth,
-        follow_links: bool,
+        traversal: crate::indexer::WalkOptions,
+        pending_window: bool,
     ) -> Self {
         let (
             search,
@@ -452,6 +464,7 @@ impl FlistWalkerApp {
         worker_runtime.push("filelist-freshness", freshness_worker);
         let preview_retirement = tab_resource_reclaimer.preview_handle();
         let mut app = Self {
+            pending_window,
             settings_dialog: Default::default(),
             paged_preview_view: Default::default(),
             freshness_monitor,
@@ -464,8 +477,8 @@ impl FlistWalkerApp {
                 runtime: AppRuntimeState::new(
                     root,
                     limit,
-                    max_depth,
-                    follow_links,
+                    traversal.max_depth,
+                    traversal.follow_links,
                     QueryState::new(query, query_history),
                     ignore_list_terms,
                     Default::default(),

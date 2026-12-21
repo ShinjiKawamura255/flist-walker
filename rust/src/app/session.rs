@@ -86,17 +86,20 @@ impl FlistWalkerApp {
         "Unavailable while Restore Tabs is enabled. The last session takes priority at startup, so the default root is not used.";
 
     pub(super) fn persist_state_and_shutdown(&mut self, phase: &str) {
-        self.apply_stable_window_geometry(true);
-        self.shell.ui.ui_state_dirty = true;
-        if self.settings_commit_in_progress() {
+        // A failed window creation owns workers but no UI session to save.
+        if !self.pending_window {
+            self.apply_stable_window_geometry(true);
+            self.shell.ui.ui_state_dirty = true;
+            if self.settings_commit_in_progress() {
+                if let Some(path) = self.persistence_ui_state_file_path() {
+                    self.flush_session_state(&path);
+                }
+                self.poll_settings_commit_response();
+            }
+            self.maybe_save_ui_state(true);
             if let Some(path) = self.persistence_ui_state_file_path() {
                 self.flush_session_state(&path);
             }
-            self.poll_settings_commit_response();
-        }
-        self.maybe_save_ui_state(true);
-        if let Some(path) = self.persistence_ui_state_file_path() {
-            self.flush_session_state(&path);
         }
         let _ = self.shutdown_workers_with_timeout(Self::WORKER_JOIN_TIMEOUT, phase);
         Self::shutdown_window_trace(Self::WORKER_JOIN_TIMEOUT);

@@ -714,7 +714,8 @@ impl FlistWalkerApp {
                     && self.shell.runtime.query_state.query.trim().is_empty()
                     && self.shell.runtime.result_sort_mode == ResultSortMode::Score
                 {
-                    mailbox.allow_assembly(self.shell.runtime.limit);
+                    // The worker may complete before try_send returns.
+                    mailbox.allow_assembly(self.shell.runtime.limit, self.pending_window);
                 }
                 let _ = mailbox.ignore_plan.set(super::index_mailbox::IgnorePlan {
                     filelist_filter: (active_tab_id == req.tab_id
