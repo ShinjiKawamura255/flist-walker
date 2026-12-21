@@ -948,6 +948,7 @@ impl FlistWalkerApp {
             }
         }
         self.maybe_save_ui_state(false);
+        self.resume_ready_filelist_search();
     }
 
     fn reserve_activation_input(&mut self, ctx: &egui::Context) {
