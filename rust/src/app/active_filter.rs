@@ -54,6 +54,28 @@ impl IncrementalFilterIdentity {
         }
     }
 
+    pub(super) fn extend_warm_filelist(&mut self, source_len: usize, filtered_len: usize) {
+        self.source_len = source_len;
+        self.filtered_len = filtered_len;
+    }
+
+    pub(super) fn covers_warm_filelist(&self, tab: &super::AppTabState, ignore: bool) -> bool {
+        let index = &tab.index_state;
+        self.tab_id == Some(tab.id)
+            && self.request_id == index.pending_index_request_id
+            && self.root == tab.root
+            && self.source_len == index.build.live_len()
+            && self.filtered_len == index.build.filtered_len()
+            && self.include_files == tab.include_files
+            && self.include_dirs == tab.include_dirs
+            && (self.ignore_enabled && !tab.ignore_rules.is_empty()) == ignore
+            && self.ignore_case == tab.ignore_case
+            && self.ignore_source.as_ptr() == Arc::as_ptr(&tab.ignore_rules)
+            && self.prefer_relative
+            // The display resolver only updates labels for snapshot rows.
+            && index.build.filelist_display_checks_only(tab.include_files, tab.include_dirs)
+    }
+
     fn matches(&self, app: &FlistWalkerApp) -> bool {
         self.source_len == app.shell.indexing.build.live_len()
             && self.filtered_len == app.shell.indexing.build.filtered_len()

@@ -353,7 +353,7 @@ impl FlistWalkerApp {
                     .get(&id)
                     .cloned()
             }) {
-                mailbox.decline_assembly();
+                mailbox.demote_assembly(tab.index_state.index_in_progress);
             }
             let build = &mut tab.index_state.build;
             if build.filelist_display_checks_only(tab.include_files, tab.include_dirs) {
@@ -594,36 +594,6 @@ impl FlistWalkerApp {
                 tab.index_state.index_in_progress = false;
                 return effect;
             }
-            if !self
-                .shell
-                .indexing
-                .background_finalizations
-                .has_capacity_for(request_id)
-            {
-                let requeued = self
-                    .shell
-                    .indexing
-                    .requeue_terminal(IndexResponse::Finished { request_id, source });
-                if let Some(tab) = self.shell.tabs.get_mut(tab_index) {
-                    tab.index_state.index_in_progress = false;
-                    if requeued {
-                        tab.notice = "Waiting for background tab finalization slot".to_string();
-                    } else {
-                        Self::settle_background_tab_index_failure(
-                            tab,
-                            Some("Index terminal mailbox became unavailable".to_string()),
-                        );
-                        effect.reclaim_build_request_id = Some(request_id);
-                    }
-                }
-                return effect;
-            }
-            let mut state = self
-                .shell
-                .indexing
-                .background_states
-                .remove(&request_id)
-                .unwrap_or_default();
             let pending_after_index_matches = self
                 .shell
                 .features
@@ -643,6 +613,71 @@ impl FlistWalkerApp {
                                 .is_none_or(|root| path_key(root) == path_key(&tab.root))
                     })
                 });
+            let tab = self.shell.tabs.get(tab_index).expect("validated tab");
+            let ignore_terms_source = Arc::clone(&tab.ignore_rules);
+            let ignore_list_enabled = tab
+                .preset_ignore
+                .unwrap_or_else(|| self.shell.ui.ignore_default())
+                && !ignore_terms_source.is_empty();
+            // Only the accepted, complete prefix may bypass the background
+            // pass. Additional rows or a policy change use normal finalization.
+            let build = &tab.index_state.build;
+            let filtered = !tab.include_files || !tab.include_dirs || ignore_list_enabled;
+            let reusable = !pending_after_index_matches
+                && !self
+                    .shell
+                    .indexing
+                    .background_states
+                    .contains_key(&request_id)
+                && build.pending_entries.is_empty()
+                && !build.filelist_reload
+                && !build.creation_only
+                && build.active_filter.is_none()
+                && !build.entry_kind_cache.hints.has_resolved
+                && matches!(source, IndexSource::FileList(_))
+                && build.index.source == source
+                && build.accepted_filelist == Some((request_id, build.live_len()))
+                && (filtered || build.incremental_filtered_entries.capacity() == 0)
+                && (!filtered
+                    || build
+                        .incremental_filter_identity
+                        .as_ref()
+                        .is_some_and(|proof| proof.covers_warm_filelist(tab, ignore_list_enabled)));
+            let has_slot = self
+                .shell
+                .indexing
+                .background_finalizations
+                .has_capacity_for(request_id);
+            if !has_slot || (!reusable && !self.try_retire_filelist_scratch(tab_index)) {
+                let requeued = self
+                    .shell
+                    .indexing
+                    .requeue_terminal(IndexResponse::Finished { request_id, source });
+                if let Some(tab) = self.shell.tabs.get_mut(tab_index) {
+                    tab.index_state.index_in_progress = false;
+                    if requeued {
+                        tab.notice = if has_slot {
+                            "Waiting for background tab resource reclamation"
+                        } else {
+                            "Waiting for background tab finalization slot"
+                        }
+                        .to_string();
+                    } else {
+                        Self::settle_background_tab_index_failure(
+                            tab,
+                            Some("Index terminal mailbox became unavailable".to_string()),
+                        );
+                        effect.reclaim_build_request_id = Some(request_id);
+                    }
+                }
+                return effect;
+            }
+            let mut state = self
+                .shell
+                .indexing
+                .background_states
+                .remove(&request_id)
+                .unwrap_or_default();
             let (tab_root, tab_include_files, tab_include_dirs, tab_ignore_case) = self
                 .shell
                 .tabs
@@ -657,12 +692,16 @@ impl FlistWalkerApp {
                 })
                 .expect("validated tab");
             let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
-            let ignore_terms_source = Arc::clone(&tab.ignore_rules);
-            let ignore_list_enabled = tab
-                .preset_ignore
-                .unwrap_or_else(|| self.shell.ui.ignore_default())
-                && !ignore_terms_source.is_empty();
             let source = state.source.take().unwrap_or(source);
+            tab.index_state.build.accepted_filelist = None;
+            let assembled = reusable.then(|| {
+                let build = &mut tab.index_state.build;
+                (
+                    std::mem::take(&mut build.index.entries),
+                    filtered.then(|| std::mem::take(&mut build.incremental_filtered_entries)),
+                    std::mem::take(&mut build.entry_kind_cache.hints),
+                )
+            });
             tab.index_state.build.index.source = source.clone();
             let existing_entries = std::mem::take(&mut tab.index_state.build.index.entries);
             let pending_entries =
@@ -697,7 +736,7 @@ impl FlistWalkerApp {
                     Default::default(),
                 )
             };
-            let finalization = PendingBackgroundIndexFinalize::new(
+            let mut finalization = PendingBackgroundIndexFinalize::new(
                 super::BackgroundIndexFinalizeIdentity {
                     tab_id: tab.id,
                     request_id,
@@ -721,6 +760,12 @@ impl FlistWalkerApp {
                     capture_filelist_paths: pending_after_index_matches,
                 },
             );
+            if let Some((raw, visible, hints)) = assembled {
+                finalization.filter_cursor = raw.len();
+                finalization.completed_entries = raw;
+                finalization.filtered_entries = visible;
+                finalization.hints = hints;
+            }
             tab.index_state.pending_index_finish =
                 Some(super::PendingActiveIndexFinish { request_id, source });
             tab.index_state.index_in_progress = false;

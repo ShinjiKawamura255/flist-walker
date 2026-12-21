@@ -122,6 +122,8 @@ pub(super) struct TabBuildPayload {
     // A declined handoff replays the same ordered rows. Retain only the
     // count already shown for this request until ordinary ingestion catches up.
     pub(super) assembled_count: Option<(u64, usize)>,
+    // Unlike progress, this proves the arrays were actually exchanged.
+    pub(super) accepted_filelist: Option<(u64, usize)>,
     pub(super) pending_kind_paths: VecDeque<PathBuf>,
     pub(super) pending_kind_paths_set: HashSet<PathBuf>,
     pub(super) in_flight_kind_paths: HashSet<PathBuf>,
@@ -152,6 +154,7 @@ impl Default for TabBuildPayload {
             },
             pending_entries: VecDeque::new(),
             assembled_count: None,
+            accepted_filelist: None,
             pending_kind_paths: VecDeque::new(),
             pending_kind_paths_set: HashSet::new(),
             in_flight_kind_paths: HashSet::new(),
@@ -539,12 +542,14 @@ impl TabIndexState {
     }
 
     pub(super) fn begin_index_request(&mut self, request_id: u64) {
+        self.build.accepted_filelist = None;
         self.apply_resource_transition(TabResourceTransition::Begin);
         self.pending_index_request_id = Some(request_id);
         self.index_in_progress = true;
     }
 
     pub(super) fn clear_index_request_state(&mut self) {
+        self.build.accepted_filelist = None;
         self.build.filelist_reload = false;
         self.pending_index_request_id = None;
         self.index_in_progress = false;

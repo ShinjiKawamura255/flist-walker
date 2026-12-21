@@ -62,6 +62,7 @@ pub(in crate::app) struct PreparedBatch {
     pub(in crate::app) visible: Vec<Entry>,
     hints: Vec<(u64, usize)>,
     ordered: bool,
+    packed: bool,
     filterable: bool,
 }
 
@@ -167,6 +168,7 @@ impl FileListBuilder {
             )?
             .ok_or(())?;
         batch.visible = visible;
+        batch.packed = true;
         Ok((batch, rows))
     }
 
@@ -222,6 +224,7 @@ impl FileListBuilder {
             visible: Vec::new(),
             hints,
             ordered,
+            packed: false,
             filterable,
         }))
     }
