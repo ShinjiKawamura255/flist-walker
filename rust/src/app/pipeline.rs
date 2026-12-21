@@ -1660,6 +1660,7 @@ impl FlistWalkerApp {
             MAX_POST_FINISH_INDEX_ENTRIES_PER_FRAME,
         );
         self.poll_filelist_assembly();
+        self.poll_warm_filelist_assembly();
         match completion {
             IndexFrameCompletionEffect::DispatchIndexQueue => self.dispatch_index_queue(),
         }

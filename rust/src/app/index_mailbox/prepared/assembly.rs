@@ -15,6 +15,8 @@ const MAX_PAGE_ROWS: usize = 4 * FIRST;
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Building,
+    // Unobserved progress while the sole Warm tab owns this request.
+    Warm,
     // One edit can borrow the producer's complete filtered prefix. Later
     // edits need a fresh prefix and therefore request the full handoff.
     Lend,
@@ -28,6 +30,7 @@ pub(in crate::app::index_mailbox) struct Offer {
     plan: Arc<FileListPlan>,
     phase: Phase,
     raw: usize,
+    packed: bool,
     sent: usize,
     reported: usize,
     last_count_update: Option<Instant>,
@@ -98,6 +101,7 @@ impl Assembly {
             plan: builder.plan.clone(),
             phase: Phase::Building,
             raw: FIRST,
+            packed: false,
             sent: FIRST,
             reported: FIRST,
             last_count_update: None,
@@ -142,11 +146,9 @@ impl Assembly {
             if state.closed {
                 return Err(());
             }
-            if state
-                .assembly
-                .as_ref()
-                .is_none_or(|o| !matches!(o.phase, Phase::Building | Phase::Searching))
-                || start.elapsed() >= Duration::from_millis(100)
+            if state.assembly.as_ref().is_none_or(|o| {
+                !matches!(o.phase, Phase::Building | Phase::Warm | Phase::Searching)
+            }) || start.elapsed() >= Duration::from_millis(100)
             {
                 return Ok(false);
             }
@@ -177,13 +179,47 @@ impl Assembly {
     ) -> Result<bool, ()> {
         let mailbox = &self.mailbox;
         let extend_page = self.needs_page();
+        let packed = batch.packed;
         let track = batch.plan.needs_candidates();
         batch.append_rows(&mut self.build, track, entries);
         let mut state = mailbox.state.lock().map_err(|_| ())?;
         if state.closed {
             return Err(());
         }
+        let can_lend = !extend_page
+            && track
+            && self.build.filtered_prefix.is_none()
+            && self
+                .build
+                .index
+                .entries
+                .capacity()
+                .saturating_sub(self.build.live_len())
+                >= 2 * MAX_PENDING_INDEX_ENTRIES;
+        let candidates = &self.build.incremental_filtered_entries;
+        if can_lend
+            && packed
+            && candidates.capacity() - candidates.len() < MAX_PENDING_INDEX_ENTRIES
+            && state
+                .assembly
+                .as_ref()
+                .is_some_and(|o| o.phase == Phase::Lend)
+        {
+            // Early input can coincide with the end of a candidate allocation.
+            // Grow on the producer, outside the mailbox lock. A concurrent
+            // switch, edit or close can revoke the loan before publication.
+            drop(state);
+            let _ = self
+                .build
+                .incremental_filtered_entries
+                .try_reserve_exact(MAX_PENDING_INDEX_ENTRIES);
+            state = mailbox.state.lock().map_err(|_| ())?;
+            if state.closed {
+                return Err(());
+            }
+        }
         let offer = state.assembly.as_mut().ok_or(())?;
+        offer.packed |= packed;
         offer.raw = self.build.live_len();
         offer.visible = if track {
             self.build.filtered_len()
@@ -194,18 +230,7 @@ impl Assembly {
             // Keep room for the tail without growing the lent allocation.
             // Near EOF it is cheaper to use the regular final handoff.
             let candidates = &self.build.incremental_filtered_entries;
-            let remaining = self
-                .build
-                .index
-                .entries
-                .capacity()
-                .saturating_sub(offer.raw);
-            if !extend_page
-                && track
-                && self.build.filtered_prefix.is_none()
-                && remaining >= 2 * MAX_PENDING_INDEX_ENTRIES
-                && candidates.capacity() - candidates.len() >= MAX_PENDING_INDEX_ENTRIES
-            {
+            if can_lend && candidates.capacity() - candidates.len() >= MAX_PENDING_INDEX_ENTRIES {
                 offer.snapshot = self.build.lend_filtered_entries();
             }
             offer.phase = if offer.snapshot.is_some() {
@@ -299,8 +324,24 @@ impl IndexResponseMailbox {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::app) fn decline_assembly(&self) {
+        self.demote_assembly(false);
+    }
+
+    pub(in crate::app) fn demote_assembly(&self, keep_packed: bool) {
         if let Ok(mut state) = self.state.lock() {
+            if let Some(offer) = state
+                .assembly
+                .as_mut()
+                .filter(|o| keep_packed && o.packed && o.pending())
+            {
+                // The old search can finish on its own immutable prefix.
+                // Preserve the page limit for reactivation before completion.
+                offer.phase = Phase::Warm;
+                offer.snapshot = None;
+                return;
+            }
             state.first_page = None;
             if let Some(offer) = state.assembly.as_mut() {
                 if offer.phase != Phase::Accepted {
@@ -345,6 +386,19 @@ fn tc_151_prepared_filelist_coalesces_only_repeat_count_wakes() {
         Some(Duration::from_micros(3999))
     ));
     assert!(count_repaint_due(BATCH, Some(Duration::from_millis(4))));
+}
+
+fn exchange_arrays(build: &mut TabBuildPayload, ready: &mut TabBuildPayload) {
+    std::mem::swap(&mut build.index.entries, &mut ready.index.entries);
+    std::mem::swap(
+        &mut build.incremental_filtered_entries,
+        &mut ready.incremental_filtered_entries,
+    );
+    std::mem::swap(
+        &mut build.entry_kind_cache.hints,
+        &mut ready.entry_kind_cache.hints,
+    );
+    std::mem::swap(&mut build.filtered_prefix, &mut ready.filtered_prefix);
 }
 
 impl Offer {
@@ -410,7 +464,7 @@ impl FlistWalkerApp {
             let Some(offer) = state.assembly.as_mut().filter(|o| o.pending()) else {
                 return false;
             };
-            offer.phase = if matches!(offer.phase, Phase::Building | Phase::Lend)
+            offer.phase = if matches!(offer.phase, Phase::Building | Phase::Warm | Phase::Lend)
                 && offer.plan.needs_candidates()
                 && self.shell.runtime.result_sort_mode == ResultSortMode::Score
                 && !self.shell.runtime.query_state.query.trim().is_empty()
@@ -456,6 +510,104 @@ impl FlistWalkerApp {
         }
     }
 
+    pub(in crate::app) fn poll_warm_filelist_assembly(&mut self) {
+        let index = &self.shell.indexing;
+        let Some(id) = index.warm_request_id() else {
+            return;
+        };
+        let Some(owner) = index.warm_tab_id else {
+            return;
+        };
+        if index.is_superseded_request(id)
+            || index.request_tabs.get(&id) != Some(&owner)
+            || self.current_tab_id() == Some(owner)
+        {
+            return;
+        }
+        let Some(slot) = self.find_tab_index_by_id(owner) else {
+            return;
+        };
+        let Some(mailbox) = index
+            .response_mailboxes
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id).cloned())
+        else {
+            return;
+        };
+        let Ok(mut state) = mailbox.state.lock() else {
+            return;
+        };
+        if state.closed {
+            return;
+        }
+        let Some(offer) = state
+            .assembly
+            .as_mut()
+            .filter(|o| o.phase == Phase::Warm && o.ready.is_some())
+        else {
+            return;
+        };
+        let default_ignore = self.shell.ui.ignore_default();
+        let Some(tab) = self.shell.tabs.get_mut(slot) else {
+            return;
+        };
+        let build = &tab.index_state.build;
+        let plan = &offer.plan;
+        let compatible = tab.index_state.pending_index_request_id == Some(id)
+            && tab.index_state.index_in_progress
+            && !index.background_states.contains_key(&id)
+            && build.live_len() == offer.sent
+            && !build.filelist_reload
+            && !build.creation_only
+            && build.active_filter.is_none()
+            && build.pending_entries.is_empty()
+            && build.prefix().is_empty()
+            && build.filtered_prefix.is_none()
+            && matches!(build.index.source, IndexSource::FileList(_))
+            && !build.entry_kind_cache.hints.has_resolved
+            && plan.root == tab.root
+            && plan.filter.files == tab.include_files
+            && plan.filter.dirs == tab.include_dirs
+            && plan.filter.ignore_case == tab.ignore_case
+            && plan.rules.as_ptr() == Arc::as_ptr(&tab.ignore_rules)
+            && (!plan.needs_candidates()
+                || build
+                    .incremental_filter_identity
+                    .as_ref()
+                    .is_some_and(|proof| proof.covers_warm_filelist(tab, plan.uses_ignore)))
+            && plan.uses_ignore
+                == (tab.preset_ignore.unwrap_or(default_ignore) && !tab.ignore_rules.is_empty());
+        if compatible {
+            let build = &mut tab.index_state.build;
+            exchange_arrays(build, offer.ready.as_mut().unwrap());
+            // The arrays are ready, but the old result page still belongs
+            // to the previous query. Preserve the activation guard across a
+            // return, failure or close until the deferred search is resumed.
+            build.assembled_count = tab
+                .index_state
+                .search_resume_pending
+                .then_some((id, offer.raw));
+            build.accepted_filelist = Some((id, offer.raw));
+            if plan.needs_candidates() {
+                build
+                    .incremental_filter_identity
+                    .as_mut()
+                    .expect("validated prefix")
+                    .extend_warm_filelist(offer.raw, offer.visible);
+            } else {
+                build.incremental_filter_identity = None;
+            }
+            offer.phase = Phase::Accepted;
+            #[cfg(test)]
+            mailbox.update_perf(|p| p.entries_emitted += offer.raw - offer.sent);
+        } else {
+            offer.phase = Phase::Declined;
+        }
+        drop(state);
+        mailbox.space_available.notify_one();
+    }
+
     pub(in crate::app) fn poll_filelist_assembly(&mut self) {
         let Some((request_id, mailbox)) = self.assembly_mailbox() else {
             return;
@@ -472,6 +624,9 @@ impl FlistWalkerApp {
             self.finish_assembly_replay(request_id);
             return;
         };
+        if offer.phase == Phase::Warm {
+            offer.phase = Phase::Building;
+        }
         let index = &self.shell.indexing;
         let build = &index.build;
         if build.live_len() < offer.sent {
@@ -502,16 +657,8 @@ impl FlistWalkerApp {
         }
         let build = &mut self.shell.indexing.build;
         if let Some(ready) = offer.ready.as_mut() {
-            std::mem::swap(&mut build.index.entries, &mut ready.index.entries);
-            std::mem::swap(
-                &mut build.incremental_filtered_entries,
-                &mut ready.incremental_filtered_entries,
-            );
-            std::mem::swap(
-                &mut build.entry_kind_cache.hints,
-                &mut ready.entry_kind_cache.hints,
-            );
-            std::mem::swap(&mut build.filtered_prefix, &mut ready.filtered_prefix);
+            exchange_arrays(build, ready);
+            build.accepted_filelist = Some((request_id, offer.raw));
             // An accepted search with zero matches has no visible page.
             let searched =
                 offer.phase == Phase::Searching && !self.shell.indexing.search_resume_pending;

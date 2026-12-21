@@ -152,6 +152,17 @@ struct RetiredRoutingPayload {
 }
 
 impl RetiredIndexBuildResources {
+    fn swap_filelist_scratch(&mut self, build: &mut TabBuildPayload) {
+        std::mem::swap(
+            &mut self.build.incremental_filtered_entries,
+            &mut build.incremental_filtered_entries,
+        );
+        std::mem::swap(
+            &mut self.build.entry_kind_cache.hints,
+            &mut build.entry_kind_cache.hints,
+        );
+    }
+
     pub(super) fn from_incremental_filter(entries: Vec<crate::app::Entry>) -> Self {
         let mut resources = Self::empty();
         resources.build.incremental_filtered_entries = entries;
@@ -543,6 +554,36 @@ impl FlistWalkerApp {
                 Err(returned)
             }
         }
+    }
+
+    // A background pass rebuilds both candidates and hints. Admit the old
+    // buffers before staging its input, so a full reclaimer leaves the tab intact.
+    pub(super) fn try_retire_filelist_scratch(&mut self, slot: usize) -> bool {
+        let build = &mut self
+            .shell
+            .tabs
+            .get_mut(slot)
+            .expect("validated tab")
+            .index_state
+            .build;
+        if build.filelist_reload || build.accepted_filelist.is_none() {
+            return true;
+        }
+        let mut resources = RetiredIndexBuildResources::empty();
+        resources.swap_filelist_scratch(build);
+        if let Err(mut resources) = self.shell.tabs.try_retire_index_build_resources(resources) {
+            resources.swap_filelist_scratch(
+                &mut self
+                    .shell
+                    .tabs
+                    .get_mut(slot)
+                    .expect("validated tab")
+                    .index_state
+                    .build,
+            );
+            return false;
+        }
+        true
     }
 
     pub(super) fn try_retire_active_index_build_resources(&mut self) -> bool {
