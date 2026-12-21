@@ -274,6 +274,57 @@ fn tc_151_prepared_filelist_assembly_fills_sparse_pages_without_skipping_rows() 
 }
 
 #[test]
+fn tc_151_prepared_filelist_assembly_reuses_ordered_hints_across_frames_and_split() {
+    let (mut app, req, mailbox, mut job) = staged_filelist("tc-151-ordered-hints");
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let path = |i| match i {
+        0 => req.root.join("hidden"),
+        1 => req.root.join("needle"),
+        _ => req.root.join(format!("path/{i:04}")),
+    };
+    let row = |i, k| IndexEntry {
+        path: path(i),
+        kind: EntryKind::filelist_hint(k).unwrap(),
+        kind_known: false,
+    };
+    let code = |i| 1 + (i % 5) as u8;
+    for start in [0, 1024] {
+        let frame = (start..start + 1024).map(|i| row(i, code(i))).collect();
+        let (batch, raw) = worker.prepare_frame(frame, || true).unwrap();
+        assert!(!job.append(batch, raw).unwrap());
+    }
+    // The next frame is ordered internally, but overlaps the previous
+    // one. A later spelling of the same path wins, including links.
+    let mut tail: Vec<_> = (1536..2560).map(|i| row(i, 5)).collect();
+    tail[0].path = req.root.join("path/./1536/");
+    let (batch, raw) = worker.prepare_frame(tail, || true).unwrap();
+    assert!(!job.append(batch, raw).unwrap());
+    transfer_staged_filelist(&mut app, job);
+    let build = &app.shell.indexing.build;
+    let entries = &build.index.entries;
+    let hints = &build.entry_kind_cache.hints;
+    assert_eq!(entries.len(), 1027 + 3072);
+    assert!(hints.can_filter());
+    for split in [0, 1027, 1701, 3075, entries.len()] {
+        let (prefix, tail) = entries.split_at(split);
+        let get = |p: &std::path::Path| hints.get_split(p, prefix, tail);
+        assert_eq!(get(&req.root.join("item-0")), EntryKind::filelist_hint(2));
+        assert_eq!(get(&req.root.join("nothing")), None);
+        for i in [0, 1, 2, 3, 4, 1023, 1024, 1535, 1536, 2047, 2048, 2559] {
+            assert_eq!(
+                get(&path(i)),
+                EntryKind::filelist_hint(if i >= 1536 { 5 } else { code(i) }),
+                "i={i} split={split}"
+            );
+        }
+    }
+    assert!(
+        hints.hashed_rows() <= 1027 + 1024,
+        "do not hash the ordered range again on a later inversion"
+    );
+}
+
+#[test]
 fn tc_151_prepared_filelist_assembly_transfers_order_hints_and_latest_search() {
     let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-query");
     app.shell.runtime.query_state.query = "old".into();

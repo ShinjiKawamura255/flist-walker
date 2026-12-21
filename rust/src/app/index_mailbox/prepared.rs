@@ -8,6 +8,7 @@ use crate::app::{FlistWalkerApp, IndexEntry, IndexSource};
 use crate::ignore_list::IgnoreRules;
 use crate::query::{CompiledIgnoreTerms, QueryScope};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 struct FileListPlan {
@@ -15,9 +16,23 @@ struct FileListPlan {
     rules: std::sync::Weak<IgnoreRules>,
     filter: super::FileListFilter,
     uses_ignore: bool,
+    // A performance hint only. Each frame and boundary is checked even
+    // if the helper hasn't seen the producer stop the ordered run yet.
+    try_ordered: AtomicBool,
 }
 
 impl FileListPlan {
+    fn ordered_hints(&self, rows: &[IndexEntry]) -> bool {
+        if !self.try_ordered.load(Ordering::Relaxed) {
+            return false;
+        }
+        if rows.len() >= 32 && increasing_hints(rows) {
+            return true;
+        }
+        self.try_ordered.store(false, Ordering::Relaxed);
+        false
+    }
+
     fn needs_candidates(&self) -> bool {
         self.uses_ignore || !self.filter.files || !self.filter.dirs
     }
@@ -33,6 +48,7 @@ pub(in crate::app) struct PreparedBatch {
     plan: Arc<FileListPlan>,
     pub(in crate::app) visible: Vec<Entry>,
     hints: Vec<(u64, usize)>,
+    ordered: bool,
     filterable: bool,
 }
 
@@ -52,6 +68,7 @@ impl FileListBuilder {
                 rules: Arc::downgrade(&rules),
                 filter,
                 uses_ignore,
+                try_ordered: AtomicBool::new(true),
             }),
             ignore: uses_ignore
                 .then(|| CompiledIgnoreTerms::from_rules(&rules, filter.ignore_case)),
@@ -73,7 +90,7 @@ impl FileListBuilder {
         } else {
             0
         });
-        let Some(mut batch) = self.scan(entries, current, |i| {
+        let Some(mut batch) = self.scan(entries, false, current, |i| {
             visible.push(Entry::from(entries[i].clone()));
         })?
         else {
@@ -97,7 +114,7 @@ impl FileListBuilder {
         });
         let mut bytes = 0;
         let mut batch = self
-            .scan(&rows, current, |i| {
+            .scan(&rows, self.plan.ordered_hints(&rows), current, |i| {
                 selected.push(i);
                 bytes += rows[i].path.as_os_str().len();
             })?
@@ -110,6 +127,7 @@ impl FileListBuilder {
     fn scan(
         &self,
         entries: &[IndexEntry],
+        ordered: bool,
         current: impl Fn() -> bool,
         mut retain: impl FnMut(usize),
     ) -> Result<Option<PreparedBatch>, ()> {
@@ -134,7 +152,9 @@ impl FileListBuilder {
                 return Ok(None);
             }
             if row.kind.needs_resolution() {
-                hints.push((keys.key(&row.path), offset));
+                if !ordered {
+                    hints.push((keys.key(&row.path), offset));
+                }
                 filterable |= row.kind.snapshot_is_dir().is_some();
             }
             if filter {
@@ -154,9 +174,39 @@ impl FileListBuilder {
             plan: self.plan.clone(),
             visible: Vec::new(),
             hints,
+            ordered,
             filterable,
         }))
     }
+}
+
+// Only called for a bounded frame on the preparation thread. Comparing
+// full paths per row repeats the common parent walk for every sibling.
+fn increasing_hints(rows: &[IndexEntry]) -> bool {
+    let mut previous: Option<(&Path, &Path, &std::ffi::OsStr)> = None;
+    for row in rows {
+        if !row.kind.needs_resolution() {
+            return false;
+        }
+        let path = row.path.as_path();
+        let mut parts = path.components();
+        let Some(std::path::Component::Normal(name)) = parts.next_back() else {
+            return false;
+        };
+        let parent = parts.as_path();
+        if let Some((prev, dir, file)) = previous {
+            let increasing = if dir.as_os_str() == parent.as_os_str() {
+                file < name
+            } else {
+                prev < path
+            };
+            if !increasing {
+                return false;
+            }
+        }
+        previous = Some((path, parent, name));
+    }
+    true
 }
 
 // On a growth boundary, use the remaining raw slots as an upper bound for
@@ -246,6 +296,15 @@ impl PreparedBatch {
             .index
             .entries
             .extend(entries.into_iter().map(Into::into));
+        if self.ordered && !hints.extend_ordered(&build.index.entries, base) {
+            // An inversion between two internally ordered frames. Hash
+            // just this frame (and any already in flight) on the producer.
+            self.plan.try_ordered.store(false, Ordering::Relaxed);
+            let mut keys = HintKeys::default();
+            for (offset, entry) in build.index.entries[base..].iter().enumerate() {
+                hints.insert_key(keys.key(entry.path()), base + offset);
+            }
+        }
         // A borrowed prefix owns its original allocation. Never size a
         // temporary tail for the entire list.
         if current && build.filtered_prefix.is_none() && build.prefix().is_empty() {
@@ -296,4 +355,56 @@ fn tc_151_prepared_filelist_limits_candidate_reservation() {
         dense_candidate_target(3 * limit, limit, limit, limit / 2),
         None
     );
+}
+
+#[test]
+fn tc_151_prepared_filelist_order_matches_native_components() {
+    fn row(name: impl Into<PathBuf>) -> IndexEntry {
+        IndexEntry {
+            path: name.into(),
+            kind: crate::entry::EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        }
+    }
+    let mut samples = vec![
+        row("a"),
+        row("./a"),
+        row("A"),
+        row("a/"),
+        row("a//./b"),
+        row("a/b"),
+        row("a/b/."),
+        row("a/b/c"),
+        row("a/z"),
+        row("a/../z"),
+        row("d/あ"),
+        row("d/え"),
+        row("d/Ａ"),
+        row("/d/foo"),
+        row("d/foo"),
+    ];
+    #[cfg(windows)]
+    samples.extend([
+        row(r"C:\d\File"),
+        row(r"c:\d\file"),
+        row(r"C:/d/File"),
+        row(r"\\?\C:\d\File"),
+    ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        samples.push(row(std::ffi::OsString::from_vec(b"d/\xff".to_vec())));
+    }
+    for left in &samples {
+        for right in &samples {
+            let pair = [left.clone(), right.clone()];
+            assert_eq!(increasing_hints(&pair), left.path < right.path, "{pair:?}");
+        }
+    }
+    assert!(!increasing_hints(&[row("a"), row("b/..")]));
+    let unknown = IndexEntry {
+        kind: crate::entry::EntryKind::other(),
+        ..row("b")
+    };
+    assert!(!increasing_hints(&[row("a"), unknown]));
 }

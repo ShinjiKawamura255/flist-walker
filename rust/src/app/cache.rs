@@ -336,6 +336,9 @@ pub(super) struct KindHints {
     // Route by the existing randomized path digest, without storing paths twice.
     // Allocate the directory only for tabs that actually receive hints.
     rows: Vec<nohash_hasher::IntMap<HintKey, u32>>,
+    // One strictly increasing range of hinted rows can index itself.
+    // Hash keys cover the initial page and any later unordered tail.
+    ordered: std::ops::Range<usize>,
     count: usize,
 }
 impl KindHints {
@@ -385,8 +388,20 @@ impl KindHints {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.count
+        self.count + self.ordered.len()
     }
+
+    pub(super) fn extend_ordered(&mut self, entries: &[crate::app::Entry], base: usize) -> bool {
+        if self.ordered.is_empty() {
+            self.ordered = base..entries.len();
+        } else if self.ordered.end == base && entries[base - 1].path() < entries[base].path() {
+            self.ordered.end = entries.len();
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub(super) fn observe(&mut self, path: &Path, row: usize, kind: EntryKind) {
         if !kind.needs_resolution() {
             self.has_resolved |= kind.is_dir.is_some();
@@ -421,16 +436,37 @@ impl KindHints {
         prefix: &[crate::app::Entry],
         entries: &[crate::app::Entry],
     ) -> Option<EntryKind> {
-        let key = Self::key(path);
-        let i = *self
-            .rows
-            .get(self.shard(key))?
-            .get(&HintKey(key.to_ne_bytes()))? as usize;
-        let entry = if i < prefix.len() {
-            &prefix[i]
-        } else {
-            entries.get(i - prefix.len())?
+        if self.len() == 0 {
+            return None;
+        }
+        let get = |i: usize| {
+            if i < prefix.len() {
+                prefix.get(i)
+            } else {
+                entries.get(i - prefix.len())
+            }
         };
+        let key = Self::key(path);
+        let hashed = self
+            .rows
+            .get(self.shard(key))
+            .and_then(|shard| shard.get(&HintKey(key.to_ne_bytes())))
+            .map(|&row| row as usize);
+        // Last duplicate wins. Only an earlier hashed row can be
+        // superseded by a match in the ordered range.
+        if !self.ordered.is_empty() && hashed.is_none_or(|i| i < self.ordered.start) {
+            let mut range = self.ordered.clone();
+            while !range.is_empty() {
+                let mid = range.start + range.len() / 2;
+                let row = get(mid)?;
+                match row.path().cmp(path) {
+                    std::cmp::Ordering::Less => range.start = mid + 1,
+                    std::cmp::Ordering::Greater => range.end = mid,
+                    std::cmp::Ordering::Equal => return row.kind.filter(|k| k.needs_resolution()),
+                }
+            }
+        }
+        let entry = get(hashed?)?;
         (entry.path() == path)
             .then_some(entry.kind)
             .flatten()
@@ -455,6 +491,9 @@ impl EntryKindCacheState {
 
 #[cfg(test)]
 impl KindHints {
+    pub(super) fn hashed_rows(&self) -> usize {
+        self.rows.iter().map(HashMap::len).sum()
+    }
     fn largest_hint_table(&self) -> usize {
         self.rows.iter().map(HashMap::len).max().unwrap_or_default()
     }
