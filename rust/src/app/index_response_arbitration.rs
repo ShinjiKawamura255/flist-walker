@@ -36,10 +36,13 @@ impl FrameMailboxArbitrator {
 
         let selected = if self.active_processed < ACTIVE_MAILBOX_QUOTA && !active_mailbox_blocked {
             active_request_id.and_then(|request_id| {
-                Self::try_request_mailbox(coordinator, request_id).map(|response| {
-                    self.active_processed = self.active_processed.saturating_add(1);
-                    (request_id, response)
-                })
+                let limit = self.active_prepared_limit(coordinator, request_id);
+                coordinator
+                    .try_recv_mailbox(request_id, limit)
+                    .map(|response| {
+                        self.active_processed = self.active_processed.saturating_add(1);
+                        (request_id, response)
+                    })
             })
         } else {
             None
@@ -49,10 +52,12 @@ impl FrameMailboxArbitrator {
                 return None;
             }
             warm_request_id.and_then(|request_id| {
-                Self::try_request_mailbox(coordinator, request_id).map(|response| {
-                    self.warm_processed = self.warm_processed.saturating_add(1);
-                    (request_id, response)
-                })
+                coordinator
+                    .try_recv_mailbox(request_id, usize::MAX)
+                    .map(|response| {
+                        self.warm_processed = self.warm_processed.saturating_add(1);
+                        (request_id, response)
+                    })
             })
         })
         .or_else(|| {
@@ -64,7 +69,8 @@ impl FrameMailboxArbitrator {
                 .collect::<Vec<_>>();
             remaining_request_ids.sort_unstable();
             remaining_request_ids.into_iter().find_map(|request_id| {
-                Self::try_request_mailbox(coordinator, request_id)
+                coordinator
+                    .try_recv_mailbox(request_id, usize::MAX)
                     .map(|response| (request_id, response))
             })
         })?;
@@ -79,12 +85,25 @@ impl FrameMailboxArbitrator {
         })
     }
 
-    fn try_request_mailbox(
-        coordinator: &IndexCoordinator,
-        request_id: u64,
-    ) -> Option<super::index_mailbox::SequencedResponse> {
-        let allow_terminal = coordinator.can_admit_mailbox_terminal(request_id);
-        coordinator.try_recv_mailbox(request_id, allow_terminal)
+    fn active_prepared_limit(&self, coordinator: &mut IndexCoordinator, id: u64) -> usize {
+        let build = &mut coordinator.build;
+        let tail = build.borrowed_tail_len();
+        if tail == 0
+            || coordinator.superseded_request_ids.contains(&id)
+            || !matches!(build.index.source, super::IndexSource::FileList(_))
+            || build.try_join_search_prefix()
+        {
+            return usize::MAX;
+        }
+        // While search reads the prefix, spread the bounded suffix across
+        // frames. Leave a batch that won't fit in its original mailbox slot:
+        // falling back to raw rows would discard the worker's filtering and
+        // force all following batches through the same GUI backlog.
+        if self.active_processed > 0 {
+            0
+        } else {
+            super::pipeline::MAX_PENDING_INDEX_ENTRIES.saturating_sub(tail)
+        }
     }
 
     #[cfg(test)]

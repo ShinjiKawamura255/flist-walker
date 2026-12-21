@@ -789,6 +789,90 @@ fn tc_151_prepared_filelist_discards_partial_candidates_on_mid_batch_cancel() {
 }
 
 #[test]
+fn tc_151_prepared_filelist_waits_for_search_without_rebuilding_candidates() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-search-backpressure");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    let source = IndexSource::FileList(req.root.join("FileList.txt"));
+    send(IndexResponse::Started {
+        request_id,
+        source: source.clone(),
+    })
+    .unwrap();
+    let batch = |start: usize, count: usize| {
+        send(IndexResponse::Batch {
+            request_id,
+            entries: (start..start + count)
+                .map(|i| IndexEntry {
+                    path: req.root.join(format!("file-{i}")),
+                    kind: EntryKind::filelist_hint(1).unwrap(),
+                    kind_known: false,
+                })
+                .collect(),
+        })
+        .unwrap();
+    };
+    let poll = |app: &mut FlistWalkerApp| {
+        app.poll_index_response_with_budget_for_test(Duration::from_secs(1))
+    };
+    batch(0, 1024);
+    poll(&mut app);
+    let reader = app.shell.indexing.build.lend_filtered_entries().unwrap();
+    let mut next = 1024;
+    for i in 0..8 {
+        let count = if i == 7 { 4095 } else { 4096 };
+        batch(next, count);
+        next += count;
+    }
+    // A full mailbox must still yield progress on successive frames while
+    // the same reader is active. Don't consume the entire suffix at once.
+    for i in 1..=8 {
+        poll(&mut app);
+        assert_eq!(
+            app.shell.indexing.build.live_len(),
+            (1024 + i * 4096).min(next)
+        );
+    }
+    // The next batch won't fit the borrowed suffix. Neither its prepared
+    // candidates nor a later terminal may leave the mailbox yet.
+    assert_eq!(app.shell.indexing.build.borrowed_tail_len(), 32767);
+    batch(next, 2);
+    let ptr = mailbox.first_prepared_path_for_test().unwrap();
+    send(IndexResponse::Finished { request_id, source }).unwrap();
+    poll(&mut app);
+    assert_eq!(mailbox.first_prepared_path_for_test(), Some(ptr));
+    assert!(app.shell.indexing.build.pending_entries.is_empty());
+    assert!(app.shell.indexing.pending_finish.is_none());
+    assert_eq!(reader.len(), 1024);
+    drop(reader);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.indexing.pending_request_id.is_some() || app.active_entry_filter_pending() {
+        assert!(Instant::now() < deadline);
+        app.poll_active_entry_filter();
+        poll(&mut app);
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.entries.len(), next + 2);
+    assert_eq!(
+        app.shell.runtime.entries[next]
+            .path
+            .as_os_str()
+            .as_encoded_bytes()
+            .as_ptr(),
+        ptr
+    );
+    assert_eq!(
+        app.shell.runtime.entries[next + 1].path,
+        req.root.join(format!("file-{}", next + 1))
+    );
+}
+
+#[test]
 fn tc_151_prepared_filelist_paired_batches_avoid_excess_candidate_capacity() {
     let (mut app, req, mailbox) = prepared_request("tc-151-cache-capacity");
     let request_id = req.request_id;

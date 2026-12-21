@@ -728,14 +728,15 @@ impl IndexCoordinator {
     pub(super) fn try_recv_mailbox(
         &self,
         request_id: u64,
-        allow_terminal: bool,
+        prepared_limit: usize,
     ) -> Option<super::index_mailbox::SequencedResponse> {
+        let allow_terminal = self.can_admit_mailbox_terminal(request_id);
         let mailbox = self
             .response_mailboxes
             .lock()
             .ok()
             .and_then(|mailboxes| mailboxes.get(&request_id).cloned())?;
-        mailbox.try_recv_with_terminal_admission(allow_terminal)
+        mailbox.try_recv_admitted(allow_terminal, prepared_limit)
     }
 
     pub(super) fn active_request_id(&self) -> Option<u64> {
