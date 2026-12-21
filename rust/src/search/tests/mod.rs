@@ -6,6 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[test]
+fn tc_155_prefix_cache_retains_public_auto_traits() {
+    fn check<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe + Send + Sync + Unpin>() {}
+    check::<SearchPrefixCache>();
+}
+
 fn nearest_rank_percentile(samples: &[Duration], percentile: usize) -> Duration {
     assert!(!samples.is_empty(), "percentile samples must not be empty");
     assert!(

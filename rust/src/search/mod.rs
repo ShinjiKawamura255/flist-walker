@@ -5,6 +5,8 @@ mod match_eval;
 mod rank;
 
 use crate::entry::Entry;
+use std::borrow::Borrow;
+use std::panic::RefUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -201,7 +203,7 @@ pub(crate) enum SearchWork<'a> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rank_search_results_cancellable_with_cache(
-    entries: &Arc<Vec<Entry>>,
+    entries: &Arc<Vec<impl Borrow<Entry> + Send + Sync + RefUnwindSafe + 'static>>,
     query: &str,
     root: &Path,
     limit: usize,
@@ -357,7 +359,7 @@ fn entry_path_key(entry: &Entry) -> String {
 }
 
 fn top_name_sorted_scores(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry> + Sync],
     scored: Vec<SearchCandidateScore>,
     limit: usize,
     mode: SearchSortMode,
@@ -366,7 +368,7 @@ fn top_name_sorted_scores(
     let mut items = scored
         .into_iter()
         .filter_map(|item| {
-            let entry = entries.get(item.index)?;
+            let entry = entries.get(item.index)?.borrow();
             Some((item, entry_name_key(entry), entry_path_key(entry)))
         })
         .collect::<Vec<_>>();
@@ -392,7 +394,7 @@ fn top_name_sorted_scores(
 }
 
 fn top_path_sorted_scores(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry> + Sync],
     scored: Vec<SearchCandidateScore>,
     limit: usize,
     mode: SearchSortMode,
@@ -404,7 +406,7 @@ fn top_path_sorted_scores(
     let mut items = scored
         .into_iter()
         .filter_map(|item| {
-            let entry = entries.get(item.index)?;
+            let entry = entries.get(item.index)?.borrow();
             Some((item, entry_path_key(entry)))
         })
         .collect::<Vec<_>>();
@@ -436,7 +438,7 @@ fn top_path_sorted_scores(
 }
 
 fn top_metadata_sorted_scores(
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry> + Sync],
     scored: Vec<SearchCandidateScore>,
     limit: usize,
     mode: SearchSortMode,
@@ -452,6 +454,7 @@ fn top_metadata_sorted_scores(
             return None;
         }
         if let Some(entry) = entries.get(item.index) {
+            let entry = entry.borrow();
             let metadata = std::fs::metadata(entry.path()).ok();
             let timestamp = match mode {
                 SearchSortMode::ModifiedDesc | SearchSortMode::ModifiedAsc => {
@@ -523,7 +526,7 @@ fn compare_optional_sort_value<T: Ord>(
 #[allow(clippy::too_many_arguments)]
 fn try_collect_entry_matches_cancellable(
     query: &str,
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry> + Sync],
     use_regex: bool,
     ignore_case: bool,
     root: Option<&Path>,
@@ -609,7 +612,7 @@ pub(crate) fn try_collect_search_matches(
 
 fn try_collect_entry_matches_with_mode_cancellable(
     query: &str,
-    entries: &[Entry],
+    entries: &[impl Borrow<Entry> + Sync],
     options: SearchCollectOptions<'_>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(SearchScoredMatches, bool)>, String> {

@@ -1,6 +1,4 @@
-use crate::entry::{Entry, EntryDisplayKind, EntryKind};
-#[cfg(test)]
-use crate::indexer::IndexBuildResult;
+use crate::entry::{EntryDisplayKind, EntryKind};
 use crate::indexer::IndexSource;
 use crate::path_utils::normalize_windows_path_buf;
 use crate::ui_model::{
@@ -10,13 +8,17 @@ use crate::updater::{
     forced_update_check_failure_message, self_update_disabled, should_skip_update_prompt,
     UpdateSupport,
 };
+use catalog_entry::Entry;
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
+#[cfg(test)]
+use tab_state::LiveIndex as IndexBuildResult;
 
 mod active_filter;
 mod bootstrap;
 mod cache;
+mod catalog_entry;
 mod config;
 mod coordinator;
 mod filelist;

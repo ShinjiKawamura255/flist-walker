@@ -3227,7 +3227,7 @@ fn tc_207_background_finish_waits_for_reclaimer_without_dropping_old_snapshot() 
     assert_eq!(app.shell.indexing.warm_tab_id, Some(background_tab_id));
     app.switch_to_tab_index(0);
     assert_eq!(app.shell.runtime.result_sort_mode, ResultSortMode::NameAsc);
-    assert_eq!(app.shell.runtime.results, vec![(new.path, 0.0)]);
+    assert_eq!(app.shell.runtime.results, vec![(new.into_path(), 0.0)]);
     let _ = fs::remove_dir_all(&root);
 }
 

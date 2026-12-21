@@ -2191,13 +2191,13 @@ mod filelist_worker_tests {
         for id in [1, 3] {
             let mut entries = (0..10000)
                 .map(|i| {
-                    crate::entry::Entry::file(
+                    crate::app::Entry::file(
                         root.join("files")
                             .join(format!("sample_{id}_{i:06}_photo.jpg")),
                     )
                 })
                 .collect::<Vec<_>>();
-            entries.push(crate::entry::Entry::file(root.join("#notes")));
+            entries.push(crate::app::Entry::file(root.join("#notes")));
             let mut preflight = request(
                 id,
                 9,

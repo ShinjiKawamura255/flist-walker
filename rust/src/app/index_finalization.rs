@@ -1,6 +1,6 @@
 mod worker;
 use super::IndexEntry;
-use crate::entry::Entry;
+use crate::app::Entry;
 use crate::indexer::IndexSource;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;

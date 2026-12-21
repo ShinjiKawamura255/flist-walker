@@ -73,7 +73,13 @@ impl Fixture {
                 .collect::<Vec<_>>();
             return Oracle::new(ranked, count, limit, source, true);
         }
-        let entries = Arc::new(self.paths.iter().cloned().map(Entry::unknown).collect());
+        let entries = Arc::new(
+            self.paths
+                .iter()
+                .cloned()
+                .map(crate::entry::Entry::unknown)
+                .collect(),
+        );
         let (result, error) = crate::search::rank_search_results_uncached(
             &entries,
             query,

@@ -365,7 +365,7 @@ fn tc_204_refresh_failure_keeps_last_good_snapshot_and_sets_explicit_lifecycle()
         app.shell.runtime.all_entries.as_ref(),
         std::slice::from_ref(&kept)
     );
-    assert_eq!(app.shell.runtime.results, vec![(kept.path, 0.0)]);
+    assert_eq!(app.shell.runtime.results, vec![(kept.into_path(), 0.0)]);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1846,7 +1846,7 @@ fn finished_index_with_filters_reuses_incremental_snapshot_without_full_rescan()
         &vec![kept.clone(), other]
     );
     assert_eq!(app.shell.runtime.entries.as_ref(), &vec![kept.clone()]);
-    assert_eq!(app.shell.runtime.results, vec![(kept.path, 0.0)]);
+    assert_eq!(app.shell.runtime.results, vec![(kept.into_path(), 0.0)]);
     assert_eq!(app.shell.runtime.total_match_count, 1);
     assert!(app
         .shell

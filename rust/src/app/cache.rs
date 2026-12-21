@@ -412,14 +412,14 @@ impl KindHints {
             }
         }
     }
-    pub(super) fn get(&self, path: &Path, entries: &[crate::entry::Entry]) -> Option<EntryKind> {
+    pub(super) fn get(&self, path: &Path, entries: &[crate::app::Entry]) -> Option<EntryKind> {
         self.get_split(path, &[], entries)
     }
     pub(super) fn get_split(
         &self,
         path: &Path,
-        prefix: &[crate::entry::Entry],
-        entries: &[crate::entry::Entry],
+        prefix: &[crate::app::Entry],
+        entries: &[crate::app::Entry],
     ) -> Option<EntryKind> {
         let key = Self::key(path);
         let i = *self
@@ -571,8 +571,8 @@ fn tc_151_filelist_progress_keeps_native_hint_identity() {
         let duplicate = Path::new(alias).join(&name);
         assert_eq!(original, duplicate);
         let entries = [
-            crate::entry::Entry::new(original.clone(), EntryKind::filelist_hint(1)),
-            crate::entry::Entry::new(duplicate, EntryKind::filelist_hint(2)),
+            crate::app::Entry::new(original.clone(), EntryKind::filelist_hint(1)),
+            crate::app::Entry::new(duplicate, EntryKind::filelist_hint(2)),
         ];
         let mut batch = HintKeys::default();
         let mut hints = KindHints::default();
@@ -599,8 +599,8 @@ fn tc_151_filelist_progress_spreads_dense_hint_allocations_across_batches() {
     let kind = EntryKind::filelist_hint(1).unwrap();
     let dir = EntryKind::filelist_hint(2).unwrap();
     let entries = [
-        crate::entry::Entry::new("docs/資料".into(), Some(kind)),
-        crate::entry::Entry::new("docs/資料".into(), Some(dir)),
+        crate::app::Entry::new("docs/資料".into(), Some(kind)),
+        crate::app::Entry::new("docs/資料".into(), Some(dir)),
     ];
     let path = entries[0].path();
     hints.observe(path, 0, kind);
@@ -639,11 +639,11 @@ fn tc_151_filelist_progress_avoids_whole_index_hint_growth() {
     for row in 0..100_000 {
         let path = PathBuf::from(format!("folder/item{row}"));
         hints.observe(&path, row, file);
-        entries.push(crate::entry::Entry::new(path, Some(file)));
+        entries.push(crate::app::Entry::new(path, Some(file)));
     }
     let path = entries[1].path.clone();
     hints.observe(&path, entries.len(), dir);
-    entries.push(crate::entry::Entry::new(path.clone(), Some(dir)));
+    entries.push(crate::app::Entry::new(path.clone(), Some(dir)));
     assert_eq!(hints.len(), 100_000);
     let (prefix, tail) = entries.split_at(50_000);
     assert_eq!(hints.get_split(&path, prefix, tail), Some(dir));

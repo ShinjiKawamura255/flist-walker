@@ -585,7 +585,7 @@ fn entry_kind_cache_survives_tab_state_roundtrip() {
 
 fn sort_transition_response(request: &SearchRequest) -> SearchResponse {
     let (result, error) = crate::search::rank_search_results(
-        &request.entries,
+        &Arc::new(request.entries.iter().map(|e| (**e).clone()).collect()),
         &request.query,
         &request.root,
         request.limit,

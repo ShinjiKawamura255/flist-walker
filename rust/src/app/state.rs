@@ -14,7 +14,7 @@ use crate::app::tab_state::{AppTabState, TabCommittedPayload};
 use crate::app::ui_state::RuntimeUiState;
 use crate::app::worker::bus::WorkerBus;
 use crate::app::worker::runtime::WorkerRuntime;
-use crate::entry::Entry;
+use crate::app::Entry;
 use crate::indexer::IndexSource;
 pub(super) use crate::search::{
     SearchSortMode as ResultSortMode, SearchSortScope as ResultSortScope,

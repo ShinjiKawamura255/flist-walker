@@ -584,7 +584,7 @@ mod tests {
 
     #[test]
     fn tc_151_assist_case_and_undo_refresh_ignore_membership() {
-        use crate::entry::Entry;
+        use crate::app::Entry;
         use std::sync::Arc;
         let scope = test_settings_scope("assist-case-membership");
         let root = test_root("assist-case-membership");

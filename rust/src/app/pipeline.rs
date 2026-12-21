@@ -2486,8 +2486,7 @@ impl FlistWalkerApp {
                         .entries
                         .iter()
                         .take(self.shell.runtime.limit)
-                        .cloned()
-                        .map(|entry| (entry.path, 0.0))
+                        .map(|entry| (entry.path.clone(), 0.0))
                         .collect();
                     if preserve_empty_query_sort {
                         self.shell.runtime.replace_base_results(results, false);
@@ -2531,8 +2530,7 @@ impl FlistWalkerApp {
                     .entries
                     .iter()
                     .take(self.shell.runtime.limit)
-                    .cloned()
-                    .map(|entry| (entry.path, 0.0))
+                    .map(|entry| (entry.path.clone(), 0.0))
                     .collect();
                 if preserve_empty_query_sort {
                     self.shell.runtime.replace_base_results(results, false);

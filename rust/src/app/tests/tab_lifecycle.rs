@@ -1930,7 +1930,7 @@ fn tc_207_root_change_moves_heavy_snapshot_to_reclaimer_before_mutation() {
     app.shell.indexing.settle_active_terminal_state();
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![old.clone()]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![old.clone()]);
-    app.shell.runtime.committed_for_test_mut().results = vec![(old.path, 0.0)];
+    app.shell.runtime.committed_for_test_mut().results = vec![(old.into_path(), 0.0)];
     app.shell
         .indexing
         .set_lifecycle_for_test(TabResourceLifecycle::Ready);

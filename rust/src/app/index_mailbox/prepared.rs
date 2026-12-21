@@ -3,8 +3,8 @@
 //! stale routing and Active/Warm handoffs. Both travel in one mailbox slot.
 use super::IndexResponseMailbox;
 use crate::app::cache::HintKeys;
+use crate::app::Entry;
 use crate::app::{FlistWalkerApp, IndexEntry, IndexSource};
-use crate::entry::Entry;
 use crate::ignore_list::IgnoreRules;
 use crate::query::{CompiledIgnoreTerms, QueryScope};
 use std::path::{Path, PathBuf};
@@ -68,9 +68,53 @@ impl FileListBuilder {
         entries: &[IndexEntry],
         current: impl Fn() -> bool,
     ) -> Result<Option<PreparedBatch>, ()> {
+        let mut visible = Vec::with_capacity(if self.plan.needs_candidates() {
+            entries.len()
+        } else {
+            0
+        });
+        let Some(mut batch) = self.scan(entries, current, |i| {
+            visible.push(Entry::from(entries[i].clone()));
+        })?
+        else {
+            return Ok(None);
+        };
+        batch.visible = visible;
+        Ok(Some(batch))
+    }
+
+    pub(in crate::app) fn prepare_frame(
+        &self,
+        rows: Vec<IndexEntry>,
+        current: impl Fn() -> bool,
+    ) -> Result<(PreparedBatch, Vec<Entry>), ()> {
+        // Only the bounded helper can send us an owned frame. Scan before
+        // moving paths so an excluded row needs no duplicate allocation.
+        let mut selected = Vec::with_capacity(if self.plan.needs_candidates() {
+            rows.len()
+        } else {
+            0
+        });
+        let mut bytes = 0;
+        let mut batch = self
+            .scan(&rows, current, |i| {
+                selected.push(i);
+                bytes += rows[i].path.as_os_str().len();
+            })?
+            .ok_or(())?;
+        let entries = Entry::from_frame(rows, bytes);
+        batch.visible = selected.into_iter().map(|i| entries[i].clone()).collect();
+        Ok((batch, entries))
+    }
+
+    fn scan(
+        &self,
+        entries: &[IndexEntry],
+        current: impl Fn() -> bool,
+        mut retain: impl FnMut(usize),
+    ) -> Result<Option<PreparedBatch>, ()> {
         let p = self.plan.filter;
         let filter = self.plan.needs_candidates();
-        let mut visible = Vec::with_capacity(if filter { entries.len() } else { 0 });
         let mut hints = Vec::new();
         let mut keys = HintKeys::default();
         let mut filterable = false;
@@ -94,23 +138,21 @@ impl FileListBuilder {
                 filterable |= row.kind.snapshot_is_dir().is_some();
             }
             if filter {
-                // Keep the original row for policy changes. Only accepted
-                // candidates need a second owned path.
                 let kind = row.entry_kind();
-                if Entry::kind_matches_filelist_filter(kind, p.files, p.dirs)
+                if crate::entry::Entry::kind_matches_filelist_filter(kind, p.files, p.dirs)
                     && !self.ignore.as_ref().is_some_and(|ignore| {
                         ignore.matches_entry_buffered(&row.path, scope, &mut scratch, || {
                             self.rules.is_directory_parts(&row.path, kind)
                         })
                     })
                 {
-                    visible.push(Entry::new(row.path.clone(), kind));
+                    retain(offset);
                 }
             }
         }
         Ok(Some(PreparedBatch {
             plan: self.plan.clone(),
-            visible,
+            visible: Vec::new(),
             hints,
             filterable,
         }))
@@ -185,7 +227,7 @@ impl PreparedBatch {
         mut self,
         build: &mut crate::app::tab_state::TabBuildPayload,
         current: bool,
-        entries: Vec<IndexEntry>,
+        entries: Vec<impl Into<Entry>>,
     ) {
         let base = build.live_len();
         let initial = base == 0 && build.filtered_len() == 0;
@@ -203,7 +245,7 @@ impl PreparedBatch {
         build
             .index
             .entries
-            .extend(entries.into_iter().map(Entry::from));
+            .extend(entries.into_iter().map(Into::into));
         // A borrowed prefix owns its original allocation. Never size a
         // temporary tail for the entire list.
         if current && build.filtered_prefix.is_none() && build.prefix().is_empty() {

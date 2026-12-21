@@ -247,7 +247,7 @@ impl<'a> IndexResponseApplicationOwner<'a> {
                         .entry(request_id)
                         .or_default()
                         .entries
-                        .extend(entries.into_iter().map(crate::entry::Entry::from));
+                        .extend(entries.into_iter().map(crate::app::Entry::from));
                     return IndexResponseApplicationEffect::continue_after_message(false);
                 }
                 self.app.queue_index_batch(request_id, entries);

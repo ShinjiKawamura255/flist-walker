@@ -123,7 +123,7 @@ impl Assembly {
     pub(in crate::app) fn append(
         &mut self,
         batch: PreparedBatch,
-        entries: Vec<IndexEntry>,
+        entries: Vec<impl Into<Entry>>,
     ) -> Result<bool, ()> {
         let mailbox = &self.mailbox;
         let extend_page = self.needs_page();
