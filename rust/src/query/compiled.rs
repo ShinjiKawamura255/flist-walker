@@ -331,7 +331,11 @@ fn display_input(path: &Path) -> Option<&Path> {
 // Borrow ordinary paths. Windows display normalization removes extended
 // prefixes before relativizing. UNC, embedded prefixes and lossy text use
 // the display implementation so ignore rules see exactly the same spelling.
-fn ignore_relative_path<'a>(path: &'a Path, root: &Path, scratch: &'a mut String) -> &'a str {
+pub(crate) fn ignore_relative_path<'a>(
+    path: &'a Path,
+    root: &Path,
+    scratch: &'a mut String,
+) -> &'a str {
     scratch.clear();
     let Some(relative) = exact_relative_child(path, root).or_else(|| {
         #[cfg(test)]

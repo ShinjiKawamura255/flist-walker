@@ -1545,6 +1545,8 @@ fn tc_235_cached_assembly_progresses_past_the_mailbox_without_gui_row_work() {
 fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
     enum End {
+        Excluded,
+        Probe,
         Sparse,
         StaleSend,
         Superseded,
@@ -1555,6 +1557,8 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     // Each pass must acquire the single helper again, including after an
     // aborted request with two batches outstanding.
     for end in [
+        End::Excluded,
+        End::Probe,
         End::Sparse,
         End::StaleSend,
         End::Superseded,
@@ -1566,6 +1570,12 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         req.use_filelist = true;
         let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
         sink.mailbox = Arc::new(IndexResponseMailbox::new());
+        let mut rules = crate::ignore_list::IgnoreRules::from(vec![String::from("skip-me")]);
+        if matches!(end, End::Probe) {
+            rules.patterns =
+                crate::ignore_list::Patterns::compile(&[(String::from("(?:^|/)r-2-1$"), true)])
+                    .unwrap();
+        }
         assert!(sink
             .mailbox
             .ignore_plan
@@ -1576,7 +1586,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
                     enabled: true,
                     ignore_case: true,
                 }),
-                previous: Arc::new(vec![String::from("skip-me")].into()),
+                previous: Arc::new(rules),
                 reload: false,
                 inherited: false,
             })
@@ -1613,7 +1623,10 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         let batch = |chunk: usize, long: bool| Event::Batch {
             entries: (0..1024)
                 .map(|n| {
-                    let name = if n == 0 || (matches!(end, End::Sparse) && chunk < 2) {
+                    let name = if n == 0
+                        || (matches!(end, End::Sparse) && chunk < 2)
+                        || (matches!(end, End::Excluded) && chunk < 4)
+                    {
                         String::from("skip-me")
                     } else if long && n == 1 {
                         "x".repeat(257)
@@ -1635,6 +1648,32 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
             Some(IndexResponse::Batch { .. })
         ));
         let progress = || sink.mailbox.assembly_progress_for_test().unwrap();
+        if matches!(end, End::Excluded) {
+            // No GUI accepts the fourth batch. Fall back after the bounded
+            // wait, and publish exactly once from the fifth batch onward.
+            for i in 1..=4 {
+                send(&mut protocol, batch(i, false));
+            }
+            protocol.flush_cache(&sink).unwrap();
+            assert!(!sink.mailbox.assembling());
+            for i in 1..=4 {
+                let frame = sink.mailbox.try_recv_admitted(true, usize::MAX).unwrap();
+                let IndexResponse::Batch { entries, .. } = frame.response else {
+                    panic!("missing page")
+                };
+                assert_eq!(entries.len(), 1024);
+                let prepared = frame.prepared.unwrap();
+                if i < 4 {
+                    assert!(prepared.visible.is_empty());
+                } else {
+                    assert_eq!(prepared.visible.len(), 1023);
+                    assert_eq!(prepared.visible[0].path, req.root.join("r-4-1"));
+                    assert_eq!(entries[1023].path, req.root.join("r-4-1023"));
+                }
+            }
+            assert!(!sink.mailbox.has_payload());
+            continue;
+        }
         if matches!(end, End::Sparse) {
             assert_eq!(progress(), (1024, 0));
             for i in 1..=2 {
@@ -1672,6 +1711,43 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         assert_eq!(progress(), (1024, 1023));
         protocol.flush_cache(&sink).unwrap();
         assert_eq!(progress(), (2048, 2046));
+        if matches!(end, End::Probe) {
+            // A directory rule alone should not prevent assembly. The
+            // first positive probe must still reach the original publisher.
+            let mut event = batch(2, false);
+            let Event::Batch { entries } = &mut event else {
+                unreachable!()
+            };
+            let path = req.root.join("r-2-1");
+            entries[1] = wire::Entry::encode(IndexEntry {
+                path: path.clone(),
+                kind: crate::entry::EntryKind::dir(),
+                kind_known: false,
+            })
+            .unwrap();
+            send(&mut protocol, event);
+            protocol.flush_cache(&sink).unwrap();
+            assert!(!sink.mailbox.assembling());
+            let replay = sink.mailbox.try_recv_admitted(true, usize::MAX).unwrap();
+            let marker = sink.mailbox.try_recv_admitted(true, usize::MAX).unwrap();
+            assert_eq!(
+                replay.prepared.unwrap().visible[0].path,
+                req.root.join("r-1-1")
+            );
+            let IndexResponse::Batch { entries, .. } = marker.response else {
+                panic!("missing probe")
+            };
+            assert_eq!(entries[1].path, path);
+            assert_eq!(entries[1].entry_kind(), None);
+            let prepared = marker.prepared.unwrap();
+            assert_eq!(prepared.visible.len(), 1022);
+            assert_eq!(prepared.visible[0].path, req.root.join("r-2-2"));
+            let rules = sink.mailbox.loaded_rules.get().unwrap();
+            assert!(rules.is_directory_parts(&path, None));
+            assert!(!rules.for_new_index().is_directory_parts(&path, None));
+            assert!(!sink.mailbox.has_payload());
+            continue;
+        }
         if matches!(end, End::StaleSend) {
             sink.latest_request_ids
                 .lock()
@@ -1697,7 +1773,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         }
         assert_eq!(progress(), (4 * 1024, 4 * 1023));
         let last = match end {
-            End::Sparse | End::StaleSend => unreachable!(),
+            End::Sparse | End::StaleSend | End::Probe | End::Excluded => unreachable!(),
             End::Superseded => {
                 sink.latest_request_ids
                     .lock()
