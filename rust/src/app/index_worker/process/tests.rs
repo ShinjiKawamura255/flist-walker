@@ -1465,7 +1465,7 @@ fn tc_235_cached_assembly_progresses_past_the_mailbox_without_gui_row_work() {
         sink.mailbox.try_recv(),
         Some(IndexResponse::Started { .. })
     ));
-    sink.mailbox.allow_assembly(50);
+    sink.mailbox.allow_assembly(50, false);
     use eframe::egui;
     let ctx = egui::Context::default();
     for _ in 0..4 {
@@ -1648,7 +1648,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
             sink.mailbox.try_recv(),
             Some(IndexResponse::Started { .. })
         ));
-        sink.mailbox.allow_assembly(50);
+        sink.mailbox.allow_assembly(50, false);
         let batch = |chunk: usize, long: bool| Event::Batch {
             entries: (0..1024)
                 .map(|n| {

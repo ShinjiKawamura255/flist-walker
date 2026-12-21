@@ -197,6 +197,21 @@ fn set_as_default_is_enabled_when_restore_tabs_config_is_disabled() {
 }
 
 #[test]
+fn tc_120_startup_window_failure_shuts_workers_down_without_saving() {
+    let settings = test_settings_scope("launch-not-attached").with_strict_cleanup();
+    let mut app = settings.app(test_root("unopened-root"), 50, String::new());
+    app.pending_window = true;
+    let path = app.persistence_ui_state_file_path().unwrap();
+    let shutdown = app.shell.worker_runtime.as_ref().unwrap().shutdown_token();
+    assert!(!path.exists());
+    let create = app.into_window_creator();
+    assert!(!shutdown.load(std::sync::atomic::Ordering::Acquire));
+    drop(create);
+    assert!(shutdown.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!path.exists(), "an uncreated window saved a session");
+}
+
+#[test]
 fn test_settings_paths_are_isolated_before_parallel_app_construction() {
     let settings = test_settings_scope("parallel-settings-path-isolation");
     let owner_root = test_root("parallel-settings-owner");

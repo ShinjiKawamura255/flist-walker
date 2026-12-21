@@ -72,6 +72,7 @@ struct MailboxState {
     terminal_notified: bool,
     cache_rows: Option<usize>,
     first_page: Option<usize>,
+    awaiting_first_poll: bool,
     assembly: Option<Box<prepared::Offer>>,
     next_sequence: u64,
     data: VecDeque<SequencedResponse>,
@@ -616,6 +617,7 @@ impl IndexResponseMailbox {
         prepared_limit: usize,
     ) -> Option<SequencedResponse> {
         let mut state = self.state.lock().ok()?;
+        state.awaiting_first_poll = false;
         let mut next_kind = None;
         let mut next_sequence = u64::MAX;
         if let Some(response) = state.started.as_ref() {

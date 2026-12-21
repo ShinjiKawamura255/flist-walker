@@ -199,6 +199,7 @@ impl TabAccentColor {
 /// eframe/egui の UI フレームと各種ワーカーを結線する coordinator。
 pub struct FlistWalkerApp {
     shell: AppShellState,
+    pending_window: bool,
     settings_dialog: settings_dialog::SettingsDialogState,
     paged_preview_view: paged_preview_flow::PagedPreviewView,
     freshness_monitor: freshness::FreshnessMonitor,
@@ -233,7 +234,44 @@ impl FlistWalkerApp {
         max_depth: crate::indexer::MaxDepth,
         follow_links: bool,
     ) -> Self {
-        Self::build_from_launch(root, limit, query, root_explicit, max_depth, follow_links)
+        let mut app = Self::build_from_launch(
+            root,
+            limit,
+            query,
+            root_explicit,
+            max_depth,
+            follow_links,
+            false,
+        );
+        app.request_startup_update_check();
+        app
+    }
+
+    /// Start the initial index during native window creation. Call the
+    /// returned creator only after the native window has been configured.
+    pub fn prepare_launch(
+        root: PathBuf,
+        limit: usize,
+        query: String,
+        root_explicit: bool,
+        max_depth: crate::indexer::MaxDepth,
+        follow_links: bool,
+    ) -> impl FnOnce() -> Box<Self> {
+        let create = Self::build_from_launch(
+            root,
+            limit,
+            query,
+            root_explicit,
+            max_depth,
+            follow_links,
+            true,
+        )
+        .into_window_creator();
+        move || {
+            let mut app = create();
+            app.request_startup_update_check();
+            app
+        }
     }
 }
 
