@@ -180,6 +180,7 @@ fn resolve_ignore_dirs(
     if !patterns.has_directories() {
         return;
     }
+    let mut scratch = String::new();
     for entry in entries {
         // An untyped row has a placeholder file kind. Cached hints, on
         // the other hand, already describe the snapshot. Never promote
@@ -189,8 +190,8 @@ fn resolve_ignore_dirs(
         {
             continue;
         }
-        let path = crate::path_utils::display_path_with_mode(&entry.path, root, true);
-        if patterns.needs_kind(&path.replace('\\', "/")) {
+        let path = crate::query::ignore_relative_path(&entry.path, root, &mut scratch);
+        if patterns.needs_kind(path) {
             if canceled() {
                 break;
             }

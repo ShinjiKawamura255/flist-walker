@@ -779,7 +779,15 @@ impl Protocol {
                 for entry in entries {
                     rows.push(entry.decode()?);
                 }
-                if first && frame.shared_root.is_some() {
+                let start = first && frame.shared_root.is_some();
+                // Positive directory probes are generation-local. Deliver
+                // their original marker through the ordinary publisher
+                // before preparing the corresponding filter candidates.
+                if (start || self.assembly.is_some())
+                    && rows.iter().any(|row| row.kind.is_dir == Some(true))
+                {
+                    self.finish_assembly(sink)?;
+                } else if start {
                     if let Some(builder) = sink.filelist.get() {
                         self.assembly = Assembly::start(
                             &sink.mailbox,

@@ -64,11 +64,15 @@ impl Patterns {
         } else {
             &self.sensitive
         };
-        if !self.has_directories {
-            return set.is_match(path);
+        // Most paths miss. Only collect matching rule IDs when we
+        // actually have to distinguish directory-only patterns.
+        if !set.is_match(path) {
+            return false;
         }
-        let hits = set.matches(path);
-        hits.matched_any() && (hits.iter().any(|i| !self.directory_only[i]) || is_dir())
+        if !self.has_directories {
+            return true;
+        }
+        set.matches(path).iter().any(|i| !self.directory_only[i]) || is_dir()
     }
 
     pub(crate) fn has_directories(&self) -> bool {
@@ -85,10 +89,12 @@ impl Patterns {
     }
 
     pub(crate) fn needs_kind(&self, path: &str) -> bool {
-        self.insensitive
-            .matches(path)
-            .iter()
-            .any(|i| self.directory_only[i])
+        self.insensitive.is_match(path)
+            && self
+                .insensitive
+                .matches(path)
+                .iter()
+                .any(|i| self.directory_only[i])
     }
 }
 

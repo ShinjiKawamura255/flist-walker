@@ -63,11 +63,6 @@ impl Assembly {
         if rows < MIN_ROWS
             || entries.len() != FIRST
             || !(1..=FIRST).contains(&limit)
-            || builder
-                .rules
-                .patterns
-                .as_ref()
-                .is_some_and(|p| p.has_directories())
             || entries.iter().any(|e| e.path.as_os_str().len() > 256)
         {
             return Ok(None);
