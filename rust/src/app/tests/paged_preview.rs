@@ -2221,6 +2221,72 @@ fn result_refresh_keeps_pending_more_and_reloads_metadata_only_changes() {
 }
 
 #[test]
+fn tc_151_filelist_advance_count_revalidates_loaded_pages_at_completion() {
+    let settings = super::support::TestSettingsScope::new("preview-filelist-count");
+    let root = test_root("preview-filelist-count");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("sample.txt");
+    for deleted in [false, true] {
+        fs::write(&path, "original\n".repeat(900)).unwrap();
+        let mut app = settings.app(root.clone(), 1, String::new());
+        reset_index_request_state_for_test(&mut app);
+        app.shell.ui.show_preview = true;
+        app.shell.ui.ignore_list_enabled = false;
+        app.shell.runtime.include_files = true;
+        app.shell.runtime.include_dirs = true;
+        app.shell.indexing.pending_request_id = Some(7001);
+        app.shell.indexing.in_progress = true;
+        let source = IndexSource::FileList(root.join("FileList.txt"));
+        app.shell.indexing.build.index.source = source.clone();
+        app.set_entry_kind(&path, EntryKind::file());
+        let append = |app: &mut FlistWalkerApp, path| {
+            app.queue_index_batch(
+                7001,
+                vec![IndexEntry {
+                    path,
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                }],
+            );
+            assert!(app.drain_queued_index_entries(7001, 1));
+            app.apply_incremental_empty_query_results();
+        };
+        append(&mut app, path.clone());
+        settle_preview(&mut app);
+        app.request_paged_preview_more();
+        settle_preview(&mut app);
+        let before = app.paged_preview_for_current().unwrap().clone();
+        assert_eq!(before.line_count(), 600);
+        if deleted {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, "changed\n").unwrap();
+        }
+        append(&mut app, root.join("later.txt"));
+        assert_eq!(app.shell.runtime.total_match_count, 2);
+        assert!(!app.shell.worker_bus.preview.in_progress);
+        assert!(Arc::ptr_eq(
+            app.paged_preview_for_current().unwrap(),
+            &before
+        ));
+        app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+            request_id: 7001,
+            source,
+        });
+        app.shell.indexing.in_progress = false;
+        assert!(app.try_finish_active_index_after_pending_drain());
+        settle_preview(&mut app);
+        if deleted {
+            assert!(app.paged_preview_for_current().is_none());
+            assert!(app.shell.runtime.preview.contains("file not found"));
+        } else {
+            assert_eq!(app.paged_preview_for_current().unwrap().body(), "changed\n");
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn index_completion_revalidation_reflects_real_changes_and_disappearance() {
     let settings = super::support::TestSettingsScope::new("preview-terminal-changes");
     let root = test_root("preview-terminal-changes");
