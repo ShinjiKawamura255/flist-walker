@@ -1545,6 +1545,7 @@ fn tc_235_cached_assembly_progresses_past_the_mailbox_without_gui_row_work() {
 #[test]
 fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
+    #[derive(Clone, Copy)]
     enum End {
         Excluded,
         Probe,
@@ -1557,7 +1558,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     }
     // Each pass must acquire the single helper again, including after an
     // aborted request with two batches outstanding.
-    for end in [
+    for (end, binary) in [
         End::Excluded,
         End::Probe,
         End::Sparse,
@@ -1566,7 +1567,10 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         End::Failed,
         End::LongPath,
         End::Demoted,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|end| [(end, false), (end, true)])
+    {
         let mut req = request(3);
         req.use_filelist = true;
         let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
@@ -1595,6 +1599,28 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         let mut protocol = Protocol::new();
         let mut seq = 0;
         let mut send = |protocol: &mut Protocol, event| {
+            if binary {
+                if let Event::Batch { entries } = event {
+                    let rows = entries
+                        .into_iter()
+                        .map(|e| e.decode().unwrap())
+                        .collect::<Vec<_>>();
+                    let mut writer = ChildWriter::new(Vec::new(), req.request_id, req.tab_id);
+                    writer.sequence = seq;
+                    assert!(writer.try_write_cached_prefix(&rows, &req.root).unwrap());
+                    seq = writer.sequence;
+                    let mut decoder = Decoder::default();
+                    decoder.pack_cache = protocol.wants_packed_rows();
+                    decoder
+                        .consume(
+                            &writer.output,
+                            || true,
+                            |frame| protocol.accept(frame, &req, &sink),
+                        )
+                        .unwrap();
+                    return;
+                }
+            }
             let root = matches!(event, Event::Batch { .. })
                 .then(|| req.root.as_os_str().as_encoded_bytes().to_vec());
             let frame = Frame {
@@ -1707,6 +1733,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
             continue;
         }
         assert_eq!(progress(), (1024, 1023));
+        assert!(protocol.wants_packed_rows());
         // Read ahead, but do not count an in-flight frame as visible.
         send(&mut protocol, batch(1, false));
         assert_eq!(progress(), (1024, 1023));

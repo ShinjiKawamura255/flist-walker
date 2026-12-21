@@ -116,6 +116,22 @@ pub struct Entry {
     pub kind: Option<EntryKind>,
 }
 
+// Searching a GUI frame only needs the borrowed spelling and kind.
+// Public CLI/TUI rows keep their owned PathBuf.
+pub(crate) trait EntryView {
+    fn path(&self) -> &Path;
+    fn kind(&self) -> Option<EntryKind>;
+}
+
+impl EntryView for Entry {
+    fn path(&self) -> &Path {
+        self.path()
+    }
+    fn kind(&self) -> Option<EntryKind> {
+        self.kind
+    }
+}
+
 impl Entry {
     pub fn new(path: PathBuf, kind: Option<EntryKind>) -> Self {
         Self { path, kind }
@@ -137,6 +153,7 @@ impl Entry {
         &self.path
     }
 
+    #[cfg(test)]
     pub(crate) fn matches_filelist_filter(&self, files: bool, dirs: bool) -> bool {
         Self::kind_matches_filelist_filter(self.kind, files, dirs)
     }
@@ -154,7 +171,15 @@ impl Entry {
     }
 
     pub fn is_visible_for_flags(&self, include_files: bool, include_dirs: bool) -> bool {
-        match self.kind {
+        Self::kind_visible_for_flags(self.kind, include_files, include_dirs)
+    }
+
+    pub(crate) fn kind_visible_for_flags(
+        kind: Option<EntryKind>,
+        include_files: bool,
+        include_dirs: bool,
+    ) -> bool {
+        match kind {
             Some(kind) => kind.is_visible_for_flags(include_files, include_dirs),
             None => include_files && include_dirs,
         }

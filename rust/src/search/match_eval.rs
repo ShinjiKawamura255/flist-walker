@@ -1,5 +1,5 @@
 use super::SearchCandidateScore;
-use crate::entry::Entry;
+use crate::entry::EntryView;
 use crate::query::{CompiledQuery, QueryOptions};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use std::path::Path;
@@ -48,7 +48,7 @@ pub(super) fn evaluate_candidate(
 }
 
 pub(super) fn evaluate_entry_candidate(
-    entry: &Entry,
+    entry: &impl EntryView,
     index: usize,
     ordinal: usize,
     compiled: &CompiledQuery,
@@ -67,7 +67,7 @@ pub(super) fn evaluate_entry_candidate(
 }
 
 fn evaluate_entry_candidate_with_kind_resolver<F>(
-    entry: &Entry,
+    entry: &impl EntryView,
     index: usize,
     ordinal: usize,
     compiled: &CompiledQuery,
@@ -82,7 +82,7 @@ where
         entry.path(),
         ctx.root,
         ctx.prefer_relative,
-        entry.kind.and_then(|kind| kind.is_dir),
+        entry.kind().and_then(|kind| kind.is_dir),
         matcher,
         resolve_is_dir,
     )?;

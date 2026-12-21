@@ -1286,7 +1286,7 @@ fn tc_207_deferred_root_is_a_barrier_for_refresh_close_and_restore() {
     app.shell.indexing.request_tabs.clear();
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![old.clone()]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![old.clone()]);
-    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.to_path_buf(), 0.0)];
     app.shell
         .indexing
         .set_lifecycle_for_test(TabResourceLifecycle::Ready);

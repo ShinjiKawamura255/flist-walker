@@ -74,11 +74,11 @@ impl WalkSnapshot {
         });
         self.kinds.truncate(j);
     }
-    pub(crate) fn rows(&self) -> impl Iterator<Item = (&PathBuf, u8)> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&Path, u8)> {
         self.paths
             .iter()
             .enumerate()
-            .map(|(i, p)| (p, self.kinds.get(i).copied().unwrap_or_default()))
+            .map(|(i, p)| (p.as_path(), self.kinds.get(i).copied().unwrap_or_default()))
     }
 }
 impl std::ops::Deref for WalkSnapshot {

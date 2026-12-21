@@ -329,7 +329,7 @@ fn tc_204_refresh_failure_keeps_last_good_snapshot_and_sets_explicit_lifecycle()
     app.shell.indexing.rx = response_rx;
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![kept.clone()]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![kept.clone()]);
-    app.shell.runtime.committed_for_test_mut().results = vec![(kept.path.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().results = vec![(kept.path.to_path_buf(), 0.0)];
     app.shell
         .indexing
         .set_lifecycle_for_test(TabResourceLifecycle::Ready);
@@ -380,7 +380,7 @@ fn tc_207_terminal_commit_waits_when_reclaimer_is_full() {
     app.shell.indexing.rx = response_rx;
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![old.clone()]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![old.clone()]);
-    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.to_path_buf(), 0.0)];
     app.shell.indexing.build.index.entries = vec![new.clone()];
     app.shell.indexing.pending_request_id = Some(207);
     app.shell.indexing.in_progress = true;
@@ -411,7 +411,10 @@ fn tc_207_terminal_commit_waits_when_reclaimer_is_full() {
         app.shell.runtime.all_entries.as_ref(),
         std::slice::from_ref(&old)
     );
-    assert_eq!(app.shell.runtime.results, vec![(old.path.clone(), 0.0)]);
+    assert_eq!(
+        app.shell.runtime.results,
+        vec![(old.path.to_path_buf(), 0.0)]
+    );
     assert!(app
         .status_line_text()
         .contains("Waiting for background tab resource reclamation"));
@@ -724,7 +727,7 @@ fn tc_207_terminal_root_close_is_atomic_and_restore_starts_one_target_request() 
     app.shell.indexing.request_tabs.clear();
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![old.clone()]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![old.clone()]);
-    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.to_path_buf(), 0.0)];
     app.shell.indexing.build.index.entries = vec![new];
     app.shell
         .indexing
@@ -796,7 +799,7 @@ fn tc_207_terminal_root_close_rolls_back_when_history_preflight_consumes_last_sl
     let new = file_entry(root_a.join("new.txt"));
     app.shell.runtime.committed_for_test_mut().all_entries = Arc::new(vec![old.clone()]);
     app.shell.runtime.committed_for_test_mut().entries = Arc::new(vec![old.clone()]);
-    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.clone(), 0.0)];
+    app.shell.runtime.committed_for_test_mut().results = vec![(old.path.to_path_buf(), 0.0)];
     app.shell.indexing.build.index.entries = vec![new];
     app.shell
         .indexing

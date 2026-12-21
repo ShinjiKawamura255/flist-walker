@@ -337,7 +337,7 @@ impl PendingBackgroundIndexFinalize {
                         return;
                     }
                     let entry = &self.completed_entries[paths.len()];
-                    paths.push(entry.path.clone(), entry.kind);
+                    paths.push(entry.path.to_path_buf(), entry.kind);
                     processed += 1;
                 }
             }
@@ -351,7 +351,7 @@ impl PendingBackgroundIndexFinalize {
             if let Some(entry) = next {
                 if self.filtered_entries.is_none() {
                     if let Some(paths) = self.filelist_paths.as_mut() {
-                        paths.push(entry.path.clone(), entry.kind);
+                        paths.push(entry.path.to_path_buf(), entry.kind);
                     }
                 }
                 if matches!(self.source, IndexSource::FileList(_)) {
@@ -377,8 +377,10 @@ impl PendingBackgroundIndexFinalize {
         {
             let entry = &self.completed_entries[self.kind_cursor];
             if entry.kind.is_none() {
-                self.unresolved_kind_paths_set.insert(entry.path.clone());
-                self.unresolved_kind_paths.push_back(entry.path.clone());
+                self.unresolved_kind_paths_set
+                    .insert(entry.path.to_path_buf());
+                self.unresolved_kind_paths
+                    .push_back(entry.path.to_path_buf());
             }
             self.kind_cursor = self.kind_cursor.saturating_add(1);
             processed = processed.saturating_add(1);
@@ -410,7 +412,7 @@ impl PendingBackgroundIndexFinalize {
             };
             if !ignored && visible {
                 if let Some(paths) = self.filelist_paths.as_mut() {
-                    paths.push(entry.path.clone(), entry.kind);
+                    paths.push(entry.path.to_path_buf(), entry.kind);
                 }
                 if let Some(filtered_entries) = self.filtered_entries.as_mut() {
                     filtered_entries.push(entry.clone());

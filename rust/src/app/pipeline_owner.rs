@@ -313,7 +313,7 @@ impl<'a> PipelineOwner<'a> {
                 .entries
                 .iter()
                 .take(self.app.shell.runtime.limit)
-                .map(|entry| (entry.path.clone(), 0.0))
+                .map(|entry| (entry.path.to_path_buf(), 0.0))
                 .collect();
             let count = self.app.shell.runtime.entries.len();
             self.app.shell.runtime.set_total_match_count(count);

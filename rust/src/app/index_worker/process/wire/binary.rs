@@ -5,7 +5,9 @@
 //! carries only the suffix. This is byte concatenation without path joins.
 use super::super::{ChildWriter, IndexEntry};
 use super::{Entry, EntryPath, Event, Frame, NativePath, NativeUnit, MAX_ENTRIES, MAX_PATH_UNITS};
+use crate::app::catalog_entry::{FrameText, PackedPath};
 use std::io::Write;
+use std::sync::Arc;
 
 pub(super) const MAGIC: &[u8; 4] = b"FWB1";
 pub(super) const UTF8_MAGIC: &[u8; 4] = b"FWB2";
@@ -41,6 +43,7 @@ impl<W: Write> ChildWriter<W> {
             };
             let len = match &path {
                 EntryPath::Native(native) => native.0.len() * size_of::<NativeUnit>(),
+                EntryPath::Packed(_) => return Err(()),
                 EntryPath::Utf8(text) => text.len(),
             };
             if count == MAX_ENTRIES || data.len() + RECORD + len > HEADER + MAX_DATA {
@@ -58,6 +61,7 @@ impl<W: Write> ChildWriter<W> {
                     #[cfg(windows)]
                     data.extend(native.0.into_iter().flat_map(u16::to_le_bytes));
                 }
+                EntryPath::Packed(_) => return Err(()),
                 EntryPath::Utf8(text) => data.extend_from_slice(text.as_bytes()),
             }
             count += 1;
@@ -223,6 +227,8 @@ pub(super) enum Format {
     Native,
     Utf8,
     SharedRoot,
+    // Same FWB3 bytes, but keep all paths in one immutable buffer.
+    PackedRoot,
 }
 
 fn path_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -247,9 +253,9 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     let utf8 = match format {
         Format::Utf8 => true,
         Format::Native => false,
-        Format::SharedRoot => cfg!(windows),
+        Format::SharedRoot | Format::PackedRoot => cfg!(windows),
     };
-    let prefix = if matches!(format, Format::SharedRoot) {
+    let prefix = if matches!(format, Format::SharedRoot | Format::PackedRoot) {
         let len = u32::from_le_bytes(take(&mut data)?) as usize;
         // Bound the expanded batch before reserving any row or path storage.
         if replace
@@ -270,6 +276,26 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     } else {
         &[][..]
     };
+    // The decoder only requests packing while the bounded helper is
+    // active. A partial frame still follows the ordinary native path.
+    let packed = matches!(format, Format::PackedRoot) && count == MAX_ENTRIES;
+    let mut block = FrameText::new();
+    let mut spans = Vec::new();
+    if packed {
+        let path_bytes = data
+            .len()
+            .checked_sub(count * RECORD)
+            .ok_or("short index frame")?
+            + count * prefix.len();
+        block.reserve_exact(path_bytes);
+        spans.reserve_exact(count);
+    }
+    #[cfg(windows)]
+    let root_text = if packed {
+        std::str::from_utf8(prefix).map_err(|_| "invalid UTF-8 IPC prefix")?
+    } else {
+        ""
+    };
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let len = u32::from_le_bytes(take(&mut data)?) as usize;
@@ -284,6 +310,26 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
         }
         let (path, rest) = data.split_at(len);
         data = rest;
+        if packed {
+            if path.contains(&0) {
+                return Err("NUL in index data path".into());
+            }
+            // Both boundaries are complete native strings. The expanded
+            // frame was capped at MAX_DATA before reserving its storage.
+            let start = block.len() as u32;
+            #[cfg(windows)]
+            {
+                block.push_str(root_text);
+                block.push_str(std::str::from_utf8(path).map_err(|_| "invalid UTF-8 IPC path")?);
+            }
+            #[cfg(unix)]
+            {
+                block.extend_from_slice(prefix);
+                block.extend_from_slice(path);
+            }
+            spans.push((start..block.len() as u32, kind, kind_known));
+            continue;
+        }
         let path = if utf8 {
             if path.contains(&0) {
                 return Err("invalid UTF-8 IPC path".into());
@@ -315,6 +361,17 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     }
     if !data.is_empty() {
         return Err("trailing index data bytes".into());
+    }
+    if packed {
+        let text = Arc::new(block);
+        entries.extend(spans.into_iter().map(|(bytes, kind, kind_known)| Entry {
+            path: EntryPath::Packed(PackedPath {
+                text: Arc::clone(&text),
+                bytes,
+            }),
+            kind,
+            kind_known,
+        }));
     }
     let event = if replace {
         Event::ReplaceAll { entries }
@@ -429,6 +486,215 @@ mod tests {
             .is_err());
         assert_eq!(w.prefix_rows, n - MAX_ENTRIES);
         assert!(w.output.len() > len);
+    }
+
+    #[test]
+    fn tc_235_cached_frame_paths_share_one_allocation_only_during_assembly() {
+        let root = std::env::temp_dir().join("directory-資料");
+        let rows = (0..MAX_ENTRIES)
+            .map(|i| IndexEntry {
+                path: root.join(format!("folder//./名前-{i:05}.txt")),
+                kind: EntryKind::filelist_hint(1 + (i % 5) as u8).unwrap(),
+                kind_known: false,
+            })
+            .collect::<Vec<_>>();
+        let mut writer = ChildWriter::new(Vec::new(), 3, 5);
+        assert!(writer.try_write_cached_prefix(&rows, &root).unwrap());
+        for pack_cache in [false, true] {
+            let mut d = Decoder {
+                pack_cache,
+                ..Default::default()
+            };
+            let mut batches = Vec::new();
+            d.consume(
+                &writer.output,
+                || true,
+                |frame| {
+                    let Event::Batch { entries } = frame.event else {
+                        panic!("missing paths")
+                    };
+                    batches.push(entries);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(batches.len(), 1);
+            let entries = batches.pop().unwrap();
+            let bytes = |entry: &Entry| -> *const u8 {
+                match &entry.path {
+                    EntryPath::Native(p) => p.0.as_ptr().cast(),
+                    EntryPath::Utf8(p) => p.as_ptr(),
+                    EntryPath::Packed(p) => p.path().as_os_str().as_encoded_bytes().as_ptr(),
+                }
+            };
+            if pack_cache {
+                assert!(
+                    entries.windows(2).all(|w| bytes(&w[0])
+                        .wrapping_add(w[0].path.decoded_byte_bound())
+                        == bytes(&w[1])),
+                    "eligible frames should avoid a heap allocation for every path"
+                );
+            }
+            assert_eq!(entries.len(), rows.len());
+            for (actual, expected) in entries.into_iter().zip(&rows) {
+                let row = actual.decode().unwrap();
+                assert_eq!(row.path.as_os_str(), expected.path.as_os_str());
+                assert_eq!(row.kind, expected.kind);
+                assert!(!row.kind_known);
+            }
+        }
+    }
+
+    #[test]
+    fn tc_235_cached_frame_rejects_malformed_spans_and_preserves_native_names() {
+        let mut body = vec![0; HEADER - MAGIC.len()];
+        let count = body.len() - 2;
+        body[count..].copy_from_slice(&(MAX_ENTRIES as u16).to_le_bytes());
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(b"x/");
+        let first = body.len();
+        assert!(decode(&body, Format::PackedRoot).is_err());
+        for i in 0..MAX_ENTRIES {
+            body.extend_from_slice(&1u32.to_le_bytes());
+            body.extend_from_slice(&[if i == 0 { 0 } else { 7 }, 0, b'a']);
+        }
+        let field = first + RECORD;
+        let read = |body: &[u8]| {
+            let Event::Batch { entries } = decode(body, Format::PackedRoot)?.event else {
+                panic!("missing batch")
+            };
+            Ok::<_, String>(entries)
+        };
+        let mut entries = read(&body).unwrap().into_iter();
+        let plain = entries.next().unwrap().into_packed().unwrap();
+        let dir = entries.next().unwrap().into_packed().unwrap();
+        drop(entries);
+        assert_eq!(plain.kind, None);
+        assert_eq!(dir.kind, EntryKind::filelist_hint(2));
+        assert_eq!(plain.path(), dir.path());
+        let other = dir.clone();
+        assert_eq!(
+            other.path().as_os_str().as_encoded_bytes().as_ptr(),
+            dir.path().as_os_str().as_encoded_bytes().as_ptr()
+        );
+        drop(dir);
+        assert_eq!(other.into_path(), PathBuf::from("x/a"));
+        for (code, known) in [(1, 0), (0, 1), (6, 1), (3, 0), (5, 0), (255, 0)] {
+            body[first + 4..field].copy_from_slice(&[code, known]);
+            let entry = read(&body).unwrap().remove(0);
+            assert!(!entry.packable());
+            assert_eq!(
+                entry.decode().is_err(),
+                code == 255 || (code == 6 && known == 1)
+            );
+        }
+        body[first + 4..field].copy_from_slice(&[0, 0]);
+        body[field] = 0;
+        assert!(read(&body).is_err());
+        body[field] = 0xff;
+        #[cfg(unix)]
+        assert_eq!(
+            read(&body)
+                .unwrap()
+                .remove(0)
+                .into_packed()
+                .unwrap()
+                .path()
+                .as_os_str()
+                .as_encoded_bytes(),
+            b"x/\xff"
+        );
+        #[cfg(windows)]
+        assert!(read(&body).is_err());
+        body[field] = b'a';
+        assert!(read(&body[..body.len() - 1]).is_err());
+        body.push(b'b');
+        assert!(read(&body).is_err());
+        body.pop();
+        body[first..first + 4].copy_from_slice(&(MAX_PATH_UNITS as u32).to_le_bytes());
+        assert!(read(&body).is_err());
+    }
+
+    #[test]
+    fn tc_155_packed_cache_keeps_ranked_paths_and_kinds_after_handoff() {
+        use crate::app::index_mailbox::{
+            FileListBuilder, FileListFilter, IgnorePlan, IndexResponseMailbox,
+        };
+        use crate::search::{
+            rank_search_results_cancellable_with_cache, SearchRunOutcome, SearchSortMode,
+            SearchSortScope, SearchWork,
+        };
+        let root = std::env::temp_dir().join("cache-受信");
+        let mailbox = IndexResponseMailbox::new();
+        assert!(mailbox
+            .ignore_plan
+            .set(IgnorePlan {
+                filelist_filter: Some(FileListFilter {
+                    files: true,
+                    dirs: true,
+                    enabled: true,
+                    ignore_case: true
+                }),
+                previous: Arc::new(vec![String::from("hidden")].into()),
+                inherited: false,
+                reload: false,
+            })
+            .is_ok());
+        let builder = FileListBuilder::new(&mailbox, &root).unwrap();
+        let raw = (0..MAX_ENTRIES)
+            .map(|i| IndexEntry {
+                path: root.join(if i % 3 == 0 {
+                    "hidden"
+                } else if i % 2 == 0 {
+                    "日本語-a"
+                } else {
+                    "日本語-b"
+                }),
+                kind: EntryKind::filelist_hint(1 + (i % 5) as u8).unwrap(),
+                kind_known: false,
+            })
+            .collect::<Vec<_>>();
+        let mut writer = ChildWriter::new(Vec::new(), 3, 5);
+        assert!(writer.try_write_cached_prefix(&raw, &root).unwrap());
+        let frame = decode(&writer.output[4 + PREFIX_MAGIC.len()..], Format::PackedRoot).unwrap();
+        let Event::Batch { entries } = frame.event else {
+            panic!("missing rows")
+        };
+        let packed = entries
+            .into_iter()
+            .map(|e| e.into_packed().unwrap())
+            .collect::<Vec<_>>();
+        assert!(builder.prepare_packed(packed.clone(), || false).is_err());
+        let (batch, original) = builder.prepare_packed(packed, || true).unwrap();
+        drop(original);
+        let expected = builder.prepare(&raw, || true).unwrap().unwrap();
+        assert_eq!(batch.visible, expected.visible);
+        assert_eq!(batch.visible.len(), 682);
+        let search = |rows| {
+            let mut kinds = Vec::new();
+            let SearchRunOutcome::Completed(found, None) =
+                rank_search_results_cancellable_with_cache(
+                    &Arc::new(rows),
+                    "日本",
+                    &root,
+                    100,
+                    false,
+                    true,
+                    true,
+                    SearchWork::CachedWithKinds(&mut Default::default(), &mut kinds),
+                    SearchSortMode::NameDesc,
+                    SearchSortScope::AllMatches,
+                    &|| false,
+                    None,
+                )
+            else {
+                panic!("missing results")
+            };
+            assert_eq!(found.total_match_count, 682);
+            assert_eq!(kinds.len(), 100);
+            (found, kinds)
+        };
+        assert_eq!(search(batch.visible), search(expected.visible));
     }
 
     fn file(path: impl Into<PathBuf>) -> IndexEntry {

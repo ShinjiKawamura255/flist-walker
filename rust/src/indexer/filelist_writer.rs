@@ -215,7 +215,7 @@ impl FileListWritePlan {
     // identity and rollback data). Never re-open an edited list as a new baseline.
     pub(crate) fn use_observed_rows<'a>(
         &mut self,
-        entries: impl Iterator<Item = (&'a PathBuf, u8)>,
+        entries: impl Iterator<Item = (&'a Path, u8)>,
         cancel: &impl Fn() -> bool,
     ) -> Result<()> {
         let target = self
@@ -275,7 +275,7 @@ pub fn build_filelist_text(entries: &[PathBuf], root: &Path) -> String {
     // Keep the infallible lexical API usable with arbitrary paths. All disk
     // writes and the fallible builder check representability before publishing.
     serialize_filelist(
-        entries.iter().map(|p| (p, 0)),
+        entries.iter().map(|p| (p.as_path(), 0)),
         root,
         None,
         None,
@@ -298,7 +298,7 @@ where
     C: Fn() -> bool,
 {
     serialize_filelist(
-        entries.iter().map(|p| (p, 0)),
+        entries.iter().map(|p| (p.as_path(), 0)),
         root,
         None,
         None,
@@ -317,7 +317,7 @@ fn link_snapshot_code(path: &Path) -> u8 {
 }
 
 fn serialize_filelist<'a, 'walk: 'a>(
-    entries: impl Iterator<Item = (&'walk PathBuf, u8)>,
+    entries: impl Iterator<Item = (&'walk Path, u8)>,
     root: &Path,
     stage: Option<&Path>,
     retained: Option<RetainedRows<'a>>,
@@ -818,7 +818,7 @@ where
 {
     plan_filelist_write_cancellable_inner(
         root,
-        entries.iter().map(|p| (p, 0)),
+        entries.iter().map(|p| (p.as_path(), 0)),
         options,
         None,
         None,
@@ -864,7 +864,7 @@ pub(crate) fn plan_walked_filelist<'a>(
 ) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
     plan_walked_rows(
         root,
-        entries.into_iter().map(|p| (p, 0)),
+        entries.into_iter().map(|p| (p.as_path(), 0)),
         options,
         walked,
         &|_| true,
@@ -873,7 +873,7 @@ pub(crate) fn plan_walked_filelist<'a>(
 }
 pub(crate) fn plan_walked_rows<'a>(
     root: &Path,
-    entries: impl IntoIterator<Item = (&'a PathBuf, u8)>,
+    entries: impl IntoIterator<Item = (&'a Path, u8)>,
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
     include_retained: &dyn Fn(&Path) -> bool,
@@ -910,7 +910,7 @@ where
 {
     plan_filelist_write_cancellable_inner(
         root,
-        entries.iter().map(|p| (p, 0)),
+        entries.iter().map(|p| (p.as_path(), 0)),
         options,
         None,
         Some(exclusive_ancestor_boundary),
@@ -1045,7 +1045,7 @@ impl<'a> RetainedRows<'a> {
 
 fn plan_filelist_write_cancellable_inner<'a, C>(
     root: &Path,
-    entries: impl IntoIterator<Item = (&'a PathBuf, u8)>,
+    entries: impl IntoIterator<Item = (&'a Path, u8)>,
     options: FileListWriteOptions,
     walked: Option<&WalkedRoot>,
     exclusive_ancestor_boundary: Option<&Path>,
@@ -2131,7 +2131,7 @@ where
     }
     let plan = plan_filelist_write_cancellable_inner(
         root,
-        entries.iter().map(|p| (p, 0)),
+        entries.iter().map(|p| (p.as_path(), 0)),
         FileListWriteOptions {
             // The legacy GUI reaches this adapter only after its overwrite
             // confirmation. New CLI/TUI callers use the public option model.

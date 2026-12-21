@@ -296,6 +296,7 @@ impl ProcessPool {
                 match owner.live().output.read_for(POLL) {
                     Ok(Some([])) => eof = true,
                     Ok(Some(bytes)) => {
+                        decoder.pack_cache = protocol.wants_packed_rows();
                         decoder
                             .consume(bytes, current, |frame| protocol.accept(frame, req, sink))?;
                         continue;

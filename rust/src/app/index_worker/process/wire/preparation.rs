@@ -7,6 +7,11 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 
 type Rows = Vec<IndexEntry>;
 
+enum Work {
+    Raw(Rows),
+    Packed(Vec<crate::app::Entry>),
+}
+
 // A send precedes the oldest receive, so the two endpoints together own
 // at most two preceding frames plus the current one, even during teardown.
 const AHEAD: usize = 2;
@@ -31,17 +36,42 @@ impl Stream {
         Self { job, helper }
     }
 
+    pub(super) fn has_helper(&self) -> bool {
+        self.helper.is_some()
+    }
+
+    pub(super) fn wait_for_room(
+        &mut self,
+        count: usize,
+        sink: &MailboxResponseSink,
+    ) -> Result<bool, String> {
+        let inflight = count + self.helper.as_ref().map_or(0, |h| h.pending * MAX_ENTRIES);
+        self.job
+            .wait_for_room(inflight, || sink.request_is_current())
+            .map_err(|_| "superseded".into())
+    }
+
+    pub(super) fn append_packed(
+        &mut self,
+        entries: Vec<super::Entry>,
+        sink: &MailboxResponseSink,
+    ) -> Result<bool, String> {
+        let rows = entries
+            .into_iter()
+            .map(super::Entry::into_packed)
+            .collect::<Result<_, _>>()?;
+        self.helper
+            .as_mut()
+            .ok_or("missing FileList helper")?
+            .submit(Work::Packed(rows), &mut self.job, sink)
+    }
+
     pub(super) fn append(
         &mut self,
         rows: Rows,
         sink: &MailboxResponseSink,
     ) -> Result<Append, String> {
-        let inflight = rows.len() + self.helper.as_ref().map_or(0, |h| h.pending * MAX_ENTRIES);
-        if !self
-            .job
-            .wait_for_room(inflight, || sink.request_is_current())
-            .map_err(|_| "superseded")?
-        {
+        if !self.wait_for_room(rows.len(), sink)? {
             return Ok(Append::Unprepared(rows));
         }
         if self.job.needs_page()
@@ -58,12 +88,7 @@ impl Stream {
             if rows.iter().all(|r| {
                 r.path.as_os_str().len() <= COMPACT_PATH_LIMIT && FileListBuilder::can_prepare(r)
             }) {
-                helper.send(rows, sink)?;
-                let stop = if helper.pending > AHEAD {
-                    helper.receive(&mut self.job, sink)?
-                } else {
-                    self.job.stop_requested()
-                };
+                let stop = helper.submit(Work::Raw(rows), &mut self.job, sink)?;
                 return Ok(Append::Staged { stop });
             }
             self.flush(sink)?;
@@ -125,7 +150,7 @@ impl Stream {
 }
 
 struct Channels {
-    work: SyncSender<Rows>,
+    work: SyncSender<Work>,
     results: Receiver<(PreparedBatch, Vec<crate::app::Entry>)>,
     handle: Completion,
 }
@@ -142,7 +167,7 @@ impl Preparer {
         static RUNNING: AtomicUsize = AtomicUsize::new(0);
         let lease = Lease::acquire(&RUNNING, 1).ok()?;
         let builder = Arc::clone(sink.filelist.get()?);
-        let (work, rx) = mpsc::sync_channel::<Rows>(AHEAD);
+        let (work, rx) = mpsc::sync_channel::<Work>(AHEAD);
         let (tx, results) = mpsc::sync_channel(AHEAD);
         let latest = Arc::clone(&sink.latest_request_ids);
         let shutdown = Arc::clone(&sink.shutdown);
@@ -153,8 +178,12 @@ impl Preparer {
                 !shutdown.load(Ordering::Relaxed)
                     && latest.lock().is_ok_and(|map| map.get(&tab) == Some(&id))
             };
-            while let Ok(rows) = rx.recv() {
-                let Ok((batch, rows)) = builder.prepare_frame(rows, current) else {
+            while let Ok(work) = rx.recv() {
+                let prepared = match work {
+                    Work::Raw(rows) => builder.prepare_frame(rows, current),
+                    Work::Packed(rows) => builder.prepare_packed(rows, current),
+                };
+                let Ok((batch, rows)) = prepared else {
                     break;
                 };
                 if tx.send((batch, rows)).is_err() {
@@ -185,11 +214,20 @@ impl Preparer {
         value.ok_or_else(|| "FileList preparation stopped".into())
     }
 
-    fn send(&mut self, rows: Rows, sink: &MailboxResponseSink) -> Result<(), String> {
+    fn submit(
+        &mut self,
+        work: Work,
+        stage: &mut Assembly,
+        sink: &MailboxResponseSink,
+    ) -> Result<bool, String> {
         debug_assert!(self.pending <= AHEAD);
-        Self::current(sink, self.channels().work.send(rows).ok())?;
+        Self::current(sink, self.channels().work.send(work).ok())?;
         self.pending += 1;
-        Ok(())
+        if self.pending > AHEAD {
+            self.receive(stage, sink)
+        } else {
+            Ok(stage.stop_requested())
+        }
     }
 
     fn receive(

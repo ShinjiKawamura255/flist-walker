@@ -680,7 +680,7 @@ fn tc_151_filelist_progress_avoids_whole_index_hint_growth() {
         hints.observe(&path, row, file);
         entries.push(crate::app::Entry::new(path, Some(file)));
     }
-    let path = entries[1].path.clone();
+    let path = entries[1].path.to_path_buf();
     hints.observe(&path, entries.len(), dir);
     entries.push(crate::app::Entry::new(path.clone(), Some(dir)));
     assert_eq!(hints.len(), 100_000);

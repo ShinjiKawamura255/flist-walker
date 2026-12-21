@@ -500,7 +500,7 @@ fn tc_151_prepared_filelist_assembly_waits_for_the_reported_prefix_on_replay() {
             .try_publish(IndexResponse::Batch {
                 request_id: req.request_id,
                 entries: vec![IndexEntry {
-                    path: row.path.clone(),
+                    path: row.path.to_path_buf(),
                     kind: row.kind.unwrap(),
                     kind_known: false,
                 }],

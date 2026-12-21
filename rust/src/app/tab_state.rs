@@ -940,7 +940,7 @@ impl AppTabState {
         let base_results = entries
             .iter()
             .take(shell.shell.runtime.limit)
-            .map(|entry| (entry.path.clone(), 0.0))
+            .map(|entry| (entry.path.to_path_buf(), 0.0))
             .collect::<Vec<_>>();
         let current_row = (!base_results.is_empty()).then_some(0);
         Self {

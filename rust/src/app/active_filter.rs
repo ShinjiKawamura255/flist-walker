@@ -296,7 +296,7 @@ impl FlistWalkerApp {
             self.shell.runtime.set_total_match_count(count);
             self.refresh_status_line();
         } else {
-            let results = shown.map(|entry| (entry.path.clone(), 0.0)).collect();
+            let results = shown.map(|entry| (entry.path.to_path_buf(), 0.0)).collect();
             self.shell.indexing.build.live_results_only = true;
             self.publish_prepared_filter_results(results, count, keep_scroll);
         }
@@ -602,7 +602,7 @@ impl FlistWalkerApp {
                         pending.incremental.push(entry.clone());
                     }
                 }
-                let path = unknown.then(|| entry.path.clone());
+                let path = unknown.then(|| entry.path.to_path_buf());
                 if let Some(path) = path {
                     self.queue_kind_resolution(path);
                     unknown_count += 1;
@@ -700,7 +700,7 @@ impl FlistWalkerApp {
                 .iter()
                 .chain(&build.index.entries)
                 .take(self.shell.runtime.limit)
-                .map(|entry| (entry.path.clone(), 0.0))
+                .map(|entry| (entry.path.to_path_buf(), 0.0))
                 .collect();
             self.shell.indexing.last_search_snapshot_len = count;
             self.publish_prepared_filter_results(results, count, keep_scroll);
@@ -719,7 +719,7 @@ impl FlistWalkerApp {
                     .entries
                     .iter()
                     .take(self.shell.runtime.limit)
-                    .map(|entry| (entry.path.clone(), 0.0))
+                    .map(|entry| (entry.path.to_path_buf(), 0.0))
                     .collect();
                 let count = self.shell.runtime.entries.len();
                 self.publish_prepared_filter_results(results, count, keep_scroll);
