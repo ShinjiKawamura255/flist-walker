@@ -215,12 +215,21 @@ fn take<const N: usize>(data: &mut &[u8]) -> Result<[u8; N], String> {
     Ok(*bytes)
 }
 
-fn flag(data: &mut &[u8]) -> Result<bool, String> {
-    match take(data)? {
-        [0] => Ok(false),
-        [1] => Ok(true),
+fn flag(value: u8) -> Result<bool, String> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
         _ => Err("invalid index data flag".into()),
     }
+}
+
+fn take_record(data: &mut &[u8]) -> Result<(usize, u8, bool), String> {
+    let [a, b, c, d, kind, known] = take::<RECORD>(data)?;
+    Ok((
+        u32::from_le_bytes([a, b, c, d]) as usize,
+        kind,
+        flag(known)?,
+    ))
 }
 
 pub(super) enum Format {
@@ -242,7 +251,8 @@ fn path_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
 }
 
 pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
-    let replace = flag(&mut data)?;
+    let [replace] = take(&mut data)?;
+    let replace = flag(replace)?;
     let request_id = u64::from_le_bytes(take(&mut data)?);
     let tab_id = u64::from_le_bytes(take(&mut data)?);
     let sequence = u64::from_le_bytes(take(&mut data)?);
@@ -298,9 +308,7 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     };
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        let len = u32::from_le_bytes(take(&mut data)?) as usize;
-        let [kind] = take(&mut data)?;
-        let kind_known = flag(&mut data)?;
+        let (len, kind, kind_known) = take_record(&mut data)?;
         let unit = if utf8 { 1 } else { size_of::<NativeUnit>() };
         if !len.is_multiple_of(unit)
             || len / unit > MAX_PATH_UNITS - prefix.len()
@@ -311,9 +319,6 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
         let (path, rest) = data.split_at(len);
         data = rest;
         if packed {
-            if path.contains(&0) {
-                return Err("NUL in index data path".into());
-            }
             // Both boundaries are complete native strings. The expanded
             // frame was capped at MAX_DATA before reserving its storage.
             let start = block.len() as u32;
@@ -363,6 +368,12 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
         return Err("trailing index data bytes".into());
     }
     if packed {
+        // Check all expanded paths in one scan before publishing any
+        // range. Windows still validates each UTF-8 boundary above.
+        let bytes: &[u8] = block.as_ref();
+        if bytes.contains(&0) {
+            return Err("NUL in index data path".into());
+        }
         let text = Arc::new(block);
         entries.extend(spans.into_iter().map(|(bytes, kind, kind_known)| Entry {
             path: EntryPath::Packed(PackedPath {
@@ -546,6 +557,21 @@ mod tests {
     }
 
     #[test]
+    fn tc_235_cached_record_header_is_one_read_and_rejects_invalid_flags() {
+        let mut bytes = [0x02, 0x01, 0, 0, 6, 1, b'a'];
+        for size in 0..RECORD {
+            let mut short = &bytes[..size];
+            assert!(take_record(&mut short).is_err());
+            assert_eq!(short, &bytes[..size]);
+        }
+        let mut input = &bytes[..];
+        assert_eq!(take_record(&mut input).unwrap(), (258, 6, true));
+        assert_eq!(input, b"a");
+        bytes[RECORD - 1] = 2;
+        assert!(take_record(&mut &bytes[..]).is_err());
+    }
+
+    #[test]
     fn tc_235_cached_frame_rejects_malformed_spans_and_preserves_native_names() {
         let mut body = vec![0; HEADER - MAGIC.len()];
         let count = body.len() - 2;
@@ -589,8 +615,17 @@ mod tests {
             );
         }
         body[first + 4..field].copy_from_slice(&[0, 0]);
-        body[field] = 0;
-        assert!(read(&body).is_err());
+        // The shared block must be rejected even if only the middle
+        // or the final row has an invalid byte.
+        for offset in [
+            field,
+            field + (MAX_ENTRIES / 2) * (RECORD + 1),
+            body.len() - 1,
+        ] {
+            body[offset] = 0;
+            assert!(read(&body).is_err());
+            body[offset] = b'a';
+        }
         body[field] = 0xff;
         #[cfg(unix)]
         assert_eq!(
