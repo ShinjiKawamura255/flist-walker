@@ -565,6 +565,26 @@ impl ChildSink {
     }
 }
 impl IndexResponseSink for ChildSink {
+    fn try_flat_cache(
+        &self,
+        cache: &crate::indexer::CachedFileList,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<bool, ()> {
+        if !self.binary_entries
+            || !self.prefix_entries
+            || !self.report_cache_capacity
+            || self.patterns.get().is_some_and(|p| p.has_directories())
+        {
+            return Ok(false);
+        }
+        self.writer.lock().map_err(|_| ())?.try_write_flat_cache(
+            &self.root,
+            cache,
+            self.utf8_entries,
+            canceled,
+        )
+    }
+
     fn cache_capacity(&self, rows: usize) -> Result<(), ()> {
         if self.report_cache_capacity {
             self.writer

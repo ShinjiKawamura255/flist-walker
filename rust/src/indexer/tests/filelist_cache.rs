@@ -1589,7 +1589,10 @@ fn tc_235_flat_cache_builds_requested_paths_only_without_hierarchy() {
             FileListSelection::stream_gui_root(
                 &list,
                 &root,
-                Some(&requested),
+                Some(crate::indexer::GuiRoot {
+                    requested: &requested,
+                    try_send: &|_| Ok(false),
+                }),
                 (true, true),
                 MaxDepth::unlimited(),
                 || false,

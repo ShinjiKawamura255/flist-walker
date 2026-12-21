@@ -528,7 +528,7 @@ fn store_image(path: &Path, bytes: &[u8], cancel: &impl Fn() -> bool) -> Option<
 
 // A single compact allocation, rather than keeping an extra PathBuf for
 // every entry while streaming to the GUI. Ranges are checked UTF-8 lines.
-pub(super) struct Hit {
+pub(crate) struct Hit {
     pub(super) header: Vec<u8>,
     portable: bool,
     kinds: Vec<u8>,
@@ -538,21 +538,98 @@ pub(super) struct Hit {
     pub(super) has_child_candidate: bool,
 }
 impl Hit {
-    pub(super) fn row_count(&self) -> usize {
+    pub(crate) fn row_count(&self) -> usize {
         self.ranges.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_rows(rows: impl Iterator<Item = (String, u8)>, portable: bool) -> Self {
+        let mut text = String::new();
+        let mut kinds = Vec::new();
+        let mut ranges = Vec::new();
+        for (name, code) in rows {
+            let start = text.len() as u32;
+            text.push_str(&name);
+            ranges.push(start..text.len() as u32);
+            kinds.push(code);
+        }
+        Self {
+            header: Vec::new(),
+            portable,
+            kinds,
+            text,
+            ranges,
+            projected_total: None,
+            has_child_candidate: false,
+        }
+    }
+
+    pub(crate) fn fits_relative_limit(
+        &self,
+        limit: usize,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<bool, ()> {
+        if self.ranges.len() != self.kinds.len() {
+            return Err(());
+        }
+        for chunk in self.ranges.chunks(1024) {
+            if canceled() {
+                return Err(());
+            }
+            if chunk.iter().any(|r| r.len() > limit) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn relative(&self, r: &std::ops::Range<u32>) -> std::borrow::Cow<'_, str> {
+        let relative = &self.text[r.start as usize..r.end as usize];
+        if self.portable {
+            shared::local_spelling(relative)
+        } else {
+            std::borrow::Cow::Borrowed(relative)
+        }
+    }
+
+    pub(crate) fn relative_rows(
+        &self,
+    ) -> impl Iterator<Item = (std::borrow::Cow<'_, str>, Option<crate::entry::EntryKind>)> {
+        self.ranges.iter().zip(&self.kinds).map(|(r, &code)| {
+            (
+                self.relative(r),
+                crate::entry::EntryKind::filelist_hint(code),
+            )
+        })
     }
 
     pub(super) fn rows<'a>(
         &'a self,
         root: &'a Path,
     ) -> impl Iterator<Item = (PathBuf, Option<crate::entry::EntryKind>)> + 'a {
-        self.paths(root).zip(
-            self.kinds
+        self.rows_from(root, 0)
+    }
+
+    pub(crate) fn rows_from<'a>(
+        &'a self,
+        root: &'a Path,
+        start: usize,
+    ) -> impl Iterator<Item = (PathBuf, Option<crate::entry::EntryKind>)> + 'a {
+        self.paths_from(root, start).zip(
+            self.kinds[start..]
                 .iter()
                 .map(|&code| crate::entry::EntryKind::filelist_hint(code)),
         )
     }
+    #[cfg(test)]
     pub(super) fn paths<'a>(&'a self, root: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.paths_from(root, 0)
+    }
+    fn paths_from<'a>(
+        &'a self,
+        root: &'a Path,
+        start: usize,
+    ) -> impl Iterator<Item = PathBuf> + 'a {
         // PathBuf::push reparses a verbatim Windows root for every component.
         // Get its joined spelling once. The decoder has already rejected
         // absolute paths, prefixes, empty, dot and parent components.
@@ -562,13 +639,8 @@ impl Hit {
             .to_str()
             .and_then(|p| p.strip_suffix('x'))
             .map(str::to_owned);
-        self.ranges.iter().map(move |r| {
-            let relative = &self.text[r.start as usize..r.end as usize];
-            let relative = if self.portable {
-                shared::local_spelling(relative)
-            } else {
-                std::borrow::Cow::Borrowed(relative)
-            };
+        self.ranges[start..].iter().map(move |r| {
+            let relative = self.relative(r);
             #[cfg(windows)]
             if let Some(prefix) = &prefix {
                 let mut path = String::with_capacity(prefix.len() + relative.len());
