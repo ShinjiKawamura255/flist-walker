@@ -95,10 +95,12 @@ impl FlistWalkerApp {
         self.shell.ui.pin_revision = self.shell.ui.pin_revision.wrapping_add(1);
         self.shell.runtime.pinned_paths.clear();
         // Keep the list visible after Esc/Ctrl+G by restoring the default row selection.
+        self.shell.runtime.evicted_selected_path = None;
+        self.shell.runtime.query_state.pending_query_row = None;
         self.set_current_row(Some(0));
         self.shell.runtime.clear_preview();
         if query_changed {
-            self.invalidate_result_sort(true);
+            self.invalidate_edited_query();
             self.update_results();
         } else {
             self.apply_result_sort(false);

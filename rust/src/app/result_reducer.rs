@@ -109,7 +109,10 @@ fn clamp_tab_result_selection(tab: &mut AppTabState) {
     );
 }
 
-fn restore_tab_result_selection(tab: &mut AppTabState, response_failed: bool) {
+pub(super) fn restore_tab_result_selection(tab: &mut AppTabState, response_failed: bool) {
+    if let Some(row) = tab.query_state.pending_query_row.take() {
+        tab.result_state.committed.current_row = Some(row);
+    }
     if let Some(selected) = tab.result_state.evicted_selected_path.clone() {
         let selected_row = tab
             .result_state
@@ -182,7 +185,17 @@ pub(super) fn apply_results_with_selection_policy(
             })
             .flatten()
     });
-    let previous_row = app.shell.runtime.current_row;
+    // Reverting a previous sort during an edit still shows the old rows.
+    let previous_row = if preserve_selected_path {
+        app.shell.runtime.current_row
+    } else {
+        app.shell
+            .runtime
+            .query_state
+            .pending_query_row
+            .take()
+            .or(app.shell.runtime.current_row)
+    };
     app.shell.runtime.query_state.sort_failed = false;
     app.shell.indexing.build.live_score = None;
     app.shell.runtime.replace_results(results);
@@ -193,7 +206,7 @@ pub(super) fn apply_results_with_selection_policy(
         .max(app.shell.runtime.results.len());
     app.shell.runtime.set_total_match_count(total_match_count);
     if app.shell.runtime.results.is_empty() {
-        app.set_current_row(None);
+        app.shell.runtime.set_current_row(None);
         app.clear_paged_preview();
         app.shell.runtime.clear_preview();
         app.shell.worker_bus.preview.clear_request();
@@ -209,7 +222,9 @@ pub(super) fn apply_results_with_selection_policy(
         if evicted_selected_path.is_some() && selected_row.is_some() {
             app.shell.runtime.evicted_selected_path = None;
         }
-        app.set_current_row(selected_row.or(previous_row));
+        app.shell
+            .runtime
+            .set_current_row(selected_row.or(previous_row));
         app.refresh_preview_for_current();
         if !keep_scroll_position {
             app.request_scroll_to_current();

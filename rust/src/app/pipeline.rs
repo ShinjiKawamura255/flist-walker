@@ -158,12 +158,14 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn reload_written_filelist(&mut self) {
-        self.shell.runtime.evicted_selected_path = self
-            .shell
-            .runtime
-            .current_row
-            .and_then(|row| self.shell.runtime.results.get(row))
-            .map(|(path, _)| path.clone());
+        if self.shell.runtime.query_state.pending_query_row.is_none() {
+            self.shell.runtime.evicted_selected_path = self
+                .shell
+                .runtime
+                .current_row
+                .and_then(|row| self.shell.runtime.results.get(row))
+                .map(|(path, _)| path.clone());
+        }
         self.restart_current_index_with_mode(super::PendingIndexRefreshMode::PreserveSort);
     }
 
@@ -2499,6 +2501,8 @@ impl FlistWalkerApp {
                 }
             } else {
                 self.apply_entry_filters(true);
+                preserve_sort_failed =
+                    preserve_empty_query_sort && self.shell.runtime.query_state.sort_failed;
             }
         } else {
             let all_entries = Arc::clone(&self.shell.runtime.all_entries);
@@ -2542,41 +2546,27 @@ impl FlistWalkerApp {
             }
         }
 
-        if self.shell.runtime.query_state.query.trim().is_empty()
-            && !(reload && preserve_empty_query_sort)
-        {
-            result_reducer::clear_unrestored_evicted_selection(self);
-        }
-
-        if self.shell.runtime.query_state.query.trim().is_empty()
-            && self.shell.runtime.result_sort_mode != ResultSortMode::Score
-            && !self.shell.search.in_progress()
-            && !self.shell.worker_bus.sort.in_progress
-        {
-            // A closed-tab restore may restart interrupted index and result
-            // work together. The final index snapshot supersedes the retained
-            // snapshot, so reapply the preserved empty-query sort after the
-            // replacement index settles.
-            let sort_outcome = self.apply_result_sort(reload);
-            if reload && sort_outcome == result_reducer::ResultSortApplyOutcome::Applied {
-                result_reducer::clear_unrestored_evicted_selection(self);
-            }
-            if let Some(total_match_count) = pending_empty_query_total_match_count {
-                match sort_outcome {
-                    result_reducer::ResultSortApplyOutcome::Applied => {
-                        self.shell.runtime.set_total_match_count(total_match_count);
-                    }
-                    result_reducer::ResultSortApplyOutcome::Pending => {
-                        if self.shell.worker_bus.sort.in_progress {
-                            self.shell.worker_bus.sort.pending_total_match_count =
-                                Some(total_match_count);
-                        }
-                    }
-                    result_reducer::ResultSortApplyOutcome::Failed => {
-                        preserve_sort_failed = true;
+        // Only sort a page assembled above. A filter (including an
+        // asynchronous filter) owns its own result publication and sort.
+        if let Some(total_match_count) = pending_empty_query_total_match_count {
+            match self.apply_result_sort(reload) {
+                result_reducer::ResultSortApplyOutcome::Applied => {
+                    result_reducer::clear_unrestored_evicted_selection(self);
+                    self.shell.runtime.set_total_match_count(total_match_count);
+                }
+                result_reducer::ResultSortApplyOutcome::Pending => {
+                    if self.shell.worker_bus.sort.in_progress {
+                        self.shell.worker_bus.sort.pending_total_match_count =
+                            Some(total_match_count);
                     }
                 }
+                result_reducer::ResultSortApplyOutcome::Failed => preserve_sort_failed = true,
             }
+        } else if !preserve_empty_query_sort
+            && self.shell.runtime.query_state.query.trim().is_empty()
+            && !self.active_entry_filter_pending()
+        {
+            result_reducer::clear_unrestored_evicted_selection(self);
         }
 
         if matches!(self.shell.indexing.build.index.source, IndexSource::Walker) {

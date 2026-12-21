@@ -427,6 +427,12 @@ impl AppRuntimeState {
         self.committed.total_match_count = count;
     }
 
+    pub(super) fn begin_query_selection(&mut self) {
+        self.evicted_selected_path = None;
+        self.query_state.pending_query_row =
+            self.current_row.or(self.query_state.pending_query_row);
+    }
+
     pub(super) fn set_current_row(&mut self, row: Option<usize>) {
         self.committed.current_row = row;
     }

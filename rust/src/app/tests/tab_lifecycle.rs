@@ -2602,6 +2602,343 @@ fn restoring_closed_tab_reissues_interrupted_sort_without_reindex() {
 }
 
 #[test]
+fn tc_207_restoring_partial_selection_through_finished_respects_navigation() {
+    for navigate in [false, true] {
+        let root = test_root(&format!("tc-207-restoring-partial-{navigate}"));
+        let mut app = FlistWalkerApp::new(root.clone(), 50, "needle".into());
+        let a = root.join("needle-a");
+        let b = root.join("needle-b");
+        let z = root.join("needle-z");
+        let (tx, rx) = mpsc::channel();
+        app.shell.indexing.rx = rx;
+        app.shell.indexing.pending_request_id = Some(73);
+        app.shell.indexing.in_progress = true;
+        let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = search_tx;
+        let (results_tx, results_rx) = mpsc::channel();
+        app.shell.search.rx = results_rx;
+        app.shell.runtime.result_sort_mode = ResultSortMode::NameDesc;
+        app.shell.runtime.evicted_selected_path = Some(a.clone());
+        app.shell.search.set_pending_request_id(Some(90));
+        app.shell.search.set_in_progress(true);
+        let respond = |request_id, paths: &[&PathBuf]| {
+            results_tx
+                .send(SearchResponse {
+                    request_id,
+                    results: paths.iter().map(|p| ((*p).clone(), 1.0)).collect(),
+                    total_match_count: paths.len(),
+                    sort_mode: ResultSortMode::NameDesc,
+                    sort_scope: ResultSortScope::ShownResults,
+                    error: None,
+                })
+                .unwrap();
+        };
+        respond(90, &[&b, &z]);
+        app.poll_search_response();
+        assert_eq!(app.shell.runtime.current_row, Some(0));
+        assert_eq!(app.shell.runtime.evicted_selected_path.as_ref(), Some(&a));
+        if navigate {
+            app.move_row(1);
+        }
+        let expected = if navigate { &b } else { &a };
+        app.shell.indexing.build.index.entries = vec![
+            file_entry(a.clone()),
+            file_entry(b.clone()),
+            file_entry(z.clone()),
+        ];
+        tx.send(IndexResponse::Finished {
+            request_id: 73,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+        app.poll_index_response();
+        let search = search_rx.try_recv().unwrap();
+        respond(search.request_id, &[&a, &b, &z]);
+        app.poll_search_response();
+        let row = app.shell.runtime.current_row.unwrap();
+        assert_eq!(
+            &app.shell.runtime.results[row].0, expected,
+            "navigation={navigate}"
+        );
+        assert!(app.shell.runtime.evicted_selected_path.is_none());
+    }
+}
+
+#[test]
+fn tc_207_restoring_background_partial_row_keeps_unresolved_selection() {
+    let root = test_root("tc-207-background-partial-unresolved");
+    let app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    for evict in [false, true] {
+        let mut tab = app.capture_active_tab_state(91);
+        tab.result_state.committed.results = vec![(root.join("partial"), 1.0)];
+        tab.result_state.committed.current_row = Some(0);
+        let expected = root.join("selected");
+        tab.result_state.evicted_selected_path = Some(expected.clone());
+        if evict {
+            drop(tab.take_heavy_resources());
+        } else {
+            drop(tab.take_committed_resources());
+        }
+        assert_eq!(
+            tab.result_state.evicted_selected_path.as_ref(),
+            Some(&expected)
+        );
+    }
+}
+
+#[test]
+fn tc_207_restoring_selection_is_superseded_by_editing_the_query_during_reindex() {
+    let root = test_root("tc-207-restoring-selection-edited");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, "old".into());
+    let saved = root.join("old-new");
+    let first = root.join("new");
+    app.shell.runtime.evicted_selected_path = Some(saved.clone());
+    app.shell.indexing.in_progress = true;
+    app.shell.runtime.query_state.query = "new".into();
+    app.mark_query_edited();
+    app.replace_results_snapshot(vec![(first, 2.0), (saved, 1.0)], false);
+    assert_eq!(app.shell.runtime.current_row, Some(0));
+    assert!(app.shell.runtime.evicted_selected_path.is_none());
+}
+
+#[test]
+fn tc_207_restoring_selection_does_not_recapture_an_old_query_before_the_final_reply() {
+    for row in [0, 1] {
+        let root = test_root(&format!("tc-207-edit-before-finish-{row}"));
+        let mut app = FlistWalkerApp::new(root.clone(), 50, "old".into());
+        let a = root.join("old-new-a");
+        let b = root.join("old-new-b");
+        app.replace_results_snapshot(vec![(a.clone(), 2.0), (b.clone(), 1.0)], false);
+        app.set_current_row(Some(row));
+        app.shell.runtime.evicted_selected_path = Some(root.join("old-missing"));
+        let (tx, rx) = mpsc::channel();
+        app.shell.indexing.rx = rx;
+        app.shell.indexing.pending_request_id = Some(70);
+        app.shell.indexing.in_progress = true;
+        app.shell.indexing.build.index.entries = vec![file_entry(a.clone()), file_entry(b.clone())];
+        let (st, sr) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = st;
+        let (rt, rr) = mpsc::channel();
+        app.shell.search.rx = rr;
+        app.shell.runtime.query_state.query = "new".into();
+        app.mark_query_edited();
+        app.update_results();
+        // Release the borrowed prefix, with its response still in flight.
+        drop(sr.try_recv().unwrap());
+        tx.send(IndexResponse::Finished {
+            request_id: 70,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+        app.poll_index_response();
+        assert!(app.shell.indexing.pending_request_id.is_none());
+        let request = sr.try_recv().unwrap();
+        assert_eq!(request.query, "new");
+        rt.send(SearchResponse {
+            request_id: request.request_id,
+            results: vec![(b.clone(), 3.0), (a.clone(), 0.5)],
+            total_match_count: 2,
+            sort_mode: ResultSortMode::Score,
+            sort_scope: ResultSortScope::ShownResults,
+            error: None,
+        })
+        .unwrap();
+        app.poll_search_response();
+        assert_eq!(app.shell.runtime.results[0].0, b);
+        assert_eq!(app.shell.runtime.current_row, Some(row));
+        assert!(app.shell.runtime.evicted_selected_path.is_none());
+        let mut tab = app.capture_active_tab_state(91);
+        drop(tab.take_heavy_resources());
+        assert_eq!(
+            tab.result_state.evicted_selected_path.as_ref(),
+            Some(&app.shell.runtime.results[row].0)
+        );
+    }
+}
+
+#[test]
+fn tc_207_restoring_selection_ignores_navigation_that_cannot_move() {
+    let root = test_root("tc-207-restore-top");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    app.replace_results_snapshot(vec![(root.join("first"), 1.0)], false);
+    let saved = root.join("missing");
+    app.shell.runtime.evicted_selected_path = Some(saved.clone());
+    app.shell.indexing.in_progress = true;
+    app.move_row(-1);
+    assert_eq!(
+        app.shell.runtime.evicted_selected_path.as_ref(),
+        Some(&saved)
+    );
+    app.clear_query_and_selection();
+    app.replace_results_snapshot(vec![(root.join("first"), 1.0), (saved, 1.0)], false);
+    assert_eq!(app.shell.runtime.current_row, Some(0));
+    assert!(app.shell.runtime.evicted_selected_path.is_none());
+}
+
+#[test]
+fn tc_207_restoring_selection_waits_for_terminal_filelist_filter() {
+    for mode in [ResultSortMode::NameDesc, ResultSortMode::Score] {
+        for hit in [true, false] {
+            let root = test_root(&format!("tc-207-final-filter-{mode:?}-{hit}"));
+            let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+            app.shell.runtime.use_filelist = true;
+            app.shell.runtime.include_dirs = false;
+            app.shell.ui.ignore_list_enabled = true;
+            app.shell.runtime.ignore_list_terms = Arc::new(vec!["hidden".into()].into());
+            app.shell.runtime.result_sort_mode = mode;
+            let saved = if hit {
+                root.join("file-0021")
+            } else {
+                root.join("hidden")
+            };
+            app.shell.runtime.evicted_selected_path = Some(saved.clone());
+            let (tx, rx) = mpsc::channel();
+            app.shell.indexing.rx = rx;
+            app.shell.indexing.pending_request_id = Some(73);
+            app.shell.indexing.in_progress = true;
+            app.shell.indexing.build.index.entries =
+                std::iter::once(file_entry(root.join("hidden")))
+                    .chain((0..1024).map(|i| file_entry(root.join(format!("file-{i:04}")))))
+                    .collect();
+            app.mark_incremental_entry_filter_current();
+            tx.send(IndexResponse::Finished {
+                request_id: 73,
+                source: IndexSource::FileList(root.join("FileList.txt")),
+            })
+            .unwrap();
+            app.poll_index_response();
+            assert!(app.shell.runtime.include_dirs);
+            assert!(app.active_entry_filter_pending());
+            assert_eq!(
+                app.shell.runtime.evicted_selected_path.as_ref(),
+                Some(&saved)
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.active_entry_filter_pending() {
+                assert!(Instant::now() < deadline);
+                app.poll_active_entry_filter();
+                std::thread::yield_now();
+            }
+            assert_eq!(app.shell.runtime.total_match_count, 1024);
+            assert_eq!(app.shell.runtime.results.len(), 50);
+            let row = app.shell.runtime.current_row.unwrap();
+            if hit {
+                assert_eq!(app.shell.runtime.results[row].0, saved);
+            } else {
+                assert_eq!(row, 0);
+            }
+            assert!(app.shell.runtime.evicted_selected_path.is_none());
+        }
+    }
+}
+
+#[test]
+fn tc_207_restoring_evicted_results_keeps_completed_sort_through_reindex() {
+    for closed in [false, true] {
+        for (query, scope) in [
+            ("", ResultSortScope::ShownResults),
+            ("", ResultSortScope::AllMatches),
+            ("needle", ResultSortScope::ShownResults),
+            ("needle", ResultSortScope::AllMatches),
+        ] {
+            let root = test_root(&format!("tc-207-keep-sort-{closed}-{scope:?}-{query}"));
+            fs::create_dir_all(&root).unwrap();
+            let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+            reset_index_request_state_for_test(&mut app);
+            app.shell
+                .indexing
+                .apply_resource_transition(crate::app::tab_state::TabResourceTransition::Success);
+            app.create_new_tab();
+            reset_index_request_state_for_test(&mut app);
+            app.shell
+                .indexing
+                .apply_resource_transition(crate::app::tab_state::TabResourceTransition::Success);
+            let (index_tx, index_rx) = bounded_request_channel::<IndexRequest>(2);
+            app.shell.indexing.tx = index_tx;
+            let (response_tx, response_rx) = mpsc::channel();
+            app.shell.indexing.rx = response_rx;
+            let (search_tx, search_rx) = mpsc::channel::<SearchRequest>();
+            app.shell.search.tx = search_tx;
+            let (results_tx, results_rx) = mpsc::channel();
+            app.shell.search.rx = results_rx;
+            app.shell.runtime.query_state.query = query.into();
+            app.shell.runtime.result_sort_mode = ResultSortMode::NameDesc;
+            app.shell.runtime.result_sort_scope = scope;
+            app.shell.runtime.committed_for_test_mut().results =
+                vec![(root.join("needle-a.txt"), 1.0)];
+            app.shell.runtime.committed_for_test_mut().current_row = Some(0);
+            let old_id = app.current_tab_id().unwrap();
+
+            if closed {
+                app.close_active_tab();
+                let mut record = app.shell.tabs.pop_closed_tab().unwrap();
+                assert!(!record.search_refresh_pending && !record.sort_refresh_pending);
+                drop(record.tab.take_heavy_resources());
+                app.shell.tabs.push_closed_tab(record);
+                app.restore_recently_closed_tab();
+            } else {
+                app.switch_to_tab_index(0);
+                drop(app.shell.tabs.get_mut(1).unwrap().take_heavy_resources());
+                app.switch_to_tab_index(1);
+            }
+
+            let index = index_rx.try_recv().expect("one replacement generation");
+            assert_eq!(index.tab_id, app.current_tab_id().unwrap());
+            assert_eq!(old_id != index.tab_id, closed);
+            assert!(index_rx.try_recv().is_err());
+            assert_eq!(app.shell.runtime.result_sort_mode, ResultSortMode::NameDesc);
+            assert_eq!(app.shell.runtime.result_sort_scope, scope);
+            assert!(
+                search_rx.try_recv().is_err(),
+                "only committed sort intent remains"
+            );
+            let a = root.join("needle-a.txt");
+            let z = root.join("needle-z.txt");
+            app.shell.indexing.build.index.entries =
+                vec![file_entry(a.clone()), file_entry(z.clone())];
+            response_tx
+                .send(IndexResponse::Finished {
+                    request_id: index.request_id,
+                    source: IndexSource::Walker,
+                })
+                .unwrap();
+            app.poll_index_response();
+            if !query.is_empty() || scope == ResultSortScope::AllMatches {
+                let search = search_rx.try_recv().expect("reapply saved ordering");
+                assert_eq!(search.query, query);
+                assert_eq!(search.sort_mode, ResultSortMode::NameDesc);
+                assert_eq!(search.sort_scope, scope);
+                let mut results = vec![(a.clone(), 1.0), (z.clone(), 1.0)];
+                if scope == ResultSortScope::AllMatches {
+                    results.reverse();
+                }
+                results_tx
+                    .send(SearchResponse {
+                        request_id: search.request_id,
+                        results,
+                        total_match_count: 2,
+                        sort_mode: search.sort_mode,
+                        sort_scope: scope,
+                        error: None,
+                    })
+                    .unwrap();
+                app.poll_search_response();
+            }
+            assert_eq!(app.shell.runtime.results[0].0, z);
+            assert_eq!(app.shell.runtime.results[1].0, a);
+            assert_eq!(
+                app.shell.runtime.current_row,
+                Some(1),
+                "{closed} {scope:?} {query}"
+            );
+            assert!(app.shell.runtime.evicted_selected_path.is_none());
+            assert!(search_rx.try_recv().is_err());
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[test]
 fn restoring_closed_tab_reissues_empty_all_matches_sort_after_index_restart() {
     let root = test_root("closed-tab-index-all-matches-sort");
     fs::create_dir_all(&root).expect("create root");

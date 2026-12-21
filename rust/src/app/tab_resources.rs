@@ -759,13 +759,11 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn take_active_committed_resources(&mut self) -> RetiredActiveResources {
-        self.shell.runtime.evicted_selected_path = self
-            .shell
-            .runtime
-            .current_row
-            .and_then(|row| self.shell.runtime.results.get(row))
-            .map(|(path, _)| path.clone())
-            .or_else(|| self.shell.runtime.evicted_selected_path.clone());
+        if self.shell.runtime.evicted_selected_path.is_none()
+            && self.shell.runtime.query_state.pending_query_row.is_none()
+        {
+            self.shell.runtime.evicted_selected_path = self.shell.runtime.selected_result_path();
+        }
         RetiredActiveResources {
             previous_build: self
                 .shell
@@ -787,6 +785,16 @@ impl FlistWalkerApp {
     }
 }
 
+impl TabCommittedPayload {
+    // A partial page can have a provisional cursor while the saved
+    // path is still missing. Only explicit navigation supersedes it.
+    fn selected_result_path(&self) -> Option<PathBuf> {
+        self.current_row
+            .and_then(|row| self.results.get(row))
+            .map(|(path, _)| path.clone())
+    }
+}
+
 impl AppTabState {
     pub(super) fn take_index_build_resources(&mut self) -> RetiredIndexBuildResources {
         RetiredIndexBuildResources {
@@ -802,13 +810,12 @@ impl AppTabState {
     }
 
     pub(super) fn take_committed_resources(&mut self) -> RetiredActiveResources {
-        self.result_state.evicted_selected_path = self
-            .result_state
-            .committed
-            .current_row
-            .and_then(|row| self.result_state.committed.results.get(row))
-            .map(|(path, _)| path.clone())
-            .or_else(|| self.result_state.evicted_selected_path.clone());
+        if self.result_state.evicted_selected_path.is_none()
+            && self.query_state.pending_query_row.is_none()
+        {
+            self.result_state.evicted_selected_path =
+                self.result_state.committed.selected_result_path();
+        }
         self.index_state
             .apply_resource_transition(TabResourceTransition::SnapshotRemoved);
         RetiredActiveResources {
@@ -840,13 +847,12 @@ impl AppTabState {
     }
 
     pub(super) fn take_heavy_resources(&mut self) -> RetiredTabResources {
-        self.result_state.evicted_selected_path = self
-            .result_state
-            .committed
-            .current_row
-            .and_then(|row| self.result_state.committed.results.get(row))
-            .map(|(path, _)| path.clone())
-            .or_else(|| self.result_state.evicted_selected_path.clone());
+        if self.result_state.evicted_selected_path.is_none()
+            && self.query_state.pending_query_row.is_none()
+        {
+            self.result_state.evicted_selected_path =
+                self.result_state.committed.selected_result_path();
+        }
         let resources = RetiredTabResources {
             #[cfg(test)]
             _drop_probe: ReclaimDropProbe::capture(),
