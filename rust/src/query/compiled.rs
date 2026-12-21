@@ -260,6 +260,7 @@ pub struct CompiledQuery {
     include_literal_bonus_terms: Vec<ScopedAlternativeSet>,
     include_exact_bonus_terms: Vec<(QueryField, LiteralPattern)>,
     score_query: String,
+    required_ascii: Option<u8>,
     ignore_case: bool,
     rank_projection: RankProjection,
     preserve_regex_case: bool,
@@ -537,7 +538,29 @@ impl CompiledQuery {
             }
         }
 
+        // A literal must match in full or as a subsequence. A single
+        // alternative is mandatory even if other terms use OR or regex.
+        let required_ascii = include_terms
+            .iter()
+            .filter_map(|term| {
+                let IncludeMatcher::Alternatives(items) = &term.matcher else {
+                    return None;
+                };
+                let [one] = items.as_slice() else {
+                    return None;
+                };
+                Some(&one.literal)
+            })
+            .chain(exact_terms.iter().filter_map(|term| {
+                let [one] = term.set.alternatives.as_slice() else {
+                    return None;
+                };
+                Some(one)
+            }))
+            .find_map(|literal| literal.core.bytes().find(u8::is_ascii_alphanumeric));
+
         Ok(Self {
+            required_ascii,
             exact_terms,
             exclude_terms,
             fold_kana: fold_kana_enabled,
@@ -699,6 +722,18 @@ impl CompiledQuery {
         resolve_is_dir: impl FnOnce() -> bool,
     ) -> Option<f64> {
         if self.rank_projection == RankProjection::NameAndFull {
+            // Relative paths, namespace removal, lossy display and kana
+            // composition cannot introduce an ASCII letter or digit.
+            if let Some(byte) = self.required_ascii {
+                let raw = path.as_os_str().as_encoded_bytes();
+                if !(raw.contains(&byte)
+                    || (self.ignore_case
+                        && byte.is_ascii_lowercase()
+                        && raw.contains(&byte.to_ascii_uppercase())))
+                {
+                    return None;
+                }
+            }
             if let Some(text) = self.borrowed_rank_text(
                 path,
                 root,
@@ -1467,6 +1502,29 @@ fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec
 
 #[cfg(test)]
 #[test]
+fn tc_155_rank_skips_display_when_a_required_character_is_missing() {
+    let matcher = SkimMatcherV2::default();
+    // A decomposed kana mark normally forces display normalization.
+    let path = Path::new("src/か\u{3099}く.txt");
+    for query in ["がQ", "name:が7", "'がQ", "abc|が Q"] {
+        let compiled = CompiledQuery::compile(
+            query,
+            QueryOptions {
+                use_regex: false,
+                ignore_case: true,
+            },
+        )
+        .unwrap();
+        let before = OWNED_DISPLAY_COUNT.get();
+        let result = compiled
+            .rank_path_with_matcher(path, None, false, None, &matcher, || panic!("no probes"));
+        assert!(result.is_none(), "{query}");
+        assert_eq!(OWNED_DISPLAY_COUNT.get(), before, "{query}");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn tc_155_rank_borrows_filelist_paths_with_the_same_scores_as_highlighting() {
     #[cfg(windows)]
     let root = Path::new(r"D:\Work\Project");
@@ -1501,7 +1559,18 @@ fn tc_155_rank_borrows_filelist_paths_with_the_same_scores_as_highlighting() {
     let matcher = SkimMatcherV2::default();
     for (query, use_regex) in [
         ("zeta", false),
+        ("Zt1", false),
+        ("01", false),
         ("'Zeta !vendor", false),
+        ("'Zeta 'Zeta", false),
+        ("'資料", false),
+        ("name:01|hidden", false),
+        ("none|が txt", false),
+        ("がT", false),
+        ("!notfound", false),
+        ("name:Zeta|.hidden", true),
+        ("none|.hidden", true),
+        (r"(?i:ZETA) txt", true),
         ("^ze|資料", false),
         ("name:TXT$", false),
         ("!Zeta", false),
