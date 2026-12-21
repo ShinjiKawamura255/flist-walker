@@ -271,10 +271,45 @@ pub(super) struct KindHints {
     count: usize,
 }
 impl KindHints {
-    // Reuse the randomized digest directly in each map. Select the shard
-    // from the middle so the map still has well distributed low/high bits.
-    fn shard(key: u64) -> usize {
-        ((key >> 32) & 0xff) as usize
+    const BASE_SHARDS: usize = 256;
+    const HINTS_PER_SHARD: usize = 3072;
+
+    // Scale the middle 16 bits into the fixed directory; preserve the low
+    // and high bits for probing. With 256 shards this selects bits 32..40.
+    fn shard(&self, key: u64) -> usize {
+        ((key >> 24) as u16 as usize * self.rows.len()) >> 16
+    }
+
+    pub(super) fn prepare_filelist_batch(
+        &mut self,
+        capacity: usize,
+        seen: usize,
+        additional: usize,
+    ) {
+        if additional == 0 {
+            return;
+        }
+        if seen == 0 && self.rows.is_empty() {
+            // Use only the initial reservation. Never repartition live keys.
+            let n = capacity
+                .min(crate::indexer::MAX_FILELIST_CACHE_ROWS)
+                .div_ceil(Self::HINTS_PER_SHARD);
+            self.rows
+                .resize_with(n.max(Self::BASE_SHARDS), Default::default);
+        }
+        let n = self.rows.len();
+        if n <= Self::BASE_SHARDS || self.count < seen - seen / 8 {
+            return;
+        }
+        // Once dense hints average 512 per shard, grow one table per 1024
+        // more keys. This avoids hundreds of resizes at the same load factor.
+        // Repeated keys don't advance the count, and never change routing.
+        let cursor = |count: usize| (count.saturating_sub(n * 512) / 1024).min(n);
+        let start = cursor(self.count);
+        let end = cursor(self.count.saturating_add(additional.min(4096)));
+        for shard in &mut self.rows[start..end] {
+            let _ = shard.try_reserve(Self::HINTS_PER_SHARD.saturating_sub(shard.len()));
+        }
     }
 
     pub(super) fn can_filter(&self) -> bool {
@@ -301,9 +336,10 @@ impl KindHints {
     pub(super) fn insert_key(&mut self, key: u64, row: usize) {
         if let Ok(i) = u32::try_from(row) {
             if self.rows.is_empty() {
-                self.rows.resize_with(256, Default::default);
+                self.rows.resize_with(Self::BASE_SHARDS, Default::default);
             }
-            if self.rows[Self::shard(key)].insert(key, i).is_none() {
+            let shard = self.shard(key);
+            if self.rows[shard].insert(key, i).is_none() {
                 self.count += 1;
             }
         }
@@ -318,7 +354,7 @@ impl KindHints {
         entries: &[crate::entry::Entry],
     ) -> Option<EntryKind> {
         let key = Self::key(path);
-        let i = *self.rows.get(Self::shard(key))?.get(&key)? as usize;
+        let i = *self.rows.get(self.shard(key))?.get(&key)? as usize;
         let entry = if i < prefix.len() {
             &prefix[i]
         } else {
@@ -351,6 +387,50 @@ impl KindHints {
     fn largest_hint_table(&self) -> usize {
         self.rows.iter().map(HashMap::len).max().unwrap_or_default()
     }
+}
+
+#[test]
+fn tc_151_filelist_progress_spreads_dense_hint_allocations_across_batches() {
+    let capacity = 2_001_202;
+    let mut hints = KindHints::default();
+    hints.prepare_filelist_batch(capacity, 0, 0);
+    assert!(hints.rows.is_empty());
+    hints.prepare_filelist_batch(capacity, 0, 1024);
+    let shards = hints.rows.len();
+    assert!(shards > 256 && capacity.div_ceil(shards) <= 3072);
+    assert!(hints.rows.iter().all(|m| m.capacity() == 0));
+    let kind = EntryKind::filelist_hint(1).unwrap();
+    let dir = EntryKind::filelist_hint(2).unwrap();
+    let entries = [
+        crate::entry::Entry::new("docs/資料".into(), Some(kind)),
+        crate::entry::Entry::new("docs/資料".into(), Some(dir)),
+    ];
+    let path = entries[0].path();
+    hints.observe(path, 0, kind);
+    hints.observe(path, 1, dir);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(
+        hints.get_split(path, &entries[..1], &entries[1..]),
+        Some(dir)
+    );
+
+    let n = shards * 512;
+    let key = KindHints::key(path);
+    for i in 1..n {
+        // Distinct from the key above and spread across the directory.
+        hints.insert_key(
+            key.wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15)),
+            i + 1,
+        );
+    }
+    let reserved = |h: &KindHints| h.rows.iter().filter(|m| m.capacity() >= 3072).count();
+    assert_eq!(reserved(&hints), 0);
+    hints.prepare_filelist_batch(capacity, n * 2, 4096);
+    assert_eq!(reserved(&hints), 0, "skip sparse hint coverage");
+    hints.prepare_filelist_batch(capacity, n + 1, 4096);
+    assert_eq!(reserved(&hints), 4, "spread growth across arrivals");
+    assert_eq!(hints.len(), n);
+    assert_eq!(hints.get(path, &entries), Some(dir));
 }
 
 #[test]
