@@ -3443,6 +3443,57 @@ fn result_repaint_background_preview_alone_preserves_fallback() {
 }
 
 #[test]
+fn tc_151_filelist_progress_waits_for_source_without_spinning_or_losing_started() {
+    for (filelist, already_started) in [(false, false), (true, false), (true, true)] {
+        let (mut app, ctx, wake) = result_repaint_fixture("index-source-wake");
+        let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+        app.shell.indexing.tx = tx;
+        app.request_index_refresh();
+        let id = rx.try_recv().unwrap().request_id;
+        let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&id].clone();
+        let source = if filelist {
+            IndexSource::FileList(app.shell.runtime.root.join("FileList.txt"))
+        } else {
+            IndexSource::Walker
+        };
+        let publish = || {
+            mailbox
+                .try_publish(IndexResponse::Started {
+                    request_id: id,
+                    source: source.clone(),
+                })
+                .unwrap()
+        };
+        if already_started {
+            publish();
+        }
+        assert!(matches!(
+            app.shell.indexing.build.index.source,
+            IndexSource::None
+        ));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            },
+            |ui| app.schedule_frame_repaint(ui.ctx()),
+        );
+        let delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        if already_started {
+            assert!(delay.is_zero());
+        } else {
+            assert_eq!(delay, Duration::from_millis(8));
+            assert!(wake.try_recv().is_err());
+            publish();
+        }
+        assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+        assert!(wake.try_recv().is_err());
+        app.poll_index_response();
+        assert_eq!(app.shell.indexing.build.index.source, source);
+    }
+}
+
+#[test]
 fn tc_151_filelist_progress_wakes_on_refill_or_ready_batch_at_120_hz() {
     let (mut app, ctx, wake) = result_repaint_fixture("filelist-progress");
     let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
