@@ -108,7 +108,7 @@ fn all_matches_sort_scope_reissues_search_request_for_non_score_sort() {
             .entries
             .iter()
             .take(2)
-            .map(|entry| (entry.path.clone(), 0.0))
+            .map(|entry| (entry.path.to_path_buf(), 0.0))
             .collect(),
         false,
     );
@@ -585,7 +585,13 @@ fn entry_kind_cache_survives_tab_state_roundtrip() {
 
 fn sort_transition_response(request: &SearchRequest) -> SearchResponse {
     let (result, error) = crate::search::rank_search_results(
-        &Arc::new(request.entries.iter().map(|e| (**e).clone()).collect()),
+        &Arc::new(
+            request
+                .entries
+                .iter()
+                .map(|e| crate::entry::Entry::new(e.path().to_path_buf(), e.kind))
+                .collect(),
+        ),
         &request.query,
         &request.root,
         request.limit,

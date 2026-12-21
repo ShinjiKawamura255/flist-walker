@@ -201,8 +201,8 @@ impl IgnoreRules {
         }
     }
 
-    pub(crate) fn is_directory(&self, entry: &crate::entry::Entry) -> bool {
-        self.is_directory_parts(entry.path(), entry.kind)
+    pub(crate) fn is_directory(&self, entry: &impl crate::entry::EntryView) -> bool {
+        self.is_directory_parts(entry.path(), entry.kind())
     }
 
     pub(crate) fn is_directory_parts(

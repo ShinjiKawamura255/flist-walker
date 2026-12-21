@@ -2170,7 +2170,10 @@ fn measured_request_for(
     })
 }
 fn actual_signature(root: &std::path::Path, entries: &[Entry]) -> String {
-    let mut p = entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+    let mut p = entries
+        .iter()
+        .map(|e| e.path.to_path_buf())
+        .collect::<Vec<_>>();
     p.sort();
     format!("{:016x}", signature(root, p.iter()))
 }
@@ -3282,11 +3285,14 @@ pub(super) fn run(
                             .iter()
                             .filter(|r| if r.is_dir { filter.dirs } else { filter.files })
                             .collect::<Vec<_>>();
-                        let paths = records.iter().map(|r| &r.path).collect::<HashSet<_>>();
+                        let paths = records
+                            .iter()
+                            .map(|r| r.path.as_path())
+                            .collect::<HashSet<_>>();
                         let actual = runtime
                             .all_entries
                             .iter()
-                            .map(|e| &e.path)
+                            .map(|e| e.path())
                             .collect::<HashSet<_>>();
                         let first = runtime
                             .all_entries
@@ -3297,7 +3303,7 @@ pub(super) fn run(
                         let freshness = runtime.freshness.as_ref();
                         let by_path = records
                             .iter()
-                            .map(|r| (&r.path, r.is_dir))
+                            .map(|r| (r.path.as_path(), r.is_dir))
                             .collect::<HashMap<_, _>>();
                         eprintln!(
                             "INDEX_PERF_FAILURE {}",
@@ -3306,7 +3312,7 @@ pub(super) fn run(
                                 "current_tab":driver.app.current_tab_id(),"latest_planned_tab":p.tab,"latest_planned_request":p.id,"active_root":runtime.root,"expected_root":roots[0].root,
                                 "freshness_root":freshness.map(|f| &f.root),"freshness_source":freshness.map(|f|format!("{:?}",f.source)),"freshness_request":freshness.map(|f|f.request_id),
                                 "all_len":runtime.all_entries.len(),"visible_len":runtime.entries.len(),"expected_all_len":records.len(),"unique_paths":actual.len(),"missing_paths":paths.difference(&actual).count(),"extra_paths":actual.difference(&paths).count(),
-                                "kind_mismatches":runtime.all_entries.iter().filter(|e| by_path.get(&e.path).is_some_and(|is_dir|e.kind.is_some_and(|k|k.is_dir!=Some(*is_dir)))).count(),
+                                "kind_mismatches":runtime.all_entries.iter().filter(|e| by_path.get(e.path()).is_some_and(|is_dir|e.kind.is_some_and(|k|k.is_dir!=Some(*is_dir)))).count(),
                                 "first_order_mismatch":first.map(|(index,(entry,record))|serde_json::json!({"index":index,"actual_relative":entry.path.strip_prefix(&roots[0].root).ok(),"expected_relative":record.path.strip_prefix(&roots[0].root).ok(),"actual_kind":format!("{:?}",entry.kind),"expected_dir":record.is_dir})),
                                 "quiet_oracle_matches":quiet_oracles.iter().map(|o|o.valid_snapshot(&runtime.all_entries,&runtime.entries)).collect::<Vec<_>>(),"input_trace":events,"transition_trace":transition_events
                             })

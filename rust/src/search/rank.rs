@@ -1,6 +1,5 @@
 use super::{IndexedScore, SearchCandidateScore};
-use crate::entry::Entry;
-use std::borrow::Borrow;
+use crate::entry::EntryView;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
@@ -60,7 +59,7 @@ pub(crate) fn filter_search_results(
 }
 
 pub(super) fn scored_indices_to_paths(
-    entries: &[impl Borrow<Entry> + Sync],
+    entries: &[impl EntryView + Sync],
     scored: &[IndexedScore],
     limit: usize,
     mut row_directories: Option<&mut Vec<Option<bool>>>,
@@ -69,11 +68,11 @@ pub(super) fn scored_indices_to_paths(
         .iter()
         .take(limit)
         .filter_map(|item| {
-            let entry = entries.get(item.index)?.borrow();
+            let entry = entries.get(item.index)?;
             if let Some(directories) = row_directories.as_mut() {
-                directories.push(entry.kind.and_then(|k| k.is_dir));
+                directories.push(entry.kind().and_then(|k| k.is_dir));
             }
-            Some((entry.path.clone(), item.score))
+            Some((entry.path().to_path_buf(), item.score))
         })
         .collect()
 }

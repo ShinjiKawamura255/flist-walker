@@ -1020,7 +1020,7 @@ impl FlistWalkerApp {
                 .entries
                 .iter()
                 .take(limit)
-                .map(|entry| (entry.path.clone(), 0.0))
+                .map(|entry| (entry.path.to_path_buf(), 0.0))
                 .collect::<Vec<_>>();
             let install_results_now = if preserve_sort {
                 tab.result_state.committed.base_results = results;
@@ -1327,7 +1327,7 @@ impl FlistWalkerApp {
                 .entries
                 .iter()
                 .take(self.shell.runtime.limit)
-                .map(|entry| (entry.path.clone(), 0.0))
+                .map(|entry| (entry.path.to_path_buf(), 0.0))
                 .collect();
             self.replace_results_snapshot(results, true);
             self.shell.runtime.set_total_match_count(total_match_count);

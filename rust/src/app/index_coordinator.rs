@@ -1053,7 +1053,7 @@ impl FlistWalkerApp {
             {
                 continue;
             }
-            let path = entry.path.clone();
+            let path = entry.path.to_path_buf();
             pending_kind_paths_set.insert(path.clone());
             pending_kind_paths.push_back(path);
         }

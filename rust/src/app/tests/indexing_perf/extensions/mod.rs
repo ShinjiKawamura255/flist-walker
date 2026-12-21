@@ -2322,7 +2322,7 @@ fn tc_229_scalar_fast_ready_corrupt_full_seed_cannot_emit_correct_sample() {
         let mut corrupt = all.clone();
         match bad {
             0 => corrupt[0] = Entry::file(fixture.root.join("foreign")),
-            1 => corrupt[0] = Entry::dir(corrupt[0].path.clone()),
+            1 => corrupt[0] = Entry::dir(corrupt[0].path.to_path_buf()),
             2 => corrupt.swap(0, 1),
             3 => {
                 corrupt.pop();

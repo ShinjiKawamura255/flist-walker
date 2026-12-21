@@ -3,11 +3,10 @@ use super::{
     match_eval::{evaluate_candidate, evaluate_entry_candidate, SearchContext},
     SearchCandidateScore, SearchScoredMatches,
 };
-use crate::entry::Entry;
+use crate::entry::EntryView;
 use crate::query::CompiledQuery;
 use fuzzy_matcher::skim::SkimMatcherV2;
 use rayon::prelude::*;
-use std::borrow::Borrow;
 use std::path::Path;
 
 pub(super) const CANCELLATION_CHECK_INTERVAL: usize = 256;
@@ -67,7 +66,7 @@ pub(super) fn collect_sequential(
 }
 
 pub(super) fn collect_entries_sequential(
-    entries: &[impl Borrow<Entry> + Sync],
+    entries: &[impl EntryView + Sync],
     compiled: &CompiledQuery,
     ctx: SearchContext<'_>,
     candidate_indices: Option<&[usize]>,
@@ -82,7 +81,7 @@ pub(super) fn collect_entries_sequential(
                     return None;
                 }
                 if let Some(item) = entries.get(index).and_then(|entry| {
-                    evaluate_entry_candidate(entry.borrow(), index, index, compiled, ctx, &matcher)
+                    evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
                 }) {
                     scored.push(item);
                 }
@@ -94,7 +93,7 @@ pub(super) fn collect_entries_sequential(
                     return None;
                 }
                 if let Some(item) =
-                    evaluate_entry_candidate(entry.borrow(), index, index, compiled, ctx, &matcher)
+                    evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
                 {
                     scored.push(item);
                 }
@@ -168,7 +167,7 @@ pub(super) fn collect_parallel(
 }
 
 pub(super) fn collect_entries_parallel(
-    entries: &[impl Borrow<Entry> + Sync],
+    entries: &[impl EntryView + Sync],
     compiled: &CompiledQuery,
     ctx: SearchContext<'_>,
     candidate_indices: Option<&[usize]>,
@@ -191,14 +190,7 @@ pub(super) fn collect_entries_parallel(
                         return Err(());
                     }
                     if let Some(item) = entries.get(index).and_then(|entry| {
-                        evaluate_entry_candidate(
-                            entry.borrow(),
-                            index,
-                            index,
-                            compiled,
-                            ctx,
-                            &matcher,
-                        )
+                        evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
                     }) {
                         scored.push(item);
                     }
@@ -220,7 +212,7 @@ pub(super) fn collect_entries_parallel(
                         return Err(());
                     }
                     if let Some(item) = evaluate_entry_candidate(
-                        entries[index].borrow(),
+                        &entries[index],
                         index,
                         index,
                         compiled,

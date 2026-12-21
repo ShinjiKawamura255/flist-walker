@@ -315,7 +315,7 @@ fn handoff_assert_paths(entries: &[Entry], root: &Path, count: usize) {
     assert_eq!(
         entries
             .iter()
-            .map(|e| &e.path)
+            .map(|e| e.path())
             .collect::<HashSet<_>>()
             .len(),
         count
@@ -3128,8 +3128,8 @@ fn tc_207_background_finish_waits_for_reclaimer_without_dropping_old_snapshot() 
             .set_committed_snapshot_present_for_test(true);
         tab.result_state.committed.all_entries = Arc::new(vec![old.clone()]);
         tab.result_state.committed.entries = Arc::new(vec![old.clone()]);
-        tab.result_state.committed.base_results = vec![(old.path.clone(), 0.0)];
-        tab.result_state.committed.results = vec![(old.path.clone(), 0.0)];
+        tab.result_state.committed.base_results = vec![(old.path.to_path_buf(), 0.0)];
+        tab.result_state.committed.results = vec![(old.path.to_path_buf(), 0.0)];
         tab.result_state.committed.total_match_count = 7;
         tab.result_state.committed.current_row = Some(0);
         tab.result_state.result_sort_mode = ResultSortMode::NameAsc;
@@ -3218,7 +3218,7 @@ fn tc_207_background_finish_waits_for_reclaimer_without_dropping_old_snapshot() 
     assert_eq!(completed.result_state.committed.total_match_count, 1);
     assert_eq!(
         completed.result_state.committed.results,
-        vec![(new.path.clone(), 0.0)]
+        vec![(new.path.to_path_buf(), 0.0)]
     );
     assert!(completed.result_state.pending_sort_request_id.is_none());
     assert!(!completed.result_state.sort_in_progress);

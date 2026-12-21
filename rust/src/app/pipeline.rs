@@ -1749,13 +1749,13 @@ impl FlistWalkerApp {
                     .observe(entry.path(), build.live_len(), kind);
             }
             if !kind.needs_resolution() || !matches!(build.index.source, IndexSource::FileList(_)) {
-                build.entry_kind_cache.set(entry.path.clone(), kind);
+                build.entry_kind_cache.set(entry.path.to_path_buf(), kind);
             }
         }
         if entry.kind.is_none_or(|kind| kind.needs_resolution())
             && self.kind_resolution_needed_for_filters()
         {
-            self.queue_kind_resolution(entry.path.clone());
+            self.queue_kind_resolution(entry.path.to_path_buf());
         }
         if track && self.is_entry_visible_for_current_filter(&entry, ignore) {
             self.shell
@@ -2486,7 +2486,7 @@ impl FlistWalkerApp {
                         .entries
                         .iter()
                         .take(self.shell.runtime.limit)
-                        .map(|entry| (entry.path.clone(), 0.0))
+                        .map(|entry| (entry.path.to_path_buf(), 0.0))
                         .collect();
                     if preserve_empty_query_sort {
                         self.shell.runtime.replace_base_results(results, false);
@@ -2530,7 +2530,7 @@ impl FlistWalkerApp {
                     .entries
                     .iter()
                     .take(self.shell.runtime.limit)
-                    .map(|entry| (entry.path.clone(), 0.0))
+                    .map(|entry| (entry.path.to_path_buf(), 0.0))
                     .collect();
                 if preserve_empty_query_sort {
                     self.shell.runtime.replace_base_results(results, false);

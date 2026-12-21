@@ -5,11 +5,22 @@ use super::IndexResponseMailbox;
 use crate::app::cache::HintKeys;
 use crate::app::Entry;
 use crate::app::{FlistWalkerApp, IndexEntry, IndexSource};
+use crate::entry::{EntryKind, EntryView};
 use crate::ignore_list::IgnoreRules;
 use crate::query::{CompiledIgnoreTerms, QueryScope};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+impl EntryView for IndexEntry {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn kind(&self) -> Option<EntryKind> {
+        self.entry_kind()
+    }
+}
 
 struct FileListPlan {
     root: PathBuf,
@@ -22,7 +33,7 @@ struct FileListPlan {
 }
 
 impl FileListPlan {
-    fn ordered_hints(&self, rows: &[IndexEntry]) -> bool {
+    fn ordered_hints(&self, rows: &[impl EntryView]) -> bool {
         if !self.try_ordered.load(Ordering::Relaxed) {
             return false;
         }
@@ -90,7 +101,7 @@ impl FileListBuilder {
         } else {
             0
         });
-        let Some(mut batch) = self.scan(entries, false, current, |i| {
+        let Some(mut batch) = self.scan(entries, false, current, Self::can_prepare, |i| {
             visible.push(Entry::from(entries[i].clone()));
         })?
         else {
@@ -114,21 +125,55 @@ impl FileListBuilder {
         });
         let mut bytes = 0;
         let mut batch = self
-            .scan(&rows, self.plan.ordered_hints(&rows), current, |i| {
-                selected.push(i);
-                bytes += rows[i].path.as_os_str().len();
-            })?
+            .scan(
+                &rows,
+                self.plan.ordered_hints(&rows),
+                current,
+                Self::can_prepare,
+                |i| {
+                    selected.push(i);
+                    bytes += rows[i].path.as_os_str().len();
+                },
+            )?
             .ok_or(())?;
         let entries = Entry::from_frame(rows, bytes);
         batch.visible = selected.into_iter().map(|i| entries[i].clone()).collect();
         Ok((batch, entries))
     }
 
-    fn scan(
+    // Packed frames already own the original rows. Cloning a retained
+    // handle keeps the same bytes alive, even across a filter change.
+    pub(in crate::app) fn prepare_packed(
         &self,
-        entries: &[IndexEntry],
+        rows: Vec<Entry>,
+        current: impl Fn() -> bool,
+    ) -> Result<(PreparedBatch, Vec<Entry>), ()> {
+        let mut visible = Vec::with_capacity(if self.plan.needs_candidates() {
+            rows.len()
+        } else {
+            0
+        });
+        let mut batch = self
+            .scan(
+                &rows,
+                self.plan.ordered_hints(&rows),
+                current,
+                |_| true,
+                |i| {
+                    visible.push(rows[i].clone());
+                },
+            )?
+            .ok_or(())?;
+        batch.visible = visible;
+        Ok((batch, rows))
+    }
+
+    fn scan<R: EntryView>(
+        &self,
+        entries: &[R],
         ordered: bool,
         current: impl Fn() -> bool,
+        eligible: impl Fn(&R) -> bool,
         mut retain: impl FnMut(usize),
     ) -> Result<Option<PreparedBatch>, ()> {
         let p = self.plan.filter;
@@ -148,26 +193,26 @@ impl FileListBuilder {
             }
             // Probes can turn a directory marker back into an unresolved link.
             // Use the ordinary ingest path for those and live resolutions.
-            if !Self::can_prepare(row) {
+            if !eligible(row) {
                 return Ok(None);
             }
-            if row.kind.needs_resolution() {
+            let path = row.path();
+            let kind = row.kind();
+            if let Some(hint) = kind.filter(|k| k.needs_resolution()) {
                 if !ordered {
-                    hints.push((keys.key(&row.path), offset));
+                    hints.push((keys.key(path), offset));
                 }
-                filterable |= row.kind.snapshot_is_dir().is_some();
+                filterable |= hint.snapshot_is_dir().is_some();
             }
-            if filter {
-                let kind = row.entry_kind();
-                if crate::entry::Entry::kind_matches_filelist_filter(kind, p.files, p.dirs)
-                    && !self.ignore.as_ref().is_some_and(|ignore| {
-                        ignore.matches_entry_buffered(&row.path, scope, &mut scratch, || {
-                            self.rules.is_directory_parts(&row.path, kind)
-                        })
+            if filter
+                && crate::entry::Entry::kind_matches_filelist_filter(kind, p.files, p.dirs)
+                && !self.ignore.as_ref().is_some_and(|ignore| {
+                    ignore.matches_entry_buffered(path, scope, &mut scratch, || {
+                        self.rules.is_directory_parts(path, kind)
                     })
-                {
-                    retain(offset);
-                }
+                })
+            {
+                retain(offset);
             }
         }
         Ok(Some(PreparedBatch {
@@ -182,13 +227,13 @@ impl FileListBuilder {
 
 // Only called for a bounded frame on the preparation thread. Comparing
 // full paths per row repeats the common parent walk for every sibling.
-fn increasing_hints(rows: &[IndexEntry]) -> bool {
+fn increasing_hints(rows: &[impl EntryView]) -> bool {
     let mut previous: Option<(&Path, &Path, &std::ffi::OsStr)> = None;
     for row in rows {
-        if !row.kind.needs_resolution() {
+        if !row.kind().is_some_and(EntryKind::needs_resolution) {
             return false;
         }
-        let path = row.path.as_path();
+        let path = row.path();
         let mut parts = path.components();
         let Some(std::path::Component::Normal(name)) = parts.next_back() else {
             return false;

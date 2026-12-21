@@ -204,13 +204,13 @@ impl ExtendedOracle {
         }
         let mut unique = HashSet::with_capacity(entries.len());
         entries.iter().all(|entry| {
-            unique.insert(&entry.path)
+            unique.insert(entry.path())
                 && expected
-                    .get(&entry.path)
+                    .get(entry.path())
                     .is_some_and(|record| match entry.kind {
                         Some(kind) => {
                             kind.is_dir == Some(record.is_dir)
-                                || (self.link_paths.contains(&entry.path)
+                                || (self.link_paths.contains(entry.path())
                                     && kind.is_link()
                                     && kind.is_dir.is_none())
                         }
@@ -395,9 +395,9 @@ fn tc_229_extended_oracle_rejects_wrong_kind_and_old_nested_member() {
     assert!(o.valid_snapshot(&entries, &entries));
     let mut wrong = entries.clone();
     wrong[0] = if f.expected[0].is_dir {
-        Entry::file(wrong[0].path.clone())
+        Entry::file(wrong[0].path.to_path_buf())
     } else {
-        Entry::dir(wrong[0].path.clone())
+        Entry::dir(wrong[0].path.to_path_buf())
     };
     assert!(!o.valid_snapshot(&wrong, &wrong));
     let nested = ExtendedFixture::new(4096, Shape::NestedEarly);

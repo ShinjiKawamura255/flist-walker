@@ -345,7 +345,10 @@ pub(super) fn truncated_run(fixture: &ExtendedFixture, cap: usize) -> serde_json
     assert_eq!(o.started_source, Some("Walker"));
     assert_eq!(o.terminal_source, Some("Walker"));
     let all = &driver.app.shell.runtime.all_entries;
-    let paths = all.iter().map(|e| e.path.clone()).collect::<HashSet<_>>();
+    let paths = all
+        .iter()
+        .map(|e| e.path.to_path_buf())
+        .collect::<HashSet<_>>();
     assert_eq!(paths.len(), cap);
     assert!(paths.is_subset(&allowed));
     assert!(all

@@ -476,10 +476,10 @@ pub(super) struct Sample {
     pub(super) snapshot_signature: u64,
     pub(super) results_signature: u64,
 }
-fn signature<'a>(root: &Path, paths: impl Iterator<Item = &'a PathBuf>) -> u64 {
+fn signature(root: &Path, paths: impl Iterator<Item = impl AsRef<Path>>) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for path in paths {
-        let path = path.strip_prefix(root).unwrap().to_string_lossy();
+        let path = path.as_ref().strip_prefix(root).unwrap().to_string_lossy();
         for byte in (path.len() as u64)
             .to_le_bytes()
             .iter()
@@ -759,7 +759,7 @@ fn run_sample_config(fixture: &Fixture, case: Case, source: Source, observe: boo
         .runtime
         .all_entries
         .iter()
-        .map(|e| e.path.clone())
+        .map(|e| e.path.to_path_buf())
         .collect();
     assert_eq!(
         actual,

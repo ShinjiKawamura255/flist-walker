@@ -219,14 +219,16 @@ impl Request {
     }
 }
 
-// Only the binary decoder can supply a validated UTF-8 string. JSON keeps
-// its native-unit array (including non-Unicode filenames).
+// Only the binary decoder can supply a validated string or a packed
+// frame. JSON keeps its native-unit array (including non-Unicode filenames).
 #[derive(Serialize, Deserialize)]
 #[serde(untagged, from = "NativePath")]
 enum EntryPath {
     Native(NativePath),
     #[serde(skip)]
     Utf8(String),
+    #[serde(skip)]
+    Packed(crate::app::catalog_entry::PackedPath),
 }
 
 impl From<NativePath> for EntryPath {
@@ -239,6 +241,7 @@ impl EntryPath {
     fn decoded_byte_bound(&self) -> usize {
         match self {
             Self::Utf8(path) => path.len(),
+            Self::Packed(path) => path.bytes.len(),
             // A Windows native unit can expand to three WTF-8 bytes.
             Self::Native(path) => path.0.len() * if cfg!(windows) { 3 } else { 1 },
         }
@@ -247,6 +250,7 @@ impl EntryPath {
     fn compact(&self) -> bool {
         match self {
             Self::Native(path) => path.0.len() <= COMPACT_PATH_LIMIT,
+            Self::Packed(path) => path.bytes.len() <= COMPACT_PATH_LIMIT,
             Self::Utf8(path) => {
                 path.len() <= COMPACT_PATH_LIMIT
                     || (cfg!(windows)
@@ -337,8 +341,28 @@ impl Entry {
         })
     }
 
-    pub(super) fn decode(self) -> Result<IndexEntry, String> {
-        let kind = match self.kind {
+    // Live kinds and generation-local directory probes still travel
+    // through the ordinary publisher, which owns their interpretation.
+    fn packable(&self) -> bool {
+        !self.kind_known
+            && matches!(self.kind, 0 | 4 | 6..=9)
+            && matches!(&self.path, EntryPath::Packed(p) if p.bytes.len() <= COMPACT_PATH_LIMIT)
+    }
+
+    fn into_packed(self) -> Result<crate::app::Entry, String> {
+        debug_assert!(self.packable());
+        let kind = self.checked_kind()?;
+        let EntryPath::Packed(path) = self.path else {
+            return Err("missing packed path".into());
+        };
+        Ok(crate::app::Entry::packed(
+            path,
+            (self.kind != 0).then_some(kind),
+        ))
+    }
+
+    fn checked_kind(&self) -> Result<crate::entry::EntryKind, String> {
+        Ok(match self.kind {
             0 => crate::entry::EntryKind::file(),
             1 => crate::entry::EntryKind::dir(),
             2 => crate::entry::EntryKind::link(false),
@@ -355,10 +379,15 @@ impl Entry {
                 crate::entry::EntryKind::filelist_hint(code).ok_or("invalid FileList hint")?
             }
             _ => return Err("invalid index IPC entry kind".into()),
-        };
+        })
+    }
+
+    pub(super) fn decode(self) -> Result<IndexEntry, String> {
+        let kind = self.checked_kind()?;
         Ok(IndexEntry {
             path: match self.path {
                 EntryPath::Native(path) => path.into_path()?,
+                EntryPath::Packed(path) => path.path().to_path_buf(),
                 EntryPath::Utf8(path) => path.into(),
             },
             kind,
@@ -428,6 +457,7 @@ pub(super) struct Frame {
 
 #[derive(Default)]
 pub(super) struct Decoder {
+    pub(super) pack_cache: bool,
     bytes: Vec<u8>,
     expected: Option<usize>,
 }
@@ -480,7 +510,14 @@ impl Decoder {
         } else if let Some(body) = payload.strip_prefix(binary::UTF8_MAGIC) {
             binary::decode(body, binary::Format::Utf8)?
         } else if let Some(body) = payload.strip_prefix(binary::PREFIX_MAGIC) {
-            binary::decode(body, binary::Format::SharedRoot)?
+            binary::decode(
+                body,
+                if self.pack_cache {
+                    binary::Format::PackedRoot
+                } else {
+                    binary::Format::SharedRoot
+                },
+            )?
         } else {
             serde_json::from_slice(payload).map_err(|e| format!("invalid index IPC frame: {e}"))?
         };
@@ -530,6 +567,14 @@ impl Protocol {
             pending_terminal: None,
         }
     }
+    pub(super) fn wants_packed_rows(&self) -> bool {
+        self.pending_cache.is_empty()
+            && self
+                .assembly
+                .as_ref()
+                .is_some_and(preparation::Stream::has_helper)
+    }
+
     fn finish_assembly(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
         let Some(job) = self.assembly.take() else {
             return Ok(());
@@ -766,6 +811,24 @@ impl Protocol {
                 let can_hold =
                     !first && self.cache_remaining >= MAX_ENTRIES && entries.len() == MAX_ENTRIES;
                 let pair = can_hold && self.pending_cache.is_empty();
+                // The decoder may have started a read before the stream
+                // changed state. Recheck eligibility at frame acceptance.
+                if self.wants_packed_rows()
+                    && entries.len() == MAX_ENTRIES
+                    && entries.iter().all(Entry::packable)
+                {
+                    let stream = self.assembly.as_mut().ok_or("missing FileList assembly")?;
+                    if stream.wait_for_room(entries.len(), sink)? {
+                        let stop = stream.append_packed(entries, sink)?;
+                        if stop || self.cache_remaining == 0 {
+                            self.finish_assembly(sink)?;
+                        }
+                        return Ok(());
+                    }
+                    // A long-lived search still owns the snapshot. Drain
+                    // once, then publish these rows on the ordinary route.
+                    self.finish_assembly(sink)?;
+                }
                 let mut rows = std::mem::take(&mut self.pending_cache);
                 rows.reserve_exact(
                     if (pair && self.assembly.is_none())

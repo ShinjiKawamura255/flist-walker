@@ -267,7 +267,13 @@ fn ux_contract_typo_advice_and_query_error_are_both_painted() {
     app.enqueue_search_request();
     let request = rx.try_recv().unwrap();
     let (results, error) = crate::search::rank_search_results(
-        &Arc::new(request.entries.iter().map(|e| (**e).clone()).collect()),
+        &Arc::new(
+            request
+                .entries
+                .iter()
+                .map(|e| crate::entry::Entry::new(e.path().to_path_buf(), e.kind))
+                .collect(),
+        ),
         &request.query,
         &request.root,
         request.limit,

@@ -1783,7 +1783,7 @@ fn live_search_before_finish(
             .entries
             .iter()
             .take(50)
-            .map(|entry| (entry.path.clone(), 1.0))
+            .map(|entry| (entry.path.to_path_buf(), 1.0))
             .collect(),
         total_match_count: 60,
         sort_mode: req.sort_mode,
@@ -1962,7 +1962,7 @@ fn tc_151_live_score_requeries_a_same_length_replacement_before_retaining_its_re
         &mut app,
         SearchResponse {
             request_id: current.request_id,
-            results: vec![(current.entries[0].path.clone(), 1.0)],
+            results: vec![(current.entries[0].path.to_path_buf(), 1.0)],
             total_match_count: 1,
             sort_mode: current.sort_mode,
             sort_scope: current.sort_scope,

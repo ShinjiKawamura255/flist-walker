@@ -1,8 +1,7 @@
-use crate::entry::Entry;
+use crate::entry::EntryView;
 use crate::japanese_bitmap::{JapaneseBitmap, JapaneseQuery};
 use crate::path_bitmap::{supported, Bitmap, BLOCK};
 use crate::path_utils::{normalize_windows_path, path_key};
-use std::borrow::Borrow;
 use std::collections::VecDeque;
 use std::panic::RefUnwindSafe;
 use std::path::Path;
@@ -201,7 +200,7 @@ struct SnapshotBitmap {
 impl SearchPrefixCache {
     pub(super) fn bitmap_candidates(
         &mut self,
-        entries: &Arc<Vec<impl Borrow<Entry> + Send + Sync + RefUnwindSafe + 'static>>,
+        entries: &Arc<Vec<impl EntryView + Send + Sync + RefUnwindSafe + 'static>>,
         query: &str,
         cancel: &dyn Fn() -> bool,
     ) -> Option<Arc<Vec<usize>>> {
@@ -262,7 +261,7 @@ impl SearchPrefixCache {
 // A full native path is a superset of the characters in its filename
 // and relative display. Keep the existing bound on individual path lengths.
 fn build_maps<T>(
-    entries: &[impl Borrow<Entry> + Sync],
+    entries: &[impl EntryView + Sync],
     cancel: &dyn Fn() -> bool,
     new: fn(usize) -> T,
     add: fn(&mut T, usize, &Path),
@@ -274,7 +273,6 @@ fn build_maps<T>(
         }
         let mut map = new(chunk.len());
         for (i, entry) in chunk.iter().enumerate() {
-            let entry = entry.borrow();
             let raw = entry.path().as_os_str().as_encoded_bytes();
             if raw.len() > 4096 || (i % 64 == 0 && cancel()) {
                 return None;

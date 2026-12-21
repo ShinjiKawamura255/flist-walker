@@ -677,7 +677,7 @@ impl StatefulHarness {
             .iter()
             .take(limit.min(2))
             .enumerate()
-            .map(|(index, entry)| (entry.path.clone(), 10.0 - index as f64))
+            .map(|(index, entry)| (entry.path.to_path_buf(), 10.0 - index as f64))
             .collect::<Vec<_>>();
         let total_match_count = results.len();
         self.search_responses

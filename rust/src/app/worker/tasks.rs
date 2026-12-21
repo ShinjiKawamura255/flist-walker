@@ -839,13 +839,13 @@ impl FileListInput {
         &'a self,
         root: &'a Path,
         canceled: &'a impl Fn() -> bool,
-    ) -> Box<dyn Iterator<Item = (&'a PathBuf, u8)> + 'a> {
+    ) -> Box<dyn Iterator<Item = (&'a Path, u8)> + 'a> {
         match self {
             Self::Paths(paths) => Box::new(paths.rows()),
             Self::Dedicated { entries, .. } => Box::new(
                 entries
                     .iter()
-                    .map(|e| (&e.path, crate::indexer::kind_code(e.kind))),
+                    .map(|e| (e.path(), crate::indexer::kind_code(e.kind))),
             ),
             Self::Walker {
                 entries,
@@ -854,7 +854,7 @@ impl FileListInput {
             } => {
                 let paths = entries
                     .iter()
-                    .map(|entry| (&entry.path, crate::indexer::kind_code(entry.kind)));
+                    .map(|entry| (entry.path(), crate::indexer::kind_code(entry.kind)));
                 let Some(terms) = ignore_terms.as_ref().filter(|t| !t.is_empty()) else {
                     return Box::new(paths);
                 };
