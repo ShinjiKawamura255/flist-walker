@@ -2231,8 +2231,19 @@ impl FlistWalkerApp {
             }
         }
         let reload = self.shell.indexing.build.filelist_reload;
-        let preserve_last_good_results =
-            reload || self.shell.runtime.result_sort_mode != ResultSortMode::Score;
+        // Keep the confirmed prefix on screen while the same query is rerun
+        // on the complete index. Actions still wait for the final response.
+        let preserve_last_good_results = reload
+            || self.shell.runtime.result_sort_mode != ResultSortMode::Score
+            || (!replaces_incremental
+                && (!needs_filtering || self.incremental_entry_filter_current())
+                && self
+                    .shell
+                    .indexing
+                    .build
+                    .live_score
+                    .as_ref()
+                    .is_some_and(|page| page.can_retain(self, &pending_finish)));
         let mut previous = self.take_active_committed_resources();
         let mut retained_results =
             Some(previous.take_visible_result_snapshot(preserve_last_good_results));
@@ -2360,6 +2371,8 @@ impl FlistWalkerApp {
         self.shell.indexing.build.index.source = pending_finish.source.clone();
         let incremental_filter_current = self.incremental_entry_filter_current();
         self.shell.indexing.build.live_results_only = false;
+        self.shell.indexing.build.provisional = None;
+        self.shell.indexing.build.live_score = None;
         self.shell.indexing.build.incremental_filter_identity = None;
         let finalized_filter_snapshot = finalization
             .as_ref()

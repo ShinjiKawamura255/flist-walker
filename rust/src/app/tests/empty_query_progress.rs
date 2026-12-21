@@ -1605,6 +1605,365 @@ fn tc_151_lend_current_membership_and_retry_after_reader_releases() {
     }
 }
 
+fn live_search_before_finish(
+    mode: usize,
+) -> (FlistWalkerApp, mpsc::Receiver<SearchRequest>, PathBuf) {
+    let (mut app, root, id) = restored_index_app(mode);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 60);
+    app.apply_incremental_empty_query_results();
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "file".into();
+    app.update_results();
+    let req = rx.try_recv().unwrap();
+    assert_eq!(req.entries.len(), 60);
+    let initial = SearchResponse {
+        request_id: req.request_id,
+        results: req
+            .entries
+            .iter()
+            .take(50)
+            .map(|entry| (entry.path.clone(), 1.0))
+            .collect(),
+        total_match_count: 60,
+        sort_mode: req.sort_mode,
+        sort_scope: req.sort_scope,
+        error: None,
+    };
+    drop(req);
+    assert!(crate::app::result_reducer::apply_active_search_response(
+        &mut app, initial
+    ));
+    app.set_current_row(Some(4));
+    ingest_files(&mut app, &root, id, 3);
+    app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+        request_id: id,
+        source: IndexSource::FileList(root.join("FileList.txt")),
+    });
+    app.shell.indexing.in_progress = false;
+    (app, rx, root)
+}
+
+#[test]
+fn tc_151_live_score_keeps_the_same_rows_until_the_terminal_search_replies() {
+    for mode in [0, 1, 2] {
+        let (mut app, rx, root) = live_search_before_finish(mode);
+        let rows = app.shell.runtime.results.as_ptr();
+        assert!(app.try_finish_active_index_after_pending_drain());
+        let req = rx.try_recv().unwrap();
+        assert_eq!(req.entries.len(), 63);
+        assert_eq!(app.shell.runtime.results.len(), 50);
+        assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+        assert_eq!(app.shell.runtime.current_row, Some(4));
+        assert_eq!(app.shell.runtime.total_match_count, 60);
+        assert!(!app.row_activation_enabled());
+        assert!(!app.selection_activation_enabled());
+        let final_result = |request_id| SearchResponse {
+            request_id,
+            results: vec![(root.join("file-2.txt"), 2.0)],
+            total_match_count: 1,
+            sort_mode: req.sort_mode,
+            sort_scope: req.sort_scope,
+            error: None,
+        };
+        assert!(!crate::app::result_reducer::apply_active_search_response(
+            &mut app,
+            final_result(req.request_id - 1)
+        ));
+        assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+        assert!(crate::app::result_reducer::apply_active_search_response(
+            &mut app,
+            final_result(req.request_id)
+        ));
+        assert_eq!(app.shell.runtime.results.len(), 1);
+        assert_eq!(app.shell.runtime.results[0].0, root.join("file-2.txt"));
+        assert_eq!(app.shell.runtime.current_row, Some(0));
+        assert_eq!(app.shell.runtime.total_match_count, 1);
+        assert!(app.row_activation_enabled());
+    }
+}
+
+#[test]
+fn tc_151_live_score_keeps_a_confirmed_page_while_a_same_query_refresh_releases_its_prefix() {
+    let (mut app, rx, root) = live_search_before_finish(2);
+    let rows = app.shell.runtime.results.as_ptr();
+    let pending = app.shell.indexing.pending_finish.take().unwrap();
+    app.shell.indexing.in_progress = true;
+    ingest_files(&mut app, &root, pending.request_id, 2048);
+    app.shell.indexing.last_incremental_results_refresh = Instant::now() - Duration::from_secs(2);
+    app.maybe_refresh_incremental_search();
+    let refresh = rx.try_recv().expect("same-query refresh");
+    assert_eq!(refresh.entries.len(), 2111);
+    app.shell.indexing.pending_finish = Some(pending);
+    app.shell.indexing.in_progress = false;
+    assert!(!app.try_finish_active_index_after_pending_drain());
+    let id = refresh.request_id;
+    // The runtime polls index before search. The worker releases the
+    // catalog before the GUI can poll its response.
+    drop(refresh);
+    assert!(app.try_finish_active_index_after_pending_drain());
+    let final_request = rx.try_recv().unwrap();
+    assert_ne!(id, final_request.request_id);
+    assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+    assert_eq!(app.shell.runtime.total_match_count, 60);
+    assert!(!app.row_activation_enabled());
+    assert!(!crate::app::result_reducer::apply_active_search_response(
+        &mut app,
+        SearchResponse {
+            request_id: id,
+            results: vec![],
+            total_match_count: 0,
+            sort_mode: ResultSortMode::Score,
+            sort_scope: ResultSortScope::ShownResults,
+            error: None
+        }
+    ));
+    assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+}
+
+#[test]
+fn tc_151_live_score_keeps_a_page_from_a_provisional_filtered_snapshot() {
+    for mode in [0, 1, 2] {
+        let (mut app, root, id) = restored_index_app(mode);
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        ingest_files(&mut app, &root, id, 2048);
+        app.apply_entry_filters(false);
+        assert!(app.active_entry_filter_pending());
+        for _ in 0..64 {
+            app.poll_active_entry_filter();
+            if !app.active_entry_filter_pending() {
+                break;
+            }
+        }
+        assert!(!app.active_entry_filter_pending());
+        let req = rx.try_recv().expect("provisional search");
+        assert!(app.shell.runtime.provisional_entries);
+        assert!(Arc::ptr_eq(&req.entries, &app.shell.runtime.entries));
+        assert!(!app.shell.indexing.build.live_results_only);
+        assert!(crate::app::result_reducer::apply_active_search_response(
+            &mut app,
+            SearchResponse {
+                request_id: req.request_id,
+                results: vec![(root.join("file-0.txt"), 2.0)],
+                total_match_count: 1,
+                sort_mode: req.sort_mode,
+                sort_scope: req.sort_scope,
+                error: None
+            }
+        ));
+        drop(req);
+        let rows = app.shell.runtime.results.as_ptr();
+        ingest_files(&mut app, &root, id, 3);
+        app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        });
+        app.shell.indexing.in_progress = false;
+        assert!(app.try_finish_active_index_after_pending_drain());
+        assert_eq!(rx.try_recv().unwrap().entries.len(), 2051);
+        assert_eq!(app.shell.runtime.results.as_ptr(), rows, "mode={mode}");
+        assert_eq!(app.shell.runtime.total_match_count, 1);
+        assert!(!app.row_activation_enabled());
+    }
+}
+
+#[test]
+fn tc_151_live_score_requeries_a_same_length_replacement_before_retaining_its_results() {
+    let (mut app, root, id) = restored_index_app(2);
+    let (tx, rx) = mpsc::channel();
+    app.shell.search.tx = tx;
+    ingest_files(&mut app, &root, id, 60);
+    app.apply_entry_filters(false);
+    let req = rx.try_recv().unwrap();
+    assert!(app.shell.runtime.provisional_entries);
+    assert!(Arc::ptr_eq(&req.entries, &app.shell.runtime.entries));
+    assert_eq!(req.entries[0].path, root.join("file-0.txt"));
+    assert!(
+        app.try_apply_replace_all_response(IndexResponse::ReplaceAll {
+            request_id: id,
+            entries: (0..60)
+                .map(|i| IndexEntry {
+                    path: root.join(format!("replacement-{i}.txt")),
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                })
+                .collect(),
+        })
+    );
+    assert!(app.drain_queued_index_entries(id, 60));
+    app.shell.runtime.query_state.query = "replacement".into();
+    app.update_results();
+    let current = rx.try_recv().unwrap();
+    assert_eq!(current.entries.len(), 60);
+    assert_eq!(current.entries[0].path, root.join("replacement-0.txt"));
+    assert!(req.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert!(crate::app::result_reducer::apply_active_search_response(
+        &mut app,
+        SearchResponse {
+            request_id: current.request_id,
+            results: vec![(current.entries[0].path.clone(), 1.0)],
+            total_match_count: 1,
+            sort_mode: current.sort_mode,
+            sort_scope: current.sort_scope,
+            error: None,
+        }
+    ));
+    drop(current);
+    app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+        request_id: id,
+        source: IndexSource::FileList(root.join("FileList.txt")),
+    });
+    app.shell.indexing.in_progress = false;
+    assert!(app.try_finish_active_index_after_pending_drain());
+    assert_eq!(
+        app.shell.runtime.results[0].0,
+        root.join("replacement-0.txt")
+    );
+    assert!(!app.row_activation_enabled());
+}
+
+#[test]
+fn tc_151_live_score_allows_navigation_and_rejects_a_superseded_final_search() {
+    let (mut app, rx, root) = live_search_before_finish(0);
+    assert!(app.try_finish_active_index_after_pending_drain());
+    let first = rx.try_recv().unwrap();
+    app.set_current_row(Some(10));
+    app.set_result_sort_mode(ResultSortMode::NameAsc);
+    let next = rx.try_recv().unwrap();
+    assert!(first.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(app.shell.runtime.current_row, Some(10));
+    assert!(!app.row_activation_enabled());
+    let respond = |app: &mut FlistWalkerApp, req: &SearchRequest| {
+        crate::app::result_reducer::apply_active_search_response(
+            app,
+            SearchResponse {
+                request_id: req.request_id,
+                results: vec![
+                    (root.join("file-12.txt"), 2.0),
+                    (root.join("file-10.txt"), 1.0),
+                ],
+                total_match_count: 2,
+                sort_mode: req.sort_mode,
+                sort_scope: req.sort_scope,
+                error: None,
+            },
+        )
+    };
+    assert!(!respond(&mut app, &first));
+    assert_eq!(app.shell.runtime.results.len(), 50);
+    assert!(respond(&mut app, &next));
+    assert_eq!(app.shell.runtime.total_match_count, 2);
+    assert_eq!(app.shell.runtime.current_row, Some(0));
+    assert_eq!(app.shell.runtime.results[0].0, root.join("file-10.txt"));
+    assert!(app.row_activation_enabled());
+}
+
+#[test]
+fn tc_151_live_score_rejects_changed_context_or_an_unconfirmed_page() {
+    for change in 0..8 {
+        let (mut app, rx, root) = live_search_before_finish(0);
+        match change {
+            0 => app.shell.runtime.query_state.query = "other".into(),
+            1 => app.shell.runtime.use_regex = !app.shell.runtime.use_regex,
+            2 => app.shell.runtime.ignore_case = !app.shell.runtime.ignore_case,
+            3 => app.shell.runtime.ignore_list_terms = Arc::new(vec!["other".into()].into()),
+            4 => {
+                app.shell.indexing.build.index.source =
+                    IndexSource::FileList(root.join("different.txt"))
+            }
+            5 => app.shell.runtime.limit += 1,
+            6 => app.shell.runtime.result_sort_scope = ResultSortScope::AllMatches,
+            _ => {
+                app.shell.runtime.query_state.query = "pending".into();
+                app.update_results();
+            }
+        }
+        assert!(app.try_finish_active_index_after_pending_drain());
+        let req = rx.try_recv().unwrap();
+        assert_eq!(req.entries.len(), 63);
+        assert_eq!(req.query, app.shell.runtime.query_state.query);
+        assert!(app.shell.runtime.results.is_empty(), "change={change}");
+        assert!(!app.row_activation_enabled());
+    }
+}
+
+#[test]
+fn tc_151_live_score_survives_a_full_reclaimer_and_an_empty_final_reply() {
+    let (mut app, rx, root) = live_search_before_finish(2);
+    let rows = app.shell.runtime.results.as_ptr();
+    app.shell.tabs.pause_resource_reclaimer();
+    for _ in 0..TAB_RESOURCE_RECLAIMER_CAPACITY {
+        let mut retired = RetiredIndexBuildResources::empty();
+        retired.set_stale_index_entries(vec![IndexEntry {
+            path: root.join("retired"),
+            kind: EntryKind::file(),
+            kind_known: true,
+        }]);
+        assert!(app
+            .shell
+            .tabs
+            .try_retire_index_build_resources(retired)
+            .is_ok());
+    }
+    assert!(!app.try_finish_active_index_after_pending_drain());
+    assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+    assert!(rx.try_recv().is_err());
+    app.shell.tabs.resume_resource_reclaimer();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !app.try_finish_active_index_after_pending_drain() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+    let req = rx.try_recv().unwrap();
+    assert!(rx.try_recv().is_err());
+    assert!(crate::app::result_reducer::apply_active_search_response(
+        &mut app,
+        SearchResponse {
+            request_id: req.request_id,
+            results: vec![],
+            total_match_count: 0,
+            sort_mode: req.sort_mode,
+            sort_scope: req.sort_scope,
+            error: None,
+        }
+    ));
+    assert!(app.shell.runtime.results.is_empty());
+    assert_eq!(app.shell.runtime.current_row, None);
+    assert_eq!(app.shell.runtime.total_match_count, 0);
+}
+
+#[test]
+fn tc_151_live_score_does_not_follow_a_hierarchy_replacement() {
+    let (mut app, rx, root) = live_search_before_finish(0);
+    let pending = app.shell.indexing.pending_finish.take().unwrap();
+    app.shell.indexing.in_progress = true;
+    let id = pending.request_id;
+    assert!(
+        app.try_apply_replace_all_response(IndexResponse::ReplaceAll {
+            request_id: id,
+            entries: (0..64)
+                .map(|i| IndexEntry {
+                    path: root.join(format!("replacement-{i}.txt")),
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                })
+                .collect(),
+        })
+    );
+    assert!(app.drain_queued_index_entries(id, 64));
+    app.shell.indexing.pending_finish = Some(pending);
+    app.shell.indexing.in_progress = false;
+    assert!(app.try_finish_active_index_after_pending_drain());
+    let req = rx.try_recv().unwrap();
+    assert_eq!(req.entries.len(), 64);
+    assert_eq!(req.entries[0].path, root.join("replacement-0.txt"));
+    assert!(app.shell.runtime.results.is_empty());
+    assert!(!app.row_activation_enabled());
+}
+
 #[test]
 fn tc_151_edit_while_terminal_waits_for_reader_uses_final_membership() {
     for mode in [0, 2] {

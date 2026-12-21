@@ -5,6 +5,84 @@ use super::{
 use crate::indexer::IndexSource;
 use std::path::PathBuf;
 
+/// A page is reusable only after its own response populated the visible rows.
+/// Keep the request identity without retaining the worker's candidate array.
+#[derive(Clone, Debug)]
+pub(super) struct LiveScorePage {
+    request_id: u64,
+    confirmed: bool,
+    membership: super::active_filter::IncrementalFilterIdentity,
+    source: IndexSource,
+    query: Box<str>,
+    use_regex: bool,
+    limit: usize,
+    scope: super::ResultSortScope,
+}
+
+impl LiveScorePage {
+    pub(super) fn requested(app: &FlistWalkerApp, req: &super::SearchRequest) -> Option<Box<Self>> {
+        let build = &app.shell.indexing.build;
+        if !matches!(build.index.source, IndexSource::FileList(_))
+            || req.sort_mode != ResultSortMode::Score
+            || req.query.trim().is_empty()
+        {
+            return None;
+        }
+        // A timer-driven refresh may be superseded by the terminal request
+        // before its reply is polled. The already visible page is still valid
+        // for this exact query and append-only catalog.
+        let confirmed = build
+            .live_score
+            .as_ref()
+            .is_some_and(|page| page.matches(app));
+        Some(Box::new(Self {
+            request_id: req.request_id,
+            confirmed,
+            membership: super::active_filter::IncrementalFilterIdentity::capture(app),
+            source: build.index.source.clone(),
+            query: req.query.as_str().into(),
+            use_regex: req.use_regex,
+            limit: req.limit,
+            scope: req.sort_scope,
+        }))
+    }
+
+    fn matches(&self, app: &FlistWalkerApp) -> bool {
+        let runtime = &app.shell.runtime;
+        self.confirmed
+            && self.source == app.shell.indexing.build.index.source
+            && self.membership.is_prefix_of(app)
+            && self.query.as_ref() == runtime.query_state.query
+            && self.use_regex == runtime.use_regex
+            && self.limit == runtime.limit
+            && self.scope == runtime.result_sort_scope
+            && runtime.result_sort_mode == ResultSortMode::Score
+            && runtime.query_state.search_error.is_none()
+            && !runtime.query_state.sort_failed
+            && !app.shell.worker_bus.sort.in_progress
+            && !runtime.results.is_empty()
+    }
+
+    pub(super) fn can_retain(
+        &self,
+        app: &FlistWalkerApp,
+        finish: &super::PendingActiveIndexFinish,
+    ) -> bool {
+        let index = &app.shell.indexing;
+        self.matches(app)
+            && (index.build.live_results_only || app.shell.runtime.provisional_entries)
+            && index.pending_request_id == Some(finish.request_id)
+            && self.source == finish.source
+            && !index.search_resume_pending
+            && !app.shell.search.worker_unavailable()
+            && app
+                .shell
+                .search
+                .pending_request_id()
+                .is_none_or(|id| id == self.request_id)
+    }
+}
+
 fn clear_tab_result_selection(tab: &mut AppTabState) {
     tab.result_state.committed.current_row = None;
     tab.result_state.committed.preview.clear();
@@ -106,6 +184,7 @@ pub(super) fn apply_results_with_selection_policy(
     });
     let previous_row = app.shell.runtime.current_row;
     app.shell.runtime.query_state.sort_failed = false;
+    app.shell.indexing.build.live_score = None;
     app.shell.runtime.replace_results(results);
     let total_match_count = app
         .shell
@@ -164,6 +243,7 @@ pub(super) fn apply_background_search_response(
         .or_else(|| tab.result_state.evicted_selected_path.clone());
     let previous_sort = tab.result_state.pending_sort_request_id;
     tab.clear_search_request_state();
+    tab.index_state.build.live_score = None;
     let update = super::result_policy::SearchResultUpdate::prepare(
         &tab.query_state.query,
         response.results,
@@ -244,6 +324,7 @@ pub(super) fn apply_active_search_response(
         return false;
     }
     app.shell.search.clear_active_request_state();
+    let page = app.shell.indexing.build.live_score.take();
     let update = super::result_policy::SearchResultUpdate::prepare(
         &app.shell.runtime.query_state.query,
         response.results,
@@ -278,6 +359,15 @@ pub(super) fn apply_active_search_response(
             .set_total_match_count(response_total_match_count);
         app.clear_active_sort_request();
         apply_results_with_selection_policy(app, results, false, false);
+        if let Some(mut page) = page.filter(|page| {
+            page.request_id == response.request_id
+                && !response_failed
+                && response.sort_mode == ResultSortMode::Score
+                && !app.shell.runtime.results.is_empty()
+        }) {
+            page.confirmed = true;
+            app.shell.indexing.build.live_score = Some(page);
+        }
     }
     if preserve_visible_until_local_sort {
         let sort_outcome =

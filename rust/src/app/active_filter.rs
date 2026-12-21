@@ -36,7 +36,7 @@ pub(super) struct IncrementalFilterIdentity {
 }
 
 impl IncrementalFilterIdentity {
-    fn capture(app: &FlistWalkerApp) -> Self {
+    pub(super) fn capture(app: &FlistWalkerApp) -> Self {
         Self {
             tab_id: app.current_tab_id(),
             root: app.shell.runtime.root.clone(),
@@ -55,11 +55,23 @@ impl IncrementalFilterIdentity {
     }
 
     fn matches(&self, app: &FlistWalkerApp) -> bool {
+        self.source_len == app.shell.indexing.build.live_len()
+            && self.filtered_len == app.shell.indexing.build.filtered_len()
+            && self.matches_policy(app)
+    }
+
+    // A live search can finish before the last append. Replacements retire
+    // the entire build, including any proof attached to its displayed page.
+    pub(super) fn is_prefix_of(&self, app: &FlistWalkerApp) -> bool {
+        // Unfiltered completion can already have retired its temporary
+        // filtered array. The raw prefix is still owned by this build.
+        self.source_len <= app.shell.indexing.build.live_len() && self.matches_policy(app)
+    }
+
+    fn matches_policy(&self, app: &FlistWalkerApp) -> bool {
         self.tab_id == app.current_tab_id()
             && self.root == app.shell.runtime.root
             && self.request_id == app.shell.indexing.pending_request_id
-            && self.source_len == app.shell.indexing.build.live_len()
-            && self.filtered_len == app.shell.indexing.build.filtered_len()
             && self.include_files == app.shell.runtime.include_files
             && self.include_dirs == app.shell.runtime.include_dirs
             && self.ignore_enabled == app.shell.ui.ignore_list_enabled
@@ -669,6 +681,8 @@ impl FlistWalkerApp {
                 &self.shell.runtime.entries,
             ));
         }
+        self.shell.indexing.build.provisional =
+            live_filtered.then(|| Arc::downgrade(&self.shell.runtime.entries));
         if live_filtered {
             self.mark_incremental_entry_filter_current();
         } else {
