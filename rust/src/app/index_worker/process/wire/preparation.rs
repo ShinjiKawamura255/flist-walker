@@ -22,7 +22,7 @@ pub(super) enum Append {
 
 impl Stream {
     pub(super) fn new(job: Assembly, sink: &MailboxResponseSink) -> Self {
-        let helper = if job.has_preparation_work() {
+        let helper = if !job.needs_page() && job.has_preparation_work() {
             Preparer::start(sink)
         } else {
             None
@@ -35,6 +35,14 @@ impl Stream {
         rows: Rows,
         sink: &MailboxResponseSink,
     ) -> Result<Append, String> {
+        if self.job.needs_page()
+            && (rows.len() != MAX_ENTRIES
+                || rows
+                    .iter()
+                    .any(|r| r.path.as_os_str().len() > COMPACT_PATH_LIMIT))
+        {
+            return Ok(Append::Unprepared(rows));
+        }
         if let Some(helper) = &mut self.helper {
             // Only send frames whose preparation cannot decline. A long
             // path or live resolution ends read-ahead for this request.
@@ -61,7 +69,26 @@ impl Stream {
         else {
             return Ok(Append::Unprepared(rows));
         };
-        let stop = self.job.append(batch, rows).map_err(|_| "superseded")?;
+        let stop = if self.job.needs_page() {
+            let stop = self
+                .job
+                .append(batch, rows.clone())
+                .map_err(|_| "superseded")?;
+            sink.publish(
+                IndexResponse::Batch {
+                    request_id: sink.request_id,
+                    entries: rows,
+                },
+                false,
+            )
+            .map_err(|_| "superseded")?;
+            if !stop && !self.job.needs_page() {
+                self.helper = Preparer::start(sink);
+            }
+            stop
+        } else {
+            self.job.append(batch, rows).map_err(|_| "superseded")?
+        };
         Ok(Append::Staged { stop })
     }
 
@@ -79,7 +106,7 @@ impl Stream {
     pub(super) fn finish(
         mut self,
         sink: &MailboxResponseSink,
-    ) -> Result<Option<Vec<crate::entry::Entry>>, String> {
+    ) -> Result<Option<(Vec<crate::entry::Entry>, usize)>, String> {
         self.flush(sink)?;
         drop(self.helper);
         self.job

@@ -1545,6 +1545,7 @@ fn tc_235_cached_assembly_progresses_past_the_mailbox_without_gui_row_work() {
 fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
     enum End {
+        Sparse,
         StaleSend,
         Superseded,
         Failed,
@@ -1554,6 +1555,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     // Each pass must acquire the single helper again, including after an
     // aborted request with two batches outstanding.
     for end in [
+        End::Sparse,
         End::StaleSend,
         End::Superseded,
         End::Failed,
@@ -1611,7 +1613,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         let batch = |chunk: usize, long: bool| Event::Batch {
             entries: (0..1024)
                 .map(|n| {
-                    let name = if n == 0 {
+                    let name = if n == 0 || (matches!(end, End::Sparse) && chunk < 2) {
                         String::from("skip-me")
                     } else if long && n == 1 {
                         "x".repeat(257)
@@ -1633,6 +1635,37 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
             Some(IndexResponse::Batch { .. })
         ));
         let progress = || sink.mailbox.assembly_progress_for_test().unwrap();
+        if matches!(end, End::Sparse) {
+            assert_eq!(progress(), (1024, 0));
+            for i in 1..=2 {
+                send(&mut protocol, batch(i, false));
+                let Some(IndexResponse::Batch { entries, .. }) = sink.mailbox.try_recv() else {
+                    panic!("page frame {i} must not wait for later rows");
+                };
+                assert_eq!(entries.len(), 1024);
+                assert_eq!(
+                    entries[2].path,
+                    req.root.join(if i == 1 { "skip-me" } else { "r-2-2" })
+                );
+            }
+            assert_eq!(progress(), (3072, 1023));
+            for i in 3..7 {
+                send(&mut protocol, batch(i, false));
+            }
+            assert_eq!(progress(), (5120, 3069));
+            assert!(!sink.mailbox.has_payload());
+            sink.mailbox.decline_assembly();
+            protocol.flush_cache(&sink).unwrap();
+            for i in 3..7 {
+                let Some(IndexResponse::Batch { entries, .. }) = sink.mailbox.try_recv() else {
+                    panic!("lost a replay frame");
+                };
+                assert_eq!(entries[2].path, req.root.join(format!("r-{i}-2")));
+            }
+            assert!(!sink.mailbox.has_payload());
+            assert!(!sink.mailbox.assembling());
+            continue;
+        }
         assert_eq!(progress(), (1024, 1023));
         // Read ahead, but do not count an in-flight frame as visible.
         send(&mut protocol, batch(1, false));
@@ -1664,7 +1697,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         }
         assert_eq!(progress(), (4 * 1024, 4 * 1023));
         let last = match end {
-            End::StaleSend => unreachable!(),
+            End::Sparse | End::StaleSend => unreachable!(),
             End::Superseded => {
                 sink.latest_request_ids
                     .lock()
