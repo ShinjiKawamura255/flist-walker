@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn tc_168_first_autosave_reuses_idle_gui_writer_without_early_write() {
+    let scope = test_settings_scope("first-autosave").with_strict_cleanup();
+    let root = scope.saved_roots_path().parent().unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    let mut app = scope.app(root, 50, String::new());
+    let path = app.persistence_ui_state_file_path().unwrap();
+    let writer = crate::persistence::ui_state_worker_id(&path)
+        .expect("the first autosave frame must not have to start a thread");
+    assert!(!path.exists());
+    assert_eq!(
+        crate::persistence::ui_state_persistence_status(&path).accepted_generation,
+        0
+    );
+    app.mark_ui_state_dirty();
+    app.shell.ui.last_ui_state_save = Instant::now() - FlistWalkerApp::UI_STATE_SAVE_INTERVAL;
+    app.maybe_save_ui_state(false);
+    assert_eq!(app.shell.ui.persistence.submitted_generation, 1);
+    assert_eq!(crate::persistence::ui_state_worker_id(&path), Some(writer));
+    crate::persistence::flush_ui_state_persistence(&path, Duration::from_secs(2)).unwrap();
+    app.poll_ui_state_persistence();
+    assert_eq!(app.shell.ui.persistence.status.persisted_generation, 1);
+    assert!(path.is_file());
+}
+
+#[test]
 fn tc_168_missing_storage_keeps_edit_dirty_and_visible() {
     let mut app = FlistWalkerApp::new(test_root("autosave-no-storage"), 50, String::new());
     assert!(app.persistence_ui_state_file_path().is_none());
@@ -67,6 +92,17 @@ fn tc_168_autosave_failure_remains_visible_without_new_edits() {
         "failure must be painted in the footer"
     );
     fs::write(&path, "{}").unwrap();
+    // A Flush would wake the writer even if its retry timer was broken.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let status = crate::persistence::ui_state_persistence_status(&path);
+        assert_eq!(status.accepted_generation, 1);
+        if status.persisted_generation == 1 && status.last_error.is_none() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "retry after repair: {status:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
     crate::persistence::flush_ui_state_persistence(&path, Duration::from_secs(2)).unwrap();
     app.maybe_save_ui_state(false);
     assert!(app.status_line_text().contains("Session saved"));
@@ -85,6 +121,7 @@ fn tc_168_gui_startup_fallback_cannot_overwrite_external_repair() {
     let launch = FlistWalkerApp::load_launch_settings_from_path(&path);
     assert!(launch.default_root.is_none());
     let mut app = scope.app(root.clone(), 50, String::new());
+    assert_eq!(crate::persistence::ui_state_worker_id(&path), None);
     app.mark_ui_state_dirty();
     app.maybe_save_ui_state(true);
     assert!(app.shell.ui.persistence.status.startup_protected);
