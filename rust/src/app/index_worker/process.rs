@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[cfg_attr(unix, path = "process/output_unix.rs")]
 #[cfg_attr(windows, path = "process/output_windows.rs")]
 mod output;
-use output::PollableOutput;
+use output::{wait_after_eof, PollableOutput};
 mod wire;
 use wire::{Decoder, Event, Frame, Protocol, Request, Source};
 const INTERNAL_FLAG: &str = "--internal-index-worker-v1";
@@ -292,6 +292,7 @@ impl ProcessPool {
             if !current() {
                 return Err("superseded".into());
             }
+            let was_eof = eof;
             if !eof {
                 match owner.live().output.read_for(POLL) {
                     Ok(Some([])) => eof = true,
@@ -336,11 +337,12 @@ impl ProcessPool {
             // After EOF the pipe is permanently readable. Only process exit
             // remains, so avoid spinning while preserving the closing deadline.
             if eof {
-                thread::sleep(POLL);
+                wait_after_eof(&owner.live().child, !was_eof, POLL);
             }
         }
     }
 }
+
 impl Drop for ProcessPool {
     fn drop(&mut self) {
         self.reaper.stopping.store(true, Ordering::Release);

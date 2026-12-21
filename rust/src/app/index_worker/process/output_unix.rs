@@ -4,6 +4,16 @@ use std::io::{self, PipeReader, PipeWriter, Read};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
+// The child normally exits just after closing stdout. Give it one short
+// grace period, then resume the usual bounded checks if it stays alive.
+pub(super) fn wait_after_eof(_child: &std::process::Child, first: bool, timeout: Duration) {
+    std::thread::sleep(if first {
+        timeout.min(Duration::from_micros(100))
+    } else {
+        timeout
+    });
+}
+
 pub(super) struct PollableOutput {
     pipe: PipeReader,
     bytes: Box<[u8; READ_SIZE]>,

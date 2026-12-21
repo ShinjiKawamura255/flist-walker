@@ -1001,6 +1001,32 @@ fn tc_235_output_wait_wakes_on_fragments_timeout_and_close() {
 }
 
 #[test]
+fn tc_235_exit_after_eof_preserves_the_status_and_returns_before_the_poll_deadline() {
+    // A child that has finished writing normally exits very soon. Use a
+    // stretched cancellation interval to distinguish a fixed sleep without
+    // relying on sub-millisecond scheduler precision.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--list", "--exact", "tc_235_no_such_test"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    wait_after_eof(&child, true, Duration::from_secs(3));
+    let elapsed = start.elapsed();
+    #[cfg(windows)]
+    let observed = child.try_wait().unwrap();
+    assert!(child.wait().unwrap().success());
+    #[cfg(windows)]
+    assert!(observed.is_some(), "expected a signaled child handle");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "fixed post-EOF wait: {elapsed:?}"
+    );
+}
+
+#[test]
 fn tc_235_quiet_pipe_can_be_reclaimed_while_writer_is_open() {
     let (mut input, writer) = PollableOutput::pair().unwrap();
     assert_eq!(input.read_for(POLL).unwrap(), None);
