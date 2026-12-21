@@ -9,6 +9,9 @@ mod binary;
 pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_PATH_UNITS: usize = 65_536;
 pub(super) const MAX_ENTRIES: usize = 1024;
+// A third frame is only worthwhile for cheap, untyped rows. Bound both
+// native input units and the retained decoded paths of the waiting pair.
+const COMPACT_PATH_LIMIT: usize = 256;
 // Even 256 maximally escaped 4,608-byte warnings fit an 8 MiB frame.
 pub(super) const WARNING_CHUNK: usize = 256;
 
@@ -440,7 +443,7 @@ impl Protocol {
             .next_sequence
             .checked_add(1)
             .ok_or("index IPC sequence overflow")?;
-        sink.mailbox.record_worker_activity();
+        let under_pressure = sink.mailbox.record_worker_activity();
         let id = req.request_id;
         if self.walker_complete
             && !matches!(
@@ -557,20 +560,39 @@ impl Protocol {
                 return Err("index IPC data before start or excess entries".into())
             }
             Event::Batch { entries } => {
-                // A GUI draining eight 1024-row frames at 60 Hz tops out near
-                // 490k rows/s. Pair consecutive full cache frames on the worker,
-                // keeping the first frame immediate and the IPC limits intact.
+                // Keep the first frame immediate. Normally pair full cache
+                // frames. Once the early repaint threshold is reached, allow
+                // one extra compact frame while the GUI waits for vsync.
+                if self.pending_cache.len() == 2 * MAX_ENTRIES
+                    && (!under_pressure
+                        || entries.len() != MAX_ENTRIES
+                        || !entries.iter().all(|row| {
+                            !row.kind_known
+                                && row.kind == 0
+                                && row.path.0.len() <= COMPACT_PATH_LIMIT
+                        }))
+                {
+                    self.flush_cache(sink)?;
+                }
                 self.cache_remaining = self.cache_remaining.saturating_sub(entries.len());
-                let pair = !first
-                    && self.pending_cache.is_empty()
-                    && self.cache_remaining >= MAX_ENTRIES
-                    && entries.len() == MAX_ENTRIES;
+                let can_hold =
+                    !first && self.cache_remaining >= MAX_ENTRIES && entries.len() == MAX_ENTRIES;
+                let pair = can_hold && self.pending_cache.is_empty();
                 let mut rows = std::mem::take(&mut self.pending_cache);
                 rows.reserve_exact(if pair { 2 * MAX_ENTRIES } else { entries.len() });
                 for entry in entries {
                     rows.push(entry.decode()?);
                 }
-                if pair {
+                let hold_pair = can_hold
+                    && under_pressure
+                    && rows.len() == 2 * MAX_ENTRIES
+                    && sink.filelist.get().is_some()
+                    && rows.iter().all(|row| {
+                        !row.kind_known
+                            && row.kind == crate::entry::EntryKind::file()
+                            && row.path.as_os_str().len() <= COMPACT_PATH_LIMIT
+                    });
+                if pair || hold_pair {
                     self.pending_cache = rows;
                     return Ok(());
                 }

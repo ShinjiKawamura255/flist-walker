@@ -1039,3 +1039,123 @@ fn tc_235_cached_frames_pair_after_first_and_flush_before_replacement() {
     send(&mut p, batch("replacement"));
     assert_eq!(take().len(), 1024);
 }
+
+#[test]
+fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
+    use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
+    use crate::entry::EntryKind;
+    let mut req = request(1);
+    req.use_filelist = true;
+    use End::{Drain, Replace, Timeout};
+    enum End {
+        Timeout,
+        Replace,
+        Drain,
+    }
+    let run = |prepared: bool, special: usize, long: bool, count: usize, end: End| {
+        let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        sink.mailbox = Arc::new(IndexResponseMailbox::new());
+        if prepared {
+            assert!(sink
+                .mailbox
+                .ignore_plan
+                .set(IgnorePlan {
+                    filelist_filter: Some(FileListFilter {
+                        files: true,
+                        dirs: true,
+                        enabled: false,
+                        ignore_case: true
+                    }),
+                    previous: Default::default(),
+                    reload: false,
+                    inherited: false,
+                })
+                .is_ok());
+        }
+        let mut protocol = Protocol::new();
+        let mut sequence = 0;
+        let mut send = |event| {
+            let frame = Frame {
+                version: 1,
+                request_id: 1,
+                tab_id: 1,
+                sequence,
+                event,
+            };
+            sequence += 1;
+            protocol.accept(frame, &req, &sink).unwrap();
+        };
+        send(Event::Started {
+            source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt"))).unwrap(),
+        });
+        send(Event::CacheCapacity { rows: 30_000 });
+        assert!(matches!(
+            sink.mailbox.try_recv(),
+            Some(IndexResponse::Started { .. })
+        ));
+        let mut drained = None;
+        for frame in 1..=count {
+            // Four batches are queued and frames 8 and 9 are held. The GUI
+            // takes the first batch before the next compact frame arrives.
+            if frame == 10 && matches!(end, Drain) {
+                drained = Some(sink.mailbox.try_recv().unwrap());
+            }
+            let path = if long && frame == special {
+                "x".repeat(1024)
+            } else {
+                frame.to_string()
+            };
+            let kind = if !long && frame == special {
+                EntryKind::filelist_hint(1).unwrap()
+            } else {
+                EntryKind::file()
+            };
+            let row = IndexEntry {
+                path: path.into(),
+                kind,
+                kind_known: false,
+            };
+            send(Event::Batch {
+                entries: (0..1024)
+                    .map(|_| wire::Entry::encode(row.clone()).unwrap())
+                    .collect(),
+            });
+        }
+        if matches!(end, Replace) {
+            send(Event::ReplaceAll { entries: vec![] });
+        } else {
+            protocol.flush_cache(&sink).unwrap();
+        }
+        let mut sizes = Vec::new();
+        let mut next = 1;
+        while let Some(msg) = drained.take().or_else(|| sink.mailbox.try_recv()) {
+            match msg {
+                IndexResponse::Batch { entries, .. } => {
+                    sizes.push(entries.len() / 1024);
+                    for frame in entries.chunks(1024) {
+                        assert_eq!(frame.len(), 1024);
+                        if !long || next != special {
+                            assert_eq!(frame[0].path, PathBuf::from(next.to_string()));
+                        }
+                        next += 1;
+                    }
+                }
+                IndexResponse::ReplaceAll { .. } if matches!(end, Replace) => sizes.push(0),
+                _ => panic!("unexpected response"),
+            }
+        }
+        assert_eq!(next, count + 1);
+        sizes
+    };
+    // First four occupied slots reach the early repaint threshold.
+    assert_eq!(run(true, 0, false, 13, Timeout), [1, 2, 2, 2, 3, 3]);
+    assert_eq!(run(false, 0, false, 13, Timeout), [1, 2, 2, 2, 2, 2, 2]);
+    assert_eq!(run(true, 0, false, 10, Drain), [1, 2, 2, 2, 2, 1]);
+    for special in 8..=10 {
+        for long in [true, false] {
+            assert_eq!(run(true, special, long, 10, Timeout), [1, 2, 2, 2, 2, 1]);
+        }
+    }
+    assert_eq!(run(true, 0, false, 9, Timeout), [1, 2, 2, 2, 2]);
+    assert_eq!(run(true, 0, false, 9, Replace), [1, 2, 2, 2, 2, 0]);
+}

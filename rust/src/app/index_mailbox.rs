@@ -361,10 +361,14 @@ impl IndexResponseMailbox {
         }
     }
 
-    pub(super) fn record_worker_activity(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.worker_activity = Some(std::time::Instant::now());
-        }
+    // Snapshot pressure under the existing lock. This is a batching hint,
+    // never a reservation: publication still checks capacity and closure.
+    pub(super) fn record_worker_activity(&self) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        state.worker_activity = Some(std::time::Instant::now());
+        state.data.len() >= self.data_capacity.div_ceil(2)
     }
 
     pub(super) fn worker_phase(&self) -> Option<(String, std::time::Duration)> {

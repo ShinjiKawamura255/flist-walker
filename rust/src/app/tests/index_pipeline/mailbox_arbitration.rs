@@ -831,3 +831,52 @@ fn tc_151_prepared_filelist_paired_batches_avoid_excess_candidate_capacity() {
             <= 8192
     );
 }
+
+#[test]
+fn tc_151_prepared_filelist_pressure_batch_rechecks_policy_after_publication() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-pressure-policy");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    let paths: Vec<_> = (0..3072)
+        .map(|i| {
+            req.root.join(if i % 1024 == 0 {
+                format!("hidden-{i}")
+            } else {
+                format!("visible-{i}")
+            })
+        })
+        .collect();
+    send(IndexResponse::Batch {
+        request_id,
+        entries: paths
+            .iter()
+            .map(|path| IndexEntry {
+                path: path.clone(),
+                kind: EntryKind::file(),
+                kind_known: false,
+            })
+            .collect(),
+    })
+    .unwrap();
+    assert!(mailbox.first_prepared_path_for_test().is_some());
+    // Policy changed while the worker was ahead. Replay even the first
+    // (previously hidden) row in every constituent frame in source order.
+    app.shell.ui.ignore_list_enabled = false;
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.live_len(), paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(build.live_entry(i).path(), path);
+    }
+    assert!(build.incremental_filtered_entries.is_empty());
+}
