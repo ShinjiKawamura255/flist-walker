@@ -276,8 +276,8 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     } else {
         &[][..]
     };
-    // The decoder only requests packing while the bounded helper is
-    // active. A partial frame still follows the ordinary native path.
+    // Only full frames after the initial page can be packed. A partial
+    // frame still follows the ordinary native path.
     let packed = matches!(format, Format::PackedRoot) && count == MAX_ENTRIES;
     let mut block = FrameText::new();
     let mut spans = Vec::new();

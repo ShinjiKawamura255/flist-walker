@@ -1547,6 +1547,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
     #[derive(Clone, Copy)]
     enum End {
+        NoFilter,
         Excluded,
         Probe,
         Sparse,
@@ -1559,6 +1560,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     // Each pass must acquire the single helper again, including after an
     // aborted request with two batches outstanding.
     for (end, binary) in [
+        End::NoFilter,
         End::Excluded,
         End::Probe,
         End::Sparse,
@@ -1588,7 +1590,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
                 filelist_filter: Some(FileListFilter {
                     files: true,
                     dirs: true,
-                    enabled: true,
+                    enabled: !matches!(end, End::NoFilter),
                     ignore_case: true,
                 }),
                 previous: Arc::new(rules),
@@ -1662,7 +1664,11 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
                     };
                     wire::Entry::encode(IndexEntry {
                         path: req.root.join(name),
-                        kind: crate::entry::EntryKind::filelist_hint(1).unwrap(),
+                        kind: if matches!(end, End::NoFilter) && chunk == 0 {
+                            crate::entry::EntryKind::file()
+                        } else {
+                            crate::entry::EntryKind::filelist_hint(1).unwrap()
+                        },
                         kind_known: false,
                     })
                     .unwrap()
@@ -1675,6 +1681,29 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
             Some(IndexResponse::Batch { .. })
         ));
         let progress = || sink.mailbox.assembly_progress_for_test().unwrap();
+        if matches!(end, End::NoFilter) {
+            // An unfiltered first page without hints needs no helper.
+            // Later packed frames can carry hints, including on replay.
+            assert!(protocol.wants_packed_rows());
+            send(&mut protocol, batch(1, false));
+            assert_eq!(progress(), (2048, 2048));
+            assert!(!sink.mailbox.has_payload());
+            sink.mailbox.decline_assembly();
+            protocol.flush_cache(&sink).unwrap();
+            let Some(IndexResponse::Batch { entries, .. }) = sink.mailbox.try_recv() else {
+                panic!("missing unfiltered replay")
+            };
+            assert_eq!(entries.len(), 1024);
+            assert_eq!(entries[0].path, req.root.join("skip-me"));
+            assert_eq!(entries[1023].path, req.root.join("r-1-1023"));
+            assert_eq!(
+                entries[2].entry_kind(),
+                crate::entry::EntryKind::filelist_hint(1)
+            );
+            assert!(!sink.mailbox.assembling());
+            assert!(!sink.mailbox.has_payload());
+            continue;
+        }
         if matches!(end, End::Excluded) {
             // No GUI accepts the fourth batch. Fall back after the bounded
             // wait, and publish exactly once from the fifth batch onward.
@@ -1703,6 +1732,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         }
         if matches!(end, End::Sparse) {
             assert_eq!(progress(), (1024, 0));
+            assert!(!protocol.wants_packed_rows());
             for i in 1..=2 {
                 send(&mut protocol, batch(i, false));
                 let Some(IndexResponse::Batch { entries, .. }) = sink.mailbox.try_recv() else {
@@ -1801,7 +1831,9 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         }
         assert_eq!(progress(), (4 * 1024, 4 * 1023));
         let last = match end {
-            End::Sparse | End::StaleSend | End::Probe | End::Excluded => unreachable!(),
+            End::NoFilter | End::Sparse | End::StaleSend | End::Probe | End::Excluded => {
+                unreachable!()
+            }
             End::Superseded => {
                 sink.latest_request_ids
                     .lock()

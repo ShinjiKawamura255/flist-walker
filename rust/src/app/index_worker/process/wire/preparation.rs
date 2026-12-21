@@ -36,8 +36,9 @@ impl Stream {
         Self { job, helper }
     }
 
-    pub(super) fn has_helper(&self) -> bool {
-        self.helper.is_some()
+    pub(super) fn can_pack(&self) -> bool {
+        // Only the initial visible page needs separate rows for the GUI.
+        !self.job.needs_page()
     }
 
     pub(super) fn wait_for_room(
@@ -60,10 +61,18 @@ impl Stream {
             .into_iter()
             .map(super::Entry::into_packed)
             .collect::<Result<_, _>>()?;
-        self.helper
-            .as_mut()
-            .ok_or("missing FileList helper")?
-            .submit(Work::Packed(rows), &mut self.job, sink)
+        if let Some(helper) = &mut self.helper {
+            return helper.submit(Work::Packed(rows), &mut self.job, sink);
+        }
+        let (batch, rows) = sink
+            .filelist
+            .get()
+            .ok_or("missing FileList worker")?
+            .prepare_packed(rows, || sink.request_is_current())
+            .map_err(|_| "superseded")?;
+        self.job
+            .append(batch, rows)
+            .map_err(|_| "superseded".into())
     }
 
     pub(super) fn append(
