@@ -2868,15 +2868,21 @@ fn tc_235_cache_capacity_reaches_the_projected_request_sink() {
     struct Capture {
         capacity: std::cell::Cell<Option<usize>>,
         received: std::cell::Cell<usize>,
+        first_batch: std::cell::Cell<usize>,
     }
     impl IndexResponseSink for Capture {
         fn cache_capacity(&self, rows: usize) -> Result<(), ()> {
             assert_eq!(self.received.get(), 0);
             assert_eq!(self.capacity.replace(Some(rows)), None);
+            // Cache validation and sending capacity can outlast the timer.
+            std::thread::sleep(INDEX_BATCH_FLUSH_INTERVAL + Duration::from_millis(5));
             Ok(())
         }
         fn send(&self, response: IndexResponse) -> Result<(), ()> {
             if let IndexResponse::Batch { entries, .. } = response {
+                if self.received.get() == 0 {
+                    self.first_batch.set(entries.len());
+                }
                 self.received.set(self.received.get() + entries.len());
             }
             Ok(())
@@ -2919,6 +2925,9 @@ fn tc_235_cache_capacity_reaches_the_projected_request_sink() {
             .unwrap();
             assert_eq!(sink.received.get(), paths.len());
             assert_eq!(sink.capacity.get(), expected);
+            if expected.is_some() {
+                assert_eq!(sink.first_batch.get(), FILELIST_BATCH_SIZE);
+            }
         }
     });
     std::fs::remove_dir_all(top).unwrap();

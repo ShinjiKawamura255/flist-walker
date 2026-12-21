@@ -74,7 +74,10 @@ impl<W: Write> ChildWriter<W> {
     ) -> Result<bool, ()> {
         let prefix = root.as_os_str().as_encoded_bytes();
         if !(32..=MAX_ENTRIES).contains(&rows.len())
-            || !(16..=MAX_PATH_UNITS).contains(&prefix.len())
+            || !(1..=MAX_PATH_UNITS).contains(&prefix.len())
+            // A full frame also identifies the cache for parent assembly,
+            // including drive and volume roots shorter than 16 bytes.
+            || (prefix.len() < 16 && rows.len() != MAX_ENTRIES)
             || (cfg!(windows) && root.to_str().is_none())
         {
             return Ok(false);
@@ -529,6 +532,36 @@ mod tests {
             assert!(!batch(&mut writer, false, true));
             assert_eq!(writer.sequence, 9);
         }
+    }
+
+    #[test]
+    fn tc_235_cached_prefix_keeps_full_frames_for_short_roots() {
+        let root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+        let mut writer = ChildWriter::new(Vec::new(), 1, 2);
+        let rows = vec![file(root.join("日本語/file.txt")); MAX_ENTRIES];
+        assert!(!writer.try_write_cached_prefix(&rows[..32], &root).unwrap());
+        assert!(!writer
+            .try_write_cached_prefix(&rows, std::path::Path::new(""))
+            .unwrap());
+        assert!(writer.try_write_cached_prefix(&rows, &root).unwrap());
+        let mut decoder = Decoder::default();
+        decoder.push(&writer.output).unwrap();
+        let frame = decoder.next().unwrap().unwrap();
+        assert_eq!(
+            frame.shared_root.as_deref(),
+            Some(root.as_os_str().as_encoded_bytes())
+        );
+        let Event::Batch { entries } = frame.event else {
+            panic!("missing cache rows");
+        };
+        assert_eq!(entries.len(), MAX_ENTRIES);
+        for (got, expected) in entries.into_iter().zip(rows) {
+            assert_eq!(
+                got.decode().unwrap().path.as_os_str(),
+                expected.path.as_os_str()
+            );
+        }
+        assert!(decoder.is_empty());
     }
 
     #[test]

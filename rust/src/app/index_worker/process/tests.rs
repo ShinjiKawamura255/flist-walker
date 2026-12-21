@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::index_mailbox::IndexResponseMailbox;
 use crate::indexer::MaxDepth;
+use std::collections::HashMap;
 
 fn request(id: u64) -> IndexRequest {
     IndexRequest {
@@ -26,6 +27,26 @@ fn sink(req: &IndexRequest, shutdown: Arc<AtomicBool>) -> MailboxResponseSink {
         latest_request_ids: Arc::new(Mutex::new(HashMap::from([(req.tab_id, req.request_id)]))),
     }
 }
+#[test]
+fn tc_235_cached_child_and_shared_worker_check_tab_and_request() {
+    use super::super::RequestGeneration;
+    let fixed = ChildGeneration {
+        tab_id: 1,
+        request_id: 2,
+    };
+    let live = Mutex::new(HashMap::from([(1, 2)]));
+    let mut req = request(1);
+    for (tab, id, expected) in [(1, 1, false), (2, 2, false), (1, 2, true)] {
+        req.tab_id = tab;
+        req.request_id = id;
+        assert_eq!(fixed.matches(&req), expected);
+        assert_eq!(live.matches(&req), expected);
+    }
+    live.lock().unwrap().insert(1, 3);
+    assert!(!live.matches(&req));
+    assert!(fixed.matches(&req));
+}
+
 #[test]
 fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
     let mut req = request(1);
