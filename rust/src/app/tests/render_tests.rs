@@ -490,6 +490,42 @@ impl Drop for ResultsNavigationHarness {
 }
 
 #[test]
+fn tc_151_filelist_progress_does_not_animate_the_results_bar_on_every_frame() {
+    let mut measure = ResultsNavigationHarness::new(false);
+    let layout = measure.frame(None);
+    let height = layout.scroll.unwrap().2.height().ceil();
+    let stride = layout.row_rects[1].1.top() - layout.row_rects[0].1.top();
+    let spacing = measure.ctx.global_style().spacing.item_spacing.y;
+    let fit = ((height + spacing) / stride).floor() as usize;
+    drop(measure);
+    for total in [10_000, fit + 1] {
+        let mut h = ResultsNavigationHarness::new(false);
+        let page = h.app.shell.runtime.committed_for_test_mut();
+        page.results.truncate(total);
+        page.total_match_count = total;
+        h.app.shell.indexing.in_progress = true;
+        h.app.shell.indexing.build.index.source =
+            IndexSource::FileList(h.root.join("FileList.txt"));
+        // Let the layout measure the new rows, then advance only a fraction of
+        // the normal fade. A live scrollbar should no longer request frames.
+        h.ctx.global_style_mut(|style| style.animation_time = 0.5);
+        let first = h.frame(None).scroll.unwrap();
+        for _ in 0..3 {
+            let next = h.frame(None).scroll.unwrap();
+            assert_eq!((next.0, next.1), (first.0, first.1));
+        }
+        let causes = h.ctx.repaint_causes();
+        assert!(
+            !causes.iter().any(|c| c.file.ends_with("scroll_area.rs")),
+            "rows={total}: {causes:?}"
+        );
+        assert_eq!(h.ctx.global_style().animation_time, 0.5);
+        let frame = h.frame(None);
+        h.step(&frame, true, false, false);
+    }
+}
+
+#[test]
 fn regression_results_cursor_round_trip_tracks_both_viewport_edges() {
     for query_focused in [false, true] {
         for emacs in [false, true] {
