@@ -54,6 +54,77 @@ fn tc_235_required_filelist_rejects_a_walker_start_before_any_data() {
 }
 
 #[test]
+fn tc_235_decoder_handles_a_large_read_straddling_a_maximum_frame() {
+    let mut writer = ChildWriter::new(Vec::new(), 11, 7);
+    let mut first = writer
+        .serialize_event(Event::Phase {
+            phase: "index".into(),
+        })
+        .unwrap();
+    // Whitespace pads the JSON payload to its exact limit. Leave one
+    // byte outstanding when the next pipe read arrives.
+    first.resize(wire::MAX_FRAME, b' ');
+    writer.write_frame(&first).unwrap();
+    let split = writer.output.len() - 1;
+    for _ in 0..3 {
+        writer
+            .write_binary_entries(vec![data_entry("a".repeat(30000))], false, true)
+            .unwrap();
+    }
+    let (head, tail) = writer.output.split_at(split);
+    assert!(tail.len() > 65536 && tail.len() < 128 * 1024);
+    let mut decoder = Decoder::default();
+    for chunk in head.chunks(16 * 1024) {
+        decoder
+            .consume(chunk, || true, |_| panic!("partial frame"))
+            .unwrap();
+    }
+    let mut seq = Vec::new();
+    decoder
+        .consume(
+            tail,
+            || true,
+            |f| {
+                seq.push(f.sequence);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(seq, [0, 1, 2, 3]);
+    assert!(decoder.is_empty());
+    // Stop at the first rejection, even when more frames are ready.
+    let mut count = 0;
+    let mut decoder = Decoder::default();
+    assert!(decoder
+        .consume(
+            &tail[1..],
+            || true,
+            |_| {
+                count += 1;
+                Err("superseded".into())
+            }
+        )
+        .is_err());
+    assert_eq!(count, 1);
+    let mut slices = 0;
+    let mut d = Decoder::default();
+    assert!(d
+        .consume(
+            &tail[1..],
+            || {
+                slices += 1;
+                slices == 1
+            },
+            |_| panic!("read past cancellation")
+        )
+        .is_err());
+    assert_eq!(slices, 2);
+    assert!(Decoder::default()
+        .push(&vec![0; wire::MAX_FRAME + 4 + 16 * 1024 + 1])
+        .is_err());
+}
+
+#[test]
 fn tc_235_decoder_bounds_fragmentation_and_native_roundtrip() {
     let mut d = Decoder::default();
     d.push(&[0xff, 0xff, 0xff, 0x7f]).unwrap();
