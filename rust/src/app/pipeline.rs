@@ -1518,9 +1518,18 @@ impl FlistWalkerApp {
                 .indexing
                 .active_mailbox_blocked(MAX_PENDING_INDEX_ENTRIES)
                 || self.active_index_handoff_pending();
-            let Some(mut arbitrated) =
-                mailbox_arbitrator.try_next(&mut self.shell.indexing, active_mailbox_blocked)
-            else {
+            // Only defer for a partial frame. A batch larger than a full
+            // frame can still use the existing bounded raw-row drain.
+            let prepared_limit = if entries_left == MAX_INDEX_ENTRIES_PER_FRAME {
+                usize::MAX
+            } else {
+                entries_left
+            };
+            let Some(mut arbitrated) = mailbox_arbitrator.try_next(
+                &mut self.shell.indexing,
+                active_mailbox_blocked,
+                prepared_limit,
+            ) else {
                 // While the UI ingests the current batch the producer can refill
                 // freed slots. Never wait for it or restart the frame quotas.
                 if !active_mailbox_blocked {

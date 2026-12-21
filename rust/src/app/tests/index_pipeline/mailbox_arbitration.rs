@@ -789,6 +789,55 @@ fn tc_151_prepared_filelist_discards_partial_candidates_on_mid_batch_cancel() {
 }
 
 #[test]
+fn tc_151_prepared_filelist_keeps_whole_batches_for_the_next_frame() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-remainder");
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    let row = |s: &str| IndexEntry {
+        path: req.root.join(s),
+        kind: EntryKind::file(),
+        kind_known: false,
+    };
+    // The next prepared batch cannot fit this frame once the
+    // earlier raw entries have been ingested. Keep its prepared paths.
+    app.queue_index_batch(request_id, vec![row("queued"); 32_767]);
+    send(IndexResponse::Batch {
+        request_id,
+        entries: vec![row("kept"), row("hidden")],
+    })
+    .unwrap();
+    let ptr = mailbox.first_prepared_path_for_test().unwrap();
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(5));
+    assert_eq!(app.shell.indexing.build.live_len(), 32_767);
+    assert!(app.shell.indexing.build.pending_entries.is_empty());
+    assert_eq!(mailbox.first_prepared_path_for_test(), Some(ptr));
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(5));
+    let build = &app.shell.indexing.build;
+    assert_eq!(build.live_len(), 32_769);
+    assert_eq!(build.filtered_len(), 32_768);
+    assert_eq!(
+        build
+            .filtered_entry(32_767)
+            .path
+            .as_os_str()
+            .as_encoded_bytes()
+            .as_ptr(),
+        ptr
+    );
+    assert_eq!(build.live_entry(32_768).path, req.root.join("hidden"));
+}
+
+#[test]
 fn tc_151_prepared_filelist_waits_for_search_without_rebuilding_candidates() {
     let (mut app, req, mailbox) = prepared_request("tc-151-search-backpressure");
     let request_id = req.request_id;
