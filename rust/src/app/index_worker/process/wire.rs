@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 mod binary;
 
+pub(super) const READ_SLICE: usize = 16 * 1024;
 pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_PATH_UNITS: usize = 65_536;
 pub(super) const MAX_ENTRIES: usize = 1024;
@@ -394,8 +395,28 @@ pub(super) struct Decoder {
     expected: Option<usize>,
 }
 impl Decoder {
+    pub(super) fn consume(
+        &mut self,
+        bytes: &[u8],
+        mut current: impl FnMut() -> bool,
+        mut accept: impl FnMut(Frame) -> Result<(), String>,
+    ) -> Result<(), String> {
+        // A read may finish a maximum-size frame and already contain
+        // another. Drain between slices to bound both staging and tail moves.
+        for chunk in bytes.chunks(READ_SLICE) {
+            if !current() {
+                return Err("superseded".into());
+            }
+            self.push(chunk)?;
+            while let Some(frame) = self.next()? {
+                accept(frame)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<(), String> {
-        if self.bytes.len().saturating_add(chunk.len()) > MAX_FRAME + 4 + 16_384 {
+        if self.bytes.len().saturating_add(chunk.len()) > MAX_FRAME + 4 + READ_SLICE {
             return Err("index IPC receive buffer limit".into());
         }
         self.bytes.extend_from_slice(chunk);

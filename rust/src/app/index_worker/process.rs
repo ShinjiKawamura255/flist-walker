@@ -17,7 +17,12 @@ use output::PollableOutput;
 mod wire;
 use wire::{Decoder, Event, Frame, Protocol, Request, Source};
 const INTERNAL_FLAG: &str = "--internal-index-worker-v1";
-const READ_SIZE: usize = 16_384;
+// A typical Windows cache frame fits in one overlapped read. The
+// decoder still consumes and checks cancellation in 16 KiB slices.
+#[cfg(windows)]
+const READ_SIZE: usize = 128 * 1024;
+#[cfg(unix)]
+const READ_SIZE: usize = wire::READ_SLICE;
 const POLL: Duration = Duration::from_millis(5);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 static PHYSICAL: AtomicUsize = AtomicUsize::new(0);
@@ -283,18 +288,17 @@ impl ProcessPool {
         let mut eof = false;
         let mut exit = None;
         let mut closing_at: Option<Instant> = None;
+        let current = || !self.shutdown.load(Ordering::Acquire) && sink.request_is_current();
         loop {
-            if self.shutdown.load(Ordering::Acquire) || !sink.request_is_current() {
+            if !current() {
                 return Err("superseded".into());
-            }
-            while let Some(frame) = decoder.next()? {
-                protocol.accept(frame, req, sink)?;
             }
             if !eof {
                 match owner.live().output.read_for(POLL) {
                     Ok(Some([])) => eof = true,
                     Ok(Some(bytes)) => {
-                        decoder.push(bytes)?;
+                        decoder
+                            .consume(bytes, current, |frame| protocol.accept(frame, req, sink))?;
                         continue;
                     }
                     Ok(None) => protocol.flush_cache(sink)?,
