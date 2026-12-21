@@ -201,6 +201,22 @@ impl FlistWalkerApp {
         if needs_filter && !self.incremental_entry_filter_current() {
             return false;
         }
+        // Only an append to the displayed FileList can be a count update.
+        // Edits, filter publication and a pending selection still take the full
+        // reducer path, including preview revalidation.
+        let count_only = keep_scroll
+            && index.in_progress
+            && index.build.live_results_only
+            && matches!(
+                index.build.index.source,
+                crate::indexer::IndexSource::FileList(_)
+            )
+            && !self.active_entry_filter_pending()
+            && !self.shell.search.in_progress()
+            && !self.shell.worker_bus.sort.in_progress
+            && self.shell.runtime.evicted_selected_path.is_none()
+            && !self.shell.runtime.query_state.sort_failed
+            && self.shell.runtime.query_state.search_error.is_none();
         self.shell.search.clear_active_request_state();
         self.shell.indexing.search_resume_pending = false;
         self.shell.indexing.search_rerun_pending = false;
@@ -245,16 +261,33 @@ impl FlistWalkerApp {
             (build.prefix(), build.index.entries.as_slice())
         };
         let count = prefix.len() + tail.len();
-        let results = prefix
-            .iter()
-            .chain(tail)
-            .take(self.shell.runtime.limit)
-            .map(|entry| (entry.path.clone(), 0.0))
-            .collect();
+        let runtime = &self.shell.runtime;
+        let shown = prefix.iter().chain(tail).take(runtime.limit);
+        // Path equality normalizes components. Require exact spelling, order
+        // and scores on both lists, including duplicates and non-UTF-8 paths.
+        let same_rows = |rows: &[(PathBuf, f64)]| {
+            rows.len() == runtime.limit
+                && shown.clone().zip(rows).all(|(entry, (path, score))| {
+                    *score == 0.0 && entry.path.as_os_str() == path.as_os_str()
+                })
+        };
+        let unchanged = count_only
+            && count >= runtime.total_match_count
+            && runtime.total_match_count >= runtime.limit
+            && runtime.base_results_are_score_ranked
+            && runtime.current_row.is_some_and(|row| row < runtime.limit)
+            && same_rows(&runtime.results)
+            && same_rows(&runtime.base_results);
         self.shell.indexing.last_search_snapshot_len = count;
         self.shell.indexing.last_incremental_results_refresh = std::time::Instant::now();
-        self.shell.indexing.build.live_results_only = true;
-        self.publish_prepared_filter_results(results, count, keep_scroll);
+        if unchanged {
+            self.shell.runtime.set_total_match_count(count);
+            self.refresh_status_line();
+        } else {
+            let results = shown.map(|entry| (entry.path.clone(), 0.0)).collect();
+            self.shell.indexing.build.live_results_only = true;
+            self.publish_prepared_filter_results(results, count, keep_scroll);
+        }
         true
     }
 

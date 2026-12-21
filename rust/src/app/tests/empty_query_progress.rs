@@ -78,6 +78,94 @@ fn tc_151_restored_query_clear_retires_obsolete_preparation_and_keeps_ingesting(
 }
 
 #[test]
+fn tc_151_filelist_advance_count_keeps_full_visible_prefix_and_preview() {
+    for mode in [0, 1, 2] {
+        let (mut app, root, id) = restored_index_app(mode);
+        app.clear_query_and_selection();
+        app.shell.ui.set_show_preview(true);
+        let (tx, preview) = mpsc::channel();
+        app.shell.worker_bus.preview.tx = tx;
+        ingest_files(&mut app, &root, id, 60);
+        app.apply_incremental_empty_query_results();
+        assert_eq!(app.shell.runtime.results.len(), 50);
+        let rows = app.shell.runtime.results.as_ptr();
+        let ranked = app.shell.runtime.base_results.as_ptr();
+        let first = preview
+            .try_recv()
+            .expect("first visible page needs a preview");
+        assert_eq!(first.path, root.join("file-0.txt"));
+        assert!(!app.paged_preview_view.revalidate_pending);
+        for extra in 1..=3 {
+            ingest_files(&mut app, &root, id, 1);
+            app.apply_incremental_empty_query_results();
+            assert_eq!(app.shell.runtime.total_match_count, 60 + extra);
+            assert_eq!(app.shell.indexing.last_search_snapshot_len, 60 + extra);
+            assert_eq!(app.shell.runtime.results.as_ptr(), rows, "mode={mode}");
+            assert_eq!(app.shell.runtime.base_results.as_ptr(), ranked);
+            assert_eq!(
+                app.shell.worker_bus.preview.pending_request_id,
+                Some(first.request_id)
+            );
+            assert!(!app.paged_preview_view.revalidate_pending);
+        }
+        if mode == 2 {
+            app.queue_index_batch(
+                id,
+                vec![IndexEntry {
+                    path: root.join("hidden.txt"),
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                }],
+            );
+            assert!(app.drain_queued_index_entries(id, 1));
+            app.apply_incremental_empty_query_results();
+            assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+            assert_eq!(app.shell.runtime.total_match_count, 63);
+            assert!(!app.paged_preview_view.revalidate_pending);
+        }
+        app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        });
+        app.shell.indexing.in_progress = false;
+        assert!(app.try_finish_active_index_after_pending_drain());
+        assert_eq!(app.shell.runtime.total_match_count, 63);
+        assert!(
+            app.paged_preview_view.revalidate_pending,
+            "recheck at commit"
+        );
+    }
+}
+
+#[test]
+fn tc_151_filelist_advance_count_checks_both_lists_and_native_spelling() {
+    let (mut app, root, id) = restored_index_app(0);
+    app.clear_query_and_selection();
+    ingest_files(&mut app, &root, id, 4);
+    app.apply_incremental_empty_query_results();
+    ingest_files(&mut app, &root, id, 50);
+    app.apply_incremental_empty_query_results();
+    assert_eq!(app.shell.runtime.results.len(), 50);
+    assert_eq!(app.shell.runtime.results[4].0, root.join("file-0.txt"));
+    app.set_current_row(Some(3));
+    for change in 0..3 {
+        let payload = app.shell.runtime.committed_for_test_mut();
+        match change {
+            0 => payload.results[3].0 = root.join(".").join("file-3.txt"),
+            1 => payload.base_results[3].0 = root.join("different"),
+            _ => payload.results[3].1 = 1.0,
+        }
+        ingest_files(&mut app, &root, id, 1);
+        app.apply_incremental_empty_query_results();
+        for rows in [&app.shell.runtime.results, &app.shell.runtime.base_results] {
+            assert_eq!(rows[3].0.as_os_str(), root.join("file-3.txt").as_os_str());
+            assert_eq!(rows[3].1, 0.0);
+        }
+        assert_eq!(app.shell.runtime.current_row, Some(3));
+    }
+}
+
+#[test]
 fn tc_151_empty_query_filtered_batches_reuse_candidates_without_preparation() {
     for mode in [1, 2] {
         let (mut app, root, request_id) = restored_index_app(mode);
