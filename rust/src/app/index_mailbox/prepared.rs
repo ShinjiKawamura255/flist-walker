@@ -17,6 +17,12 @@ struct FileListPlan {
     uses_ignore: bool,
 }
 
+impl FileListPlan {
+    fn needs_candidates(&self) -> bool {
+        self.uses_ignore || !self.filter.files || !self.filter.dirs
+    }
+}
+
 pub(in crate::app) struct FileListBuilder {
     plan: Arc<FileListPlan>,
     rules: Arc<IgnoreRules>,
@@ -59,7 +65,7 @@ impl FileListBuilder {
         current: impl Fn() -> bool,
     ) -> Result<Option<Box<PreparedBatch>>, ()> {
         let p = self.plan.filter;
-        let filter = self.plan.uses_ignore || !p.files || !p.dirs;
+        let filter = self.plan.needs_candidates();
         let mut visible = Vec::with_capacity(if filter { entries.len() } else { 0 });
         let mut hints = Vec::new();
         let mut filterable = false;
@@ -150,12 +156,14 @@ impl PreparedBatch {
             && p.rules.as_ptr() == Arc::as_ptr(&runtime.ignore_list_terms)
             && p.uses_ignore
                 == (app.shell.ui.ignore_list_enabled && !runtime.ignore_list_terms.is_empty())
-            && app.should_track_incremental_filtered_entries()
-                == (p.uses_ignore || !p.filter.files || !p.filter.dirs)
+            // A restored query can borrow these rows on the first frame
+            // without allocating a second, identical candidate array.
+            && (app.should_track_incremental_filtered_entries() == p.needs_candidates()
+                || (!p.needs_candidates() && app.resuming_filelist_search()))
     }
 
     pub(in crate::app) fn append(mut self, app: &mut FlistWalkerApp, entries: Vec<IndexEntry>) {
-        let track = app.should_track_incremental_filtered_entries();
+        let track = self.plan.needs_candidates();
         let current = app.incremental_entry_filter_current();
         let build = &mut app.shell.indexing.build;
         let base = build.live_len();

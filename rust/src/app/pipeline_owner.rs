@@ -341,7 +341,14 @@ impl<'a> PipelineOwner<'a> {
                 self.app.shell.indexing.search_rerun_pending = true;
                 return;
             }
-            self.app.request_active_entry_filter(true);
+            if self.app.resuming_filelist_search() && self.app.shell.indexing.build.live_len() != 0
+            {
+                // Reuse the edit path. It lends the raw or filtered prefix
+                // and schedules preparation if membership is no longer valid.
+                self.enqueue_search_request();
+            } else {
+                self.app.request_active_entry_filter(true);
+            }
             return;
         }
 
