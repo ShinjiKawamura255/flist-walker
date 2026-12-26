@@ -9,7 +9,7 @@ type Rows = Vec<IndexEntry>;
 
 enum Work {
     Raw(Rows),
-    Packed(Vec<crate::app::Entry>),
+    Packed(super::binary::Packed),
 }
 
 // A send precedes the oldest receive, so the two endpoints together own
@@ -55,16 +55,13 @@ impl Stream {
 
     pub(super) fn append_packed(
         &mut self,
-        entries: Vec<super::Entry>,
+        entries: super::binary::Packed,
         sink: &MailboxResponseSink,
     ) -> Result<bool, String> {
-        let rows = entries
-            .into_iter()
-            .map(super::Entry::into_packed)
-            .collect::<Result<_, _>>()?;
         if let Some(helper) = &mut self.helper {
-            return helper.submit(Work::Packed(rows), &mut self.job, sink);
+            return helper.submit(Work::Packed(entries), &mut self.job, sink);
         }
+        let rows = entries.into_rows()?;
         let (batch, rows) = sink
             .filelist
             .get()
@@ -191,7 +188,10 @@ impl Preparer {
             while let Ok(work) = rx.recv() {
                 let prepared = match work {
                     Work::Raw(rows) => builder.prepare_frame(rows, current),
-                    Work::Packed(rows) => builder.prepare_packed(rows, current),
+                    Work::Packed(frame) => {
+                        let Ok(rows) = frame.into_rows() else { break };
+                        builder.prepare_packed(rows, current)
+                    }
                 };
                 let Ok((batch, rows)) = prepared else {
                     break;
