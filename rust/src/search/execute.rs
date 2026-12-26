@@ -49,7 +49,7 @@ pub(super) fn collect_sequential(
             }
         }
     }
-    Some(SearchScoredMatches { scored })
+    Some(SearchScoredMatches { scored, omitted: 0 })
 }
 
 pub(super) fn collect_entries_sequential(
@@ -57,10 +57,11 @@ pub(super) fn collect_entries_sequential(
     compiled: &CompiledQuery,
     ctx: SearchContext<'_>,
     candidate_indices: Option<&[usize]>,
+    score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Option<SearchScoredMatches> {
     let matcher = SkimMatcherV2::default();
-    let mut scored = Vec::new();
+    let mut matches = SearchScoredMatches::default();
     match candidate_indices {
         Some(indices) => {
             for (ordinal, index) in indices.iter().copied().enumerate() {
@@ -70,7 +71,8 @@ pub(super) fn collect_entries_sequential(
                 if let Some(item) = entries.get(index).and_then(|entry| {
                     evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
                 }) {
-                    scored.push(item);
+                    matches.scored.push(item);
+                    matches.trim(score_limit);
                 }
             }
         }
@@ -82,12 +84,13 @@ pub(super) fn collect_entries_sequential(
                 if let Some(item) =
                     evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
                 {
-                    scored.push(item);
+                    matches.scored.push(item);
+                    matches.trim(score_limit);
                 }
             }
         }
     }
-    Some(SearchScoredMatches { scored })
+    Some(matches)
 }
 
 // Keep the matcher and the output vector local to a chunk. Moving this
@@ -96,6 +99,7 @@ pub(super) fn collect_entries_sequential(
 // from its first row and keep global ordinals for tie breaking only.
 fn collect_chunks<T: Sync>(
     rows: &[T],
+    score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
     evaluate: impl Fn(&T, usize, &SkimMatcherV2) -> Option<SearchCandidateScore> + Sync,
 ) -> Option<SearchScoredMatches> {
@@ -115,10 +119,10 @@ fn collect_chunks<T: Sync>(
                         scored.push(item);
                     }
                 }
-                Some(SearchScoredMatches { scored })
+                Some(SearchScoredMatches { scored, omitted: 0 })
             })
-            .try_reduce(SearchScoredMatches::default, |mut left, mut right| {
-                left.scored.append(&mut right.scored);
+            .try_reduce(SearchScoredMatches::default, |mut left, right| {
+                left.append(right, score_limit);
                 Some(left)
             })
     })
@@ -132,10 +136,10 @@ pub(super) fn collect_parallel(
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Option<SearchScoredMatches> {
     match candidate_indices {
-        Some(indices) => collect_chunks(indices, cancellation, |&index, ordinal, matcher| {
+        Some(indices) => collect_chunks(indices, None, cancellation, |&index, ordinal, matcher| {
             evaluate_candidate(entries.get(index)?, index, ordinal, compiled, ctx, matcher)
         }),
-        None => collect_chunks(entries, cancellation, |path, index, matcher| {
+        None => collect_chunks(entries, None, cancellation, |path, index, matcher| {
             evaluate_candidate(path, index, index, compiled, ctx, matcher)
         }),
     }
@@ -146,16 +150,24 @@ pub(super) fn collect_entries_parallel(
     compiled: &CompiledQuery,
     ctx: SearchContext<'_>,
     candidate_indices: Option<&[usize]>,
+    score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Option<SearchScoredMatches> {
     match candidate_indices {
         // A prefix cache narrows membership only. Ties use the source index.
-        Some(indices) => collect_chunks(indices, cancellation, |&index, _, matcher| {
-            evaluate_entry_candidate(entries.get(index)?, index, index, compiled, ctx, matcher)
-        }),
-        None => collect_chunks(entries, cancellation, |entry, index, matcher| {
-            evaluate_entry_candidate(entry, index, index, compiled, ctx, matcher)
-        }),
+        Some(indices) => {
+            collect_chunks(indices, score_limit, cancellation, |&index, _, matcher| {
+                evaluate_entry_candidate(entries.get(index)?, index, index, compiled, ctx, matcher)
+            })
+        }
+        None => collect_chunks(
+            entries,
+            score_limit,
+            cancellation,
+            |entry, index, matcher| {
+                evaluate_entry_candidate(entry, index, index, compiled, ctx, matcher)
+            },
+        ),
     }
 }
 
@@ -170,7 +182,7 @@ fn tc_155_parallel_chunks_check_cancellation_from_each_start() {
         checks.fetch_add(1, Ordering::Relaxed);
         false
     };
-    assert!(collect_chunks(&rows, &cancel, |_, _, _| None).is_some());
+    assert!(collect_chunks(&rows, None, &cancel, |_, _, _| None).is_some());
     let expected: usize = rows
         .chunks(search_parallel_chunk_size(rows.len()))
         .map(|chunk| chunk.len().div_ceil(CANCELLATION_CHECK_INTERVAL))

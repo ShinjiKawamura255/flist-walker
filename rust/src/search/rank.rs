@@ -14,19 +14,20 @@ pub(crate) fn sort_scored_matches(scored: &mut [SearchCandidateScore]) {
     scored.sort_unstable_by(compare_scored_candidates);
 }
 
+pub(super) fn retain_top_scores(scored: &mut Vec<SearchCandidateScore>, limit: usize) {
+    if limit == 0 {
+        scored.clear();
+    } else if scored.len() > limit {
+        scored.select_nth_unstable_by(limit - 1, compare_scored_candidates);
+        scored.truncate(limit);
+    }
+}
+
 pub(crate) fn top_ranked_scores(
     mut scored: Vec<SearchCandidateScore>,
     limit: usize,
 ) -> Vec<IndexedScore> {
-    if limit == 0 || scored.is_empty() {
-        return Vec::new();
-    }
-
-    if scored.len() > limit {
-        let keep = limit - 1;
-        scored.select_nth_unstable_by(keep, compare_scored_candidates);
-        scored.truncate(limit);
-    }
+    retain_top_scores(&mut scored, limit);
     sort_scored_matches(&mut scored);
     scored
         .into_iter()
