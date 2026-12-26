@@ -392,9 +392,10 @@ impl PreparedBatch {
             let slots = build.index.entries.capacity().min(2048);
             let _ = build.incremental_filtered_entries.try_reserve_exact(slots);
         }
+        let capacity = build.live_capacity();
         let hints = &mut build.entry_kind_cache.hints;
         hints.filterable |= self.filterable;
-        hints.prepare_filelist_batch(build.index.entries.capacity(), base, self.hints.len());
+        hints.prepare_filelist_batch(capacity, base, self.hints.len());
         for (key, offset) in self.hints {
             hints.insert_key(key, base + offset);
         }
@@ -402,14 +403,21 @@ impl PreparedBatch {
             .index
             .entries
             .extend(entries.into_iter().map(Into::into));
-        if self.ordered && !hints.extend_ordered(&build.index.entries, base) {
+        let prefix = build
+            .search_prefix
+            .as_deref()
+            .map_or(&[][..], Vec::as_slice);
+        if self.ordered && !hints.extend_ordered(prefix, &build.index.entries, base) {
             // All run slots are in use. Hash this frame (and any already
             // in flight) here, then use normal helper hashing for the rest.
             self.plan
                 .order_misses
                 .store(KindHints::MAX_ORDERED_RUNS, Ordering::Relaxed);
             let mut keys = HintKeys::default();
-            for (offset, entry) in build.index.entries[base..].iter().enumerate() {
+            for (offset, entry) in build.index.entries[base - prefix.len()..]
+                .iter()
+                .enumerate()
+            {
                 hints.insert_key(keys.key(entry.path()), base + offset);
             }
         }

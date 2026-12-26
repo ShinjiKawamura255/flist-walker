@@ -392,17 +392,29 @@ impl KindHints {
         self.count + self.ordered.iter().map(|run| run.len()).sum::<usize>()
     }
 
-    pub(super) fn extend_ordered(&mut self, entries: &[crate::app::Entry], base: usize) -> bool {
+    pub(super) fn extend_ordered(
+        &mut self,
+        prefix: &[crate::app::Entry],
+        entries: &[crate::app::Entry],
+        base: usize,
+    ) -> bool {
+        let end = prefix.len() + entries.len();
         if let Some(last) = self.ordered.last_mut() {
-            if last.end == base && entries[base - 1].path() < entries[base].path() {
-                last.end = entries.len();
+            let local = base - prefix.len();
+            if last.end == base
+                && entries[..local]
+                    .last()
+                    .or_else(|| prefix.last())
+                    .is_some_and(|prev| prev.path() < entries[local].path())
+            {
+                last.end = end;
                 return true;
             }
         }
         if self.ordered.len() == Self::MAX_ORDERED_RUNS {
             return false;
         }
-        self.ordered.push(base..entries.len());
+        self.ordered.push(base..end);
         true
     }
 
@@ -519,15 +531,15 @@ fn tc_151_filelist_progress_caps_ordered_runs_and_prefers_later_hashes() {
     for i in 0..KindHints::MAX_ORDERED_RUNS {
         let kind = EntryKind::filelist_hint(1 + (i % 4) as u8).unwrap();
         rows.push(crate::app::Entry::new(path.to_owned(), Some(kind)));
-        assert!(hints.extend_ordered(&rows, i));
+        assert!(hints.extend_ordered(&[], &rows, i));
         assert_eq!(hints.get(path, &rows), Some(kind));
     }
     let base = rows.len();
     let later = EntryKind::filelist_hint(5).unwrap();
     rows.push(crate::app::Entry::new(PathBuf::from("tail"), Some(later)));
-    assert!(hints.extend_ordered(&rows, base));
+    assert!(hints.extend_ordered(&[], &rows, base));
     rows.push(crate::app::Entry::new(path.to_owned(), Some(later)));
-    assert!(!hints.extend_ordered(&rows, base + 1));
+    assert!(!hints.extend_ordered(&[], &rows, base + 1));
     hints.observe(path, base + 1, later);
     assert_eq!(hints.get(path, &rows), Some(later));
     assert_eq!(hints.get(Path::new("tail"), &rows), Some(later));
