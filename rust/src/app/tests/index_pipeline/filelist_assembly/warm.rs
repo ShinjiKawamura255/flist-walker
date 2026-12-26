@@ -30,25 +30,44 @@ fn tc_151_prepared_filelist_warm_assembly_rejects_a_different_filter_before_hand
     app.create_new_tab();
     app.shell.tabs.get_mut(0).unwrap().ignore_rules = Arc::new(vec!["needle".to_owned()].into());
     assert!(!append_packed_frame(&mut job, &worker, &req.root));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let (raw, sent) = thread::scope(|scope| {
-        let w = scope.spawn(|| job.finish(|| true));
-        while !w.is_finished() {
-            assert!(Instant::now() < deadline);
-            app.poll_index_response();
-            thread::yield_now();
-        }
-        w.join()
-            .unwrap()
-            .unwrap()
-            .expect("replay only the unsent rows")
-    });
+    let (raw, sent) = finish_staged_filelist(&mut app, job).expect("replay only the unsent rows");
     assert_eq!(sent, 1024);
     assert_eq!(raw.into_rows().count(), 3075);
     let index = &app.shell.tabs.get(0).unwrap().index_state;
     assert_eq!(index.build.live_len(), sent);
     assert!(index.build.accepted_filelist.is_none());
     assert!(app.shell.runtime.all_entries.is_empty());
+}
+
+#[test]
+fn tc_151_prepared_filelist_warm_assembly_uses_its_own_ignore_override() {
+    for (default, preset, accept) in [
+        (false, Some(true), true),
+        (true, Some(false), false),
+        (false, None, false),
+        (true, None, true),
+    ] {
+        let (mut app, req, mailbox, mut job) = staged_filelist("tc-151-warm-override");
+        let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.poll_index_response();
+        app.create_new_tab();
+        app.shell.ui.ignore_list_enabled = default;
+        app.shell.ui.activate_preset_ignore(Some(!default));
+        app.shell.tabs.get_mut(0).unwrap().preset_ignore = preset;
+        let replay = finish_staged_filelist(&mut app, job);
+        let build = &app.shell.tabs.get(0).unwrap().index_state.build;
+        if accept {
+            assert!(replay.is_none());
+            assert_eq!(build.accepted_filelist, Some((req.request_id, 2051)));
+            assert_eq!(build.filtered_len(), 2050);
+        } else {
+            let (raw, sent) = replay.unwrap();
+            assert_eq!((raw.into_rows().count(), sent), (2051, 1024));
+            assert!(build.accepted_filelist.is_none());
+        }
+        assert!(app.shell.runtime.all_entries.is_empty());
+    }
 }
 
 fn warm_filelist_with_deferred_search(

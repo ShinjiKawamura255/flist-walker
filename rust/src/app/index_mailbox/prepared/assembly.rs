@@ -3,7 +3,7 @@
 //! complete arrays and publishes their actual lengths. Only it may wait.
 use super::*;
 use crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES;
-use crate::app::tab_state::{ReplayRows, TabBuildPayload};
+use crate::app::tab_state::ReplayRows;
 use crate::app::ResultSortMode;
 use std::time::{Duration, Instant};
 
@@ -659,26 +659,25 @@ impl FlistWalkerApp {
             && tab.index_state.index_in_progress
             && !index.background_states.contains_key(&id)
             && build.live_len() == offer.sent
-            && !build.filelist_reload
-            && !build.creation_only
             && build.active_filter.is_none()
-            && build.pending_entries.is_empty()
             && build.prefix().is_empty()
             && build.filtered_prefix.is_none()
-            && matches!(build.index.source, IndexSource::FileList(_))
-            && !build.entry_kind_cache.hints.has_resolved
-            && plan.root == tab.root
-            && plan.filter.files == tab.include_files
-            && plan.filter.dirs == tab.include_dirs
-            && plan.filter.ignore_case == tab.ignore_case
-            && plan.rules.as_ptr() == Arc::as_ptr(&tab.ignore_rules)
+            && plan.matches_input(
+                build,
+                &tab.root,
+                &tab.ignore_rules,
+                FileListFilter {
+                    files: tab.include_files,
+                    dirs: tab.include_dirs,
+                    enabled: tab.preset_ignore.unwrap_or(default_ignore),
+                    ignore_case: tab.ignore_case,
+                },
+            )
             && (!plan.needs_candidates()
                 || build
                     .incremental_filter_identity
                     .as_ref()
-                    .is_some_and(|proof| proof.covers_warm_filelist(tab, plan.uses_ignore)))
-            && plan.uses_ignore
-                == (tab.preset_ignore.unwrap_or(default_ignore) && !tab.ignore_rules.is_empty());
+                    .is_some_and(|proof| proof.covers_warm_filelist(tab, plan.uses_ignore)));
         let build = &mut tab.index_state.build;
         if compatible && offer.accept_if_ready(build, id).is_some() {
             // The arrays are ready, but the old result page still belongs

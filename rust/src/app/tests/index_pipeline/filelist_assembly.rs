@@ -39,6 +39,37 @@ fn initial_rows(req: &IndexRequest, hint: u8) -> Vec<IndexEntry> {
 }
 
 #[test]
+fn tc_151_prepared_filelist_batch_checks_rule_identity_and_effective_ignore() {
+    let (mut app, req, mailbox) = prepared_request("tc-151-prepared-policy");
+    let mut rules = crate::ignore_list::IgnoreRules::default();
+    rules.root = Some(req.root.clone());
+    mailbox.accept_rules(rules).unwrap();
+    let _send = start_cached_filelist(&app, &req, &mailbox);
+    app.poll_index_response();
+    let rows = initial_rows(&req, 1);
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let batch = worker.prepare(&rows, || true).unwrap().unwrap();
+    assert!(app.shell.runtime.ignore_list_terms.is_empty());
+    assert!(batch.applicable(&app, rows.len()));
+    app.shell.ui.ignore_list_enabled = false;
+    assert!(batch.applicable(&app, rows.len()));
+    let original = app.shell.runtime.ignore_list_terms.clone();
+    app.shell.runtime.ignore_list_terms = Arc::new((*original).clone());
+    assert!(!batch.applicable(&app, rows.len()));
+    app.shell.runtime.ignore_list_terms = original;
+    app.shell
+        .indexing
+        .build
+        .pending_entries
+        .push_back(rows[0].clone());
+    assert!(!batch.applicable(&app, rows.len()));
+    app.shell.indexing.build.pending_entries.clear();
+    assert!(batch.applicable(&app, rows.len()));
+    app.shell.indexing.build.entry_kind_cache.hints.has_resolved = true;
+    assert!(!batch.applicable(&app, rows.len()));
+}
+
+#[test]
 fn tc_151_prepared_filelist_checks_capacity_and_restarts_after_partial_page_drop() {
     let (app, req, mailbox) = prepared_request("tc-151-partial-restart");
     let _send = start_cached_filelist(&app, &req, &mailbox);
@@ -473,6 +504,13 @@ fn packed_test_entries(paths: impl Iterator<Item = std::path::PathBuf>) -> Vec<E
 }
 
 fn transfer_staged_filelist(app: &mut FlistWalkerApp, job: Assembly) {
+    assert!(finish_staged_filelist(app, job).is_none());
+}
+
+fn finish_staged_filelist(
+    app: &mut FlistWalkerApp,
+    job: Assembly,
+) -> Option<(crate::app::tab_state::ReplayRows, usize)> {
     let deadline = Instant::now() + Duration::from_secs(5);
     thread::scope(|scope| {
         let worker = scope.spawn(|| job.finish(|| true));
@@ -481,8 +519,8 @@ fn transfer_staged_filelist(app: &mut FlistWalkerApp, job: Assembly) {
             app.poll_index_response();
             thread::yield_now();
         }
-        assert!(worker.join().unwrap().unwrap().is_none());
-    });
+        worker.join().unwrap().unwrap()
+    })
 }
 
 #[test]

@@ -1,8 +1,9 @@
 //! The index worker prepares the expensive part of each FileList batch before
 //! publication. The original rows remain authoritative across policy changes,
 //! stale routing and Active/Warm handoffs. Both travel in one mailbox slot.
-use super::IndexResponseMailbox;
+use super::{FileListFilter, IndexResponseMailbox};
 use crate::app::cache::{HintKeys, KindHints};
+use crate::app::tab_state::TabBuildPayload;
 use crate::app::Entry;
 use crate::app::{FlistWalkerApp, IndexEntry, IndexSource};
 use crate::entry::{EntryKind, EntryView};
@@ -25,7 +26,7 @@ impl EntryView for IndexEntry {
 struct FileListPlan {
     root: PathBuf,
     rules: std::sync::Weak<IgnoreRules>,
-    filter: super::FileListFilter,
+    filter: FileListFilter,
     uses_ignore: bool,
     // A performance hint only. Each frame and boundary is checked even
     // if the helper hasn't seen the producer stop the ordered run yet.
@@ -347,21 +348,42 @@ fn dense_candidate_target(
 }
 
 impl FileListPlan {
-    fn compatible(&self, app: &FlistWalkerApp) -> bool {
-        let runtime = &app.shell.runtime;
-        let build = &app.shell.indexing.build;
+    // A prepared batch and either handoff must refer to the same build
+    // policy. Ownership, filter coverage and remaining capacity differ
+    // between consumers and are checked at the point of application.
+    fn matches_input(
+        &self,
+        build: &TabBuildPayload,
+        root: &Path,
+        rules: &Arc<IgnoreRules>,
+        filter: FileListFilter,
+    ) -> bool {
         !build.filelist_reload
-            && !app.collecting_filelist_only()
+            && !build.creation_only
             && build.pending_entries.is_empty()
             && matches!(build.index.source, IndexSource::FileList(_))
             && !build.entry_kind_cache.hints.has_resolved
-            && self.root == runtime.root
-            && self.filter.files == runtime.include_files
-            && self.filter.dirs == runtime.include_dirs
-            && self.filter.ignore_case == runtime.ignore_case
-            && self.rules.as_ptr() == Arc::as_ptr(&runtime.ignore_list_terms)
-            && self.uses_ignore
-                == (app.shell.ui.ignore_list_enabled && !runtime.ignore_list_terms.is_empty())
+            && self.root == root
+            && self.filter.files == filter.files
+            && self.filter.dirs == filter.dirs
+            && self.filter.ignore_case == filter.ignore_case
+            && self.rules.as_ptr() == Arc::as_ptr(rules)
+            && self.uses_ignore == (filter.enabled && !rules.is_empty())
+    }
+
+    fn compatible(&self, app: &FlistWalkerApp) -> bool {
+        let runtime = &app.shell.runtime;
+        self.matches_input(
+            &app.shell.indexing.build,
+            &runtime.root,
+            &runtime.ignore_list_terms,
+            FileListFilter {
+                files: runtime.include_files,
+                dirs: runtime.include_dirs,
+                enabled: app.shell.ui.ignore_list_enabled,
+                ignore_case: runtime.ignore_case,
+            },
+        )
             // A restored query can borrow these rows on the first frame
             // without allocating a second, identical candidate array.
             && (app.should_track_incremental_filtered_entries() == self.needs_candidates()
@@ -387,7 +409,7 @@ impl PreparedBatch {
 
     fn append_rows(
         mut self,
-        build: &mut crate::app::tab_state::TabBuildPayload,
+        build: &mut TabBuildPayload,
         current: bool,
         entries: Vec<impl Into<Entry>>,
     ) {
