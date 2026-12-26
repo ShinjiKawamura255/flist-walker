@@ -25,14 +25,24 @@ pub(crate) fn can_split_skim_run(pattern: &str) -> bool {
     true
 }
 
+fn shape(byte: u8) -> u8 {
+    match byte {
+        b'a'..=b'z' => 128,
+        b'A'..=b'Z' => 129,
+        b'0'..=b'9' => 130,
+        b => b,
+    }
+}
+
 // Per FileList search. Each matcher registers its initial key and stops
-// reporting once it finds a counterexample. Both flags are monotonic;
+// reporting when both proofs fail. All flags are monotonic;
 // only the owner reads the final verdict after all chunks have joined.
 #[derive(Default)]
 pub(crate) struct SkimRuns {
     first: OnceLock<Box<[u8]>>,
     mixed: AtomicBool,
     adjacent: AtomicBool,
+    different_shape: AtomicBool,
 }
 
 impl SkimRuns {
@@ -41,18 +51,34 @@ impl SkimRuns {
     }
 
     pub(crate) fn independent(&self) -> bool {
-        self.first.get().is_some() && !self.adjacent.load(Ordering::Relaxed)
+        self.first.get().is_some()
+            && (!self.adjacent.load(Ordering::Relaxed)
+                || !self.different_shape.load(Ordering::Relaxed))
     }
 
     // A carried bonus needs a consecutive match: for "00t" the text
     // must actually contain "0t". Skim's smart case can also use "0T".
     // Check each possible pair until the first counterexample.
     fn observe(&self, pattern: &[u8], text: &str) -> bool {
-        if self.adjacent.load(Ordering::Relaxed) {
-            return false;
+        // With fixed columns and character classes, each Skim bonus cell
+        // can only hold zero or the same minimum the next match applies.
+        // This preserves scores, not the history needed by a different tail.
+        let invalid = text.is_empty() || text.len() > MAX_INPUT || !text.is_ascii();
+        let mut fixed = !self.different_shape.load(Ordering::Relaxed);
+        if fixed
+            && (invalid
+                || !self.first.get().is_some_and(|first| {
+                    first.len() == text.len()
+                        && first.iter().copied().map(shape).eq(text.bytes().map(shape))
+                }))
+        {
+            self.different_shape.store(true, Ordering::Relaxed);
+            fixed = false;
         }
-        let possible = text.len() > MAX_INPUT
-            || !text.is_ascii()
+        if self.adjacent.load(Ordering::Relaxed) {
+            return fixed;
+        }
+        let possible = invalid
             || pattern.windows(3).step_by(2).any(|triple| {
                 triple[0].eq_ignore_ascii_case(&triple[1])
                     && text
@@ -63,7 +89,7 @@ impl SkimRuns {
         if possible {
             self.adjacent.store(true, Ordering::Relaxed);
         }
-        !possible
+        fixed || !possible
     }
 
     fn register(&self, key: &[u8]) {
@@ -186,12 +212,7 @@ impl<'a> ScoreRun<'a> {
         // SkimMatcherV2 scores depend on match positions, case and word
         // boundaries. Only merge non-matching characters in the same Skim
         // class. The three markers are outside the input alphabet.
-        let mut classes = std::array::from_fn(|i| match i as u8 {
-            b'a'..=b'z' => 128,
-            b'A'..=b'Z' => 129,
-            b'0'..=b'9' => 130,
-            b => b,
-        });
+        let mut classes = std::array::from_fn(|i| shape(i as u8));
         for byte in pattern.bytes() {
             for exact in [byte.to_ascii_lowercase(), byte.to_ascii_uppercase()] {
                 classes[exact as usize] = exact;
@@ -257,8 +278,8 @@ impl<'a> ScoreRun<'a> {
         // raise it to that column's fixed word bonus. The next identical
         // row therefore scores and leaves the same state.
         if let Reuse::Initial(runs, pattern) = self.reuse {
-            let independent = runs.observe(pattern, text);
             if !valid || self.len != 0 {
+                let independent = runs.observe(pattern, text);
                 runs.mixed.store(true, Ordering::Relaxed);
                 self.reuse = if valid {
                     Reuse::Pair(runs, pattern, Box::new(ScorePair::new(text)))
@@ -279,8 +300,9 @@ impl<'a> ScoreRun<'a> {
         for (key, b) in self.previous.iter_mut().zip(text.bytes()) {
             *key = self.classes[b as usize];
         }
-        if let Reuse::Initial(runs, _) = self.reuse {
+        if let Reuse::Initial(runs, pattern) = self.reuse {
             runs.register(&self.previous[..n]);
+            runs.observe(pattern, text);
         }
         self.score = evaluate(text);
         self.score
@@ -323,6 +345,55 @@ mod tests {
             run.score(adjacent, |_| Some(1));
             assert!(!runs.independent());
         }
+    }
+
+    #[test]
+    fn tc_155_skim_fixed_columns_check_every_chunk_and_every_new_key() {
+        let runs = SkimRuns::default();
+        for text in ["000-100", "100-000", "010-000"] {
+            let mut chunk = ScoreRun::for_prefix("000", &runs).unwrap();
+            chunk.score(text, |_| Some(1));
+            assert!(runs.independent());
+        }
+        assert!(!runs.uniform());
+        let mut other = ScoreRun::for_prefix("000", &runs).unwrap();
+        other.score("000-X00", |_| Some(1));
+        assert!(!runs.independent());
+
+        let long = "0".repeat(129);
+        for exit in [
+            "", "000-10", "000-あ", &long, "000a100", "000/100", "000-a00",
+        ] {
+            let runs = SkimRuns::default();
+            let mut chunk = ScoreRun::for_prefix("000", &runs).unwrap();
+            for text in ["000-100", "100-000", "000-100", "100-000", "010-000"] {
+                chunk.score(text, |_| Some(1));
+                assert!(runs.independent());
+            }
+            chunk.score(exit, |_| Some(1));
+            assert!(!runs.independent(), "{exit:?}");
+        }
+    }
+
+    #[test]
+    fn tc_155_skim_fixed_columns_still_need_history_for_a_different_tail() {
+        let runs = SkimRuns::default();
+        let mut chunk = ScoreRun::for_prefix("aaa", &runs).unwrap();
+        let actual = SkimMatcherV2::default();
+        let last_only = SkimMatcherV2::default();
+        let original = SkimMatcherV2::default();
+        for text in ["aa-axxx", "xx-xaaa"] {
+            let score = chunk.score(text, |row| actual.fuzzy_match(row, "aaa"));
+            assert_eq!(score, original.fuzzy_match(text, "aaa"));
+            assert!(runs.independent());
+        }
+        assert!(!runs.uniform());
+        last_only.fuzzy_match("xx-xaaa", "aaa");
+        let tail = "baaaxxx";
+        let score = chunk.score(tail, |row| actual.fuzzy_match(row, "aaa"));
+        assert_eq!(score, original.fuzzy_match(tail, "aaa"));
+        assert_ne!(score, last_only.fuzzy_match(tail, "aaa"));
+        assert!(!runs.independent());
     }
 
     #[test]

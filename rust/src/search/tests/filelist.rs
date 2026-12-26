@@ -5,9 +5,18 @@ fn repeated_letters(
     work: SearchWork<'_>,
     limit: usize,
 ) -> SearchResultSet {
+    repeated_query(entries, work, limit, "aaa")
+}
+
+fn repeated_query(
+    entries: &Arc<Vec<Entry>>,
+    work: SearchWork<'_>,
+    limit: usize,
+    query: &str,
+) -> SearchResultSet {
     let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
         entries,
-        "aaa",
+        query,
         Path::new("root"),
         limit,
         false,
@@ -109,15 +118,20 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
     }
     let root = Path::new("root");
     let row = |name: &str| Entry::file(root.join(name));
-    let check = |rows: Vec<Entry>, extra: Vec<Entry>, count: usize, evaluated: usize| {
+    let check_query = |query: &str, rows: Vec<Entry>, extra: Vec<Entry>, count, evaluated| {
         let through = rows.len();
         let entries = Arc::new(rows);
         let mut cache = SearchPrefixCache::default();
         let mut page = FileListScorePage::default();
-        let partial = repeated_letters(&entries, SearchWork::Capture(&mut cache, &mut page), 4);
+        let partial = repeated_query(
+            &entries,
+            SearchWork::Capture(&mut cache, &mut page),
+            4,
+            query,
+        );
         assert_eq!(
             partial.results,
-            repeated_letters(&entries, SearchWork::Uncached, 4).results
+            repeated_query(&entries, SearchWork::Uncached, 4, query).results
         );
         let prefix = page.prefix.as_ref().unwrap();
         let mut rows = Arc::try_unwrap(entries).unwrap();
@@ -129,7 +143,7 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
             let calls = AtomicUsize::new(0);
             let canceled = rank_search_results_cancellable_with_cache(
                 &all,
-                "aaa",
+                query,
                 root,
                 4,
                 false,
@@ -143,8 +157,8 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
             );
             assert_eq!(canceled, SearchRunOutcome::Canceled);
         }
-        let completed = repeated_letters(&all, SearchWork::Resume(&mut cache, prefix), 4);
-        let expected = repeated_letters(&all, SearchWork::Uncached, 4);
+        let completed = repeated_query(&all, SearchWork::Resume(&mut cache, prefix), 4, query);
+        let expected = repeated_query(&all, SearchWork::Uncached, 4, query);
         assert_eq!(completed.results, expected.results, "through={through}");
         assert_eq!(completed.total_match_count, count);
         assert_eq!(completed.total_match_count, expected.total_match_count);
@@ -152,7 +166,22 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
             completed.evaluated_candidate_count, evaluated,
             "through={through}"
         );
+        completed
     };
+    // These keys have identical word boundaries but different matches.
+    // Across the width change, all 64 rows in the partial chunk are needed:
+    // the penultimate row leaves a bonus untouched by the last one.
+    let mut fixed = vec![row("11-1000"); 65_536];
+    fixed[65_534] = row("00-0111");
+    let mut extra = vec![row("miss"); 2048];
+    extra[0] = row("1000111");
+    let completed = check_query("000", fixed, extra, 65_537, 2048 + 64);
+    assert!(completed
+        .results
+        .iter()
+        .any(|r| r.0 == root.join("1000111")));
+
+    let check = |rows, extra, count, evaluated| check_query("aaa", rows, extra, count, evaluated);
     for (through, expected) in [
         (32_768, 2048),   // aligned, but the tail alone would be serial
         (32_769, 2049),   // one preceding row primes the matcher
