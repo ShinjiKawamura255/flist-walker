@@ -1,7 +1,8 @@
 use std::path::Path;
 
 mod compiled;
-pub(crate) use compiled::{has_kana_decomposition, ignore_relative_path};
+mod score_run;
+pub(crate) use compiled::{has_kana_decomposition, ignore_relative_path, Ranker};
 
 #[cfg(test)]
 pub(crate) use compiled::{ignore_compile_count, query_compile_count, reset_compile_counts};

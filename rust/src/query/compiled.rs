@@ -1,3 +1,4 @@
+use super::score_run::ScoreRun;
 use super::{
     include_alternatives, parse_include_alternative, parse_terms, split_anchor,
     token_uses_regex_syntax, QueryField, QueryTerm,
@@ -13,6 +14,7 @@ use std::path::Path;
 #[cfg(test)]
 thread_local! {
     static QUERY_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SKIM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IGNORE_ROOT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IGNORE_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OWNED_DISPLAY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -618,7 +620,7 @@ impl CompiledQuery {
         candidate: &PreparedCandidate,
         evidence: EvidenceLevel,
     ) -> Option<QueryEvaluation> {
-        let score = self.rank_text(candidate.match_text(), &SkimMatcherV2::default())?;
+        let score = self.rank_text(candidate.match_text(), &SkimMatcherV2::default(), None)?;
         let spans = match evidence {
             EvidenceLevel::RankOnly => Vec::new(),
             EvidenceLevel::WithSpans => collect_spans(self, candidate),
@@ -681,8 +683,21 @@ impl CompiledQuery {
         collect_spans(self, candidate)
     }
 
-    fn rank_text(&self, text: MatchText<'_>, matcher: &SkimMatcherV2) -> Option<f64> {
-        matches_compiled_query(self, text).then(|| score_entry(matcher, self, text))
+    pub(crate) fn ranker(&self) -> Ranker<'_> {
+        Ranker {
+            query: self,
+            matcher: SkimMatcherV2::default(),
+            run: ScoreRun::new(&self.score_query),
+        }
+    }
+
+    fn rank_text(
+        &self,
+        text: MatchText<'_>,
+        matcher: &SkimMatcherV2,
+        run: Option<&mut ScoreRun>,
+    ) -> Option<f64> {
+        matches_compiled_query(self, text).then(|| score_entry(matcher, self, text, run))
     }
 
     // For an ordinary path, the displayed basename is the exact suffix of
@@ -732,68 +747,79 @@ impl CompiledQuery {
             prepared: None,
         })
     }
+}
 
-    pub(crate) fn rank_path_with_matcher(
-        &self,
+// The query and the scoring state always have the same lifetime within a
+// sequential pass or one parallel chunk. No path or score is shared.
+pub(crate) struct Ranker<'q> {
+    query: &'q CompiledQuery,
+    matcher: SkimMatcherV2,
+    run: Option<ScoreRun>,
+}
+
+impl Ranker<'_> {
+    fn rank_text(&mut self, text: MatchText<'_>) -> Option<f64> {
+        self.query.rank_text(text, &self.matcher, self.run.as_mut())
+    }
+
+    pub(crate) fn rank_path(
+        &mut self,
         path: &Path,
         root: Option<&Path>,
         prefer_relative: bool,
         is_dir: Option<bool>,
-        matcher: &SkimMatcherV2,
         resolve_is_dir: impl FnOnce() -> bool,
     ) -> Option<f64> {
-        if self.rank_projection == RankProjection::NameAndFull {
+        let query = self.query;
+        if query.rank_projection == RankProjection::NameAndFull {
             // Relative paths, namespace removal, lossy display and kana
             // composition cannot introduce an ASCII letter or digit.
-            if let Some(byte) = self.required_ascii {
+            if let Some(byte) = query.required_ascii {
                 let raw = path.as_os_str().as_encoded_bytes();
                 if !(raw.contains(&byte)
-                    || (self.ignore_case
+                    || (query.ignore_case
                         && byte.is_ascii_lowercase()
                         && raw.contains(&byte.to_ascii_uppercase())))
                 {
                     return None;
                 }
             }
-            if let Some(text) = self.borrowed_rank_text(
+            if let Some(text) = query.borrowed_rank_text(
                 path,
                 root,
                 prefer_relative,
                 &mut [0; 256],
                 &mut String::new(),
             ) {
-                return self.rank_text(text, matcher);
+                return self.rank_text(text);
             }
             let scope = QueryScope {
                 root,
                 prefer_relative,
-                ignore_case: self.ignore_case,
+                ignore_case: query.ignore_case,
             };
             let normalized_path = normalize_windows_path(path);
             let (filename, mut full) = filename_and_visible(&normalized_path, scope);
-            let folded = fold_kana(filename, self.fold_kana);
-            let name = normalize_text(&folded, self.ignore_case);
-            if self.fold_kana && has_kana_mark(&full) {
+            let folded = fold_kana(filename, query.fold_kana);
+            let name = normalize_text(&folded, query.ignore_case);
+            if query.fold_kana && has_kana_mark(&full) {
                 full = compose_kana(&full);
             }
-            let original = self.preserve_regex_case.then(|| full.clone());
-            if self.ignore_case {
+            let original = query.preserve_regex_case.then(|| full.clone());
+            if query.ignore_case {
                 full.make_ascii_lowercase();
             }
-            return self.rank_text(
-                MatchText {
-                    name: &name,
-                    full: &full,
-                    original_name: filename,
-                    original_full: original.as_deref().unwrap_or(&full),
-                    prepared: None,
-                },
-                matcher,
-            );
+            return self.rank_text(MatchText {
+                name: &name,
+                full: &full,
+                original_name: filename,
+                original_full: original.as_deref().unwrap_or(&full),
+                prepared: None,
+            });
         }
-        let mut candidate = self.prepare_candidate_with_kind(path, root, prefer_relative, is_dir);
-        let score = self.rank_text(candidate.match_text(), matcher);
-        if self.rank_projection != RankProjection::Extension
+        let mut candidate = query.prepare_candidate_with_kind(path, root, prefer_relative, is_dir);
+        let score = self.rank_text(candidate.match_text());
+        if query.rank_projection != RankProjection::Extension
             || is_dir.is_some()
             || candidate.extension.is_empty()
         {
@@ -804,7 +830,7 @@ impl CompiledQuery {
         // filesystem if removing it for a directory changes the result.
         candidate.extension.clear();
         candidate.extension_visible.clear();
-        let directory_score = self.rank_text(candidate.match_text(), matcher);
+        let directory_score = self.rank_text(candidate.match_text());
         if score != directory_score && resolve_is_dir() {
             directory_score
         } else {
@@ -1249,14 +1275,26 @@ fn bonus_for_alternative_set(set: &ScopedAlternativeSet, candidate: MatchText<'_
     bonus
 }
 
-fn score_entry(matcher: &SkimMatcherV2, compiled: &CompiledQuery, candidate: MatchText<'_>) -> f64 {
+fn score_entry(
+    matcher: &SkimMatcherV2,
+    compiled: &CompiledQuery,
+    candidate: MatchText<'_>,
+    run: Option<&mut ScoreRun>,
+) -> f64 {
     let mut score = if compiled.score_query.is_empty() {
         0.0
     } else {
-        matcher
-            .fuzzy_match(candidate.full, &compiled.score_query)
-            .map(|value| value as f64)
-            .unwrap_or_else(|| fallback_score(&compiled.score_query, candidate.full))
+        let evaluate = || {
+            #[cfg(test)]
+            SKIM_CALLS.set(SKIM_CALLS.get() + 1);
+            matcher.fuzzy_match(candidate.full, &compiled.score_query)
+        };
+        match run {
+            Some(run) => run.score(candidate.full, evaluate),
+            None => evaluate(),
+        }
+        .map(|value| value as f64)
+        .unwrap_or_else(|| fallback_score(&compiled.score_query, candidate.full))
     };
     if !compiled.score_query.is_empty() && candidate.name == compiled.score_query {
         score += 1000.0;
@@ -1523,8 +1561,46 @@ fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec
 
 #[cfg(test)]
 #[test]
+fn tc_155_rank_reuses_only_equivalent_skim_inputs_in_a_run() {
+    let compiled = CompiledQuery::compile(
+        "doc",
+        QueryOptions {
+            use_regex: false,
+            ignore_case: false,
+        },
+    )
+    .unwrap();
+    let names = [
+        "doc-ab01.rs",
+        "doc-qx27.rs",
+        "doc-qx28.rs",
+        "doc-dx28.rs",
+        "doc-dX28.rs",
+        "doc.dX28.rs",
+    ];
+    let expected = names.map(|s| {
+        let p = compiled.prepare_candidate(Path::new(s), None, false);
+        compiled
+            .evaluate(&p, EvidenceLevel::WithSpans)
+            .unwrap()
+            .score
+    });
+    let mut ranker = compiled.ranker();
+    let before = SKIM_CALLS.get();
+    let actual = names.map(|s| {
+        ranker
+            .rank_path(Path::new(s), None, false, Some(false), || {
+                panic!("no kind lookup")
+            })
+            .unwrap()
+    });
+    assert_eq!(actual, expected);
+    assert_eq!(SKIM_CALLS.get() - before, 4);
+}
+
+#[cfg(test)]
+#[test]
 fn tc_155_rank_skips_display_when_a_required_character_is_missing() {
-    let matcher = SkimMatcherV2::default();
     // A decomposed kana mark normally forces display normalization.
     let path = Path::new("src/か\u{3099}く.txt");
     for query in ["がQ", "name:が7", "'がQ", "abc|が Q"] {
@@ -1538,7 +1614,8 @@ fn tc_155_rank_skips_display_when_a_required_character_is_missing() {
         .unwrap();
         let before = OWNED_DISPLAY_COUNT.get();
         let result = compiled
-            .rank_path_with_matcher(path, None, false, None, &matcher, || panic!("no probes"));
+            .ranker()
+            .rank_path(path, None, false, None, || panic!("no probes"));
         assert!(result.is_none(), "{query}");
         assert_eq!(OWNED_DISPLAY_COUNT.get(), before, "{query}");
     }
@@ -1577,7 +1654,6 @@ fn tc_155_rank_borrows_filelist_paths_with_the_same_scores_as_highlighting() {
         paths.push(r"\\?\UNC\server\share\Zeta.TXT".into());
         paths.push(root.join(r"dir\\?\C:\Zeta.txt"));
     }
-    let matcher = SkimMatcherV2::default();
     for (query, use_regex) in [
         ("zeta", false),
         ("Zt1", false),
@@ -1608,6 +1684,7 @@ fn tc_155_rank_borrows_filelist_paths_with_the_same_scores_as_highlighting() {
                 },
             )
             .unwrap();
+            let mut ranker = compiled.ranker();
             for (root, relative) in [(Some(root), true), (Some(root), false), (None, true)] {
                 for path in &paths {
                     let candidate =
@@ -1616,14 +1693,8 @@ fn tc_155_rank_borrows_filelist_paths_with_the_same_scores_as_highlighting() {
                         .evaluate(&candidate, EvidenceLevel::WithSpans)
                         .map(|m| m.score);
                     let before = OWNED_DISPLAY_COUNT.get();
-                    let score = compiled.rank_path_with_matcher(
-                        path,
-                        root,
-                        relative,
-                        Some(false),
-                        &matcher,
-                        || panic!("no probes"),
-                    );
+                    let score =
+                        ranker.rank_path(path, root, relative, Some(false), || panic!("no probes"));
                     assert_eq!(
                         score, expected,
                         "{query} {ignore_case} {path:?} {root:?} {relative}"
