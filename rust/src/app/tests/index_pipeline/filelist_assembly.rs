@@ -2570,3 +2570,171 @@ fn tc_151_prepared_filelist_reuses_finished_work_before_or_after_response_poll()
         );
     }
 }
+
+#[test]
+fn tc_151_prepared_filelist_idle_reedit_relends_the_returned_prefix_with_its_tail() {
+    for filtered in [false, true] {
+        let (mut app, req, mailbox, mut job, worker) = if filtered {
+            dense_filelist("tc-151-idle-edit-filtered")
+        } else {
+            unfiltered_filelist("tc-151-idle-edit-raw")
+        };
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "item".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        let first = searches.try_recv().unwrap();
+        let ptr = first.entries.as_ptr();
+        let n = first.entries.len();
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.shell.runtime.query_state.query = "sample".into();
+        app.update_results();
+        assert!(first.cancel.load(std::sync::atomic::Ordering::Acquire));
+        drop(first);
+        // A pipe timeout arrives before the next admission check. Search
+        // can use the same allocation and all rows through this pause.
+        assert!(
+            !job.handoff_on_idle(|| true).unwrap(),
+            "idle handoff lost the packed stream"
+        );
+        app.resume_ready_filelist_search();
+        let next = searches.try_recv().unwrap();
+        assert_eq!(next.query, "sample");
+        assert_eq!(next.entries.as_ptr(), ptr);
+        assert_eq!(next.entries.len(), n + 1024);
+        assert_eq!(next.entries[n].path(), req.root.join("sample-0000"));
+        assert_eq!(next.entries[n + 1023].path(), req.root.join("sample-1023"));
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        drop(next);
+        transfer_staged_filelist(&mut app, job);
+        assert_eq!(mailbox.perf_observation().batches, 1);
+        assert!(searches.try_recv().is_err());
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_idle_edit_hands_off_if_the_old_reader_is_busy() {
+    let (mut app, req, _, mut job, worker) = dense_filelist("tc-151-idle-edit-busy");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "item".into();
+    app.update_results();
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.resume_ready_filelist_search();
+    let first = searches.try_recv().unwrap();
+    let n = first.entries.len();
+    assert!(job.wait_for_room(1024, || true).unwrap());
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.shell.runtime.query_state.query = "sample".into();
+    app.update_results();
+    assert!(job.handoff_on_idle(|| true).unwrap());
+    app.resume_ready_filelist_search();
+    assert!(searches.try_recv().is_err());
+    assert!(!app.row_activation_enabled());
+    drop(first);
+    transfer_staged_filelist(&mut app, job);
+    let latest = searches.try_recv().unwrap();
+    assert_eq!(latest.query, "sample");
+    assert_eq!(latest.entries.len(), n + 1024);
+    assert!(searches.try_recv().is_err());
+}
+
+#[test]
+fn tc_151_prepared_filelist_idle_loan_rechecks_cancellation_and_closed_tabs() {
+    for close in [false, true] {
+        let (mut app, req, mailbox, mut job, _worker) = unfiltered_filelist("tc-151-idle-closed");
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "sample".into();
+        app.update_results();
+        if close {
+            app.create_new_tab();
+            app.close_tab_index(0);
+            assert_ne!(app.current_tab_id(), Some(req.tab_id));
+            assert_eq!(app.shell.tabs.len(), 1);
+            assert!(app
+                .shell
+                .indexing
+                .request_ids_for_tab(req.tab_id)
+                .is_empty());
+            let current = || {
+                app.shell
+                    .indexing
+                    .latest_request_ids
+                    .lock()
+                    .unwrap()
+                    .get(&req.tab_id)
+                    == Some(&req.request_id)
+            };
+            assert!(!current());
+            assert!(job.handoff_on_idle(current).is_err());
+        } else {
+            // Close after the worker starts checking the loan. It must
+            // recheck the mailbox before publishing the snapshot.
+            let first = std::cell::Cell::new(true);
+            assert!(job
+                .handoff_on_idle(|| {
+                    if !first.replace(false) {
+                        mailbox.close();
+                    }
+                    true
+                })
+                .is_err());
+        }
+        drop(job);
+        app.resume_ready_filelist_search();
+        assert!(searches.try_recv().is_err());
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_reedit_includes_the_last_buffered_match_on_idle() {
+    let (mut app, req, _mailbox, mut job, worker) = dense_filelist("tc-151-idle-buffered");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "item".into();
+    app.update_results();
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.resume_ready_filelist_search();
+    let first = searches.try_recv().unwrap();
+    let n = first.entries.len();
+    drop(first);
+    // The old allocation has already returned. Two frames are in flight
+    // when the edit arrives. Only the very last row matches the new query.
+    assert!(job.wait_for_room(2048, || true).unwrap());
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    let target = req.root.join("needle");
+    let mut drain = false;
+    for queued in [1, 0] {
+        let entries = packed_test_entries((0..1024).map(|i| {
+            if queued == 0 && i == 1023 {
+                target.clone()
+            } else {
+                req.root.join(format!("extra-{queued}-{i:04}"))
+            }
+        }));
+        let (batch, rows) = worker.prepare_packed(entries, || true).unwrap();
+        let stop = job.append_buffered(batch, rows, queued).unwrap();
+        if queued == 1 {
+            drain = stop;
+        } else {
+            assert!(!stop);
+        }
+    }
+    assert!(!job.handoff_on_idle(|| true).unwrap());
+    app.resume_ready_filelist_search();
+    let latest = searches.try_recv().unwrap();
+    assert_eq!(latest.query, "needle");
+    assert_eq!(latest.entries.len(), n + 2048);
+    assert_eq!(latest.entries.last().unwrap().path(), target);
+    assert!(
+        drain,
+        "receive the queued frame before waiting for more input"
+    );
+    assert!(searches.try_recv().is_err());
+}

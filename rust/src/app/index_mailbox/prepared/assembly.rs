@@ -295,20 +295,73 @@ impl Assembly {
         Ok(true)
     }
 
-    // An idle pipe may not deliver another batch on which to offer
-    // the prefix. Hand off what has already been assembled instead.
     pub(in crate::app) fn stop_requested(&self) -> bool {
-        self.mailbox.state.lock().is_ok_and(|s| {
-            s.assembly.as_ref().is_some_and(|a| {
-                matches!(a.phase, Phase::Lend | Phase::Requested | Phase::Declined)
-            })
-        })
+        self.mailbox
+            .state
+            .lock()
+            .is_ok_and(|s| s.assembly.as_ref().is_some_and(|a| a.stop_requested()))
+    }
+
+    // A timeout can fall between an edit and the next admission check.
+    // Reuse a returned packed prefix now, without waiting for more input
+    // or a reader. Otherwise the ordinary handoff still serves the query.
+    pub(in crate::app) fn handoff_on_idle(
+        &mut self,
+        current: impl Fn() -> bool,
+    ) -> Result<bool, ()> {
+        if !current() {
+            return Err(());
+        }
+        {
+            let state = self.mailbox.state.lock().map_err(|_| ())?;
+            if state.closed {
+                return Err(());
+            }
+            let offer = state.assembly.as_ref().ok_or(())?;
+            if offer.phase != Phase::Lend || !offer.packed {
+                return Ok(offer.stop_requested());
+            }
+        }
+        // Joining may copy the accepted range and must run outside the lock.
+        if !self.join_candidates(&current)? {
+            return Ok(self.stop_requested());
+        }
+        if !current() {
+            return Err(());
+        }
+        let mut state = self.mailbox.state.lock().map_err(|_| ())?;
+        if state.closed {
+            return Err(());
+        }
+        let offer = state.assembly.as_mut().ok_or(())?;
+        if offer.phase == Phase::Lend {
+            offer.lend(&mut self.build, &mut self.raw_loan_at, true, false);
+        }
+        let stop = offer.stop_requested();
+        let wake = state.take_repaint();
+        drop(state);
+        if let Some(ctx) = wake {
+            ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+        }
+        Ok(stop)
     }
 
     pub(in crate::app) fn append(
         &mut self,
+        batch: PreparedBatch,
+        entries: Vec<impl Into<Entry>>,
+    ) -> Result<bool, ()> {
+        self.append_buffered(batch, entries, 0)
+    }
+
+    // True means stop submitting work. Drain any queued replies before
+    // acting on the result of the last append. A loan must include them
+    // even if no more input arrives to trigger an incremental refresh.
+    pub(in crate::app) fn append_buffered(
+        &mut self,
         mut batch: PreparedBatch,
         entries: Vec<impl Into<Entry>>,
+        queued: usize,
     ) -> Result<bool, ()> {
         let extend_page = self.needs_page();
         let packed = batch.packed;
@@ -342,7 +395,8 @@ impl Assembly {
         let can_lend = !extend_page && track && self.build.filtered_prefix.is_none();
         let near_end = remaining < 2 * MAX_PENDING_INDEX_ENTRIES;
         let candidates = &self.build.incremental_filtered_entries;
-        if can_lend
+        if queued == 0
+            && can_lend
             && !near_end
             && packed
             && candidates.capacity() - candidates.len() < MAX_PENDING_INDEX_ENTRIES
@@ -385,35 +439,13 @@ impl Assembly {
         let awaiting_prefix = offer.packed
             && (self.build.filtered_prefix.is_some() || self.build.search_prefix.is_some());
         if offer.phase == Phase::Lend && !awaiting_prefix {
-            // At the very end lend only if the original allocation
-            // already fits every remaining row, including the helper's.
-            let candidates = &self.build.incremental_filtered_entries;
-            let free = candidates.capacity() - candidates.len();
-            let fits = if near_end {
-                packed && remaining > 0 && free >= remaining
-            } else {
-                free >= MAX_PENDING_INDEX_ENTRIES
-            };
-            if !track && packed && remaining != 0 {
-                // A plain search can borrow the raw allocation itself.
-                // Appending a bounded tail never needs a second index.
-                offer.snapshot = self.build.lend_search_entries();
-                self.raw_loan_at = Some(Instant::now());
-            } else if can_lend && fits {
-                // Finish at most one tail's worth of already streaming
-                // work before lending near EOF. This keeps the remaining
-                // rows within the ordinary tail even for a slow search.
-                // An idle pipe still hands off immediately via stop_requested.
-                if near_end && remaining > MAX_PENDING_INDEX_ENTRIES {
-                    return Ok(false);
-                }
-                offer.snapshot = self.build.lend_filtered_entries();
+            if queued != 0 {
+                return Ok(true);
             }
-            offer.phase = if offer.snapshot.is_some() {
-                Phase::Searching
-            } else {
-                Phase::Requested
-            };
+            offer.lend(&mut self.build, &mut self.raw_loan_at, packed, extend_page);
+            if offer.phase == Phase::Lend {
+                return Ok(false);
+            }
         }
         let requested = matches!(offer.phase, Phase::Requested | Phase::Declined);
         if extend_page {
@@ -595,6 +627,52 @@ fn exchange_arrays(build: &mut TabBuildPayload, ready: &mut TabBuildPayload) {
 }
 
 impl Offer {
+    fn stop_requested(&self) -> bool {
+        matches!(self.phase, Phase::Lend | Phase::Requested | Phase::Declined)
+    }
+
+    fn lend(
+        &mut self,
+        build: &mut TabBuildPayload,
+        raw_loan_at: &mut Option<Instant>,
+        packed: bool,
+        extend_page: bool,
+    ) {
+        let remaining = build.live_capacity().saturating_sub(build.live_len());
+        let near_end = remaining < 2 * MAX_PENDING_INDEX_ENTRIES;
+        let track = self.plan.needs_candidates();
+        let can_lend = !extend_page && track && build.filtered_prefix.is_none();
+        // At the very end lend only if the original allocation
+        // already fits every remaining row, including the helper's.
+        let candidates = &build.incremental_filtered_entries;
+        let free = candidates.capacity() - candidates.len();
+        let fits = if near_end {
+            packed && remaining > 0 && free >= remaining
+        } else {
+            free >= MAX_PENDING_INDEX_ENTRIES
+        };
+        if !track && packed && remaining != 0 {
+            // A plain search can borrow the raw allocation itself.
+            // Appending a bounded tail never needs a second index.
+            self.snapshot = build.lend_search_entries();
+            *raw_loan_at = Some(Instant::now());
+        } else if can_lend && fits {
+            // Finish at most one tail's worth of already streaming
+            // work before lending near EOF. This keeps the remaining
+            // rows within the ordinary tail even for a slow search.
+            // An idle pipe can still finish the handoff immediately.
+            if near_end && remaining > MAX_PENDING_INDEX_ENTRIES {
+                return;
+            }
+            self.snapshot = build.lend_filtered_entries();
+        }
+        self.phase = if self.snapshot.is_some() {
+            Phase::Searching
+        } else {
+            Phase::Requested
+        };
+    }
+
     fn pending(&self) -> bool {
         !matches!(self.phase, Phase::Accepted | Phase::Declined)
     }

@@ -98,7 +98,7 @@ impl Stream {
                 let stop = helper.submit(Work::Raw(rows), &mut self.job, sink)?;
                 return Ok(Append::Staged { stop });
             }
-            self.flush(sink)?;
+            self.drain(sink)?;
             self.helper = None;
         }
         let Some(batch) = sink
@@ -136,19 +136,26 @@ impl Stream {
     // Flush on an idle pipe too, so a pause after a short frame cannot
     // hide ready work or prevent a tab/query transition.
     pub(super) fn flush(&mut self, sink: &MailboxResponseSink) -> Result<bool, String> {
+        self.drain(sink)?;
+        self.job
+            .handoff_on_idle(|| sink.request_is_current())
+            .map_err(|_| "superseded".into())
+    }
+
+    fn drain(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
         if let Some(helper) = &mut self.helper {
             while helper.pending > 0 {
                 helper.receive(&mut self.job, sink)?;
             }
         }
-        Ok(self.job.stop_requested())
+        Ok(())
     }
 
     pub(super) fn finish(
         mut self,
         sink: &MailboxResponseSink,
     ) -> Result<Option<(crate::app::tab_state::ReplayRows, usize)>, String> {
-        self.flush(sink)?;
+        self.drain(sink)?;
         drop(self.helper);
         self.job
             .finish(|| sink.request_is_current())
@@ -233,10 +240,12 @@ impl Preparer {
         debug_assert!(self.pending <= AHEAD);
         Self::current(sink, self.channels().work.send(work).ok())?;
         self.pending += 1;
-        if self.pending > AHEAD {
+        // A newly submitted batch may itself satisfy a pending loan.
+        // Append it (or its predecessor) before deciding to end the stream.
+        if self.pending > AHEAD || stage.stop_requested() {
             self.receive(stage, sink)
         } else {
-            Ok(stage.stop_requested())
+            Ok(false)
         }
     }
 
@@ -245,9 +254,18 @@ impl Preparer {
         stage: &mut Assembly,
         sink: &MailboxResponseSink,
     ) -> Result<bool, String> {
-        let (batch, rows) = Self::current(sink, self.channels().results.recv().ok())?;
-        self.pending -= 1;
-        stage.append(batch, rows).map_err(|_| "superseded".into())
+        // A search may arrive with up to AHEAD older frames in flight.
+        // Drain those replies in order before lending a single snapshot.
+        loop {
+            let (batch, rows) = Self::current(sink, self.channels().results.recv().ok())?;
+            self.pending -= 1;
+            let stop = stage
+                .append_buffered(batch, rows, self.pending)
+                .map_err(|_| "superseded")?;
+            if !stop || self.pending == 0 {
+                return Ok(stop);
+            }
+        }
     }
 }
 
