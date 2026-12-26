@@ -2,7 +2,7 @@ use super::{
     config::{search_parallel_chunk_size, with_search_thread_pool},
     filelist::Layout,
     match_eval::{evaluate_candidate, evaluate_entry_candidate, SearchContext},
-    SearchCandidateScore, SearchScoredMatches,
+    SearchCandidateScore, SearchPrefixCache, SearchScoredMatches,
 };
 use crate::entry::EntryView;
 use crate::query::{CompiledQuery, Ranker};
@@ -144,11 +144,20 @@ fn collect_runs<T: Sync>(
         rows.par_chunks(width)
             .enumerate()
             .map(|(i, chunk)| collect(i * width, chunk))
-            .try_reduce(SearchScoredMatches::default, |mut left, right| {
+            .try_reduce(SearchScoredMatches::default, |mut left, mut right| {
                 // A dense merge can append and partition many thousands
                 // of scored rows after the last periodic cancellation check.
                 if !right.scored.is_empty() && cancellation() {
                     return None;
+                }
+                // Once complete membership cannot be cached, each side's
+                // top page suffices. Trim before growing the receiving Vec.
+                if let Some(limit) = score_limit.filter(|_| {
+                    layout.is_some()
+                        && left.total() + right.total() > SearchPrefixCache::MAX_MATCHED_INDICES
+                }) {
+                    left.keep_best(limit);
+                    right.keep_best(limit);
                 }
                 left.append(right, score_limit);
                 Some(left)

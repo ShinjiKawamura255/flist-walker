@@ -53,6 +53,13 @@ impl SearchScoredMatches {
         self.omitted + self.scored.len()
     }
 
+    fn keep_best(&mut self, limit: usize) {
+        if self.scored.len() > limit {
+            self.omitted += self.scored.len() - limit;
+            rank::retain_top_scores(&mut self.scored, limit);
+        }
+    }
+
     fn trim(&mut self, score_limit: Option<usize>) {
         let Some(limit) = score_limit else { return };
         // Every omitted row already has at least limit better rows in its
@@ -61,8 +68,7 @@ impl SearchScoredMatches {
         // prefix lookup. For larger limits, amortize selection over a page.
         let threshold = SearchPrefixCache::MAX_MATCHED_INDICES.max(limit.saturating_mul(2));
         if self.scored.len() > threshold {
-            self.omitted += self.scored.len() - limit;
-            rank::retain_top_scores(&mut self.scored, limit);
+            self.keep_best(limit);
         }
     }
 

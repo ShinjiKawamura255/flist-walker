@@ -211,6 +211,52 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
 }
 
 #[test]
+fn tc_155_filelist_dense_merge_avoids_allocating_the_combined_scores() {
+    let root = Path::new("root");
+    let width = 16_384;
+    let limit = 1_024;
+    let compiled = compile_query("aaa", false, true).unwrap();
+    let ctx = SearchContext {
+        root: Some(root),
+        prefer_relative: true,
+    };
+    for count in [SearchPrefixCache::MAX_MATCHED_INDICES, 2 * width] {
+        let mut rows = vec![Entry::file(root.join("a-a-a")); count];
+        // The right chunk wins, then the left chunk wins all remaining ties.
+        rows[count - 1] = Entry::file(root.join("aaa"));
+        let layout = super::super::filelist::Layout {
+            width: Some(width),
+            leading: 0,
+            skip: 0,
+            runs: Default::default(),
+        };
+        let matches = execute::collect_filelist_runs(
+            &rows,
+            &compiled,
+            ctx,
+            &layout,
+            Some(limit),
+            &never_cancel,
+        )
+        .unwrap();
+        assert_eq!(matches.total(), count);
+        if count <= SearchPrefixCache::MAX_MATCHED_INDICES {
+            assert_eq!(matches.scored.len(), count);
+        } else {
+            // Truncating after the append still owns space for both chunks.
+            assert!(matches.scored.capacity() < count);
+        }
+        let ranked = top_ranked_scores(matches.scored, limit);
+        assert_eq!(ranked.len(), limit);
+        assert_eq!(ranked[0].index, count - 1);
+        assert!(ranked[1..]
+            .iter()
+            .enumerate()
+            .all(|(i, row)| row.index == i));
+    }
+}
+
+#[test]
 fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
     let root = Path::new("root");
     let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
