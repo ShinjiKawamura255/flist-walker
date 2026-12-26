@@ -121,6 +121,11 @@ fn collect_chunks<T: Sync>(
                 Some(SearchScoredMatches { scored, omitted: 0 })
             })
             .try_reduce(SearchScoredMatches::default, |mut left, right| {
+                // A dense merge can append and partition many thousands
+                // of scored rows after the last periodic cancellation check.
+                if !right.scored.is_empty() && cancellation() {
+                    return None;
+                }
                 left.append(right, score_limit);
                 Some(left)
             })
@@ -201,4 +206,32 @@ fn tc_155_parallel_chunks_check_cancellation_from_each_start() {
         .map(|chunk| chunk.len().div_ceil(CANCELLATION_CHECK_INTERVAL))
         .sum();
     assert_eq!(checks.load(Ordering::Relaxed), expected);
+}
+
+#[test]
+fn tc_155_stop_before_reducing_scored_chunks_after_an_edit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // A cancel can arrive after the last periodic check, just as the
+    // reducer is about to join and select the scored candidates.
+    let rows = [(); CANCELLATION_CHECK_INTERVAL - 1];
+    let canceled = AtomicBool::new(false);
+    let compiled = super::match_eval::compile_query("file", false, true).unwrap();
+    let result = collect_chunks(
+        &rows,
+        &compiled,
+        Some(10),
+        &|| canceled.load(Ordering::Acquire),
+        |_, index, _| {
+            if index + 1 == rows.len() {
+                canceled.store(true, Ordering::Release);
+            }
+            Some(SearchCandidateScore {
+                index,
+                ordinal: index,
+                score: 1.0,
+            })
+        },
+    );
+    assert!(result.is_none());
 }
