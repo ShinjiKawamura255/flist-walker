@@ -55,6 +55,28 @@ impl LiveScorePage {
         }))
     }
 
+    // The response may arrive while the requesting tab is inactive.
+    // Preserve only the page that actually supplied the visible rows.
+    fn accept_response(
+        slot: &mut Option<Box<Self>>,
+        request_id: u64,
+        update: &super::result_policy::SearchResultUpdate,
+    ) {
+        if let Some(page) = slot.as_mut().filter(|page| {
+            page.request_id == request_id
+                && !update.failed
+                && update.sort_mode == ResultSortMode::Score
+                && update
+                    .visible_results
+                    .as_ref()
+                    .is_some_and(|rows| !rows.is_empty())
+        }) {
+            page.confirmed = true;
+        } else {
+            *slot = None;
+        }
+    }
+
     pub(super) fn display_hint(
         &self,
         app: &FlistWalkerApp,
@@ -186,7 +208,14 @@ pub(super) fn restore_tab_result_selection(tab: &mut AppTabState, response_faile
             .results
             .iter()
             .position(|(path, _)| *path == selected);
-        if selected_row.is_some() || (!tab.index_state.index_in_progress && !response_failed) {
+        // Finished can be parked in the mailbox while all finalizers
+        // are busy. Its request still owns the missing rows.
+        if selected_row.is_some()
+            || (!response_failed
+                && !tab.index_state.index_in_progress
+                && tab.index_state.pending_index_request_id.is_none()
+                && tab.index_state.pending_index_finish.is_none())
+        {
             tab.result_state.evicted_selected_path = None;
         }
         tab.result_state.committed.current_row = selected_row
@@ -300,9 +329,12 @@ pub(super) fn apply_results_with_selection_policy(
 }
 
 pub(super) fn clear_unrestored_evicted_selection(app: &mut FlistWalkerApp) {
-    // Incremental index/search snapshots may not contain the restored path yet.
-    // Discard the intent only after a successful authoritative snapshot has missed it.
-    app.shell.runtime.evicted_selected_path = None;
+    // Finished stops the progress indicator before the last drain, prefix
+    // return and retirement. An intervening result can still be partial.
+    let index = &app.shell.indexing;
+    if !index.in_progress && index.pending_request_id.is_none() && index.pending_finish.is_none() {
+        app.shell.runtime.evicted_selected_path = None;
+    }
 }
 
 pub(super) fn apply_background_search_response(
@@ -324,7 +356,6 @@ pub(super) fn apply_background_search_response(
         .or_else(|| tab.result_state.evicted_selected_path.clone());
     let previous_sort = tab.result_state.pending_sort_request_id;
     tab.clear_search_request_state();
-    tab.index_state.build.live_score = None;
     let update = super::result_policy::SearchResultUpdate::prepare(
         &tab.query_state.query,
         response.results,
@@ -332,6 +363,11 @@ pub(super) fn apply_background_search_response(
         response.sort_mode,
         response.sort_scope,
         response.error,
+    );
+    LiveScorePage::accept_response(
+        &mut tab.index_state.build.live_score,
+        response.request_id,
+        &update,
     );
     tab.query_state.sort_failed = false;
     tab.query_state.search_error = update.search_error;
@@ -405,7 +441,7 @@ pub(super) fn apply_active_search_response(
         return false;
     }
     app.shell.search.clear_active_request_state();
-    let page = app.shell.indexing.build.live_score.take();
+    let mut page = app.shell.indexing.build.live_score.take();
     let update = super::result_policy::SearchResultUpdate::prepare(
         &app.shell.runtime.query_state.query,
         response.results,
@@ -414,6 +450,7 @@ pub(super) fn apply_active_search_response(
         response.sort_scope,
         response.error,
     );
+    LiveScorePage::accept_response(&mut page, response.request_id, &update);
     app.shell.runtime.query_state.search_error = update.search_error;
     let response_failed = update.failed;
     // Completing the refresh search must not clear the save result or
@@ -440,15 +477,7 @@ pub(super) fn apply_active_search_response(
             .set_total_match_count(response_total_match_count);
         app.clear_active_sort_request();
         apply_results_with_selection_policy(app, results, false, false);
-        if let Some(mut page) = page.filter(|page| {
-            page.request_id == response.request_id
-                && !response_failed
-                && response.sort_mode == ResultSortMode::Score
-                && !app.shell.runtime.results.is_empty()
-        }) {
-            page.confirmed = true;
-            app.shell.indexing.build.live_score = Some(page);
-        }
+        app.shell.indexing.build.live_score = page;
     }
     if preserve_visible_until_local_sort {
         let sort_outcome =
@@ -472,8 +501,7 @@ pub(super) fn apply_active_search_response(
             }
         }
     }
-    if !app.shell.indexing.in_progress && !response_failed && !app.shell.worker_bus.sort.in_progress
-    {
+    if !response_failed && !app.shell.worker_bus.sort.in_progress {
         clear_unrestored_evicted_selection(app);
     }
     if matches!(app.shell.indexing.build.index.source, IndexSource::Walker) {
@@ -1024,9 +1052,7 @@ pub(super) fn apply_active_sort_response(
                 .unwrap_or(app.shell.cache.sort_metadata.get_map()),
         );
         apply_results_with_selection_policy(app, sorted, restoring, false);
-        if !app.shell.indexing.in_progress {
-            clear_unrestored_evicted_selection(app);
-        }
+        clear_unrestored_evicted_selection(app);
         let total_match_count = pending_total_match_count
             .unwrap_or(app.shell.runtime.total_match_count)
             .max(app.shell.runtime.results.len());

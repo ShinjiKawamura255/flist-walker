@@ -112,7 +112,7 @@ fn tc_207_evicted_selection_survives_partial_search_miss_and_restores_later_regr
         "an indexing-time search miss is not authoritative"
     );
 
-    app.shell.indexing.in_progress = false;
+    app.shell.indexing.settle_active_terminal_state();
     app.shell.search.set_pending_request_id(Some(73));
     app.shell.search.set_in_progress(true);
     tx.send(SearchResponse {
@@ -140,7 +140,7 @@ fn tc_207_authoritative_search_absence_clears_evicted_selection_intent_regressio
     let mut app = FlistWalkerApp::new(root.clone(), 50, "selected".to_string());
     let (tx, rx) = mpsc::channel::<SearchResponse>();
     app.shell.search.rx = rx;
-    app.shell.indexing.in_progress = false;
+    app.shell.indexing.settle_active_terminal_state();
     app.shell.runtime.evicted_selected_path = Some(selected);
     app.shell.search.set_pending_request_id(Some(74));
     app.shell.search.set_in_progress(true);
