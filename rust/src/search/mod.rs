@@ -241,6 +241,32 @@ pub(crate) struct RankedPrefix {
 }
 
 impl RankedPrefix {
+    fn supports(query: &str, use_regex: bool, sort_mode: SearchSortMode, limit: usize) -> bool {
+        // Kind-dependent queries can resolve differently on the next pass.
+        sort_mode == SearchSortMode::Score
+            && (1..=1024).contains(&limit)
+            && !use_regex
+            && !query.is_empty()
+            && query.chars().all(char::is_alphanumeric)
+    }
+
+    fn can_resume(&self, query: &str, len: usize, limit: usize) -> bool {
+        self.best.len() == limit
+            && (self.through == len
+                || (self.through < len && crate::query::can_split_skim_run(query)))
+    }
+
+    fn capture(through: usize, total: usize, ranked: Vec<IndexedScore>) -> Option<Arc<Self>> {
+        // Smaller sets still need complete membership for the prefix cache.
+        (total > SearchPrefixCache::MAX_MATCHED_INDICES).then(|| {
+            Arc::new(Self {
+                through,
+                total,
+                best: ranked.into_boxed_slice(),
+            })
+        })
+    }
+
     fn merge(&self, tail: &mut SearchScoredMatches) {
         for row in &mut tail.scored {
             row.index += self.through;
@@ -292,17 +318,9 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
         SearchWork::Resume(cache, prefix) => (Some(cache), None, Some(prefix)),
         SearchWork::Uncached | SearchWork::Background => (None, None, None),
     };
-    // Only unqualified plain terms: a kind-dependent query can resolve
-    // differently on the next pass. Keep the page bounded even for callers
-    // outside the GUI.
     let resumable = (page.is_some() || prefix.is_some())
-        && sort_mode == SearchSortMode::Score
-        && (1..=1024).contains(&limit)
-        && !use_regex
-        && !query_trimmed.is_empty()
-        && query_trimmed.chars().all(char::is_alphanumeric);
-    let prefix =
-        prefix.filter(|p| resumable && p.through <= entries.len() && p.best.len() == limit);
+        && RankedPrefix::supports(&query_trimmed, use_regex, sort_mode, limit);
+    let prefix = prefix.filter(|p| resumable && p.can_resume(&query_trimmed, entries.len(), limit));
     let start = prefix.map_or(0, |p| p.through);
     let cached_candidates = if use_regex || prefix.is_some() {
         None
@@ -422,13 +440,8 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
                 .take(limit)
                 .filter_map(|score| entries.get(score.index).map(EntryView::kind)),
         );
-        // Small sets still need complete membership for the prefix cache.
-        if resumable && total_match_count > SearchPrefixCache::MAX_MATCHED_INDICES {
-            page.prefix = Some(Arc::new(RankedPrefix {
-                through: entries.len(),
-                total: total_match_count,
-                best: ranked.into_boxed_slice(),
-            }));
+        if resumable {
+            page.prefix = RankedPrefix::capture(entries.len(), total_match_count, ranked);
         }
     }
     if cancellation() {

@@ -2340,6 +2340,101 @@ fn tc_151_prepared_filelist_packed_run_aborts_or_replays_if_reader_stays_busy() 
     }
 }
 
+fn assert_matches_full_ranking(app: &FlistWalkerApp, req: &IndexRequest, query: &str) {
+    let rt = &app.shell.runtime;
+    use crate::search::{rank_search_results_cancellable_with_cache, SearchRunOutcome, SearchWork};
+    let SearchRunOutcome::Completed(all, None) = rank_search_results_cancellable_with_cache(
+        &rt.entries,
+        query,
+        &req.root,
+        rt.limit,
+        false,
+        rt.ignore_case,
+        app.prefer_relative_display(),
+        SearchWork::Uncached,
+        rt.result_sort_mode,
+        rt.result_sort_scope,
+        &|| false,
+        None,
+    ) else {
+        panic!("full ranking failed")
+    };
+    assert_eq!(rt.results.as_slice(), all.results.as_slice());
+}
+
+#[test]
+fn tc_151_prepared_filelist_completion_ranks_repeated_letters_like_one_pass() {
+    let (mut app, req, mailbox, mut job) = staged_filelist("tc-151-repeated-letters");
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let mut append = |paths: Vec<PathBuf>| {
+        assert!(job.wait_for_room(paths.len(), || true).unwrap());
+        let rows = packed_test_entries(paths.into_iter());
+        let (batch, rows) = worker.prepare_packed(rows, || true).unwrap();
+        assert!(!job.append(batch, rows).unwrap());
+    };
+    // Lend 20,001 matches, then add only one visible candidate in the
+    // remaining raw frames. The intervening hidden rows must not be scored.
+    for frame in 0..20 {
+        if frame == 19 {
+            app.poll_index_response();
+            app.shell.runtime.query_state.query = "aaa".into();
+            app.update_results();
+        }
+        append(
+            (0..1024)
+                .map(|i| {
+                    req.root.join(match frame * 1024 + i {
+                        0 => "caaa",
+                        1..=19_999 => "a-a-a",
+                        20_000 => "aa-a",
+                        _ => "hidden",
+                    })
+                })
+                .collect(),
+        );
+    }
+    app.resume_ready_filelist_search();
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.shell.search.in_progress() {
+        assert!(Instant::now() < until);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.total_match_count, 20_001);
+    assert_eq!(app.shell.runtime.results[0].0, req.root.join("caaa"));
+    let mut left = 131_072 - 1027 - 20 * 1024;
+    while left > 0 {
+        let n = left.min(1024);
+        let mut rows = vec![req.root.join("hidden"); n];
+        left -= n;
+        if left == 0 {
+            rows[n - 1] = req.root.join("baaa");
+        }
+        append(rows);
+    }
+    transfer_staged_filelist(&mut app, job);
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id: req.request_id,
+            source: IndexSource::FileList(req.root.join("FileList.txt")),
+        })
+        .unwrap();
+    while app.shell.indexing.pending_request_id.is_some()
+        || app.shell.search.in_progress()
+        || app.active_entry_filter_pending()
+    {
+        assert!(Instant::now() < until);
+        app.poll_search_response();
+        app.poll_active_entry_filter();
+        app.poll_index_response();
+        thread::yield_now();
+    }
+    let rt = &app.shell.runtime;
+    assert_eq!(rt.all_entries.len(), 131_072);
+    assert_eq!(rt.total_match_count, 20_002);
+    assert_matches_full_ranking(&app, &req, "aaa");
+}
+
 #[test]
 fn tc_151_prepared_filelist_assembly_reranks_only_new_candidates_after_a_dense_page() {
     for changed in [false, true] {
@@ -2392,26 +2487,7 @@ fn tc_151_prepared_filelist_assembly_reranks_only_new_candidates_after_a_dense_p
             if changed { 1 } else { 21 * 1024 + 2 }
         );
         assert_eq!(rt.results[0].0, req.root.join(query));
-        use crate::search::{
-            rank_search_results_cancellable_with_cache, SearchRunOutcome, SearchWork,
-        };
-        let SearchRunOutcome::Completed(all, None) = rank_search_results_cancellable_with_cache(
-            &rt.entries,
-            query,
-            &req.root,
-            rt.limit,
-            false,
-            rt.ignore_case,
-            app.prefer_relative_display(),
-            SearchWork::Uncached,
-            rt.result_sort_mode,
-            rt.result_sort_scope,
-            &|| false,
-            None,
-        ) else {
-            panic!("full ranking failed")
-        };
-        assert_eq!(rt.results.as_slice(), all.results.as_slice());
+        assert_matches_full_ranking(&app, &req, query);
         let mut costs: Vec<_> = app
             .shell
             .search

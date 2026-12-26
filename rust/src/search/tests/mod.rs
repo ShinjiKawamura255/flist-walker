@@ -1919,6 +1919,55 @@ fn tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties() {
 }
 
 #[test]
+fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
+    let root = Path::new("root");
+    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
+    let mut rows = vec![Entry::file(root.join("caaa"))];
+    rows.extend((1..cap).map(|i| Entry::file(root.join(format!("a-a-a-{i}")))));
+    // The last row of the prefix leaves a word-break bonus in Skim's
+    // compressed score matrix. The first row of the tail can observe it.
+    rows.push(Entry::file(root.join("aa-a")));
+    let entries = Arc::new(rows);
+    let search = |entries: &Arc<Vec<Entry>>, work: SearchWork<'_>| {
+        let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
+            entries,
+            "aaa",
+            root,
+            1,
+            false,
+            true,
+            true,
+            work,
+            SearchSortMode::Score,
+            SearchSortScope::ShownResults,
+            &never_cancel,
+            None,
+        ) else {
+            panic!("search failed")
+        };
+        result
+    };
+    let mut page = FileListScorePage::default();
+    let mut cache = SearchPrefixCache::default();
+    let first = search(&entries, SearchWork::Capture(&mut cache, &mut page));
+    assert_eq!(first.total_match_count, cap + 1);
+    assert_eq!(page.kinds.len(), 1);
+    let prefix = page.prefix.as_ref().unwrap();
+    let unchanged = search(&entries, SearchWork::Resume(&mut cache, prefix));
+    assert_eq!(unchanged.results, first.results);
+    assert_eq!(unchanged.total_match_count, first.total_match_count);
+    assert_eq!(unchanged.evaluated_candidate_count, 0);
+    let mut rows = Arc::try_unwrap(entries).unwrap();
+    rows.push(Entry::file(root.join("baaa")));
+    let entries = Arc::new(rows);
+    let completed = search(&entries, SearchWork::Resume(&mut cache, prefix));
+    let one_pass = search(&entries, SearchWork::Uncached);
+    assert_eq!(completed.evaluated_candidate_count, entries.len());
+    assert_eq!(completed.total_match_count, cap + 2);
+    assert_eq!(completed.results, one_pass.results);
+}
+
+#[test]
 fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
     let root = Path::new("root");
     let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
@@ -1947,6 +1996,7 @@ fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
         page.prefix
     };
     let score = SearchSortMode::Score;
+    assert!(capture("txt", false, 1024, score).is_some());
     assert!(capture("txt", false, 1025, score).is_none());
     assert!(capture("txt", false, 17, SearchSortMode::NameAsc).is_none());
     assert!(capture("txt", true, 17, score).is_none());
