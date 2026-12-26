@@ -207,6 +207,33 @@ fn measure_pipeline() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn tc_237_cached_dictionary_rows_keep_exact_root_spelling() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let roots = ["", ".", "dir", "./dir/", "/", "/資料", "/資料//"].map(Path::new);
+    let non_utf8 = Path::new(OsStr::from_bytes(b"/dir/\xff"));
+    for portable in [false, true] {
+        let last = if portable { r"sub\二" } else { "sub/二" };
+        let rows = ["sub/skip", "sub/one", last];
+        let (dict, _) = paths::candidates(&rows);
+        let mut decoded = Vec::new();
+        paths::decode(&dict, rows.len(), false, |_, bytes| {
+            decoded.push((std::str::from_utf8(bytes).ok()?.to_owned(), 1));
+            Some(())
+        })
+        .unwrap();
+        let hit = Hit::test_rows(decoded.into_iter(), portable);
+        for root in roots.into_iter().chain([non_utf8]) {
+            // Path equality would overlook changes to repeated separators.
+            let expected = ["sub/one", "sub/二"].map(|name| root.join(name).into_os_string());
+            let actual = hit.paths_from(root, 1).map(PathBuf::into_os_string);
+            assert!(actual.eq(expected), "{root:?} portable={portable}");
+        }
+    }
+}
+
 #[test]
 fn tc_237_cached_rows_keep_bounded_path_storage_and_suffix_order() {
     fn storage(hit: &Hit) -> (usize, usize) {
