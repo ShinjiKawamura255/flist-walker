@@ -338,6 +338,7 @@ fn tc_155_warm_prefix_ties_keep_original_order_across_limit() {
                 candidate_indices: Some(&[1, 0]),
                 mode,
             },
+            None,
             &never_cancel,
         )
         .unwrap()
@@ -786,13 +787,15 @@ fn tc_155_parallel_chunks_preserve_indices_ties_and_cancellation() {
     };
     for subset in [None, Some(indices.as_slice())] {
         let by_entry =
-            collect_entries_parallel(&entries, &compiled, ctx, subset, &never_cancel).unwrap();
+            collect_entries_parallel(&entries, &compiled, ctx, subset, None, &never_cancel)
+                .unwrap();
         let by_path = collect_parallel(&paths, &compiled, ctx, subset, &never_cancel).unwrap();
         assert_eq!(by_entry.scored.len(), entries.len());
         assert_eq!(by_path.scored.len(), entries.len());
         assert_eq!(
             by_entry,
-            collect_entries_sequential(&entries, &compiled, ctx, subset, &never_cancel).unwrap()
+            collect_entries_sequential(&entries, &compiled, ctx, subset, None, &never_cancel)
+                .unwrap()
         );
         assert_eq!(
             by_path,
@@ -800,7 +803,9 @@ fn tc_155_parallel_chunks_preserve_indices_ties_and_cancellation() {
         );
         let checks = AtomicUsize::new(0);
         let cancel = || checks.fetch_add(1, Ordering::Relaxed) >= 2;
-        assert!(collect_entries_parallel(&entries, &compiled, ctx, subset, &cancel).is_none());
+        assert!(
+            collect_entries_parallel(&entries, &compiled, ctx, subset, None, &cancel).is_none()
+        );
         checks.store(0, Ordering::Relaxed);
         assert!(collect_parallel(&paths, &compiled, ctx, subset, &cancel).is_none());
     }
@@ -1809,5 +1814,106 @@ fn tc_155_background_batch_boundaries_preserve_global_ranking_and_ties() {
         );
         assert_eq!(result, SearchRunOutcome::Completed(expected.0, expected.1));
         assert_eq!(crate::query::query_compile_count(), 1);
+    }
+}
+
+#[test]
+fn tc_155_dense_score_pages_keep_the_total_and_only_cache_complete_membership() {
+    let root = Path::new("root");
+    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
+    // The last row wins by score. The remaining matches include ties across
+    // chunk boundaries. No earlier page may drop a later winner.
+    for count in [cap, cap + 1, 65_539] {
+        let mut rows: Vec<_> = (1..count)
+            .map(|i| Entry::file(root.join(format!("foo-bar-{i:05}.txt"))))
+            .collect();
+        rows.push(Entry::file(root.join("foobar.txt")));
+        let entries = Arc::new(rows);
+        let expected = rank_search_results_uncached(
+            &entries,
+            "foobar",
+            root,
+            count,
+            false,
+            true,
+            true,
+            SearchSortMode::Score,
+            SearchSortScope::AllMatches,
+        )
+        .0;
+        assert_eq!(expected.results.len(), count);
+        assert_eq!(expected.results[0].0, root.join("foobar.txt"));
+        for limit in [0, 17] {
+            let mut cache = SearchPrefixCache::default();
+            let (page, error) = rank_search_results(
+                &entries,
+                "foobar",
+                root,
+                limit,
+                false,
+                true,
+                true,
+                &mut cache,
+                SearchSortMode::Score,
+                SearchSortScope::AllMatches,
+            );
+            assert!(error.is_none());
+            assert_eq!(page.total_match_count, count);
+            assert_eq!(page.results, expected.results[..limit]);
+            let cached = cache.lookup_candidates(&entries, root, true, true, "foobarX");
+            assert_eq!(cached.map(|v| v.len()), (count <= cap).then_some(count));
+        }
+        if count == cap + 1 {
+            // Sorting all names can select a row outside the score page.
+            let (names, error) = rank_search_results_uncached(
+                &entries,
+                "foobar",
+                root,
+                1,
+                false,
+                true,
+                true,
+                SearchSortMode::NameAsc,
+                SearchSortScope::AllMatches,
+            );
+            assert!(error.is_none());
+            assert_eq!(names.total_match_count, count);
+            assert_eq!(names.results[0].0, root.join("foo-bar-00001.txt"));
+        }
+    }
+}
+
+#[test]
+fn tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties() {
+    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
+    let entries = vec![Entry::file("root/foo.txt".into()); 3 * cap + 7];
+    // Visit better tie-breakers last. No discarded row should remain
+    // necessary, including after multiple selections and parallel reductions.
+    let indices: Vec<_> = (0..entries.len()).rev().collect();
+    for mode in [
+        SearchExecutionMode::Sequential,
+        SearchExecutionMode::Parallel,
+    ] {
+        let (matches, _) = try_collect_entry_matches_with_mode_cancellable(
+            "foo",
+            &entries,
+            SearchCollectOptions {
+                use_regex: false,
+                ignore_case: true,
+                root: Some(Path::new("root")),
+                prefer_relative: true,
+                candidate_indices: Some(&indices),
+                mode,
+            },
+            Some(17),
+            &never_cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(matches.total(), entries.len());
+        assert!(matches.scored.len() <= cap, "{mode:?}");
+        let ranked = top_ranked_scores(matches.scored, 17);
+        assert_eq!(ranked.len(), 17);
+        assert!(ranked.iter().enumerate().all(|(i, row)| row.index == i));
     }
 }

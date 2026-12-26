@@ -43,6 +43,37 @@ pub(crate) struct SearchCandidateScore {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct SearchScoredMatches {
     pub(crate) scored: Vec<SearchCandidateScore>,
+    omitted: usize,
+}
+
+impl SearchScoredMatches {
+    fn total(&self) -> usize {
+        self.omitted + self.scored.len()
+    }
+
+    fn trim(&mut self, score_limit: Option<usize>) {
+        let Some(limit) = score_limit else { return };
+        // Every omitted row already has at least limit better rows in its
+        // subset under the final score / source order.
+        // Smaller sets must retain their complete membership for a later
+        // prefix lookup. For larger limits, amortize selection over a page.
+        let threshold = SearchPrefixCache::MAX_MATCHED_INDICES.max(limit.saturating_mul(2));
+        if self.scored.len() > threshold {
+            self.omitted += self.scored.len() - limit;
+            rank::retain_top_scores(&mut self.scored, limit);
+        }
+    }
+
+    fn append(&mut self, mut other: Self, score_limit: Option<usize>) {
+        self.omitted += other.omitted;
+        // An empty Rayon identity can take ownership of the first chunk.
+        if self.scored.is_empty() {
+            self.scored = other.scored;
+        } else {
+            self.scored.append(&mut other.scored);
+        }
+        self.trim(score_limit);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -257,7 +288,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
                 ordinal: index,
             });
         }
-        (SearchScoredMatches { scored }, false)
+        (SearchScoredMatches { scored, omitted: 0 }, false)
     } else {
         match try_collect_entry_matches_cancellable(
             query,
@@ -268,6 +299,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
             prefer_relative,
             cached_candidates.as_ref().map(|items| items.as_slice()),
             background,
+            (!sort_scope.sorts_all_matches_before_limit(sort_mode)).then_some(limit),
             cancellation,
         ) {
             Ok(Some(scored_matches)) => scored_matches,
@@ -280,13 +312,13 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     if cancellation() {
         return SearchRunOutcome::Canceled;
     }
-    let total_match_count = scored_matches.scored.len();
+    let total_match_count = scored_matches.total();
     if let Some(prefix_cache) = prefix_cache {
         // Regression guard: regex matches are not a safe candidate superset for a
         // later plain prefix extension. Keep both cache lookup and storage plain-only.
         if !use_regex
             && SearchPrefixCache::is_cacheable_query(&query_trimmed)
-            && scored_matches.scored.len() <= SearchPrefixCache::MAX_MATCHED_INDICES
+            && total_match_count <= SearchPrefixCache::MAX_MATCHED_INDICES
         {
             // A prefix supplies membership only. Its scores cannot break ties
             // for a later query and need not be cloned or sorted.
@@ -544,11 +576,12 @@ fn try_collect_entry_matches_cancellable(
     prefer_relative: bool,
     candidate_indices: Option<&[usize]>,
     background: bool,
+    score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(SearchScoredMatches, bool)>, String> {
     // A whole background snapshot submitted as one Rayon job can occupy
-    // the shared pool until completion. Release it between batches without
-    // ranking or truncating partial results. Compile the query only once.
+    // the shared pool until completion. Release it between batches and
+    // compile the query only once.
     const BATCH: usize = 32_768;
     if background
         && entries.len() > BATCH
@@ -567,7 +600,7 @@ fn try_collect_entry_matches_cancellable(
                 return Ok(None);
             }
             let Some(mut partial) =
-                collect_entries_parallel(chunk, &compiled, ctx, None, cancellation)
+                collect_entries_parallel(chunk, &compiled, ctx, None, score_limit, cancellation)
             else {
                 return Ok(None);
             };
@@ -576,7 +609,7 @@ fn try_collect_entry_matches_cancellable(
                 item.index += base;
                 item.ordinal += base;
             }
-            matches.scored.append(&mut partial.scored);
+            matches.append(partial, score_limit);
         }
         return Ok(Some((
             matches,
@@ -594,6 +627,7 @@ fn try_collect_entry_matches_cancellable(
             candidate_indices,
             mode: SearchExecutionMode::Auto,
         },
+        score_limit,
         cancellation,
     )
 }
@@ -625,6 +659,7 @@ fn try_collect_entry_matches_with_mode_cancellable(
     query: &str,
     entries: &[impl EntryView + Sync],
     options: SearchCollectOptions<'_>,
+    score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(SearchScoredMatches, bool)>, String> {
     let query = query.trim();
@@ -647,6 +682,7 @@ fn try_collect_entry_matches_with_mode_cancellable(
             &compiled,
             ctx,
             options.candidate_indices,
+            score_limit,
             cancellation,
         ),
         SearchExecutionMode::Parallel => collect_entries_parallel(
@@ -654,6 +690,7 @@ fn try_collect_entry_matches_with_mode_cancellable(
             &compiled,
             ctx,
             options.candidate_indices,
+            score_limit,
             cancellation,
         ),
         SearchExecutionMode::Auto => unreachable!(),
