@@ -40,10 +40,12 @@ fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
     fn search(entries: &Arc<Vec<Entry>>, work: SearchWork<'_>) -> SearchResultSet {
         repeated_letters(entries, work, 1)
     }
-    for warm_bitmap in [false, true] {
+    // The bitmap can leave enough candidates for parallel scoring, or
+    // narrow the same source to a serial search.
+    for warm_bitmap in [None, Some(25_000), Some(cap + 2)] {
         let mut rows = vec![Entry::file(root.join("caaa"))];
         rows.extend((1..cap).map(|i| Entry::file(root.join(format!("a-a-a-{i}")))));
-        if warm_bitmap {
+        if warm_bitmap.is_some() {
             // With eight threads aa-a and baaa straddle a chunk boundary.
             rows.resize(20 * 1024 - 1, Entry::file(root.join("miss")));
         }
@@ -63,23 +65,30 @@ fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
         assert_eq!(unchanged.evaluated_candidate_count, 0);
         let mut rows = Arc::try_unwrap(entries).unwrap();
         rows.push(Entry::file(root.join("baaa")));
-        if warm_bitmap {
+        if let Some(count) = warm_bitmap {
             rows.resize(50_000, Entry::file(root.join("miss")));
+            rows[50_000 - (count - cap - 2)..].fill(Entry::file(root.join("a-a-a")));
         }
         let entries = Arc::new(rows);
-        if warm_bitmap {
-            // A bitmap collapses the nonmatches into a single serial run.
+        if let Some(count) = warm_bitmap {
+            // A bitmap collapses nonmatches across a chunk boundary.
             assert!(cache
                 .bitmap_candidates(&entries, "aaa", &never_cancel)
                 .is_none());
             let candidates = cache
                 .bitmap_candidates(&entries, "aaa", &never_cancel)
                 .unwrap();
-            assert_eq!(candidates.len(), cap + 2);
+            assert_eq!(candidates.len(), count);
         }
         let completed = search(&entries, SearchWork::Resume(&mut cache, prefix));
         let one_pass = search(&entries, SearchWork::Uncached);
         assert_eq!(completed.results, one_pass.results);
+        if let Some(count) = warm_bitmap {
+            let cached = search(&entries, SearchWork::Cached(&mut cache));
+            assert_eq!(cached.evaluated_candidate_count, count);
+            assert_eq!(cached.total_match_count, one_pass.total_match_count);
+            assert_eq!(cached.results, one_pass.results);
+        }
         let width = config::search_parallel_chunk_size(entries.len());
         let unchanged_chunks = config::search_threads() > 1
             && prefix.through >= config::search_parallel_threshold()
@@ -93,7 +102,7 @@ fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
             completed.evaluated_candidate_count,
             entries.len() - reusable
         );
-        assert_eq!(completed.total_match_count, cap + 2);
+        assert_eq!(completed.total_match_count, warm_bitmap.unwrap_or(cap + 2));
     }
 }
 
@@ -236,6 +245,37 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
         let mut extra = vec![row("miss"); 2048];
         extra[0] = row("baaa");
         check(vec![row("aa-a"); through], extra, through + 1, 2049);
+    }
+
+    // Extending a cached prefix must reset at the original boundary but
+    // carry across misses inside a run. Only the composed ガガガ needs
+    // the boundary in the first case; the raw input would allow a split.
+    for (prefix, query, bonus, fresh, carried) in [
+        (
+            "カ\u{3099}",
+            "カ\u{3099}ガガ",
+            "ガガ-ガ",
+            "bガガガ",
+            "cガガガ",
+        ),
+        ("aaa", "aaax", "aa-ax", "baaax", "caaax"),
+    ] {
+        let mut rows = vec![row("miss"); 50_000];
+        let width = config::search_parallel_chunk_size(rows.len());
+        rows[0] = row(prefix);
+        rows[width - 1] = row(bonus);
+        rows[width] = row(fresh);
+        rows[2 * width] = row(bonus);
+        rows[3 * width - 1] = row(carried);
+        let entries = Arc::new(rows);
+        let mut cache = SearchPrefixCache::default();
+        let seed = repeated_query(&entries, SearchWork::Cached(&mut cache), 4, prefix);
+        assert_eq!(seed.total_match_count, 5);
+        let extended = repeated_query(&entries, SearchWork::Cached(&mut cache), 4, query);
+        let expected = repeated_query(&entries, SearchWork::Uncached, 4, query);
+        assert_eq!(extended.evaluated_candidate_count, seed.total_match_count);
+        assert_eq!(extended.total_match_count, expected.total_match_count);
+        assert_eq!(extended.results, expected.results, "{query}");
     }
 }
 

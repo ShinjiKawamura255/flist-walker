@@ -639,6 +639,23 @@ fn try_collect_entry_matches_cancellable(
     let scores = if let Some(layout) = layout {
         debug_assert!(options.candidate_indices.is_none() && !background && !options.use_regex);
         execute::collect_filelist_runs(entries, &compiled, ctx, layout, score_limit, cancellation)
+    } else if let Some(indices) = options.candidate_indices.filter(|_| {
+        !compiled.can_split_skim_run()
+            && resolve_execution_mode(options.mode, entries.len()) == SearchExecutionMode::Parallel
+    }) {
+        // Preserve the full scan's matcher boundaries even when the reduced
+        // set is small enough to score on the calling worker.
+        let parallel =
+            resolve_execution_mode(options.mode, indices.len()) == SearchExecutionMode::Parallel;
+        execute::collect_cached_runs(
+            entries,
+            &compiled,
+            ctx,
+            indices,
+            parallel,
+            score_limit,
+            cancellation,
+        )
     } else {
         let candidate_count = options
             .candidate_indices

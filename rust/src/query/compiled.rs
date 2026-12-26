@@ -722,6 +722,10 @@ impl CompiledQuery {
         self.ranker_with_runs(None)
     }
 
+    pub(crate) fn can_split_skim_run(&self) -> bool {
+        super::score_run::can_split_skim_run(&self.score_query)
+    }
+
     pub(crate) fn ranker_with_runs<'a>(&'a self, runs: Option<&'a SkimRuns>) -> Ranker<'a> {
         Ranker {
             query: self,

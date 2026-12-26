@@ -60,36 +60,94 @@ pub(super) fn collect_entries_sequential(
     score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Option<SearchScoredMatches> {
-    let mut ranker = compiled.ranker();
     let mut matches = SearchScoredMatches::default();
-    match candidate_indices {
-        Some(indices) => {
-            for (ordinal, index) in indices.iter().copied().enumerate() {
-                if should_cancel(cancellation, ordinal) {
-                    return None;
-                }
-                if let Some(item) = entries.get(index).and_then(|entry| {
-                    evaluate_entry_candidate(entry, index, index, ctx, &mut ranker)
-                }) {
-                    matches.scored.push(item);
-                    matches.trim(score_limit);
-                }
-            }
+    if let Some(indices) = candidate_indices {
+        return append_indices(
+            matches,
+            indices,
+            entries,
+            compiled,
+            ctx,
+            score_limit,
+            cancellation,
+        );
+    }
+    let mut ranker = compiled.ranker();
+    for (index, entry) in entries.iter().enumerate() {
+        if should_cancel(cancellation, index) {
+            return None;
         }
-        None => {
-            for (index, entry) in entries.iter().enumerate() {
-                if should_cancel(cancellation, index) {
-                    return None;
-                }
-                if let Some(item) = evaluate_entry_candidate(entry, index, index, ctx, &mut ranker)
-                {
-                    matches.scored.push(item);
-                    matches.trim(score_limit);
-                }
-            }
+        if let Some(item) = evaluate_entry_candidate(entry, index, index, ctx, &mut ranker) {
+            matches.scored.push(item);
+            matches.trim(score_limit);
         }
     }
     Some(matches)
+}
+
+fn append_indices(
+    mut matches: SearchScoredMatches,
+    indices: &[usize],
+    entries: &[impl EntryView + Sync],
+    compiled: &CompiledQuery,
+    ctx: SearchContext<'_>,
+    score_limit: Option<usize>,
+    cancellation: &(dyn Fn() -> bool + Sync),
+) -> Option<SearchScoredMatches> {
+    let mut ranker = compiled.ranker();
+    for (ordinal, index) in indices.iter().copied().enumerate() {
+        if should_cancel(cancellation, ordinal) {
+            return None;
+        }
+        if let Some(item) = entries
+            .get(index)
+            .and_then(|entry| evaluate_entry_candidate(entry, index, index, ctx, &mut ranker))
+        {
+            matches.scored.push(item);
+            matches.trim(score_limit);
+        }
+    }
+    Some(matches)
+}
+
+// Bitmap and prefix membership are in source order. Filtered-out misses
+// never reach Skim, so group by source chunk, not by contiguous positions.
+pub(super) fn collect_cached_runs(
+    entries: &[impl EntryView + Sync],
+    compiled: &CompiledQuery,
+    ctx: SearchContext<'_>,
+    indices: &[usize],
+    parallel: bool,
+    score_limit: Option<usize>,
+    cancellation: &(dyn Fn() -> bool + Sync),
+) -> Option<SearchScoredMatches> {
+    debug_assert!(indices.is_sorted());
+    let width = search_parallel_chunk_size(entries.len());
+    let same_run = |a: &usize, b: &usize| a / width == b / width;
+    let append = |matches, run: &[usize]| {
+        append_indices(
+            matches,
+            run,
+            entries,
+            compiled,
+            ctx,
+            score_limit,
+            cancellation,
+        )
+    };
+    if !parallel {
+        return indices
+            .chunk_by(same_run)
+            .try_fold(SearchScoredMatches::default(), append);
+    }
+    with_search_thread_pool(|| {
+        indices
+            .par_chunk_by(same_run)
+            .try_fold(SearchScoredMatches::default, append)
+            .try_reduce(SearchScoredMatches::default, |left, right| {
+                merge_chunks(left, right, score_limit, cancellation)
+            })
+    })
 }
 
 // Keep the matcher and the output vector local to a chunk. Moving this
@@ -144,26 +202,35 @@ fn collect_runs<T: Sync>(
         rows.par_chunks(width)
             .enumerate()
             .map(|(i, chunk)| collect(i * width, chunk))
-            .try_reduce(SearchScoredMatches::default, |mut left, mut right| {
-                // A dense merge can append and partition many thousands
-                // of scored rows after the last periodic cancellation check.
-                if !right.scored.is_empty() && cancellation() {
-                    return None;
-                }
-                // Once membership cannot be cached, keep small pages before
-                // growing the receiving Vec. Larger limits amortize selection
-                // in append, where two full pages can already be expensive.
-                if let Some(limit) = score_limit.filter(|limit| {
-                    super::SMALL_SCORE_LIMITS.contains(limit)
-                        && left.total() + right.total() > SearchPrefixCache::MAX_MATCHED_INDICES
-                }) {
-                    left.keep_best(limit);
-                    right.keep_best(limit);
-                }
-                left.append(right, score_limit);
-                Some(left)
+            .try_reduce(SearchScoredMatches::default, |left, right| {
+                merge_chunks(left, right, score_limit, cancellation)
             })
     })
+}
+
+fn merge_chunks(
+    mut left: SearchScoredMatches,
+    mut right: SearchScoredMatches,
+    score_limit: Option<usize>,
+    cancellation: &(dyn Fn() -> bool + Sync),
+) -> Option<SearchScoredMatches> {
+    // A dense merge can append and partition many thousands
+    // of scored rows after the last periodic cancellation check.
+    if !right.scored.is_empty() && cancellation() {
+        return None;
+    }
+    // Once membership cannot be cached, keep small pages before
+    // growing the receiving Vec. Larger limits amortize selection
+    // in append, where two full pages can already be expensive.
+    if let Some(limit) = score_limit.filter(|limit| {
+        super::SMALL_SCORE_LIMITS.contains(limit)
+            && left.total() + right.total() > SearchPrefixCache::MAX_MATCHED_INDICES
+    }) {
+        left.keep_best(limit);
+        right.keep_best(limit);
+    }
+    left.append(right, score_limit);
+    Some(left)
 }
 
 // Use the complete snapshot's chunk boundaries, even when the new tail
