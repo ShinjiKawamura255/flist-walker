@@ -90,6 +90,12 @@ impl FileListBuilder {
         })
     }
 
+    // Glob and path matching already occupy the preparation thread.
+    // Leave path expansion on the receiver in that case.
+    pub(in crate::app) fn can_expand_root(&self) -> bool {
+        self.ignore.is_none() || self.rules.only_literal_file_names()
+    }
+
     pub(in crate::app) fn can_prepare(row: &IndexEntry) -> bool {
         !row.kind_known && !(row.kind.is_link() && row.kind.is_dir.is_some())
     }

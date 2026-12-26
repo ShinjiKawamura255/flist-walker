@@ -238,6 +238,9 @@ pub(super) enum Format {
     SharedRoot,
     // Same FWB3 bytes, but keep all paths in one immutable buffer.
     PackedRoot,
+    // The same packed frame, with the short-lived copy of the root
+    // shared until a bounded helper is ready to attach it to each path.
+    DeferredRoot,
 }
 
 fn path_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
@@ -251,26 +254,37 @@ fn path_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
 }
 
 // A complete FWB3 frame owns its bytes and boundaries until admission.
-// Delay attaching a shared path to each row until the worker consumes it.
-// Non-eligible rows and a closed assembly must still be replayable.
+// A nonzero prefix_len means one root followed by the validated suffixes.
+// Otherwise the decoder already expanded the paths. Offsets are always
+// relative to this block, admission always charges the expanded lengths.
 pub(in super::super) struct Packed {
     block: FrameText,
+    prefix_len: usize,
     spans: Vec<(u32, u8, bool)>,
 }
 
 impl Packed {
+    #[cfg(test)]
+    pub(in super::super) fn has_deferred_root(&self) -> bool {
+        self.prefix_len != 0
+    }
+
     pub(super) fn len(&self) -> usize {
         self.spans.len()
+    }
+
+    fn expanded_len(&self) -> usize {
+        self.block.len() + (self.len() - 1) * self.prefix_len
     }
 
     // None requires ordinary publication. For an admitted frame retain the
     // same short, homogeneous run policy as Entry::short_cache_frame.
     pub(super) fn admission(&self) -> Option<bool> {
         let hinted = self.spans.first()?.1 != 0;
-        let mut short = self.block.len() <= MAX_ENTRIES * super::SHORT_PATH_MEAN_LIMIT;
-        let mut start = 0;
+        let mut short = self.expanded_len() <= MAX_ENTRIES * super::SHORT_PATH_MEAN_LIMIT;
+        let mut start = self.prefix_len as u32;
         for &(end, kind, known) in &self.spans {
-            if !Entry::eligible(kind, known, (end - start) as usize) {
+            if !Entry::eligible(kind, known, self.prefix_len + (end - start) as usize) {
                 return None;
             }
             short &= (kind != 0) == hinted;
@@ -279,7 +293,36 @@ impl Packed {
         Some(short)
     }
 
-    pub(super) fn entries(self) -> impl ExactSizeIterator<Item = Entry> {
+    fn expand(&mut self) {
+        if self.prefix_len == 0 {
+            return;
+        }
+        // The decoder checked each boundary, including multibyte suffixes.
+        // Replay uses the same expansion if the assembly has since closed.
+        let mut expanded = FrameText::with_capacity(self.expanded_len());
+        let prefix = &self.block[..self.prefix_len];
+        let mut offset = self.prefix_len;
+        for (end, _, _) in &mut self.spans {
+            let suffix = &self.block[offset..*end as usize];
+            offset = *end as usize;
+            #[cfg(unix)]
+            {
+                expanded.extend_from_slice(prefix);
+                expanded.extend_from_slice(suffix);
+            }
+            #[cfg(windows)]
+            {
+                expanded.push_str(prefix);
+                expanded.push_str(suffix);
+            }
+            *end = expanded.len() as u32;
+        }
+        self.block = expanded;
+        self.prefix_len = 0;
+    }
+
+    pub(super) fn entries(mut self) -> impl ExactSizeIterator<Item = Entry> {
+        self.expand();
         let text = Arc::new(self.block);
         let mut start = 0;
         self.spans.into_iter().map(move |(end, kind, kind_known)| {
@@ -318,9 +361,12 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     let utf8 = match format {
         Format::Utf8 => true,
         Format::Native => false,
-        Format::SharedRoot | Format::PackedRoot => cfg!(windows),
+        Format::SharedRoot | Format::PackedRoot | Format::DeferredRoot => cfg!(windows),
     };
-    let prefix = if matches!(format, Format::SharedRoot | Format::PackedRoot) {
+    let prefix = if matches!(
+        format,
+        Format::SharedRoot | Format::PackedRoot | Format::DeferredRoot
+    ) {
         let len = u32::from_le_bytes(take(&mut data)?) as usize;
         // Bound the expanded batch before reserving any row or path storage.
         if replace
@@ -343,7 +389,16 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     };
     // Only full frames after the initial page can be packed. A partial
     // frame still follows the ordinary native path.
-    let packed = matches!(format, Format::PackedRoot) && count == MAX_ENTRIES;
+    let packed =
+        matches!(format, Format::PackedRoot | Format::DeferredRoot) && count == MAX_ENTRIES;
+    // Hint registration and ordering already occupy the helper on
+    // typed frames. Sample one header to choose where to expand. The
+    // regular decoder below still validates every record independently.
+    let defer = packed && matches!(format, Format::DeferredRoot) && {
+        let mut first = data;
+        let (_, kind, known) = take_record(&mut first)?;
+        kind == 0 && !known
+    };
     let mut block = FrameText::new();
     let mut spans = Vec::new();
     let mut suffix_bytes = 0;
@@ -352,7 +407,12 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
             .len()
             .checked_sub(count * RECORD)
             .ok_or("short index frame")?;
-        block.reserve_exact(suffix_bytes + count * prefix.len());
+        let roots = if defer { 1 } else { count };
+        block.reserve_exact(suffix_bytes + roots * prefix.len());
+        #[cfg(unix)]
+        if defer {
+            block.extend_from_slice(prefix);
+        }
         spans.reserve_exact(count);
     }
     // Validate the common text once. Short suffixes also have ASCII
@@ -361,6 +421,9 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     #[cfg(windows)]
     let (root_text, encoded) = if packed {
         let root = std::str::from_utf8(prefix).map_err(|_| "invalid UTF-8 IPC prefix")?;
+        if defer {
+            block.push_str(root);
+        }
         (root, std::str::from_utf8(data).ok())
     } else {
         ("", None)
@@ -388,7 +451,9 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
                 .ok_or("invalid index data path length")?;
             #[cfg(windows)]
             {
-                block.push_str(root_text);
+                if !defer {
+                    block.push_str(root_text);
+                }
                 let suffix = if let Some(frame) = encoded {
                     // Check both boundaries even if the adjacent binary
                     // length could complete a partial character.
@@ -401,7 +466,9 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
             }
             #[cfg(unix)]
             {
-                block.extend_from_slice(prefix);
+                if !defer {
+                    block.extend_from_slice(prefix);
+                }
                 block.extend_from_slice(path);
             }
             spans.push((block.len() as u32, kind, kind_known));
@@ -440,14 +507,18 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
         return Err("trailing index data bytes".into());
     }
     let event = if packed {
-        // Check all expanded paths in one scan before publishing any
+        // Check all roots and suffixes in one scan before publishing any
         // range. Windows still validates each UTF-8 boundary above.
         let bytes: &[u8] = block.as_ref();
         if bytes.contains(&0) {
             return Err("NUL in index data path".into());
         }
         Event::Packed {
-            rows: Packed { block, spans },
+            rows: Packed {
+                block,
+                prefix_len: if defer { prefix.len() } else { 0 },
+                spans,
+            },
         }
     } else if replace {
         Event::ReplaceAll { entries }
@@ -576,9 +647,10 @@ mod tests {
             .collect::<Vec<_>>();
         let mut writer = ChildWriter::new(Vec::new(), 3, 5);
         assert!(writer.try_write_cached_prefix(&rows, &root).unwrap());
-        for pack_cache in [false, true] {
+        for (pack_cache, defer_root) in [(false, false), (true, false), (true, true)] {
             let mut d = Decoder {
                 pack_cache,
+                defer_root,
                 ..Default::default()
             };
             let mut batches = Vec::new();
@@ -676,8 +748,127 @@ mod tests {
         );
     }
 
+    #[test]
+    fn tc_235_choose_where_to_expand_without_changing_mixed_frames() {
+        let (mut body, first) = packed_test_frame();
+        // The first kind is only a scheduling hint. The following rows
+        // in this frame all carry a directory hint.
+        for (kind, expected) in [(7, 0), (0, 2)] {
+            body[first + 4] = kind;
+            let Event::Packed { rows } = decode(&body, Format::DeferredRoot).unwrap().event else {
+                panic!("expected packed rows")
+            };
+            assert_eq!(rows.prefix_len, expected);
+            let entries = rows.into_rows().unwrap();
+            assert_eq!(entries.len(), MAX_ENTRIES);
+            let hinted = EntryKind::filelist_hint(2);
+            assert_eq!(entries[0].kind, if kind == 0 { None } else { hinted });
+            assert_eq!(entries[1].kind, hinted);
+            assert_eq!(entries[MAX_ENTRIES - 1].path(), std::path::Path::new("x/a"));
+        }
+    }
+
+    #[test]
+    fn tc_235_worker_expands_shared_root_after_receiving_packed_suffixes() {
+        use super::super::{COMPACT_PATH_LIMIT, SHORT_PATH_MEAN_LIMIT};
+        // Fill a complete frame with different byte lengths, empty suffixes
+        // and UTF-8, including paths just inside and outside each bound.
+        let (original, first) = packed_test_frame();
+        for size in [
+            0,
+            SHORT_PATH_MEAN_LIMIT,
+            SHORT_PATH_MEAN_LIMIT + 1,
+            COMPACT_PATH_LIMIT,
+            COMPACT_PATH_LIMIT + 1,
+        ] {
+            let mut body = original[..first].to_vec();
+            let mut expected = Vec::new();
+            let mut suffix_bytes = 0;
+            for i in 0..MAX_ENTRIES {
+                let suffix = if size == 0 {
+                    ["", "a", "β/δ", "名前", "/file"][i % 5].to_owned()
+                } else {
+                    "v".repeat(size - 2)
+                };
+                body.extend_from_slice(&(suffix.len() as u32).to_le_bytes());
+                body.extend_from_slice(&[0, 0]);
+                body.extend_from_slice(suffix.as_bytes());
+                suffix_bytes += suffix.len();
+                expected.push(format!("x/{suffix}"));
+            }
+            let Event::Packed { rows } = decode(&body, Format::DeferredRoot).unwrap().event else {
+                panic!("expected packed")
+            };
+            assert_eq!(
+                rows.admission(),
+                (size <= COMPACT_PATH_LIMIT).then_some(size <= SHORT_PATH_MEAN_LIMIT)
+            );
+            assert_eq!(
+                rows.block.len(),
+                2 + suffix_bytes,
+                "root repeated before handoff"
+            );
+            for (row, path) in rows.entries().zip(&expected) {
+                assert_eq!(
+                    row.decode().unwrap().path.as_os_str().as_encoded_bytes(),
+                    path.as_bytes()
+                );
+            }
+            if size <= COMPACT_PATH_LIMIT {
+                let Event::Packed { rows } = decode(&body, Format::DeferredRoot).unwrap().event
+                else {
+                    unreachable!()
+                };
+                let prepared = rows.into_rows().unwrap();
+                assert_eq!(prepared.len(), MAX_ENTRIES);
+                for (row, path) in prepared.iter().zip(expected) {
+                    assert_eq!(row.path().as_os_str().as_encoded_bytes(), path.as_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tc_235_deferred_expansion_rejects_invalid_frames_before_admission() {
+        let (body, first) = packed_test_frame();
+        for i in [0, MAX_ENTRIES / 2, MAX_ENTRIES - 1] {
+            let begin = first + i * (RECORD + 1);
+            for (offset, bad) in [(begin, 2), (begin + RECORD - 1, 2), (begin + RECORD, 0)] {
+                let mut altered = body.clone();
+                altered[offset] = bad;
+                assert!(decode(&altered, Format::DeferredRoot).is_err());
+            }
+            #[cfg(windows)]
+            {
+                let mut altered = body.clone();
+                altered[begin + RECORD] = 0xa9;
+                assert!(decode(&altered, Format::DeferredRoot).is_err());
+            }
+        }
+        assert!(decode(&body[..body.len() - 1], Format::DeferredRoot).is_err());
+        let mut trailing = body.clone();
+        trailing.push(b'x');
+        assert!(decode(&trailing, Format::DeferredRoot).is_err());
+    }
+
     fn read_packed(body: &[u8]) -> Result<Vec<Entry>, String> {
-        decode(body, Format::PackedRoot)?.event.batch_entries()
+        // The reader can change who expands the root between reads.
+        // Both representations must accept and reject the same bytes.
+        let read = |format| decode(body, format)?.event.batch_entries();
+        let immediate = read(Format::PackedRoot);
+        let deferred = read(Format::DeferredRoot);
+        assert_eq!(immediate.as_ref().err(), deferred.as_ref().err());
+        if let (Ok(rows), Ok(other)) = (&immediate, deferred) {
+            assert_eq!(rows.len(), other.len());
+            for (a, b) in rows.iter().zip(other) {
+                assert_eq!((a.kind, a.kind_known), (b.kind, b.kind_known));
+                let (EntryPath::Packed(a), EntryPath::Packed(b)) = (&a.path, b.path) else {
+                    panic!("expected packed rows")
+                };
+                assert_eq!(a.path().as_os_str(), b.path().as_os_str());
+            }
+        }
+        immediate
     }
 
     #[test]
