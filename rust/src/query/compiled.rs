@@ -159,10 +159,8 @@ impl PreparedCandidate {
             visible
         };
         let filename = fold_kana(filename, fold);
-        let filename_start = visible
-            .chars()
-            .count()
-            .saturating_sub(filename.chars().count());
+        let visible_chars = visible.chars().count();
+        let filename_start = visible_chars.saturating_sub(filename.chars().count());
         // Field matching is rooted independently of display mode.
         let field_path_byte_start = original_visible.as_ref().map_or(original_offset, |raw| {
             fold_kana(&raw[..original_offset], true).len()
@@ -173,19 +171,15 @@ impl PreparedCandidate {
             .rfind(['/', '\\'])
             .map_or_else(String::new, |index| field_path_visible[..index].to_string());
         let extension = if is_dir == Some(true) {
-            String::new()
+            ""
         } else {
             normalized_path
                 .extension()
                 .and_then(|value| value.to_str())
                 .unwrap_or_default()
-                .to_string()
         };
-        let extension = fold_kana(&extension, fold).into_owned();
-        let extension_start = visible
-            .chars()
-            .count()
-            .saturating_sub(extension.chars().count());
+        let extension = fold_kana(extension, fold).into_owned();
+        let extension_start = visible_chars.saturating_sub(extension.chars().count());
         Self {
             name: normalize_text(&filename, scope.ignore_case),
             full: normalize_text(&visible, scope.ignore_case),
@@ -950,7 +944,11 @@ fn normalize_text(text: &str, ignore_case: bool) -> String {
 }
 
 fn normalize_field_path(text: &str, ignore_case: bool) -> String {
-    normalize_text(&text.replace('\\', "/"), ignore_case)
+    let mut path = text.replace('\\', "/");
+    if ignore_case {
+        path.make_ascii_lowercase();
+    }
+    path
 }
 
 fn literal_field_value(field: QueryField, value: &str) -> String {
