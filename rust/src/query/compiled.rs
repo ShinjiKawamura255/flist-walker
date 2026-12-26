@@ -15,6 +15,7 @@ use std::path::Path;
 thread_local! {
     static QUERY_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SKIM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ASCII_PRECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IGNORE_ROOT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IGNORE_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OWNED_DISPLAY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -262,7 +263,7 @@ pub struct CompiledQuery {
     include_literal_bonus_terms: Vec<ScopedAlternativeSet>,
     include_exact_bonus_terms: Vec<(QueryField, LiteralPattern)>,
     score_query: String,
-    required_ascii: Option<u8>,
+    required_ascii: Box<[u8]>,
     ignore_case: bool,
     rank_projection: RankProjection,
     preserve_regex_case: bool,
@@ -580,7 +581,16 @@ impl CompiledQuery {
                 };
                 Some(one)
             }))
-            .find_map(|literal| literal.core.bytes().find(u8::is_ascii_alphanumeric));
+            .map(|literal| {
+                literal
+                    .core
+                    .bytes()
+                    .filter(u8::is_ascii_alphanumeric)
+                    .take(8)
+                    .collect::<Box<[_]>>()
+            })
+            .find(|bytes| !bytes.is_empty())
+            .unwrap_or_default();
 
         Ok(Self {
             required_ascii,
@@ -688,6 +698,7 @@ impl CompiledQuery {
             query: self,
             matcher: SkimMatcherV2::default(),
             run: ScoreRun::new(&self.score_query),
+            hit_run: 0,
         }
     }
 
@@ -755,11 +766,38 @@ pub(crate) struct Ranker<'q> {
     query: &'q CompiledQuery,
     matcher: SkimMatcherV2,
     run: Option<ScoreRun>,
+    hit_run: u8,
 }
 
 impl Ranker<'_> {
     fn rank_text(&mut self, text: MatchText<'_>) -> Option<f64> {
-        self.query.rank_text(text, &self.matcher, self.run.as_mut())
+        let score = self.query.rank_text(text, &self.matcher, self.run.as_mut());
+        self.hit_run = if score.is_some() {
+            self.hit_run.saturating_add(1)
+        } else {
+            0
+        };
+        score
+    }
+
+    // All required ASCII letters and digits must still appear in order
+    // before display conversion. On ordinary descendants both the name
+    // and relative display are contained in the suffix. Otherwise keep the
+    // entire path, including the name of a result equal to the root.
+    fn has_required_sequence(&self, raw: &[u8], relative_root: Option<&Path>) -> bool {
+        let bytes = relative_root
+            .and_then(|root| ordinary_child_start(raw, root.as_os_str().as_encoded_bytes()))
+            .map_or(raw, |start| &raw[start..]);
+        let mut remaining = bytes.iter();
+        self.query.required_ascii.iter().all(|required| {
+            remaining.any(|byte| {
+                if self.query.ignore_case {
+                    byte.eq_ignore_ascii_case(required)
+                } else {
+                    byte == required
+                }
+            })
+        })
     }
 
     pub(crate) fn rank_path(
@@ -774,12 +812,23 @@ impl Ranker<'_> {
         if query.rank_projection == RankProjection::NameAndFull {
             // Relative paths, namespace removal, lossy display and kana
             // composition cannot introduce an ASCII letter or digit.
-            if let Some(byte) = query.required_ascii {
+            // Only a run of hits justifies skipping the cheap first-byte
+            // check. Alternating hits and misses still benefit from it.
+            if let Some(&byte) = query.required_ascii.first().filter(|_| self.hit_run < 8) {
+                #[cfg(test)]
+                ASCII_PRECHECKS.set(ASCII_PRECHECKS.get() + 1);
                 let raw = path.as_os_str().as_encoded_bytes();
                 if !(raw.contains(&byte)
                     || (query.ignore_case
                         && byte.is_ascii_lowercase()
                         && raw.contains(&byte.to_ascii_uppercase())))
+                {
+                    self.hit_run = 0;
+                    return None;
+                }
+                if self.hit_run == 0
+                    && query.required_ascii.len() > 1
+                    && !self.has_required_sequence(raw, root.filter(|_| prefer_relative))
                 {
                     return None;
                 }
@@ -1596,6 +1645,152 @@ fn tc_155_rank_reuses_only_equivalent_skim_inputs_in_a_run() {
     });
     assert_eq!(actual, expected);
     assert_eq!(SKIM_CALLS.get() - before, 4);
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_rank_skips_ascii_precheck_only_for_dense_runs_and_resumes_after_a_miss() {
+    let compiled = CompiledQuery::compile(
+        "z1",
+        QueryOptions {
+            use_regex: false,
+            ignore_case: true,
+        },
+    )
+    .unwrap();
+    let mut ranker = compiled.ranker();
+    let mut matches = |s: &str| {
+        ranker
+            .rank_path(Path::new(s), None, false, None, || panic!("no kind lookup"))
+            .is_some()
+    };
+    let start = ASCII_PRECHECKS.get();
+    for _ in 0..10 {
+        assert!(matches("Z-1"));
+        assert!(!matches("none"));
+    }
+    assert_eq!(ASCII_PRECHECKS.get(), start + 20, "skipped isolated hits");
+    for _ in 0..8 {
+        assert!(matches("Z-1"));
+    }
+    assert_eq!(ASCII_PRECHECKS.get(), start + 28);
+    assert!(matches("z-11"));
+    assert!(matches("z1.txt"));
+    assert!(!matches("1Z"));
+    assert_eq!(ASCII_PRECHECKS.get(), start + 28, "rechecked a dense hit");
+    assert!(!matches("1Z"));
+    assert!(matches("Z-1"));
+    assert_eq!(ASCII_PRECHECKS.get(), start + 30);
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_rank_rejects_out_of_order_ascii_before_repeated_display_conversion() {
+    // The root contains every required byte. Only the relative path can
+    // contribute here. Decomposed kana makes display conversion observable.
+    #[cfg(windows)]
+    let root = Path::new(r"D:\1a2");
+    #[cfg(not(windows))]
+    let root = Path::new("/1a2");
+    let miss = root.join("dir").join("か\u{3099}く-2a1.txt");
+    let hit = root.join("dir").join("か\u{3099}く-1-A-2.txt");
+    let query = CompiledQuery::compile(
+        "が1a2",
+        QueryOptions {
+            use_regex: false,
+            ignore_case: true,
+        },
+    )
+    .unwrap();
+    let mut ranker = query.ranker();
+    let mut score =
+        |path: &Path| ranker.rank_path(path, Some(root), true, None, || panic!("no kind lookup"));
+    assert!(score(&miss).is_none());
+    let before = OWNED_DISPLAY_COUNT.get();
+    assert!(score(&miss).is_none());
+    assert_eq!(OWNED_DISPLAY_COUNT.get(), before, "second miss");
+    assert!(score(&hit).is_some());
+    assert!(score(&miss).is_none());
+    assert!(score(&hit).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_rank_sequence_filter_never_suppresses_a_possible_match() {
+    #[cfg(windows)]
+    let root = Path::new(r"D:\base\Doc1234567890");
+    #[cfg(not(windows))]
+    let root = Path::new("/base/Doc1234567890");
+    let mut paths = vec![
+        root.to_owned(),
+        root.join("plain"),
+        root.join("1z2-z3"),
+        root.join("Z1a2b3.TXT"),
+        root.join("1z").join("x-a2").join("3"),
+        root.join("12345678").join("90"),
+        root.join("1234567890"),
+        root.join("11-11"),
+        root.join("か\u{3099}1A2"),
+        root.join(".z").join("A1a2"),
+        root.join("A1a2").join("."),
+        Path::new("outside").join("z12-a3"),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        paths.push(root.join(std::ffi::OsStr::from_bytes(b"z1\xff2a3")));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        paths.push(root.join(std::ffi::OsString::from_wide(&[90, 49, 0xd800, 50, 51])));
+        paths.push(r"\\?\D:\base\Doc1234567890\z1\2a3".into());
+        paths.push(r"\\?\UNC\server\share\z123".into());
+        paths.push(root.join(r"p\\?\D:\z1\2a3"));
+    }
+    for (q, regex) in [
+        ("123", false),
+        ("11", false),
+        ("'1234567890", false),
+        ("z1a2", false),
+        ("^Z1", false),
+        ("txt$", false),
+        ("name:Doc12", false),
+        ("name:Z123|plain", false),
+        ("!plain 1a2", false),
+        ("が1a2", false),
+        ("none|Z 12", false),
+        ("^z.*3$|plain", true),
+        (r"(?i:Z\d+) 12", true),
+    ] {
+        for ignore_case in [false, true] {
+            let compiled = CompiledQuery::compile(
+                q,
+                QueryOptions {
+                    use_regex: regex,
+                    ignore_case,
+                },
+            )
+            .unwrap();
+            let mut ranker = compiled.ranker();
+            for relative in [true, false] {
+                for path in &paths {
+                    let candidate = compiled.prepare_candidate(path, Some(root), relative);
+                    let expected = compiled
+                        .evaluate(&candidate, EvidenceLevel::WithSpans)
+                        .map(|m| m.score);
+                    ranker.hit_run = 0;
+                    assert_eq!(
+                        ranker.rank_path(path, Some(root), relative, None, || panic!(
+                            "unexpected kind lookup"
+                        )),
+                        expected,
+                        "{q:?} {ignore_case} {relative} {path:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
