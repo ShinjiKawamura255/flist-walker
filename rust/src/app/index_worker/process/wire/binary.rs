@@ -250,6 +250,61 @@ fn path_bytes(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
     bytes
 }
 
+// A complete FWB3 frame owns its bytes and boundaries until admission.
+// Delay attaching a shared path to each row until the worker consumes it.
+// Non-eligible rows and a closed assembly must still be replayable.
+pub(in super::super) struct Packed {
+    block: FrameText,
+    spans: Vec<(u32, u8, bool)>,
+}
+
+impl Packed {
+    pub(super) fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    // None requires ordinary publication. For an admitted frame retain the
+    // same short, homogeneous run policy as Entry::short_cache_frame.
+    pub(super) fn admission(&self) -> Option<bool> {
+        let hinted = self.spans.first()?.1 != 0;
+        let mut short = self.block.len() <= MAX_ENTRIES * super::SHORT_PATH_MEAN_LIMIT;
+        let mut start = 0;
+        for &(end, kind, known) in &self.spans {
+            if !Entry::eligible(kind, known, (end - start) as usize) {
+                return None;
+            }
+            short &= (kind != 0) == hinted;
+            start = end;
+        }
+        Some(short)
+    }
+
+    pub(super) fn entries(self) -> impl ExactSizeIterator<Item = Entry> {
+        let text = Arc::new(self.block);
+        let mut start = 0;
+        self.spans.into_iter().map(move |(end, kind, kind_known)| {
+            let bytes = start..end;
+            start = end;
+            Entry {
+                path: EntryPath::Packed(PackedPath {
+                    text: Arc::clone(&text),
+                    bytes,
+                }),
+                kind,
+                kind_known,
+            }
+        })
+    }
+
+    pub(super) fn into_rows(self) -> Result<Vec<crate::app::Entry>, String> {
+        let mut rows = Vec::with_capacity(self.len());
+        for entry in self.entries() {
+            rows.push(entry.into_packed()?);
+        }
+        Ok(rows)
+    }
+}
+
 pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     let [replace] = take(&mut data)?;
     let replace = flag(replace)?;
@@ -310,7 +365,11 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     } else {
         ("", None)
     };
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = if packed {
+        Vec::new()
+    } else {
+        Vec::with_capacity(count)
+    };
     for _ in 0..count {
         let (len, kind, kind_known) = take_record(&mut data)?;
         let unit = if utf8 { 1 } else { size_of::<NativeUnit>() };
@@ -380,29 +439,17 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     if !data.is_empty() {
         return Err("trailing index data bytes".into());
     }
-    if packed {
+    let event = if packed {
         // Check all expanded paths in one scan before publishing any
         // range. Windows still validates each UTF-8 boundary above.
         let bytes: &[u8] = block.as_ref();
         if bytes.contains(&0) {
             return Err("NUL in index data path".into());
         }
-        let text = Arc::new(block);
-        let mut start = 0;
-        entries.extend(spans.into_iter().map(|(end, kind, kind_known)| {
-            let bytes = start..end;
-            start = end;
-            Entry {
-                path: EntryPath::Packed(PackedPath {
-                    text: Arc::clone(&text),
-                    bytes,
-                }),
-                kind,
-                kind_known,
-            }
-        }));
-    }
-    let event = if replace {
+        Event::Packed {
+            rows: Packed { block, spans },
+        }
+    } else if replace {
         Event::ReplaceAll { entries }
     } else {
         Event::Batch { entries }
@@ -539,9 +586,7 @@ mod tests {
                 &writer.output,
                 || true,
                 |frame| {
-                    let Event::Batch { entries } = frame.event else {
-                        panic!("missing paths")
-                    };
+                    let entries = frame.event.batch_entries()?;
                     batches.push(entries);
                     Ok(())
                 },
@@ -604,11 +649,35 @@ mod tests {
         (body, first)
     }
 
-    fn read_packed(body: &[u8]) -> Result<Vec<Entry>, String> {
-        let Event::Batch { entries } = decode(body, Format::PackedRoot)?.event else {
-            panic!("missing batch")
+    #[test]
+    fn tc_235_hold_packed_frame_without_per_row_owners_until_admission() {
+        let (body, _) = packed_test_frame();
+        let frame = decode(&body, Format::PackedRoot).unwrap();
+        assert_eq!(frame.shared_root.as_deref(), Some(&b"x/"[..]));
+        let Event::Packed { rows } = frame.event else {
+            panic!("decoder materialized rows before admission");
         };
-        Ok(entries)
+        assert_eq!(rows.len(), MAX_ENTRIES);
+        assert_eq!(rows.admission(), Some(false), "mixed hints");
+        let mut uniform = body.clone();
+        let start = uniform.len() - (RECORD + 1) * MAX_ENTRIES;
+        uniform[start + 4] = 7;
+        let Event::Packed { rows } = decode(&uniform, Format::PackedRoot).unwrap().event else {
+            panic!("missing packed hints");
+        };
+        assert_eq!(rows.admission(), Some(true));
+        // The same bytes must still support the ordinary path if an older
+        // frame ended the assembly while this one was in flight.
+        let rows = read_packed(&body).unwrap();
+        assert_eq!(rows.len(), MAX_ENTRIES);
+        assert_eq!(
+            rows.into_iter().last().unwrap().decode().unwrap().kind,
+            EntryKind::filelist_hint(2).unwrap()
+        );
+    }
+
+    fn read_packed(body: &[u8]) -> Result<Vec<Entry>, String> {
+        decode(body, Format::PackedRoot)?.event.batch_entries()
     }
 
     #[test]
@@ -690,6 +759,10 @@ mod tests {
         assert_eq!(other.into_path(), PathBuf::from("x/a"));
         for (code, known) in [(1, 0), (0, 1), (6, 1), (3, 0), (5, 0), (255, 0)] {
             body[first + 4..field].copy_from_slice(&[code, known]);
+            let Event::Packed { rows } = decode(&body, Format::PackedRoot).unwrap().event else {
+                panic!("missing packed rows");
+            };
+            assert_eq!(rows.admission(), None);
             let entry = read_packed(&body).unwrap().remove(0);
             assert!(!entry.packable());
             assert_eq!(
@@ -775,13 +848,11 @@ mod tests {
         let mut writer = ChildWriter::new(Vec::new(), 3, 5);
         assert!(writer.try_write_cached_prefix(&raw, &root).unwrap());
         let frame = decode(&writer.output[4 + PREFIX_MAGIC.len()..], Format::PackedRoot).unwrap();
-        let Event::Batch { entries } = frame.event else {
+        let Event::Packed { rows } = frame.event else {
             panic!("missing rows")
         };
-        let packed = entries
-            .into_iter()
-            .map(|e| e.into_packed().unwrap())
-            .collect::<Vec<_>>();
+        assert!(rows.admission().is_some());
+        let packed = rows.into_rows().unwrap();
         assert!(builder.prepare_packed(packed.clone(), || false).is_err());
         let (batch, original) = builder.prepare_packed(packed, || true).unwrap();
         drop(original);

@@ -343,10 +343,12 @@ impl Entry {
 
     // Live kinds and generation-local directory probes still travel
     // through the ordinary publisher, which owns their interpretation.
+    fn eligible(kind: u8, known: bool, len: usize) -> bool {
+        !known && matches!(kind, 0 | 4 | 6..=9) && len <= COMPACT_PATH_LIMIT
+    }
+
     fn packable(&self) -> bool {
-        !self.kind_known
-            && matches!(self.kind, 0 | 4 | 6..=9)
-            && matches!(&self.path, EntryPath::Packed(p) if p.bytes.len() <= COMPACT_PATH_LIMIT)
+        matches!(&self.path, EntryPath::Packed(p) if Self::eligible(self.kind, self.kind_known, p.bytes.len()))
     }
 
     fn into_packed(self) -> Result<crate::app::Entry, String> {
@@ -413,6 +415,11 @@ pub(super) enum Event {
     Batch {
         entries: Vec<Entry>,
     },
+    // Decoder-only form of Batch. No new wire type or JSON input.
+    #[serde(skip)]
+    Packed {
+        rows: binary::Packed,
+    },
     ReplaceAll {
         entries: Vec<Entry>,
     },
@@ -441,6 +448,25 @@ pub(super) enum Event {
         limit: usize,
     },
 }
+
+impl Event {
+    fn batch_len(&self) -> Option<usize> {
+        match self {
+            Self::Batch { entries } => Some(entries.len()),
+            Self::Packed { rows } => Some(rows.len()),
+            _ => None,
+        }
+    }
+
+    fn batch_entries(self) -> Result<Vec<Entry>, String> {
+        match self {
+            Self::Batch { entries } => Ok(entries),
+            Self::Packed { rows } => Ok(rows.entries().collect()),
+            _ => Err("missing index IPC batch".into()),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Frame {
@@ -632,6 +658,52 @@ impl Protocol {
         Ok(())
     }
 
+    // A read may contain a frame that ends the assembly before this one
+    // is accepted. Recheck eligibility here. None means the assembly took
+    // ownership; otherwise the caller must publish the ordinary batch.
+    fn admit_batch(
+        &mut self,
+        event: Event,
+        full: bool,
+        sink: &MailboxResponseSink,
+    ) -> Result<Option<Vec<Entry>>, String> {
+        let n = event.batch_len().ok_or("missing batch size")?;
+        if self.source.is_none() || n > MAX_ENTRIES {
+            return Err("index IPC data before start or excess entries".into());
+        }
+        if self.assembly.is_some() && n > self.cache_remaining {
+            self.finish_assembly(sink)?;
+        }
+        // A full queue means the producer outran a GUI frame. Keep
+        // packing similar short cache rows across GUI drains until
+        // a timeout, control message or ineligible frame breaks the run.
+        if full
+            && self.pending_cache.is_empty()
+            && self.cache_remaining > 0
+            && sink.filelist.get().is_some()
+        {
+            self.saturated_stream = true;
+        }
+        let rows = match event {
+            Event::Packed { rows } if self.wants_packed_rows() => rows,
+            other => return other.batch_entries().map(Some),
+        };
+        if let Some(short) = rows.admission() {
+            let stream = self.assembly.as_mut().ok_or("missing FileList assembly")?;
+            if stream.wait_for_room(n, sink)? {
+                self.saturated_stream &= short;
+                self.cache_remaining -= n;
+                let stop = stream.append_packed(rows, sink)?;
+                if stop || self.cache_remaining == 0 {
+                    self.finish_assembly(sink)?;
+                }
+                return Ok(None);
+            }
+            self.finish_assembly(sink)?;
+        }
+        Ok(Some(rows.entries().collect()))
+    }
+
     pub(super) fn accept(
         &mut self,
         frame: Frame,
@@ -646,13 +718,16 @@ impl Protocol {
         {
             return Err("index IPC version, identity or ordering mismatch".into());
         }
+        let batch_len = frame.event.batch_len();
         if let Some(root) = frame.shared_root.as_deref() {
             if !req.use_filelist
                 || root != req.root.as_os_str().as_encoded_bytes()
-                || !matches!(&frame.event, Event::Batch { entries } if entries.len() <= self.cache_remaining)
+                || batch_len.is_none_or(|n| n > self.cache_remaining)
             {
                 return Err("unexpected index IPC cache prefix".into());
             }
+        } else if matches!(frame.event, Event::Packed { .. }) {
+            return Err("missing index IPC cache prefix".into());
         }
         self.next_sequence = self
             .next_sequence
@@ -680,14 +755,14 @@ impl Protocol {
         if matches!(frame.event, Event::Failed { .. }) {
             self.assembly = None;
         }
-        if !matches!(frame.event, Event::Batch { .. }) {
+        if batch_len.is_none() {
             self.finish_assembly(sink)?;
             self.flush_cache(sink)?;
         }
         if matches!(frame.event, Event::ReplaceAll { .. }) {
             self.cache_remaining = 0;
         }
-        if matches!(frame.event, Event::Batch { .. } | Event::ReplaceAll { .. }) {
+        if batch_len.is_some() || matches!(frame.event, Event::ReplaceAll { .. }) {
             self.data_started = true;
         }
         let response = match frame.event {
@@ -773,25 +848,15 @@ impl Protocol {
                     source: decoded,
                 }
             }
-            Event::Batch { entries } | Event::ReplaceAll { entries }
+            Event::ReplaceAll { ref entries }
                 if self.source.is_none() || entries.len() > MAX_ENTRIES =>
             {
                 return Err("index IPC data before start or excess entries".into())
             }
-            Event::Batch { entries } => {
-                if self.assembly.is_some() && entries.len() > self.cache_remaining {
-                    self.finish_assembly(sink)?;
-                }
-                // A full queue means the producer outran a GUI frame. Keep
-                // packing similar short cache rows across GUI drains until
-                // a timeout, control message or ineligible frame breaks the run.
-                if full
-                    && self.pending_cache.is_empty()
-                    && self.cache_remaining > 0
-                    && sink.filelist.get().is_some()
-                {
-                    self.saturated_stream = true;
-                }
+            Event::Batch { .. } | Event::Packed { .. } => {
+                let Some(entries) = self.admit_batch(frame.event, full, sink)? else {
+                    return Ok(());
+                };
                 self.saturated_stream = self.saturated_stream
                     && Entry::short_cache_frame(&entries, &self.pending_cache);
                 if !self.saturated_stream
@@ -811,24 +876,6 @@ impl Protocol {
                 let can_hold =
                     !first && self.cache_remaining >= MAX_ENTRIES && entries.len() == MAX_ENTRIES;
                 let pair = can_hold && self.pending_cache.is_empty();
-                // The decoder may have started a read before the stream
-                // changed state. Recheck eligibility at frame acceptance.
-                if self.wants_packed_rows()
-                    && entries.len() == MAX_ENTRIES
-                    && entries.iter().all(Entry::packable)
-                {
-                    let stream = self.assembly.as_mut().ok_or("missing FileList assembly")?;
-                    if stream.wait_for_room(entries.len(), sink)? {
-                        let stop = stream.append_packed(entries, sink)?;
-                        if stop || self.cache_remaining == 0 {
-                            self.finish_assembly(sink)?;
-                        }
-                        return Ok(());
-                    }
-                    // A long-lived search still owns the snapshot. Drain
-                    // once, then publish these rows on the ordinary route.
-                    self.finish_assembly(sink)?;
-                }
                 let mut rows = std::mem::take(&mut self.pending_cache);
                 rows.reserve_exact(
                     if (pair && self.assembly.is_none())

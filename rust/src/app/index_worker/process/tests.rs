@@ -1049,14 +1049,18 @@ fn tc_235_quiet_pipe_can_be_reclaimed_while_writer_is_open() {
 
 #[test]
 fn tc_235_cached_prefix_rejects_unexpected_root_or_batch_before_publication() {
-    for case in [
+    for (case, count) in [
         "wrong root",
+        "invalid last kind",
         "disabled",
         "unannounced",
         "overflow",
         "replaced",
         "valid",
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| [32, wire::MAX_ENTRIES].map(|n| (case, n)))
+    {
         let mut req = request(1);
         req.root = PathBuf::from("base/long-directory-name");
         req.use_filelist = case != "disabled";
@@ -1072,7 +1076,14 @@ fn tc_235_cached_prefix_rejects_unexpected_root_or_batch_before_publication() {
             .unwrap();
         if case != "unannounced" {
             writer
-                .write_cache_capacity(if case == "overflow" { 31 } else { 64 }, true)
+                .write_cache_capacity(
+                    if case == "overflow" {
+                        count - 1
+                    } else {
+                        count * 2
+                    },
+                    true,
+                )
                 .unwrap();
         }
         if case == "replaced" {
@@ -1098,11 +1109,19 @@ fn tc_235_cached_prefix_rejects_unexpected_root_or_batch_before_publication() {
             ));
         }
         writer.output.clear();
-        let rows = vec![data_entry(req.root.join("file")); 32];
+        // A read may begin while assembly is enabled, then arrive after
+        // the assembly has stopped. All protocol checks still apply.
+        decoder.pack_cache = count == wire::MAX_ENTRIES;
+        let rows = vec![data_entry(req.root.join("file")); count];
         assert!(writer.try_write_cached_prefix(&rows, &req.root).unwrap());
         if case == "wrong root" {
             let offset = writer.output.windows(4).position(|w| w == b"base").unwrap();
             writer.output[offset] = b'c';
+        } else if case == "invalid last kind" {
+            // The final suffix follows a kind byte and the known flag.
+            let suffix = rows[count - 1].path.as_os_str().len() - req.root.as_os_str().len();
+            let kind = writer.output.len() - suffix - 2;
+            writer.output[kind] = u8::MAX;
         }
         let result = decoder.consume(
             &writer.output,
@@ -1112,7 +1131,7 @@ fn tc_235_cached_prefix_rejects_unexpected_root_or_batch_before_publication() {
         if case == "valid" {
             result.unwrap();
             assert!(
-                matches!(sink.mailbox.try_recv(), Some(IndexResponse::Batch { entries, .. }) if entries.len() == 32)
+                matches!(sink.mailbox.try_recv(), Some(IndexResponse::Batch { entries, .. }) if entries.len() == count)
             );
         } else {
             assert!(result.is_err(), "accepted {case}");
