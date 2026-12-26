@@ -4,6 +4,7 @@ use super::{
 };
 use crate::indexer::IndexSource;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// A page is reusable only after its own response populated the visible rows.
 /// Keep the request identity without retaining the worker's candidate array.
@@ -11,7 +12,7 @@ use std::path::PathBuf;
 pub(super) struct LiveScorePage {
     request_id: u64,
     confirmed: bool,
-    page_kinds: Option<super::worker::protocol::SearchPageKinds>,
+    filelist_page: Option<super::worker::protocol::SearchPage>,
     membership: super::active_filter::IncrementalFilterIdentity,
     source: IndexSource,
     query: Box<str>,
@@ -39,7 +40,12 @@ impl LiveScorePage {
         Some(Box::new(Self {
             request_id: req.request_id,
             confirmed,
-            page_kinds: req.page_kinds.clone(),
+            filelist_page: match &req.filelist {
+                Some(super::worker::protocol::FileListPageWork::Capture(page)) => {
+                    Some(page.clone())
+                }
+                _ => None,
+            },
             membership: super::active_filter::IncrementalFilterIdentity::capture(app),
             source: build.index.source.clone(),
             query: req.query.as_str().into(),
@@ -56,9 +62,10 @@ impl LiveScorePage {
         path: &std::path::Path,
     ) -> Option<crate::entry::EntryKind> {
         let kind = self
-            .page_kinds
+            .filelist_page
             .as_ref()?
             .get()?
+            .kinds
             .get(row)
             .copied()
             .flatten()?;
@@ -90,6 +97,20 @@ impl LiveScorePage {
             && !runtime.query_state.sort_failed
             && !app.shell.worker_bus.sort.in_progress
             && !runtime.results.is_empty()
+    }
+
+    pub(super) fn completion_prefix(
+        &self,
+        app: &FlistWalkerApp,
+        finish: &super::PendingActiveIndexFinish,
+    ) -> Option<Arc<crate::search::RankedPrefix>> {
+        let prefix = self.filelist_page.as_ref()?.get()?.prefix.as_ref()?;
+        let build = &app.shell.indexing.build;
+        // A declined or replaced assembly may still have the same lengths.
+        // Require an accepted handoff by this request and an unchanged filter.
+        (build.accepted_filelist == Some((finish.request_id, build.live_len()))
+            && self.can_retain(app, finish))
+        .then(|| Arc::clone(prefix))
     }
 
     pub(super) fn can_retain(

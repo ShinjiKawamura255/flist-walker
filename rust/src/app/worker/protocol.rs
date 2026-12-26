@@ -9,12 +9,16 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-// A live page can arrive before the producer hands off its hint index.
-// Share only the ranked row kinds for this request, never the index itself.
-pub(in crate::app) type SearchPageKinds = Arc<std::sync::OnceLock<Vec<Option<EntryKind>>>>;
+// Shared only for the live query on a lent, filtered FileList.
+pub(in crate::app) type SearchPage = Arc<std::sync::OnceLock<crate::search::FileListScorePage>>;
+
+pub(in crate::app) enum FileListPageWork {
+    Capture(SearchPage),
+    Resume(Arc<crate::search::RankedPrefix>),
+}
 
 pub(in crate::app) struct SearchRequest {
-    pub(in crate::app) page_kinds: Option<SearchPageKinds>,
+    pub(in crate::app) filelist: Option<FileListPageWork>,
     pub(in crate::app) background: bool,
     pub(in crate::app) request_id: u64,
     pub(in crate::app) query: String,

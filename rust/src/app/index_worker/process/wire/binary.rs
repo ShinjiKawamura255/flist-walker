@@ -706,7 +706,7 @@ mod tests {
         assert_eq!(batch.visible, expected.visible);
         assert_eq!(batch.visible.len(), 682);
         let search = |rows| {
-            let mut kinds = Vec::new();
+            let mut page = crate::search::FileListScorePage::default();
             let SearchRunOutcome::Completed(found, None) =
                 rank_search_results_cancellable_with_cache(
                     &Arc::new(rows),
@@ -716,7 +716,7 @@ mod tests {
                     false,
                     true,
                     true,
-                    SearchWork::CachedWithKinds(&mut Default::default(), &mut kinds),
+                    SearchWork::Capture(&mut Default::default(), &mut page),
                     SearchSortMode::NameDesc,
                     SearchSortScope::AllMatches,
                     &|| false,
@@ -726,8 +726,8 @@ mod tests {
                 panic!("missing results")
             };
             assert_eq!(found.total_match_count, 682);
-            assert_eq!(kinds.len(), 100);
-            (found, kinds)
+            assert_eq!(page.kinds.len(), 100);
+            (found, page.kinds)
         };
         assert_eq!(search(batch.visible), search(expected.visible));
     }

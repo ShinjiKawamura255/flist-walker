@@ -1917,3 +1917,70 @@ fn tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties() {
         assert!(ranked.iter().enumerate().all(|(i, row)| row.index == i));
     }
 }
+
+#[test]
+fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
+    let root = Path::new("root");
+    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
+    let entries = Arc::new(vec![Entry::file(root.join("old.txt")); cap + 1]);
+    let capture = |term, regex, limit, sort| {
+        let mut page = FileListScorePage::default();
+        let mut cache = SearchPrefixCache::default();
+        let result = rank_search_results_cancellable_with_cache(
+            &entries,
+            term,
+            root,
+            limit,
+            regex,
+            true,
+            true,
+            SearchWork::Capture(&mut cache, &mut page),
+            sort,
+            SearchSortScope::AllMatches,
+            &never_cancel,
+            None,
+        );
+        let SearchRunOutcome::Completed(matches, None) = result else {
+            panic!("search failed")
+        };
+        assert_eq!(page.kinds.len(), matches.results.len());
+        page.prefix
+    };
+    let score = SearchSortMode::Score;
+    assert!(capture("txt", false, 1025, score).is_none());
+    assert!(capture("txt", false, 17, SearchSortMode::NameAsc).is_none());
+    assert!(capture("txt", true, 17, score).is_none());
+    assert!(capture("ext:txt", false, 17, score).is_none());
+    assert!(capture("missing", false, 17, score).is_none());
+    let prefix = capture("txt", false, 17, score).unwrap();
+    assert_eq!(prefix.through, cap + 1);
+    assert_eq!(prefix.total, cap + 1);
+    assert_eq!(prefix.best.len(), 17);
+    let mut rows = Arc::try_unwrap(entries).unwrap();
+    rows.push(Entry::file(root.join("txt")));
+    rows.push(Entry::file(root.join("old.txt")));
+    let entries = Arc::new(rows);
+    let mut cache = SearchPrefixCache::default();
+    let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
+        &entries,
+        "txt",
+        root,
+        17,
+        false,
+        true,
+        true,
+        SearchWork::Resume(&mut cache, &prefix),
+        score,
+        SearchSortScope::AllMatches,
+        &never_cancel,
+        None,
+    ) else {
+        panic!("resume failed")
+    };
+    assert_eq!(result.total_match_count, cap + 3);
+    assert_eq!(result.evaluated_candidate_count, 2);
+    assert_eq!(result.results[0].0, root.join("txt"));
+    assert!(cache
+        .lookup_candidates(&entries, root, true, true, "txtX")
+        .is_none());
+}

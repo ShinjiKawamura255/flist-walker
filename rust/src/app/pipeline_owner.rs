@@ -28,6 +28,13 @@ impl<'a> PipelineOwner<'a> {
     }
 
     pub(super) fn enqueue_search_request(&mut self) {
+        self.enqueue_search_with_prefix(None);
+    }
+
+    pub(super) fn enqueue_search_with_prefix(
+        &mut self,
+        prefix: Option<Arc<crate::search::RankedPrefix>>,
+    ) {
         if self.app.request_assembly_for_search() {
             return;
         }
@@ -92,18 +99,22 @@ impl<'a> PipelineOwner<'a> {
                 return;
             }
         }
-        self.start_search(live, live_entries, None);
+        let filelist = prefix
+            .filter(|_| !live)
+            .map(super::worker::protocol::FileListPageWork::Resume);
+        self.start_search(live, live_entries, filelist);
     }
 
     pub(super) fn search_assembled_prefix(&mut self, entries: Arc<Vec<super::Entry>>) {
-        self.start_search(true, Some(entries), Some(Default::default()));
+        let capture = super::worker::protocol::FileListPageWork::Capture(Default::default());
+        self.start_search(true, Some(entries), Some(capture));
     }
 
     fn start_search(
         &mut self,
         live: bool,
         live_entries: Option<Arc<Vec<super::Entry>>>,
-        page_kinds: Option<super::worker::protocol::SearchPageKinds>,
+        filelist: Option<super::worker::protocol::FileListPageWork>,
     ) {
         if let Some(entries) = &live_entries {
             let index = &mut self.app.shell.indexing;
@@ -119,7 +130,7 @@ impl<'a> PipelineOwner<'a> {
         let (request_id, cancel) = self.app.shell.search.begin_active_request(current_tab_id);
         self.app.refresh_status_line();
 
-        let req = self.build_active_search_request(request_id, cancel, live_entries, page_kinds);
+        let req = self.build_active_search_request(request_id, cancel, live_entries, filelist);
         self.app.shell.indexing.build.live_score = if live {
             result_reducer::LiveScorePage::requested(self.app, &req)
         } else {
@@ -391,7 +402,7 @@ impl<'a> PipelineOwner<'a> {
         SearchRequest {
             request_id,
             background: true,
-            page_kinds: None,
+            filelist: None,
             query: tab.query_state.query.clone(),
             entries: Arc::clone(&tab.result_state.committed.entries),
             limit,
@@ -412,12 +423,12 @@ impl<'a> PipelineOwner<'a> {
         request_id: u64,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         live_entries: Option<Arc<Vec<super::Entry>>>,
-        page_kinds: Option<super::worker::protocol::SearchPageKinds>,
+        filelist: Option<super::worker::protocol::FileListPageWork>,
     ) -> SearchRequest {
         SearchRequest {
             request_id,
             background: false,
-            page_kinds,
+            filelist,
             query: self.app.shell.runtime.query_state.query.clone(),
             entries: live_entries.unwrap_or_else(|| Arc::clone(&self.app.shell.runtime.entries)),
             limit: self.app.shell.runtime.limit,
