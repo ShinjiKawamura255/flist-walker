@@ -41,33 +41,9 @@ fn tc_151_prepared_filelist_raw_loan_preserves_slots_for_progress_while_reading(
     assert_eq!(raw_tail_room(free, Duration::MAX), limit);
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Phase {
-    Building,
-    // Unobserved progress while the sole Warm tab owns this request.
-    Warm,
-    // Each loan covers every candidate through its publication batch.
-    // A packed stream can rejoin a cancelled loan and lend a newer prefix.
-    Lend,
-    Searching,
-    Requested,
-    Declined,
-    Accepted,
-}
-
-pub(in crate::app::index_mailbox) struct Offer {
-    plan: Arc<FileListPlan>,
-    phase: Phase,
-    raw: usize,
-    packed: bool,
-    sent: usize,
-    page_tail: Vec<Entry>,
-    reported: usize,
-    last_count_update: Option<Instant>,
-    snapshot: Option<Arc<Vec<Entry>>>,
-    visible: usize,
-    ready: Option<Box<TabBuildPayload>>,
-}
+mod offer;
+pub(in crate::app::index_mailbox) use offer::Offer;
+use offer::Phase;
 
 pub(in crate::app) struct Assembly {
     mailbox: Arc<IndexResponseMailbox>,
@@ -131,19 +107,7 @@ impl Assembly {
         if state.first_page.is_none() {
             return Ok(None);
         }
-        state.assembly = Some(Box::new(Offer {
-            plan: builder.plan.clone(),
-            phase: Phase::Building,
-            raw: FIRST,
-            packed: false,
-            sent: FIRST,
-            page_tail: Vec::new(),
-            reported: FIRST,
-            last_count_update: None,
-            snapshot: None,
-            visible,
-            ready: None,
-        }));
+        state.assembly = Some(Box::new(Offer::new(builder.plan.clone(), visible)));
         Ok(Some(Self {
             mailbox: mailbox.clone(),
             build,
@@ -274,14 +238,14 @@ impl Assembly {
                 if !self.packed_run.is_empty() {
                     // Replay from the raw index instead of waiting again
                     // or giving an incomplete candidate array to the GUI.
-                    offer.phase = Phase::Declined;
+                    offer.decline();
                 }
                 return Ok(false);
             }
             if !offer.pending()
                 || (inflight.is_some()
-                    && (offer.phase == Phase::Requested
-                        || (offer.phase == Phase::Lend && !offer.packed)))
+                    && (offer.phase() == Phase::Requested
+                        || (offer.phase() == Phase::Lend && !offer.packed)))
             {
                 return Ok(false);
             }
@@ -318,7 +282,7 @@ impl Assembly {
                 return Err(());
             }
             let offer = state.assembly.as_ref().ok_or(())?;
-            if offer.phase != Phase::Lend || !offer.packed {
+            if offer.phase() != Phase::Lend || !offer.packed {
                 return Ok(offer.stop_requested());
             }
         }
@@ -334,7 +298,7 @@ impl Assembly {
             return Err(());
         }
         let offer = state.assembly.as_mut().ok_or(())?;
-        if offer.phase == Phase::Lend {
+        if offer.phase() == Phase::Lend {
             offer.lend(&mut self.build, &mut self.raw_loan_at, true, false);
         }
         let stop = offer.stop_requested();
@@ -403,7 +367,7 @@ impl Assembly {
             && state
                 .assembly
                 .as_ref()
-                .is_some_and(|o| o.phase == Phase::Lend)
+                .is_some_and(|o| o.phase() == Phase::Lend)
         {
             // Early input can coincide with the end of a candidate allocation.
             // Grow on the producer, outside the mailbox lock. A concurrent
@@ -419,40 +383,26 @@ impl Assembly {
             }
         }
         let offer = state.assembly.as_mut().ok_or(())?;
-        offer.packed |= packed;
-        if !page_tail.is_empty() {
-            if offer.page_tail.is_empty() {
-                offer.page_tail = page_tail;
-            } else {
-                offer.page_tail.append(&mut page_tail);
-            }
-        }
-        offer.raw = self.build.live_len();
-        offer.visible = if track {
-            self.build.filtered_len() + self.packed_run.len()
-        } else {
-            offer.raw
-        };
+        offer.publish(&self.build, self.packed_run.len(), packed, page_tail);
         // The previous reader may still be releasing the allocation. Keep
         // admitting bounded frames until wait_for_room rejoins the run and
         // tail, even if this edit raced with a batch already in flight.
         let awaiting_prefix = offer.packed
             && (self.build.filtered_prefix.is_some() || self.build.search_prefix.is_some());
-        if offer.phase == Phase::Lend && !awaiting_prefix {
+        if offer.phase() == Phase::Lend && !awaiting_prefix {
             if queued != 0 {
                 return Ok(true);
             }
             offer.lend(&mut self.build, &mut self.raw_loan_at, packed, extend_page);
-            if offer.phase == Phase::Lend {
+            if offer.phase() == Phase::Lend {
                 return Ok(false);
             }
         }
-        let requested = matches!(offer.phase, Phase::Requested | Phase::Declined);
+        let requested = matches!(offer.phase(), Phase::Requested | Phase::Declined);
         if extend_page {
             // These rows also go straight to the ordinary mailbox. Do
             // not report the new count until the GUI has consumed them.
-            offer.sent = offer.raw;
-            offer.reported = offer.raw;
+            offer.mirror_page();
             return Ok(requested);
         }
         let wake = state.take_repaint();
@@ -475,11 +425,7 @@ impl Assembly {
         let mailbox = Arc::clone(&self.mailbox);
         let mut state = mailbox.state.lock().map_err(|_| ())?;
         let offer = state.assembly.as_mut().ok_or(())?;
-        // Only a dispatched loan can defer the next search to the terminal
-        // event. An unclaimed prefix must be searched at handoff instead.
-        if offer.snapshot.take().is_some() && offer.phase == Phase::Searching {
-            offer.phase = Phase::Requested;
-        }
+        offer.begin_handoff();
         if !self.packed_run.is_empty() {
             drop(state);
             let joined = self.wait_for_reader(None, &current)?;
@@ -514,12 +460,12 @@ impl Assembly {
                 && exchange_start.get_or_insert_with(Instant::now).elapsed()
                     >= Duration::from_millis(100);
             let offer = state.assembly.as_mut().ok_or(())?;
-            if offer.phase == Phase::Accepted {
+            if offer.phase() == Phase::Accepted {
                 // The worker drops the small buffers returned by the GUI.
                 return Ok(None);
             }
-            if offer.phase == Phase::Declined || timed_out {
-                offer.phase = Phase::Declined;
+            if offer.phase() == Phase::Declined || timed_out {
+                offer.decline();
                 let build = offer.ready.as_mut().ok_or(())?;
                 return Ok(Some((build.take_live_rows(), offer.sent)));
             }
@@ -559,16 +505,13 @@ impl IndexResponseMailbox {
                 .as_mut()
                 .filter(|o| keep_packed && o.packed && o.pending())
             {
-                // The old search can finish on its own immutable prefix.
-                // Preserve the page limit for reactivation before completion.
-                offer.phase = Phase::Warm;
-                offer.snapshot = None;
+                offer.keep_warm();
                 return;
             }
             state.first_page = None;
             if let Some(offer) = state.assembly.as_mut() {
-                if offer.phase != Phase::Accepted {
-                    offer.phase = Phase::Declined;
+                if offer.phase() != Phase::Accepted {
+                    offer.decline();
                     drop(state);
                     self.space_available.notify_one();
                 }
@@ -585,119 +528,6 @@ impl IndexResponseMailbox {
     #[cfg(test)]
     pub(in crate::app) fn assembling(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.assembly.is_some())
-    }
-}
-
-// At cache speeds the worker can finish several quotas per display
-// refresh. Only pace repeat count wakes. The first page, a search
-// snapshot, completed arrays and terminal messages have their own wakes.
-fn count_repaint_due(unreported: usize, since_report: Option<Duration>) -> bool {
-    unreported >= MAX_PENDING_INDEX_ENTRIES
-        && since_report.is_none_or(|elapsed| elapsed >= Duration::from_millis(4))
-}
-
-#[test]
-fn tc_151_prepared_filelist_coalesces_only_repeat_count_wakes() {
-    const BATCH: usize = MAX_PENDING_INDEX_ENTRIES;
-    assert!(count_repaint_due(BATCH, None));
-    assert!(!count_repaint_due(
-        BATCH - 1,
-        Some(Duration::from_millis(8))
-    ));
-    assert!(!count_repaint_due(
-        2 * BATCH,
-        Some(Duration::from_micros(3999))
-    ));
-    assert!(count_repaint_due(BATCH, Some(Duration::from_millis(4))));
-}
-
-fn exchange_arrays(build: &mut TabBuildPayload, ready: &mut TabBuildPayload) {
-    std::mem::swap(&mut build.assembly_page, &mut ready.assembly_page);
-    std::mem::swap(&mut build.search_prefix, &mut ready.search_prefix);
-    std::mem::swap(&mut build.index.entries, &mut ready.index.entries);
-    std::mem::swap(
-        &mut build.incremental_filtered_entries,
-        &mut ready.incremental_filtered_entries,
-    );
-    std::mem::swap(
-        &mut build.entry_kind_cache.hints,
-        &mut ready.entry_kind_cache.hints,
-    );
-    std::mem::swap(&mut build.filtered_prefix, &mut ready.filtered_prefix);
-}
-
-impl Offer {
-    fn stop_requested(&self) -> bool {
-        matches!(self.phase, Phase::Lend | Phase::Requested | Phase::Declined)
-    }
-
-    fn lend(
-        &mut self,
-        build: &mut TabBuildPayload,
-        raw_loan_at: &mut Option<Instant>,
-        packed: bool,
-        extend_page: bool,
-    ) {
-        let remaining = build.live_capacity().saturating_sub(build.live_len());
-        let near_end = remaining < 2 * MAX_PENDING_INDEX_ENTRIES;
-        let track = self.plan.needs_candidates();
-        let can_lend = !extend_page && track && build.filtered_prefix.is_none();
-        // At the very end lend only if the original allocation
-        // already fits every remaining row, including the helper's.
-        let candidates = &build.incremental_filtered_entries;
-        let free = candidates.capacity() - candidates.len();
-        let fits = if near_end {
-            packed && remaining > 0 && free >= remaining
-        } else {
-            free >= MAX_PENDING_INDEX_ENTRIES
-        };
-        if !track && packed && remaining != 0 {
-            // A plain search can borrow the raw allocation itself.
-            // Appending a bounded tail never needs a second index.
-            self.snapshot = build.lend_search_entries();
-            *raw_loan_at = Some(Instant::now());
-        } else if can_lend && fits {
-            // Finish at most one tail's worth of already streaming
-            // work before lending near EOF. This keeps the remaining
-            // rows within the ordinary tail even for a slow search.
-            // An idle pipe can still finish the handoff immediately.
-            if near_end && remaining > MAX_PENDING_INDEX_ENTRIES {
-                return;
-            }
-            self.snapshot = build.lend_filtered_entries();
-        }
-        self.phase = if self.snapshot.is_some() {
-            Phase::Searching
-        } else {
-            Phase::Requested
-        };
-    }
-
-    fn pending(&self) -> bool {
-        !matches!(self.phase, Phase::Accepted | Phase::Declined)
-    }
-
-    pub(in crate::app::index_mailbox) fn progress_due(&self) -> bool {
-        let unreported = self.raw.saturating_sub(self.reported);
-        match self.phase {
-            Phase::Building | Phase::Lend => {
-                (self.phase == Phase::Building && !self.page_tail.is_empty())
-                    || count_repaint_due(unreported, self.last_count_update.map(|at| at.elapsed()))
-            }
-            Phase::Searching if !self.plan.needs_candidates() => {
-                unreported >= FIRST
-                    && self
-                        .last_count_update
-                        .is_none_or(|at| at.elapsed() >= Duration::from_millis(4))
-            }
-            Phase::Searching => unreported >= MAX_PENDING_INDEX_ENTRIES,
-            _ => false,
-        }
-    }
-
-    pub(in crate::app::index_mailbox) fn needs_wake(&self) -> bool {
-        (self.phase == Phase::Searching && self.snapshot.is_some())
-            || (self.ready.is_some() && self.pending())
     }
 }
 
@@ -742,20 +572,7 @@ impl FlistWalkerApp {
             let Some(offer) = state.assembly.as_mut().filter(|o| o.pending()) else {
                 return false;
             };
-            // Revoke even an unclaimed snapshot: its rows predate this
-            // input. The producer still owns the underlying allocation.
-            offer.snapshot = None;
-            let can_lend = matches!(offer.phase, Phase::Building | Phase::Warm | Phase::Lend)
-                || (offer.phase == Phase::Searching && offer.packed && offer.plan.compatible(self));
-            offer.phase = if can_lend
-                && (offer.plan.needs_candidates() || offer.packed)
-                && self.shell.runtime.result_sort_mode == ResultSortMode::Score
-                && !self.shell.runtime.query_state.query.trim().is_empty()
-            {
-                Phase::Lend
-            } else {
-                Phase::Requested
-            };
+            offer.request_search(self);
             true
         });
         if !requested && build.live_len() >= shown {
@@ -828,7 +645,7 @@ impl FlistWalkerApp {
         let Some(offer) = state
             .assembly
             .as_mut()
-            .filter(|o| o.phase == Phase::Warm && o.ready.is_some())
+            .filter(|o| o.phase() == Phase::Warm && o.ready.is_some())
         else {
             return;
         };
@@ -862,9 +679,8 @@ impl FlistWalkerApp {
                     .is_some_and(|proof| proof.covers_warm_filelist(tab, plan.uses_ignore)))
             && plan.uses_ignore
                 == (tab.preset_ignore.unwrap_or(default_ignore) && !tab.ignore_rules.is_empty());
-        if compatible {
-            let build = &mut tab.index_state.build;
-            exchange_arrays(build, offer.ready.as_mut().unwrap());
+        let build = &mut tab.index_state.build;
+        if compatible && offer.accept_if_ready(build, id).is_some() {
             // The arrays are ready, but the old result page still belongs
             // to the previous query. Preserve the activation guard across a
             // return, failure or close until the deferred search is resumed.
@@ -872,8 +688,7 @@ impl FlistWalkerApp {
                 .index_state
                 .search_resume_pending
                 .then_some((id, offer.raw));
-            build.accepted_filelist = Some((id, offer.raw));
-            if plan.needs_candidates() {
+            if offer.plan.needs_candidates() {
                 build
                     .incremental_filter_identity
                     .as_mut()
@@ -882,11 +697,10 @@ impl FlistWalkerApp {
             } else {
                 build.incremental_filter_identity = None;
             }
-            offer.phase = Phase::Accepted;
             #[cfg(test)]
             mailbox.update_perf(|p| p.entries_emitted += offer.raw - offer.sent);
         } else {
-            offer.phase = Phase::Declined;
+            offer.decline();
         }
         drop(state);
         mailbox.space_available.notify_one();
@@ -908,9 +722,7 @@ impl FlistWalkerApp {
             self.finish_assembly_replay(request_id);
             return;
         };
-        if offer.phase == Phase::Warm {
-            offer.phase = Phase::Building;
-        }
+        offer.activate();
         let index = &self.shell.indexing;
         let build = &index.build;
         if build.live_len() < offer.sent {
@@ -926,27 +738,21 @@ impl FlistWalkerApp {
             || (track && !self.incremental_entry_filter_current())
             || self.shell.runtime.limit > limit
         {
-            offer.phase = Phase::Declined;
+            offer.decline();
             drop(state);
             mailbox.space_available.notify_one();
             return;
         }
         let search = self.assembly_needs_search();
         let score = self.shell.runtime.result_sort_mode == ResultSortMode::Score;
-        if !search && score && matches!(offer.phase, Phase::Lend | Phase::Searching) {
-            // Clearing the query restores the displayed first page. The
-            // producer still owns the prefix even if it wasn't dispatched.
-            offer.phase = Phase::Building;
-            offer.snapshot = None;
+        if !search && score {
+            offer.clear_search();
         }
         let build = &mut self.shell.indexing.build;
-        if let Some(ready) = offer.ready.as_mut() {
-            exchange_arrays(build, ready);
-            build.accepted_filelist = Some((request_id, offer.raw));
+        if let Some(previous) = offer.accept_if_ready(build, request_id) {
             // An accepted search with zero matches has no visible page.
             let searched =
-                offer.phase == Phase::Searching && !self.shell.indexing.search_resume_pending;
-            offer.phase = Phase::Accepted;
+                previous == Phase::Searching && !self.shell.indexing.search_resume_pending;
             #[cfg(test)]
             mailbox.update_perf(|p| p.entries_emitted += offer.raw - offer.sent);
             build.assembled_count = None;
@@ -965,51 +771,40 @@ impl FlistWalkerApp {
             } else {
                 self.apply_incremental_empty_query_results();
             }
-        } else if search && score && matches!(offer.phase, Phase::Lend | Phase::Searching) {
-            let snapshot = offer.snapshot.take();
-            let changed = offer.reported != offer.raw;
-            offer.reported = offer.raw;
-            if changed {
-                offer.last_count_update = Some(Instant::now());
-            }
-            build.assembled_count = Some((request_id, offer.raw));
-            let refresh_due = offer.phase == Phase::Searching
+        } else if search && score && offer.lending() {
+            let snapshot = offer.claim_snapshot();
+            let progress = offer.take_progress(build, request_id);
+            let refresh_due = offer.phase() == Phase::Searching
                 && self.should_refresh_incremental_search_at(offer.visible);
-            let extra = std::mem::take(&mut offer.page_tail);
-            let visible = offer.visible;
             drop(state);
             // Store the empty-query page before dispatching a search.
             // Clearing its results can run before the next index poll.
-            self.save_assembly_page(extra, visible);
+            self.save_assembly_page(progress.extra, progress.visible);
             if let Some(snapshot) = snapshot {
                 crate::app::pipeline_owner::PipelineOwner::new(self)
                     .search_assembled_prefix(snapshot);
             } else if refresh_due && !self.shell.search.in_progress() {
                 self.enqueue_search_request();
-            } else if changed {
+            } else if progress.changed {
                 self.refresh_status_line();
             }
         } else if search || !score {
             // A shown-only sort keeps the user's sorted page during indexing.
             // Only an all-match sort or a nonempty query needs a search.
-            offer.phase = Phase::Requested;
+            offer.request_handoff();
         } else if build.live_results_only
             && (build.assembled_count != Some((request_id, offer.raw))
                 || self.shell.runtime.total_match_count != offer.visible
-                || !offer.page_tail.is_empty())
+                || offer.has_page_tail())
         {
-            offer.reported = offer.raw;
-            offer.last_count_update = Some(Instant::now());
-            build.assembled_count = Some((request_id, offer.raw));
-            let visible = offer.visible;
-            let extra = std::mem::take(&mut offer.page_tail);
+            let progress = offer.take_progress(build, request_id);
             drop(state);
-            let appended = !extra.is_empty();
-            self.save_assembly_page(extra, visible);
+            let appended = !progress.extra.is_empty();
+            self.save_assembly_page(progress.extra, progress.visible);
             if appended {
                 self.apply_incremental_empty_query_results();
             } else {
-                self.shell.runtime.set_total_match_count(visible);
+                self.shell.runtime.set_total_match_count(progress.visible);
                 self.refresh_status_line();
             }
         }
