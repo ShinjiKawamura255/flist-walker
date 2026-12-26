@@ -3443,6 +3443,58 @@ fn result_repaint_background_preview_alone_preserves_fallback() {
 }
 
 #[test]
+fn tc_151_root_dropdown_arms_the_new_index_before_the_input_frame_returns() {
+    let (mut app, ctx, wake) = result_repaint_fixture("index-input-wake");
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    let root = app.shell.runtime.root.clone();
+    let next = root.join("second");
+    app.shell.features.root_browser.saved_roots = vec![root, next.clone()];
+    app.open_root_dropdown(&ctx);
+    app.move_root_dropdown_selection(1);
+    let input = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let mut handled = false;
+    let _ = ctx.run_ui(input, |ui| {
+        if !handled {
+            handled = true;
+            assert!(app.run_update_cycle(ui));
+        }
+    });
+    let req = rx.try_recv().expect("Enter did not start indexing");
+    assert_eq!(req.root, next);
+    assert_eq!(app.shell.indexing.pending_request_id, Some(req.request_id));
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&req.request_id].clone();
+    // Discard egui's own input/popup repaints without giving the app
+    // another pass to register its wake. Started must wake independently.
+    for _ in 0..4 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    }
+    while wake.try_recv().is_ok() {}
+    mailbox
+        .try_publish(IndexResponse::Started {
+            request_id: req.request_id,
+            source: IndexSource::FileList(next.join("FileList.txt")),
+        })
+        .unwrap();
+    assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+    assert!(wake.try_recv().is_err());
+    app.poll_index_response();
+    assert_eq!(
+        app.shell.indexing.build.index.source,
+        IndexSource::FileList(next.join("FileList.txt"))
+    );
+}
+
+#[test]
 fn tc_151_filelist_progress_waits_for_source_without_spinning_or_losing_started() {
     for (filelist, already_started) in [(false, false), (true, false), (true, true)] {
         let (mut app, ctx, wake) = result_repaint_fixture("index-source-wake");
