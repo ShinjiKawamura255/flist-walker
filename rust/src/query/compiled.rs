@@ -284,20 +284,14 @@ pub struct CompiledIgnoreTerms {
 // Path::strip_prefix compares each root component. An exact textual
 // directory prefix can skip that walk for ordinary descendants. Let Path
 // handle dot components and redundant separators at the suffix boundaries.
-fn exact_relative_child<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
-    let base = root.to_str()?;
-    let text = path.to_str()?;
+fn ordinary_child_start(text: &[u8], base: &[u8]) -> Option<usize> {
     #[cfg(windows)]
     {
         // Only ordinary drive paths (with or without a verbatim prefix).
         // UNC and embedded namespace prefixes need display normalization.
-        let drive = base.strip_prefix(r"\\?\").unwrap_or(base).as_bytes();
+        let drive = base.strip_prefix(br"\\?\").unwrap_or(base);
         if !matches!(drive, [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..])
-            || text
-                .strip_prefix(r"\\?\")
-                .unwrap_or(text)
-                .as_bytes()
-                .contains(&b'?')
+            || text.strip_prefix(br"\\?\").unwrap_or(text).contains(&b'?')
         {
             return None;
         }
@@ -305,14 +299,36 @@ fn exact_relative_child<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
     if base.is_empty() {
         return None;
     }
-    let tail = text
-        .strip_prefix(base)?
-        .strip_prefix(std::path::is_separator)?;
-    let boundary = |c| c == '.' || std::path::is_separator(c);
-    if tail.is_empty() || tail.starts_with(boundary) || tail.ends_with(boundary) {
+    let (&separator, tail) = text.strip_prefix(base)?.split_first()?;
+    let boundary = |c: u8| c == b'.' || std::path::is_separator(char::from(c));
+    if !std::path::is_separator(char::from(separator))
+        || boundary(*tail.first()?)
+        || boundary(*tail.last()?)
+    {
         return None;
     }
-    Some(tail)
+    Some(base.len() + 1)
+}
+
+fn exact_relative_child<'a>(path: &'a Path, root: &Path) -> Option<&'a str> {
+    let text = path.to_str()?;
+    let start = ordinary_child_start(text.as_bytes(), root.to_str()?.as_bytes())?;
+    text.get(start..)
+}
+
+fn ordinary_child_name<'a>(path: &'a Path, root: &Path) -> Option<&'a [u8]> {
+    let text = path.as_os_str().as_encoded_bytes();
+    let start = ordinary_child_start(text, root.as_os_str().as_encoded_bytes())?;
+    // Display paths normalize both separators on every platform. The
+    // preceding exact root boundary ensures the name is not stripped off.
+    let name = text[start..]
+        .rsplit(|&c| matches!(c, b'/' | b'\\'))
+        .next()?;
+    #[cfg(windows)]
+    if name.contains(&b':') {
+        return None;
+    }
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(windows)]
@@ -405,6 +421,11 @@ impl CompiledIgnoreTerms {
                     return false;
                 }
                 let root = scope.root.unwrap_or_else(|| Path::new(""));
+                if let Some(hit) = patterns
+                    .matches_glob_name(scope.ignore_case, || ordinary_child_name(path, root))
+                {
+                    return hit;
+                }
                 patterns.matches(
                     ignore_relative_path(path, root, scratch),
                     scope.ignore_case,
@@ -1719,6 +1740,102 @@ fn tc_155_ignore_borrows_common_paths_and_preserves_display_scope() {
                         compiled.matches(&PreparedCandidate::from_path(path, scope, None, false))
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_filelist_ignore_globs_borrow_only_an_unchanged_child_name() {
+    #[cfg(windows)]
+    let root = Path::new(r"D:\work\Root");
+    #[cfg(not(windows))]
+    let root = Path::new("/work/Root");
+    let rules_text = vec![
+        (r"(?:^|/)k[^/]*\.s$".to_string(), false),
+        (r"(?:^|/)bulk\-000[^/]*\.txt$".to_string(), false),
+        (r"(?:^|/)Root$".to_string(), false),
+        (r"(?:^|/)[^/]*\.tmp$".to_string(), false),
+    ];
+    let patterns = crate::ignore_list::Patterns::compile(&rules_text)
+        .unwrap()
+        .unwrap();
+    let mut rules = crate::ignore_list::IgnoreRules::from(Vec::new());
+    rules.patterns = Some(patterns.clone());
+    for ignore_case in [false, true] {
+        let matcher = CompiledIgnoreTerms::from_rules(&rules, ignore_case);
+        let check = |path: &Path, base: &Path, fast: bool| {
+            let scope = QueryScope {
+                root: Some(base),
+                prefer_relative: true,
+                ignore_case,
+            };
+            let mut scratch = String::from("unused");
+            let hit = matcher
+                .matches_entry_buffered(path, scope, &mut scratch, || panic!("file-only rule"));
+            let expected =
+                crate::path_utils::display_path_with_mode(path, base, true).replace('\\', "/");
+            assert_eq!(
+                hit,
+                patterns.matches(&expected, ignore_case, || false),
+                "{path:?}, {base:?}, {expected:?}"
+            );
+            if fast {
+                assert_eq!(scratch, "unused", "projected {path:?}");
+            }
+        };
+        for name in [
+            "K-test.S",
+            "K.ſ",
+            "bulk-0002.txt",
+            "BULK-9999.TXT",
+            "資料.tmp",
+            "k日\n本.s",
+            "Root",
+            "not-here",
+        ] {
+            check(&root.join(name), root, true);
+            check(&root.join("保管").join("dir").join(name), root, true);
+            check(&root.join(format!("sub\\{name}")), root, true);
+        }
+        for tail in [
+            ".",
+            "..",
+            "",
+            "dir/..",
+            "k.s/",
+            "k.s/.",
+            "bulk-0001.txt/child",
+            "dir\\",
+            "file.",
+            "k.s\\..",
+        ] {
+            check(&root.join(tail), root, false);
+        }
+        check(root, root, false);
+        check(&root.join("k.s"), &root.join("k.s"), false);
+        check(Path::new("Root"), Path::new(""), false);
+        check(Path::new("RootX/sub/K.s"), Path::new("Root"), false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = std::ffi::OsStr::from_bytes(b"k\xff.s");
+            check(&root.join(bad), root, false);
+            check(&root.join(bad).join("k.s"), root, false);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_wide(&[b'k' as u16, 0xd800, 46, 115]);
+            check(&root.join(bad), root, false);
+            for (dir, path) in [
+                (r"\\?\D:\Root", r"\\?\D:\Root\sub\K.s"),
+                (r"\\?\UNC\s\share", r"\\?\UNC\s\share\k.s"),
+                (r"D:\work\Root", r"D:\work\Root\prefix\\?\K.s"),
+                (r"D:\work\Root", r"D:\work\Root\K.s:stream"),
+            ] {
+                check(Path::new(path), Path::new(dir), false);
             }
         }
     }
