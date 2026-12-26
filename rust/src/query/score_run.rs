@@ -5,6 +5,23 @@ const MAX_INPUT: usize = 128;
 const MISS_LIMIT: u8 = 32;
 const RETRY_PERIOD: u8 = 4 * MISS_LIMIT;
 
+/// Can a fresh matcher start at an arbitrary candidate boundary?
+///
+/// Skim 0.3.7 clears row 0 of its two-row matrix between calls. An old
+/// bonus in row 1 can affect pattern character 3, 5, ... only if the
+/// preceding two pattern characters both matched the same column. A miss
+/// on the first clears the bonus, a miss on the second rules out that
+/// consecutive match. The final pair has no following character to score.
+pub(crate) fn can_split_skim_run(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let (Some(a), Some(b)) = (chars.next(), chars.next()) {
+        if a.eq_ignore_ascii_case(&b) && !chars.as_str().is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) struct ScoreRun {
     classes: [u8; 128],
     previous: [u8; MAX_INPUT],
@@ -89,8 +106,18 @@ impl ScoreRun {
 
 #[cfg(test)]
 mod tests {
-    use super::ScoreRun;
+    use super::{can_split_skim_run, ScoreRun};
     use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
+
+    #[test]
+    fn tc_155_skim_split_rejects_pairs_that_can_carry_a_bonus() {
+        for query in ["aaa", "aAb", "abaaa", "ああい", "01001"] {
+            assert!(!can_split_skim_run(query), "{query}");
+        }
+        for query in ["a", "aa", "foo", "keep", "txt", "azbb", "東京", "日本語"] {
+            assert!(can_split_skim_run(query), "{query}");
+        }
+    }
 
     #[test]
     fn tc_155_skim_run_excludes_ambiguous_inputs_and_resets_at_boundaries() {
