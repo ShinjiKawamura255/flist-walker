@@ -1484,6 +1484,52 @@ fn request_index_refresh_keeps_existing_entries_visible_until_new_results_arrive
 }
 
 #[test]
+fn manual_refresh_highlights_retained_filelist_row_with_trailing_separator() {
+    let root = test_root("refresh-suffix");
+    fs::create_dir_all(root.join("日本語/Folder.ext")).unwrap();
+    let filelist = root.join("FileList.txt");
+    fs::write(&filelist, "日本語/Folder.ext/\n").unwrap();
+    let mut paths = crate::indexer::parse_filelist(&filelist, &root, true, true).unwrap();
+    let path = paths.pop().unwrap();
+    assert!(path.to_string_lossy().ends_with(std::path::is_separator));
+
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.shell.indexing.build.index.source = IndexSource::FileList(filelist);
+    app.shell.runtime.query_state.query = "path:^日本語".into();
+    let committed = app.shell.runtime.committed_for_test_mut();
+    committed.entries = Arc::new(vec![unknown_entry(path.clone())]);
+    committed.results = vec![(path.clone(), 0.0)];
+    assert!(app.prefer_relative_display());
+    assert_eq!(
+        app.highlight_positions_for_path_cached(&path, app.prefer_relative_display())
+            .as_slice(),
+        &[0, 1, 2]
+    );
+
+    // Hold the new source's Started response until after the retained row is painted.
+    app.restart_current_index();
+    let request = rx.try_recv().expect("manual refresh request");
+    assert_eq!(
+        app.shell.indexing.pending_request_id,
+        Some(request.request_id)
+    );
+    let retained = app.shell.runtime.results[0].0.clone();
+    assert_eq!(retained.as_os_str(), path.as_os_str());
+    let relative = app.prefer_relative_display();
+    assert!(!relative);
+    let display = crate::path_utils::display_path_with_mode(&retained, &root, relative);
+    let start = display.rsplit_once("日本語").unwrap().0.chars().count() as u16;
+    assert_eq!(
+        app.highlight_positions_for_path_cached(&retained, relative)
+            .as_slice(),
+        &[start, start + 1, start + 2]
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn incremental_empty_query_update_preserves_scroll_position_flag() {
     let root = test_root("incremental-preserve-scroll");
     fs::create_dir_all(&root).expect("create dir");

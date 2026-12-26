@@ -9,6 +9,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use regex::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::Path;
 
 #[cfg(test)]
@@ -68,7 +69,7 @@ pub struct PreparedCandidate {
     name: String,
     full: String,
     path: String,
-    field_path_byte_start: usize,
+    field_path_bytes: Range<usize>,
     field_path_start: usize,
     dir: String,
     extension: String,
@@ -98,7 +99,7 @@ impl<'a> MatchText<'a> {
             (QueryField::Any, _) => (self.name, self.full),
             (QueryField::Name, _) => (self.name, self.name),
             (QueryField::Path, Some(candidate)) => {
-                let path = &candidate.path[candidate.field_path_byte_start..];
+                let path = &candidate.path[candidate.field_path_bytes.clone()];
                 (path, path)
             }
             (QueryField::Dir, Some(candidate)) => (&candidate.dir, &candidate.dir),
@@ -123,6 +124,29 @@ fn filename_and_visible<'a>(normalized_path: &'a Path, scope: QueryScope<'_>) ->
     (filename, visible)
 }
 
+fn relative_display_range(visible: &str, relative: &str) -> Range<usize> {
+    // strip_prefix can omit trailing separators and "." components that
+    // are still visible. Only accept a match that reaches the same path.
+    let start = visible.strip_suffix(relative).map(str::len).or_else(|| {
+        visible
+            .rfind(relative)
+            .filter(|&i| Path::new(&visible[i..]) == Path::new(relative))
+    });
+    start.map_or(visible.len()..visible.len(), |i| i..i + relative.len())
+}
+
+// Path::file_name ignores trailing separators and "." components even
+// when the displayed path has no root-relative projection.
+fn through_filename(mut text: &str) -> &str {
+    loop {
+        text = text.trim_end_matches(std::path::is_separator);
+        match text.strip_suffix('.') {
+            Some(parent) if parent.ends_with(std::path::is_separator) => text = parent,
+            _ => return text,
+        }
+    }
+}
+
 impl PreparedCandidate {
     fn match_text(&self) -> MatchText<'_> {
         MatchText {
@@ -144,29 +168,36 @@ impl PreparedCandidate {
         FULL_CANDIDATE_COUNT.set(FULL_CANDIDATE_COUNT.get() + 1);
         let normalized_path = normalize_windows_path(path);
         let (filename, visible) = filename_and_visible(&normalized_path, scope);
-        let original_offset = scope
-            .root
-            .filter(|_| !scope.prefer_relative)
-            .map_or(0, |root| {
-                visible
-                    .len()
-                    .saturating_sub(display_path_with_mode(&normalized_path, root, true).len())
-            });
+        let mut field_path_bytes =
+            scope
+                .root
+                .filter(|_| !scope.prefer_relative)
+                .map_or(0..visible.len(), |root| {
+                    let relative = display_path_with_mode(&normalized_path, root, true);
+                    relative_display_range(&visible, &relative)
+                });
         let original_visible = (fold && has_kana_mark(&visible)).then(|| visible.clone());
-        let visible = if original_visible.is_some() {
-            compose_kana(&visible)
+        let visible = if let Some(raw) = &original_visible {
+            let composed = compose_kana(raw);
+            let offset = |i| {
+                if i == raw.len() {
+                    composed.len()
+                } else {
+                    fold_kana(&raw[..i], true).len()
+                }
+            };
+            field_path_bytes = offset(field_path_bytes.start)..offset(field_path_bytes.end);
+            composed
         } else {
             visible
         };
         let filename = fold_kana(filename, fold);
-        let visible_chars = visible.chars().count();
-        let filename_start = visible_chars.saturating_sub(filename.chars().count());
-        // Field matching is rooted independently of display mode.
-        let field_path_byte_start = original_visible.as_ref().map_or(original_offset, |raw| {
-            fold_kana(&raw[..original_offset], true).len()
-        });
-        let field_path_start = visible[..field_path_byte_start].chars().count();
-        let field_path_visible = &visible[field_path_byte_start..];
+        let filename_end = through_filename(&visible[..field_path_bytes.end])
+            .chars()
+            .count();
+        let filename_start = filename_end.saturating_sub(filename.chars().count());
+        let field_path_start = visible[..field_path_bytes.start].chars().count();
+        let field_path_visible = &visible[field_path_bytes.clone()];
         let directory_visible = field_path_visible
             .rfind(['/', '\\'])
             .map_or_else(String::new, |index| field_path_visible[..index].to_string());
@@ -179,12 +210,12 @@ impl PreparedCandidate {
                 .unwrap_or_default()
         };
         let extension = fold_kana(extension, fold).into_owned();
-        let extension_start = visible_chars.saturating_sub(extension.chars().count());
+        let extension_start = filename_end.saturating_sub(extension.chars().count());
         Self {
             name: normalize_text(&filename, scope.ignore_case),
             full: normalize_text(&visible, scope.ignore_case),
             path: normalize_field_path(&visible, scope.ignore_case),
-            field_path_byte_start,
+            field_path_bytes,
             field_path_start,
             dir: normalize_field_path(&directory_visible, scope.ignore_case),
             extension: normalize_text(&extension, scope.ignore_case),
@@ -1475,7 +1506,7 @@ fn add_pattern_positions(
             QueryField::Any => unreachable!(),
             QueryField::Name => (candidate.filename.clone(), candidate.filename_start),
             QueryField::Path => (
-                candidate.visible[candidate.field_path_byte_start..].replace('\\', "/"),
+                candidate.visible[candidate.field_path_bytes.clone()].replace('\\', "/"),
                 candidate.field_path_start,
             ),
             QueryField::Dir => (
@@ -1522,7 +1553,7 @@ impl PreparedCandidate {
             QueryField::Any => unreachable!("unscoped regex tries basename and path"),
             QueryField::Name => (self.filename.as_str().into(), self.filename_start),
             QueryField::Path => (
-                self.visible[self.field_path_byte_start..]
+                self.visible[self.field_path_bytes.clone()]
                     .replace('\\', "/")
                     .into(),
                 self.field_path_start,

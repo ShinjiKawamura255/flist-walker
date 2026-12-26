@@ -849,6 +849,102 @@ mod tests {
     }
 
     #[test]
+    fn tc_175_field_boundaries_preserve_multibyte_children_in_absolute_display() {
+        let root = PathBuf::from("/R");
+        let path = PathBuf::from("/R/あ/");
+        assert!(has_visible_match(&path, &root, "path:^あ$", false, false));
+    }
+
+    #[test]
+    fn tc_175_field_boundaries_do_not_include_the_root_or_trailing_separator() {
+        let root = PathBuf::from("/R");
+        let path = PathBuf::from("/R/ABC/");
+        assert!(has_visible_match(&path, &root, "path:^ABC$", false, false));
+        assert!(!has_visible_match(&path, &root, "path:^BC/$", false, false));
+        for relative in [true, false] {
+            let outside = PathBuf::from("/S/ABC");
+            assert!(has_visible_match(
+                &outside,
+                &root,
+                "path:^/S/ABC$",
+                relative,
+                false
+            ));
+            assert!(!has_visible_match(&root, &root, "path:R", relative, false));
+        }
+        let query = CompiledQuery::compile(
+            "path:^R$",
+            QueryOptions {
+                use_regex: false,
+                ignore_case: false,
+            },
+        )
+        .unwrap();
+        let child = PathBuf::from("/R/R/.");
+        let candidate = query.prepare_candidate(&child, Some(&root), false);
+        assert_eq!(candidate.visible_text(), "/R/R/.");
+        assert_eq!(
+            query
+                .evaluate(&candidate, EvidenceLevel::WithSpans)
+                .unwrap()
+                .spans,
+            [3]
+        );
+        assert!(super::CompiledIgnoreTerms::compile(&["R/.$".into()], false).matches(&candidate));
+    }
+
+    #[test]
+    fn tc_175_field_boundaries_align_names_and_extensions_without_a_relative_child() {
+        let query = CompiledQuery::compile(
+            "name:'Folder ext:ext",
+            QueryOptions {
+                use_regex: false,
+                ignore_case: false,
+            },
+        )
+        .unwrap();
+        let other = PathBuf::from("/other");
+        for suffix in ["/", "/.", "/././"] {
+            let raw = format!("/R/か\u{3099}Root/Folder.ext{suffix}");
+            let path = PathBuf::from(&raw);
+            for root in [None, Some(other.as_path()), Some(path.as_path())] {
+                let candidate = query.prepare_candidate(&path, root, false);
+                let result = query
+                    .evaluate(&candidate, EvidenceLevel::WithSpans)
+                    .unwrap();
+                assert_eq!(candidate.visible_text(), raw);
+                let chars: Vec<_> = raw.chars().collect();
+                let hit: String = result.spans.iter().map(|&i| chars[i]).collect();
+                assert_eq!(hit, "Folderext", "{root:?} {suffix}");
+            }
+        }
+        let dot = alignment_evaluate("name:'Folder.", false, false, "Folder.");
+        assert_eq!(dot.as_deref(), Some("Folder."));
+    }
+
+    #[test]
+    fn tc_175_field_boundaries_keep_highlights_on_the_original_components() {
+        for relative in [true, false] {
+            for suffix in ["/", "/."] {
+                let child = format!("日本語/Folder.ext{suffix}");
+                for (query, regex, expected) in [
+                    ("path:^日本語/Folder.ext$", false, "日本語/Folder.ext"),
+                    (r"path:^日本語/Folder\.ext$", true, "日本語/Folder.ext"),
+                    ("dir:^日本語$", false, "日本語"),
+                    ("name:'Folder", false, "Folder"),
+                    ("ext:ext", false, "ext"),
+                ] {
+                    let hit = alignment_evaluate(query, regex, relative, &child).expect(query);
+                    assert_eq!(hit.replace('\\', "/"), expected, "{child} {query}");
+                }
+                let child = format!("カ\u{3099}/ABC.カ\u{3099}{suffix}");
+                let hit = alignment_evaluate("path:^ガ/ABC.ガ$", false, relative, &child);
+                assert_eq!(hit.as_deref(), Some("カ\u{3099}/ABC.カ\u{3099}"));
+            }
+        }
+    }
+
+    #[test]
     fn alignment_field_paths_ignore_display_mode_and_map_multibyte_spans() {
         for relative in [true, false] {
             for query in [
