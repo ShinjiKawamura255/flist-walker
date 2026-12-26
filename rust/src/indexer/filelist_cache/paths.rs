@@ -17,6 +17,12 @@ pub(crate) fn safe_relative(line: &str) -> bool {
 }
 
 pub(super) fn relative(line: &str, portable: bool) -> bool {
+    relative_after(line, portable, 0)
+}
+
+// `shared` bytes were copied from the immediately preceding validated
+// path. A changed suffix can still turn the beginning into a drive prefix.
+pub(super) fn relative_after(line: &str, portable: bool, shared: usize) -> bool {
     if portable
         && matches!(
             line.as_bytes(),
@@ -33,8 +39,19 @@ pub(super) fn relative(line: &str, portable: bool) -> bool {
         return false;
     }
     let bytes = line.as_bytes();
+    // If the shared part ends inside an ordinary component, the first
+    // suffix separator cannot terminate an empty, "." or ".." component.
+    // The shared bytes need not end at a UTF-8 character boundary.
+    if shared > bytes.len() {
+        return false;
+    }
+    let skip = if shared > 0 && !matches!(bytes[shared - 1], b'.' | b'/' | b'\\') {
+        shared
+    } else {
+        0
+    };
     let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in bytes.iter().enumerate().skip(skip) {
         match b {
             0 | b'\n' | b'\r' => return false,
             b'/' | b'\\' => {
@@ -106,10 +123,27 @@ pub(super) fn candidates(rows: &[&str]) -> (Vec<u8>, Vec<u8>) {
 }
 
 pub(super) fn decode(
-    mut src: &[u8],
+    src: &[u8],
     count: usize,
     front: bool,
     mut emit: impl FnMut(usize, &[u8]) -> Option<()>,
+) -> Option<()> {
+    let mut buf = Vec::new();
+    segments(src, count, front, |i, shared, dir, suffix| {
+        buf.truncate(shared);
+        buf.extend_from_slice(dir);
+        buf.extend_from_slice(suffix);
+        emit(i, &buf)
+    })
+}
+
+// A row starts with either bytes of the previous row or a directory
+// from the dictionary. Only the former is a validated common prefix.
+pub(super) fn segments(
+    mut src: &[u8],
+    count: usize,
+    front: bool,
+    mut emit: impl FnMut(usize, usize, &[u8], &[u8]) -> Option<()>,
 ) -> Option<()> {
     let mut dirs = Vec::new();
     if !front {
@@ -121,24 +155,23 @@ pub(super) fn decode(
             dirs.push(field(&mut src)?);
         }
     }
-    let mut buf = Vec::new();
+    let mut previous = 0;
     for i in 0..count {
         let key = number(&mut src)?;
         let suffix = field(&mut src)?;
-        if front {
-            if key > buf.len() || (i % 32 == 0 && key != 0) {
+        let (shared, dir) = if front {
+            if key > previous || (i % 32 == 0 && key != 0) {
                 return None;
             }
-            buf.truncate(key);
+            (key, &[][..])
         } else {
-            buf.clear();
-            buf.extend_from_slice(dirs.get(key)?);
-        }
-        if buf.len() + suffix.len() > 4096 {
+            (0, *dirs.get(key)?)
+        };
+        previous = shared + dir.len() + suffix.len();
+        if previous > 4096 {
             return None;
         }
-        buf.extend_from_slice(suffix);
-        emit(i, &buf)?;
+        emit(i, shared, dir, suffix)?;
     }
     src.is_empty().then_some(())
 }
@@ -146,6 +179,82 @@ pub(super) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_237_front_reports_only_the_reconstructed_prefix_and_resets_every_32_rows() {
+        let rows = ["files/資料あ.txt", "files/資料い.txt", "files/資料い.csv"]
+            .into_iter()
+            .cycle()
+            .take(65)
+            .collect::<Vec<_>>();
+        let (dictionary, front) = candidates(&rows);
+        for (bytes, delta) in [(dictionary, false), (front, true)] {
+            let mut path = Vec::new();
+            segments(&bytes, rows.len(), delta, |i, shared, dir, suffix| {
+                path.truncate(shared);
+                path.extend_from_slice(dir);
+                path.extend_from_slice(suffix);
+                assert_eq!(path, rows[i].as_bytes());
+                let expected = if delta && i % 32 != 0 {
+                    rows[i - 1]
+                        .bytes()
+                        .zip(rows[i].bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                } else {
+                    0
+                };
+                assert_eq!(shared, expected);
+                Some(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn tc_237_shared_prefix_validation_matches_whole_path_scan() {
+        for portable in [false, true] {
+            for first in [
+                "x",
+                "a:x",
+                "a.b",
+                "開発/あ",
+                "開発/い",
+                "a/b/c",
+                r"foo\.a",
+                "a/..z",
+                "a/.z",
+                "x:tmp",
+            ] {
+                if !relative(first, portable) {
+                    continue;
+                }
+                for shared in 0..=first.len() {
+                    for suffix in [
+                        "", ".", "..", "/.", "/..", "./a", "../foo", "/../x", "//x", "x\n", "x\0",
+                        "x\r", r"\..", r"\x", ":/x", "分", "x.y",
+                    ] {
+                        let mut bytes = first.as_bytes()[..shared].to_vec();
+                        bytes.extend_from_slice(suffix.as_bytes());
+                        if let Ok(line) = std::str::from_utf8(&bytes) {
+                            assert_eq!(
+                                relative_after(line, portable, shared),
+                                relative(line, portable),
+                                "{first:?} {shared} {suffix:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            let next = "開発/い";
+            if relative("開発/あ", portable) {
+                assert_eq!(
+                    relative_after(next, portable, next.len() - 1),
+                    relative(next, portable)
+                );
+            }
+        }
+    }
 
     #[test]
     fn tc_237_cache_records_must_remain_relative() {

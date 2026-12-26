@@ -548,6 +548,7 @@ impl PathBlock {
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, path: &str) -> Option<()> {
         let end = u16::try_from(self.text.len() + path.len()).ok()?;
         self.text.push_str(path);
