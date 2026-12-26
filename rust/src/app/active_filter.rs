@@ -150,7 +150,16 @@ impl FlistWalkerApp {
 
     pub(super) fn save_assembly_page(&mut self, mut extra: Vec<Entry>, count: usize) {
         let build = &mut self.shell.indexing.build;
-        if !extra.is_empty() {
+        // A full first page needs no extra rows, but its filtered count
+        // can already include work beyond the mirrored prefix. Keep that
+        // count under the same request and policy as the displayed rows.
+        if !extra.is_empty()
+            || (build.assembly_page.is_none()
+                && build
+                    .incremental_filter_identity
+                    .as_ref()
+                    .is_some_and(|prefix| prefix.filtered_len < count))
+        {
             let page = build.assembly_page.get_or_insert_with(|| {
                 Box::new(FileListDisplayPage {
                     prefix: build
@@ -370,7 +379,14 @@ impl FlistWalkerApp {
         // Replaying raw frames fills the real filtered prefix in order.
         // Keep the remainder visible without duplicating replayed matches
         // or briefly clamping the selection to a shorter page on edits.
-        let extra = if let Some(page) = self.current_assembly_page().filter(|_| needs_filter) {
+        let extra: &[Entry] = if !needs_filter {
+            // With no filter every reported row is a match, even while
+            // the producer owns the allocation or is replaying it.
+            if let Some(known) = build.assembled_rows(self.shell.indexing.pending_request_id) {
+                count = count.max(known);
+            }
+            &[]
+        } else if let Some(page) = self.current_assembly_page() {
             let replayed = count.saturating_sub(page.prefix.filtered_len);
             count = count.max(page.matches);
             page.extra.get(replayed..).unwrap_or_default()
