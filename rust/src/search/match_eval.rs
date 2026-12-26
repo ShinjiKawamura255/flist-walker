@@ -1,7 +1,6 @@
 use super::SearchCandidateScore;
 use crate::entry::EntryView;
-use crate::query::{CompiledQuery, QueryOptions};
-use fuzzy_matcher::skim::SkimMatcherV2;
+use crate::query::{CompiledQuery, QueryOptions, Ranker};
 use std::path::Path;
 
 #[derive(Clone, Copy)]
@@ -28,18 +27,10 @@ pub(super) fn evaluate_candidate(
     path: &Path,
     index: usize,
     ordinal: usize,
-    compiled: &CompiledQuery,
     ctx: SearchContext<'_>,
-    matcher: &SkimMatcherV2,
+    ranker: &mut Ranker<'_>,
 ) -> Option<SearchCandidateScore> {
-    let score = compiled.rank_path_with_matcher(
-        path,
-        ctx.root,
-        ctx.prefer_relative,
-        None,
-        matcher,
-        || path.is_dir(),
-    )?;
+    let score = ranker.rank_path(path, ctx.root, ctx.prefer_relative, None, || path.is_dir())?;
     Some(SearchCandidateScore {
         index,
         score,
@@ -51,39 +42,30 @@ pub(super) fn evaluate_entry_candidate(
     entry: &impl EntryView,
     index: usize,
     ordinal: usize,
-    compiled: &CompiledQuery,
     ctx: SearchContext<'_>,
-    matcher: &SkimMatcherV2,
+    ranker: &mut Ranker<'_>,
 ) -> Option<SearchCandidateScore> {
-    evaluate_entry_candidate_with_kind_resolver(
-        entry,
-        index,
-        ordinal,
-        compiled,
-        ctx,
-        matcher,
-        || entry.path().is_dir(),
-    )
+    evaluate_entry_candidate_with_kind_resolver(entry, index, ordinal, ctx, ranker, || {
+        entry.path().is_dir()
+    })
 }
 
 fn evaluate_entry_candidate_with_kind_resolver<F>(
     entry: &impl EntryView,
     index: usize,
     ordinal: usize,
-    compiled: &CompiledQuery,
     ctx: SearchContext<'_>,
-    matcher: &SkimMatcherV2,
+    ranker: &mut Ranker<'_>,
     resolve_is_dir: F,
 ) -> Option<SearchCandidateScore>
 where
     F: FnOnce() -> bool,
 {
-    let score = compiled.rank_path_with_matcher(
+    let score = ranker.rank_path(
         entry.path(),
         ctx.root,
         ctx.prefer_relative,
         entry.kind().and_then(|kind| kind.is_dir),
-        matcher,
         resolve_is_dir,
     )?;
     Some(SearchCandidateScore {
@@ -101,7 +83,6 @@ mod tests {
     };
     use crate::entry::Entry;
     use crate::query::{EvidenceLevel, PreparedCandidate};
-    use fuzzy_matcher::skim::SkimMatcherV2;
     use std::cell::Cell;
     use std::path::PathBuf;
 
@@ -118,7 +99,6 @@ mod tests {
             paths.push(root.join(std::ffi::OsStr::from_bytes(b"non-\xff.rs")));
         }
         paths.push(root.clone());
-        let matcher = SkimMatcherV2::default();
         for (query, regex, minimal) in [
             ("Main", false, true),
             ("'Main !vendor", false, true),
@@ -142,6 +122,7 @@ mod tests {
                         root,
                         prefer_relative,
                     };
+                    let mut ranker = compiled.ranker();
                     for path in &paths {
                         let expected = compiled
                             .evaluate(
@@ -155,16 +136,15 @@ mod tests {
                             )
                             .map(|evaluation| evaluation.score);
                         let before = PreparedCandidate::full_preparation_count();
-                        let direct = evaluate_candidate(path, 0, 0, &compiled, ctx, &matcher);
+                        let direct = evaluate_candidate(path, 0, 0, ctx, &mut ranker);
                         assert_eq!(direct.map(|item| item.score), expected, "{query} {path:?}");
                         for entry in [Entry::file(path.clone()), Entry::unknown(path.clone())] {
                             let result = evaluate_entry_candidate_with_kind_resolver(
                                 &entry,
                                 0,
                                 0,
-                                &compiled,
                                 ctx,
-                                &matcher,
+                                &mut ranker,
                                 || false,
                             );
                             assert_eq!(result.map(|item| item.score), expected, "{query} {path:?}");
@@ -193,12 +173,11 @@ mod tests {
             entry,
             0,
             0,
-            &compiled,
             SearchContext {
                 root: None,
                 prefer_relative: false,
             },
-            &SkimMatcherV2::default(),
+            &mut compiled.ranker(),
             || {
                 resolution_count.set(resolution_count.get() + 1);
                 resolved_is_dir
