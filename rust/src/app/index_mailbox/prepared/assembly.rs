@@ -17,8 +17,8 @@ enum Phase {
     Building,
     // Unobserved progress while the sole Warm tab owns this request.
     Warm,
-    // One edit can borrow the producer's complete filtered prefix. Later
-    // edits need a fresh prefix and therefore request the full handoff.
+    // Each loan covers every candidate through its publication batch.
+    // A packed stream can rejoin a cancelled loan and lend a newer prefix.
     Lend,
     Searching,
     Requested,
@@ -232,7 +232,9 @@ impl Assembly {
                 return Ok(false);
             }
             if !offer.pending()
-                || (inflight.is_some() && matches!(offer.phase, Phase::Lend | Phase::Requested))
+                || (inflight.is_some()
+                    && (offer.phase == Phase::Requested
+                        || (offer.phase == Phase::Lend && !offer.packed)))
             {
                 return Ok(false);
             }
@@ -312,7 +314,11 @@ impl Assembly {
         } else {
             offer.raw
         };
-        if offer.phase == Phase::Lend {
+        // The previous reader may still be releasing the allocation. Keep
+        // admitting bounded frames until wait_for_room rejoins the run and
+        // tail, even if this edit raced with a batch already in flight.
+        let awaiting_prefix = offer.packed && self.build.filtered_prefix.is_some();
+        if offer.phase == Phase::Lend && !awaiting_prefix {
             // At the very end lend only if the original allocation
             // already fits every remaining row, including the helper's.
             let candidates = &self.build.incremental_filtered_entries;
@@ -523,7 +529,7 @@ impl Offer {
     pub(in crate::app::index_mailbox) fn progress_due(&self) -> bool {
         let unreported = self.raw.saturating_sub(self.reported);
         match self.phase {
-            Phase::Building => {
+            Phase::Building | Phase::Lend => {
                 count_repaint_due(unreported, self.last_count_update.map(|at| at.elapsed()))
             }
             Phase::Searching => unreported >= MAX_PENDING_INDEX_ENTRIES,
@@ -578,7 +584,12 @@ impl FlistWalkerApp {
             let Some(offer) = state.assembly.as_mut().filter(|o| o.pending()) else {
                 return false;
             };
-            offer.phase = if matches!(offer.phase, Phase::Building | Phase::Warm | Phase::Lend)
+            // Revoke even an unclaimed snapshot: its rows predate this
+            // input. The producer still owns the underlying allocation.
+            offer.snapshot = None;
+            let can_lend = matches!(offer.phase, Phase::Building | Phase::Warm | Phase::Lend)
+                || (offer.phase == Phase::Searching && offer.packed && offer.plan.compatible(self));
+            offer.phase = if can_lend
                 && offer.plan.needs_candidates()
                 && self.shell.runtime.result_sort_mode == ResultSortMode::Score
                 && !self.shell.runtime.query_state.query.trim().is_empty()
@@ -796,14 +807,15 @@ impl FlistWalkerApp {
                 self.apply_incremental_empty_query_results();
             }
         } else if search && score && matches!(offer.phase, Phase::Lend | Phase::Searching) {
-            if offer.phase == Phase::Lend {
-                return;
-            }
             let snapshot = offer.snapshot.take();
             let changed = offer.reported != offer.raw;
             offer.reported = offer.raw;
+            if changed {
+                offer.last_count_update = Some(Instant::now());
+            }
             build.assembled_count = Some((request_id, offer.raw));
-            let refresh_due = self.should_refresh_incremental_search_at(offer.visible);
+            let refresh_due = offer.phase == Phase::Searching
+                && self.should_refresh_incremental_search_at(offer.visible);
             drop(state);
             if let Some(snapshot) = snapshot {
                 crate::app::pipeline_owner::PipelineOwner::new(self)

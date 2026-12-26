@@ -1486,6 +1486,130 @@ fn tc_151_prepared_filelist_assembly_does_not_dispatch_an_obsolete_loan() {
 }
 
 #[test]
+fn tc_151_prepared_filelist_packed_reedit_lends_latest_prefix_without_flushing() {
+    for dispatched in [false, true] {
+        let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-packed-reedit");
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "keep".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        let first = dispatched.then(|| {
+            app.resume_ready_filelist_search();
+            searches.try_recv().unwrap()
+        });
+        // A complete run and a filtered tail arrive before the next edit.
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        let extra = ["last", "hidden", "last"].map(|name| IndexEntry {
+            path: req.root.join(name),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        });
+        let (batch, rows) = worker.prepare_frame(extra.to_vec(), || true).unwrap();
+        assert!(!job.append(batch, rows).unwrap());
+        app.shell.runtime.query_state.query = "last".into();
+        app.update_results();
+        if let Some(first) = &first {
+            assert!(first.cancel.load(std::sync::atomic::Ordering::Acquire));
+            assert!(matches!(
+                app.shell.search.route_response(first.request_id),
+                SearchResponseRoute::Stale
+            ));
+        }
+        // Even if the input landed after the worker's last room check,
+        // never dispatch the previous snapshot or abandon assembly.
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        assert!(!app.row_activation_enabled());
+        assert!(searches.try_recv().is_err());
+        let before = 1026 + 22 * 1024;
+        assert_eq!(
+            entries_count_from_status(&app.status_line_text()),
+            before + 1024 + 4
+        );
+        let original = first.as_ref().map(|r| r.entries.as_ptr());
+        drop(first);
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        let next = searches.try_recv().unwrap();
+        assert_eq!(next.query, "last");
+        assert!(original.is_none_or(|ptr| ptr == next.entries.as_ptr()));
+        assert_eq!(next.entries.len(), before + 2 + 2 * 1024);
+        assert_eq!(
+            next.entries[before - 1].path(),
+            req.root.join("sample-1023")
+        );
+        assert_eq!(next.entries[before].path(), req.root.join("last"));
+        assert_eq!(next.entries[before + 1].path(), req.root.join("last"));
+        assert_eq!(
+            next.entries[before + 2].path(),
+            req.root.join("sample-0000")
+        );
+        assert!(!job.stop_requested());
+        drop(next);
+        transfer_staged_filelist(&mut app, job);
+        assert_eq!(mailbox.perf_observation().batches, 1);
+        assert!(searches.try_recv().is_err());
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_packed_reedit_can_clear_or_switch_before_reader_returns() {
+    for switch in [false, true] {
+        let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-packed-reedit-tab");
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "keep".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        let old = searches.try_recv().unwrap();
+        app.shell.runtime.query_state.query = "sample".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        assert!(!app.row_activation_enabled());
+        if switch {
+            app.create_new_tab();
+            assert_ne!(app.current_tab_id(), Some(req.tab_id));
+        } else {
+            app.shell.runtime.query_state.query.clear();
+            app.update_results();
+            app.poll_index_response();
+            assert_eq!(
+                app.shell.runtime.total_match_count,
+                old.entries.len() + 1024
+            );
+        }
+        assert!(matches!(
+            app.shell.search.route_response(old.request_id),
+            SearchResponseRoute::Stale
+        ));
+        let count = old.entries.len() + 2048;
+        drop(old);
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        transfer_staged_filelist(&mut app, job);
+        assert!(searches.try_recv().is_err());
+        if switch {
+            app.switch_to_tab_index(0);
+            assert_eq!(app.current_tab_id(), Some(req.tab_id));
+            app.poll_index_response();
+            let current = searches.try_recv().unwrap();
+            assert_eq!(current.query, "sample");
+            assert_eq!(current.entries.len(), count);
+            assert!(!app.row_activation_enabled());
+        } else {
+            assert_eq!(app.shell.runtime.total_match_count, count);
+            assert_eq!(app.shell.runtime.results[0].0, req.root.join("item-0"));
+        }
+        assert_eq!(mailbox.perf_observation().batches, 1);
+    }
+}
+
+#[test]
 fn tc_151_prepared_filelist_assembly_does_not_wait_for_another_frame_on_an_idle_pipe() {
     let (mut app, _, _, job, _) = dense_filelist("tc-151-assembly-lend-idle");
     app.shell.runtime.query_state.query = "needle".into();
