@@ -42,6 +42,10 @@ impl Stream {
         !self.job.needs_page()
     }
 
+    pub(super) fn can_defer_root(&self) -> bool {
+        self.helper.as_ref().is_some_and(|h| h.expand_root)
+    }
+
     pub(super) fn wait_for_room(
         &mut self,
         count: usize,
@@ -172,6 +176,7 @@ struct Channels {
 struct Preparer {
     channels: Option<Channels>,
     pending: usize,
+    expand_root: bool,
 }
 
 impl Preparer {
@@ -181,6 +186,7 @@ impl Preparer {
         static RUNNING: AtomicUsize = AtomicUsize::new(0);
         let lease = Lease::acquire(&RUNNING, 1).ok()?;
         let builder = Arc::clone(sink.filelist.get()?);
+        let expand_root = builder.can_expand_root();
         let (work, rx) = mpsc::sync_channel::<Work>(AHEAD);
         let (tx, results) = mpsc::sync_channel(AHEAD);
         let latest = Arc::clone(&sink.latest_request_ids);
@@ -215,6 +221,7 @@ impl Preparer {
                 handle,
             }),
             pending: 0,
+            expand_root,
         })
     }
 

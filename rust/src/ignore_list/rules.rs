@@ -309,6 +309,15 @@ impl IgnoreRules {
         })
     }
 
+    pub(crate) fn only_literal_file_names(&self) -> bool {
+        !self.unavailable
+            && self.legacy.is_empty()
+            && self
+                .patterns
+                .as_ref()
+                .is_some_and(|p| matches!(p.file_names, Some(FileNames::Literals { .. })))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         !self.unavailable && self.legacy.is_empty() && self.patterns.is_none()
     }

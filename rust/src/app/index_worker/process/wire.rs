@@ -484,10 +484,22 @@ pub(super) struct Frame {
 #[derive(Default)]
 pub(super) struct Decoder {
     pub(super) pack_cache: bool,
+    pub(super) defer_root: bool,
     bytes: Vec<u8>,
     expected: Option<usize>,
 }
 impl Decoder {
+    // A read may contain several frames. A helper or a late change
+    // to the stream only affects who expands paths, never their contents.
+    pub(super) fn follow_cache(&mut self, protocol: &Protocol) {
+        self.pack_cache = protocol.wants_packed_rows();
+        self.defer_root = self.pack_cache
+            && protocol
+                .assembly
+                .as_ref()
+                .is_some_and(preparation::Stream::can_defer_root);
+    }
+
     pub(super) fn consume(
         &mut self,
         bytes: &[u8],
@@ -538,7 +550,9 @@ impl Decoder {
         } else if let Some(body) = payload.strip_prefix(binary::PREFIX_MAGIC) {
             binary::decode(
                 body,
-                if self.pack_cache {
+                if self.defer_root {
+                    binary::Format::DeferredRoot
+                } else if self.pack_cache {
                     binary::Format::PackedRoot
                 } else {
                     binary::Format::SharedRoot

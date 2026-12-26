@@ -1597,6 +1597,8 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         Probe,
         Sparse,
         StaleSend,
+        Literal,
+        Glob,
         Superseded,
         Failed,
         LongPath,
@@ -1606,6 +1608,8 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
     // aborted request with two batches outstanding.
     for (end, binary) in [
         End::NoFilter,
+        End::Literal,
+        End::Glob,
         End::Excluded,
         End::Probe,
         End::Sparse,
@@ -1623,6 +1627,17 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
         sink.mailbox = Arc::new(IndexResponseMailbox::new());
         let mut rules = crate::ignore_list::IgnoreRules::from(vec![String::from("skip-me")]);
+        if matches!(end, End::Literal | End::Glob) {
+            rules.legacy.clear();
+            let name = if matches!(end, End::Literal) {
+                regex::escape("skip-me")
+            } else {
+                String::from("skip[^/]*")
+            };
+            rules.patterns =
+                crate::ignore_list::Patterns::compile(&[(format!("(?:^|/){name}$"), false)])
+                    .unwrap();
+        }
         if matches!(end, End::Probe) {
             rules.patterns =
                 crate::ignore_list::Patterns::compile(&[(String::from("(?:^|/)r-2-1$"), true)])
@@ -1657,12 +1672,32 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
                     assert!(writer.try_write_cached_prefix(&rows, &req.root).unwrap());
                     seq = writer.sequence;
                     let mut decoder = Decoder::default();
-                    decoder.pack_cache = protocol.wants_packed_rows();
+                    decoder.follow_cache(protocol);
+                    // The second frame is packed. Leave expansion on
+                    // the receiver if there is no helper or if it must
+                    // also handle wildcards or directory rules.
+                    if seq == 4
+                        && matches!(end, End::NoFilter | End::Probe | End::Literal | End::Glob)
+                    {
+                        assert!(decoder.pack_cache);
+                        assert_eq!(decoder.defer_root, matches!(end, End::Literal));
+                    }
                     decoder
                         .consume(
                             &writer.output,
                             || true,
-                            |frame| protocol.accept(frame, &req, &sink),
+                            |frame| {
+                                if seq == 4 && matches!(end, End::Literal | End::Glob) {
+                                    let Event::Packed { rows } = &frame.event else {
+                                        panic!("expected a mixed packed frame")
+                                    };
+                                    assert_eq!(
+                                        rows.has_deferred_root(),
+                                        matches!(end, End::Literal)
+                                    );
+                                }
+                                protocol.accept(frame, &req, &sink)
+                            },
                         )
                         .unwrap();
                     return;
@@ -1709,7 +1744,9 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
                     };
                     wire::Entry::encode(IndexEntry {
                         path: req.root.join(name),
-                        kind: if matches!(end, End::NoFilter) && chunk == 0 {
+                        kind: if (matches!(end, End::NoFilter) && chunk == 0)
+                            || (matches!(end, End::Literal | End::Glob) && chunk == 1 && n == 0)
+                        {
                             crate::entry::EntryKind::file()
                         } else {
                             crate::entry::EntryKind::filelist_hint(1).unwrap()
@@ -1915,7 +1952,7 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
                 assert_eq!(progress(), (7 * 1024, 7 * 1023));
                 6
             }
-            End::Demoted => 5,
+            End::Demoted | End::Literal | End::Glob => 5,
         };
         sink.mailbox.decline_assembly();
         protocol.flush_cache(&sink).unwrap();
@@ -1925,6 +1962,13 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
             };
             assert_eq!(entries[2].path, req.root.join(format!("r-{i}-2")));
             assert_eq!(entries[0].path, req.root.join("skip-me"));
+            if i == 1 && matches!(end, End::Literal | End::Glob) {
+                assert_eq!(entries[0].entry_kind(), None);
+                assert_eq!(
+                    entries[1].entry_kind(),
+                    crate::entry::EntryKind::filelist_hint(1)
+                );
+            }
             if i == 6 {
                 assert_eq!(entries[1].path, req.root.join("x".repeat(257)));
             }
