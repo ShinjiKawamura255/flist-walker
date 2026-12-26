@@ -683,10 +683,9 @@ impl Hit {
         root: &'a Path,
         start: usize,
     ) -> impl Iterator<Item = PathBuf> + 'a {
-        // PathBuf::push reparses a verbatim Windows root for every component.
-        // Get its joined spelling once. The decoder has already rejected
-        // absolute paths, prefixes, empty, dot and parent components.
-        #[cfg(windows)]
+        // Compute the joined spelling once, including any verbatim Windows
+        // prefix. The decoder has already rejected rooted paths, prefixes,
+        // empty, dot and parent components. Keep native joins for non-UTF-8 roots.
         let prefix = root
             .join("x")
             .to_str()
@@ -694,7 +693,6 @@ impl Hit {
             .map(str::to_owned);
         self.raw_rows_from(start).map(move |r| {
             let relative = self.relative(r);
-            #[cfg(windows)]
             if let Some(prefix) = &prefix {
                 let mut path = String::with_capacity(prefix.len() + relative.len());
                 path.push_str(prefix);
