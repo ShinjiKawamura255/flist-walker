@@ -138,6 +138,9 @@ pub(super) struct TabBuildPayload {
     // A declined handoff replays the same ordered rows. Retain only the
     // count already shown for this request until ordinary ingestion catches up.
     pub(super) assembled_count: Option<(u64, usize)>,
+    // Visible rows after the mirrored raw prefix. Never count them as
+    // indexed rows, filtered membership, or part of a search snapshot.
+    pub(super) assembly_page: Option<Box<super::active_filter::FileListDisplayPage>>,
     // Unlike progress, this proves the arrays were actually exchanged.
     pub(super) accepted_filelist: Option<(u64, usize)>,
     pub(super) pending_kind_paths: VecDeque<PathBuf>,
@@ -170,6 +173,7 @@ impl Default for TabBuildPayload {
             },
             pending_entries: VecDeque::new(),
             assembled_count: None,
+            assembly_page: None,
             accepted_filelist: None,
             pending_kind_paths: VecDeque::new(),
             pending_kind_paths_set: HashSet::new(),
@@ -334,6 +338,7 @@ impl TabBuildPayload {
             && self.incremental_filter_identity.is_none()
             && self.provisional.is_none()
             && self.live_score.is_none()
+            && self.assembly_page.is_none()
             && self.index.entries.capacity() == 0
             && self.pending_entries.capacity() == 0
             && self.pending_kind_paths.capacity() == 0
@@ -365,6 +370,7 @@ impl TabBuildPayload {
             .saturating_add(self.in_flight_kind_paths.capacity())
             .saturating_add(self.resolved_kind_updates.capacity())
             .saturating_add(self.incremental_filtered_entries.capacity())
+            .saturating_add(self.assembly_page.as_ref().map_or(0, |p| p.capacity()))
             .saturating_add(self.filtered_prefix.as_ref().map_or(0, |v| v.capacity()))
             .saturating_add(self.entry_kind_cache.entries.capacity())
             .saturating_add(self.entry_kind_cache.hints.len())

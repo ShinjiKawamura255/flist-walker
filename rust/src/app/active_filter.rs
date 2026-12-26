@@ -106,6 +106,78 @@ impl IncrementalFilterIdentity {
     }
 }
 
+// A sparse first page can contain matches from beyond the raw prefix
+// mirrored to the GUI. These paths are for display only. The producer
+// still owns every indexed row and every candidate in original order.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct FileListDisplayPage {
+    prefix: IncrementalFilterIdentity,
+    extra: Vec<Entry>,
+    hints: super::cache::KindHints,
+    matches: usize,
+}
+
+impl FileListDisplayPage {
+    pub(super) fn capacity(&self) -> usize {
+        self.extra.capacity().saturating_add(self.hints.len())
+    }
+}
+
+impl FlistWalkerApp {
+    fn current_assembly_page(&self) -> Option<&FileListDisplayPage> {
+        let index = &self.shell.indexing;
+        let page = index.build.assembly_page.as_deref()?;
+        index.build.assembled_rows(index.pending_request_id)?;
+        page.prefix.is_prefix_of(self).then_some(page)
+    }
+
+    pub(super) fn assembly_page_hint(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<crate::entry::EntryKind> {
+        let page = self.current_assembly_page()?;
+        if !self.shell.runtime.query_state.query.trim().is_empty()
+            || self.shell.indexing.build.filtered_len()
+                >= page.prefix.filtered_len + page.extra.len()
+        {
+            return None;
+        }
+        // Look up by path even after a shown-only sort. Use the same
+        // last-wins rule for duplicates as the rest of the FileList.
+        page.hints.get_split(path, &[], &page.extra)
+    }
+
+    pub(super) fn save_assembly_page(&mut self, mut extra: Vec<Entry>, count: usize) {
+        let build = &mut self.shell.indexing.build;
+        if !extra.is_empty() {
+            let page = build.assembly_page.get_or_insert_with(|| {
+                Box::new(FileListDisplayPage {
+                    prefix: build
+                        .incremental_filter_identity
+                        .clone()
+                        .expect("validated FileList filter"),
+                    extra: Vec::new(),
+                    hints: Default::default(),
+                    matches: count,
+                })
+            });
+            for (offset, entry) in extra.iter().enumerate() {
+                if entry.kind.is_some_and(|kind| kind.needs_resolution()) {
+                    page.hints.insert_key(
+                        super::cache::KindHints::key(entry.path()),
+                        page.extra.len() + offset,
+                    );
+                }
+            }
+            page.extra.append(&mut extra);
+        }
+        if let Some(page) = &mut build.assembly_page {
+            page.matches = count;
+        }
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct ActiveFilterContinuation {
@@ -294,9 +366,19 @@ impl FlistWalkerApp {
         } else {
             (build.prefix(), build.index.entries.as_slice())
         };
-        let count = prefix.len() + tail.len();
+        let mut count = prefix.len() + tail.len();
+        // Replaying raw frames fills the real filtered prefix in order.
+        // Keep the remainder visible without duplicating replayed matches
+        // or briefly clamping the selection to a shorter page on edits.
+        let extra = if let Some(page) = self.current_assembly_page().filter(|_| needs_filter) {
+            let replayed = count.saturating_sub(page.prefix.filtered_len);
+            count = count.max(page.matches);
+            page.extra.get(replayed..).unwrap_or_default()
+        } else {
+            &[]
+        };
         let runtime = &self.shell.runtime;
-        let shown = prefix.iter().chain(tail).take(runtime.limit);
+        let shown = prefix.iter().chain(tail).chain(extra).take(runtime.limit);
         // Path equality normalizes components. Require exact spelling, order
         // and scores on both lists, including duplicates and non-UTF-8 paths.
         let same_rows = |rows: &[(PathBuf, f64)]| {
@@ -312,8 +394,6 @@ impl FlistWalkerApp {
             && runtime.current_row.is_some_and(|row| row < runtime.limit)
             && same_rows(&runtime.results)
             && same_rows(&runtime.base_results);
-        self.shell.indexing.last_search_snapshot_len = count;
-        self.shell.indexing.last_incremental_results_refresh = std::time::Instant::now();
         if unchanged {
             self.shell.runtime.set_total_match_count(count);
             self.refresh_status_line();
@@ -322,6 +402,8 @@ impl FlistWalkerApp {
             self.shell.indexing.build.live_results_only = true;
             self.publish_prepared_filter_results(results, count, keep_scroll);
         }
+        self.shell.indexing.last_search_snapshot_len = count;
+        self.shell.indexing.last_incremental_results_refresh = std::time::Instant::now();
         true
     }
 
