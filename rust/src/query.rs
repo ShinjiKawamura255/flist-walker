@@ -840,6 +840,15 @@ mod tests {
     }
 
     #[test]
+    fn tc_175_field_highlights_preserve_decomposed_kana_in_the_extension() {
+        let child = "カ\u{3099}/ABC.カ\u{3099}";
+        for relative in [true, false] {
+            let hit = alignment_evaluate("name:'ABC ext:'ガ", false, relative, child);
+            assert_eq!(hit.as_deref(), Some("ABCカ\u{3099}"), "relative={relative}");
+        }
+    }
+
+    #[test]
     fn alignment_field_paths_ignore_display_mode_and_map_multibyte_spans() {
         for relative in [true, false] {
             for query in [
