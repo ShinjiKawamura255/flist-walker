@@ -318,11 +318,14 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
         SearchWork::Resume(cache, prefix) => (Some(cache), None, Some(prefix)),
         SearchWork::Uncached | SearchWork::Background => (None, None, None),
     };
-    let resumable = (page.is_some() || prefix.is_some())
+    let resuming = prefix.is_some();
+    let resumable = (page.is_some() || resuming)
         && RankedPrefix::supports(&query_trimmed, use_regex, sort_mode, limit);
     let prefix = prefix.filter(|p| resumable && p.can_resume(&query_trimmed, entries.len(), limit));
     let start = prefix.map_or(0, |p| p.through);
-    let cached_candidates = if use_regex || prefix.is_some() {
+    // A rejected resume must score the same contiguous chunks as one pass.
+    // Even a correct membership bitmap can shift the matcher boundaries.
+    let cached_candidates = if use_regex || resuming {
         None
     } else {
         prefix_cache.as_deref_mut().and_then(|cache| {
