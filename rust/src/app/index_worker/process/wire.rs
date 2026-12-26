@@ -6,6 +6,7 @@ use crate::runtime_config::RuntimeConfig;
 use serde::{Deserialize, Serialize};
 
 mod binary;
+mod cache;
 mod preparation;
 
 pub(super) const READ_SLICE: usize = 16 * 1024;
@@ -494,12 +495,9 @@ impl Decoder {
     // A read may contain several frames. A helper or a late change
     // to the stream only affects who expands paths, never their contents.
     pub(super) fn follow_cache(&mut self, protocol: &Protocol) {
-        self.pack_cache = protocol.wants_packed_rows();
-        self.defer_root = self.pack_cache
-            && protocol
-                .assembly
-                .as_ref()
-                .is_some_and(preparation::Stream::can_defer_root);
+        let stream = protocol.cache.packed_stream();
+        self.pack_cache = stream.is_some();
+        self.defer_root = stream.is_some_and(preparation::Stream::can_defer_root);
     }
 
     pub(super) fn consume(
@@ -576,10 +574,7 @@ pub(super) struct Protocol {
     next_sequence: u64,
     source: Option<Source>,
     data_started: bool,
-    cache_remaining: usize,
-    pending_cache: Vec<IndexEntry>,
-    assembly: Option<preparation::Stream>,
-    saturated_stream: bool,
+    cache: cache::CacheBatches,
     terminal: bool,
     snapshot: bool,
     truncated: bool,
@@ -595,10 +590,7 @@ impl Protocol {
             next_sequence: 0,
             source: None,
             data_started: false,
-            cache_remaining: 0,
-            pending_cache: Vec::new(),
-            assembly: None,
-            saturated_stream: false,
+            cache: cache::CacheBatches::default(),
             terminal: false,
             snapshot: false,
             truncated: false,
@@ -609,115 +601,13 @@ impl Protocol {
             pending_terminal: None,
         }
     }
+    #[cfg(test)]
     pub(super) fn wants_packed_rows(&self) -> bool {
-        self.pending_cache.is_empty()
-            && self
-                .assembly
-                .as_ref()
-                .is_some_and(preparation::Stream::can_pack)
+        self.cache.packed_stream().is_some()
     }
 
-    fn finish_assembly(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
-        let Some(job) = self.assembly.take() else {
-            return Ok(());
-        };
-        let rows = job.finish(sink)?;
-        let Some((rows, sent)) = rows else {
-            return Ok(());
-        };
-        // The page is already in the ordinary stream. All staged rows are
-        // unprobed FileList records, so their hint codes are reversible.
-        let mut rows = rows.into_rows().skip(sent);
-        loop {
-            if !sink.request_is_current() {
-                return Err("superseded".into());
-            }
-            let entries = rows
-                .by_ref()
-                .take(MAX_ENTRIES)
-                .map(|e| IndexEntry {
-                    kind: e.kind.unwrap_or_else(crate::entry::EntryKind::file),
-                    path: e.into_path(),
-                    kind_known: false,
-                })
-                .collect::<Vec<_>>();
-            if entries.is_empty() {
-                return Ok(());
-            }
-            sink.publish(
-                IndexResponse::Batch {
-                    request_id: sink.request_id,
-                    entries,
-                },
-                false,
-            )
-            .map_err(|_| "superseded")?;
-        }
-    }
     pub(super) fn flush_cache(&mut self, sink: &MailboxResponseSink) -> Result<(), String> {
-        if let Some(stream) = &mut self.assembly {
-            if stream.flush(sink)? {
-                self.finish_assembly(sink)?;
-            }
-        }
-        self.saturated_stream = false;
-        if !self.pending_cache.is_empty() {
-            sink.publish(
-                IndexResponse::Batch {
-                    request_id: sink.request_id,
-                    entries: std::mem::take(&mut self.pending_cache),
-                },
-                false,
-            )
-            .map_err(|()| "superseded".to_string())?;
-        }
-        Ok(())
-    }
-
-    // A read may contain a frame that ends the assembly before this one
-    // is accepted. Recheck eligibility here. None means the assembly took
-    // ownership; otherwise the caller must publish the ordinary batch.
-    fn admit_batch(
-        &mut self,
-        event: Event,
-        full: bool,
-        sink: &MailboxResponseSink,
-    ) -> Result<Option<Vec<Entry>>, String> {
-        let n = event.batch_len().ok_or("missing batch size")?;
-        if self.source.is_none() || n > MAX_ENTRIES {
-            return Err("index IPC data before start or excess entries".into());
-        }
-        if self.assembly.is_some() && n > self.cache_remaining {
-            self.finish_assembly(sink)?;
-        }
-        // A full queue means the producer outran a GUI frame. Keep
-        // packing similar short cache rows across GUI drains until
-        // a timeout, control message or ineligible frame breaks the run.
-        if full
-            && self.pending_cache.is_empty()
-            && self.cache_remaining > 0
-            && sink.filelist.get().is_some()
-        {
-            self.saturated_stream = true;
-        }
-        let rows = match event {
-            Event::Packed { rows } if self.wants_packed_rows() => rows,
-            other => return other.batch_entries().map(Some),
-        };
-        if let Some(short) = rows.admission() {
-            let stream = self.assembly.as_mut().ok_or("missing FileList assembly")?;
-            if stream.wait_for_room(n, sink)? {
-                self.saturated_stream &= short;
-                self.cache_remaining -= n;
-                let stop = stream.append_packed(rows, sink)?;
-                if stop || self.cache_remaining == 0 {
-                    self.finish_assembly(sink)?;
-                }
-                return Ok(None);
-            }
-            self.finish_assembly(sink)?;
-        }
-        Ok(Some(rows.entries().collect()))
+        self.cache.flush(sink)
     }
 
     pub(super) fn accept(
@@ -738,7 +628,7 @@ impl Protocol {
         if let Some(root) = frame.shared_root.as_deref() {
             if !req.use_filelist
                 || root != req.root.as_os_str().as_encoded_bytes()
-                || batch_len.is_none_or(|n| n > self.cache_remaining)
+                || batch_len.is_none_or(|n| n > self.cache.remaining)
             {
                 return Err("unexpected index IPC cache prefix".into());
             }
@@ -749,7 +639,7 @@ impl Protocol {
             .next_sequence
             .checked_add(1)
             .ok_or("index IPC sequence overflow")?;
-        let (under_pressure, full) = sink.mailbox.record_worker_activity();
+        let pressure = sink.mailbox.record_worker_activity();
         let id = req.request_id;
         if self.walker_complete
             && !matches!(
@@ -768,15 +658,8 @@ impl Protocol {
             return Err("incomplete Walker warning stream".into());
         }
         let first = !self.data_started;
-        if matches!(frame.event, Event::Failed { .. }) {
-            self.assembly = None;
-        }
         if batch_len.is_none() {
-            self.finish_assembly(sink)?;
-            self.flush_cache(sink)?;
-        }
-        if matches!(frame.event, Event::ReplaceAll { .. }) {
-            self.cache_remaining = 0;
+            self.cache.before_control(&frame.event, sink)?;
         }
         if batch_len.is_some() || matches!(frame.event, Event::ReplaceAll { .. }) {
             self.data_started = true;
@@ -791,7 +674,7 @@ impl Protocol {
                 {
                     return Err("invalid FileList cache capacity".into());
                 }
-                self.cache_remaining = rows;
+                self.cache.remaining = rows;
                 return Ok(());
             }
             Event::Ignore { rules } => {
@@ -870,93 +753,16 @@ impl Protocol {
                 return Err("index IPC data before start or excess entries".into())
             }
             Event::Batch { .. } | Event::Packed { .. } => {
-                let Some(entries) = self.admit_batch(frame.event, full, sink)? else {
+                let n = batch_len.ok_or("missing batch size")?;
+                if self.source.is_none() || n > MAX_ENTRIES {
+                    return Err("index IPC data before start or excess entries".into());
+                }
+                let Some(entries) = self.cache.admit(frame, n, first, pressure, sink)? else {
                     return Ok(());
                 };
-                self.saturated_stream = self.saturated_stream
-                    && Entry::short_cache_frame(&entries, &self.pending_cache);
-                if !self.saturated_stream
-                    && self.pending_cache.len() >= 2 * MAX_ENTRIES
-                    && (self.pending_cache.len() > 2 * MAX_ENTRIES
-                        // A held pair of hints cannot take a plain third frame.
-                        || self.pending_cache[0].kind.needs_resolution()
-                        || !under_pressure
-                        || entries.len() != MAX_ENTRIES
-                        || !entries
-                            .iter()
-                            .all(|row| !row.kind_known && row.kind == 0 && row.path.compact()))
-                {
-                    self.flush_cache(sink)?;
-                }
-                self.cache_remaining = self.cache_remaining.saturating_sub(entries.len());
-                let can_hold =
-                    !first && self.cache_remaining >= MAX_ENTRIES && entries.len() == MAX_ENTRIES;
-                let pair = can_hold && self.pending_cache.is_empty();
-                let mut rows = std::mem::take(&mut self.pending_cache);
-                rows.reserve_exact(
-                    if (pair && self.assembly.is_none())
-                        || (self.saturated_stream && rows.len() == 2 * MAX_ENTRIES)
-                    {
-                        2 * MAX_ENTRIES
-                    } else {
-                        entries.len()
-                    },
-                );
-                for entry in entries {
-                    rows.push(entry.decode()?);
-                }
-                let start = first && frame.shared_root.is_some();
-                // Positive directory probes are generation-local. Deliver
-                // their original marker through the ordinary publisher
-                // before preparing the corresponding filter candidates.
-                if (start || self.assembly.is_some())
-                    && rows.iter().any(|row| row.kind.is_dir == Some(true))
-                {
-                    self.finish_assembly(sink)?;
-                } else if start {
-                    if let Some(builder) = sink.filelist.get() {
-                        self.assembly = Assembly::start(
-                            &sink.mailbox,
-                            builder,
-                            &rows,
-                            self.cache_remaining + rows.len(),
-                            || sink.request_is_current(),
-                        )
-                        .map_err(|_| "superseded")?
-                        .map(|job| preparation::Stream::new(job, sink));
-                    }
-                } else if let Some(stream) = &mut self.assembly {
-                    match stream.append(rows, sink)? {
-                        preparation::Append::Staged { stop } => {
-                            if stop || self.cache_remaining == 0 {
-                                self.finish_assembly(sink)?;
-                            }
-                            return Ok(());
-                        }
-                        preparation::Append::Unprepared(unprepared) => {
-                            self.finish_assembly(sink)?;
-                            rows = unprepared;
-                        }
-                    }
-                }
-                let hold_short = self.saturated_stream && can_hold && rows.len() < 4 * MAX_ENTRIES;
-                let hold_pair = !self.saturated_stream
-                    && can_hold
-                    && under_pressure
-                    && rows.len() == 2 * MAX_ENTRIES
-                    && sink.filelist.get().is_some()
-                    && rows.iter().all(|row| {
-                        !row.kind_known
-                            && row.kind == crate::entry::EntryKind::file()
-                            && row.path.as_os_str().len() <= COMPACT_PATH_LIMIT
-                    });
-                if pair || hold_short || hold_pair {
-                    self.pending_cache = rows;
-                    return Ok(());
-                }
                 IndexResponse::Batch {
                     request_id: id,
-                    entries: rows,
+                    entries,
                 }
             }
             Event::ReplaceAll { entries } => IndexResponse::ReplaceAll {

@@ -1279,42 +1279,152 @@ fn tc_235_cached_frames_pair_after_first_and_flush_before_replacement() {
     assert_eq!(take().len(), 1024);
 }
 
+fn cache_sink(req: &IndexRequest, prepared: bool) -> MailboxResponseSink {
+    use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
+    let mut sink = sink(req, Arc::new(AtomicBool::new(false)));
+    sink.mailbox = Arc::new(IndexResponseMailbox::new());
+    if prepared {
+        assert!(sink
+            .mailbox
+            .ignore_plan
+            .set(IgnorePlan {
+                filelist_filter: Some(FileListFilter {
+                    files: true,
+                    dirs: true,
+                    enabled: false,
+                    ignore_case: true
+                }),
+                previous: Default::default(),
+                reload: false,
+                inherited: false,
+            })
+            .is_ok());
+    }
+    sink
+}
+
+#[test]
+fn tc_235_cached_packed_fallback_in_one_read_counts_each_frame_once() {
+    const FRAMES: usize = 128;
+    let mut req = request(1);
+    req.root = PathBuf::from("base/long-directory-name");
+    req.use_filelist = true;
+    let sink = cache_sink(&req, true);
+    let mut protocol = Protocol::new();
+    let mut decoder = Decoder::default();
+    let mut writer = ChildWriter::new(Vec::new(), req.request_id, req.tab_id);
+    let start = Event::Started {
+        source: Source::encode(&IndexSource::FileList(req.root.join("FileList.txt"))).unwrap(),
+    };
+    writer
+        .write_frame(&writer.serialize_event(start).unwrap())
+        .unwrap();
+    writer
+        .write_cache_capacity(FRAMES * wire::MAX_ENTRIES, true)
+        .unwrap();
+    decoder
+        .consume(
+            &writer.output,
+            || true,
+            |frame| protocol.accept(frame, &req, &sink),
+        )
+        .unwrap();
+    assert!(matches!(
+        sink.mailbox.try_recv(),
+        Some(IndexResponse::Started { .. })
+    ));
+    sink.mailbox.allow_assembly(50, false);
+
+    let frame_rows = |i: usize| {
+        let mut row = data_entry(req.root.join(i.to_string()));
+        row.kind_known = false;
+        vec![row; wire::MAX_ENTRIES]
+    };
+    let mut next = 0;
+    for i in 0..FRAMES {
+        if i == 3 {
+            continue; // Already part of the read completing frame 2.
+        }
+        writer.output.clear();
+        decoder.follow_cache(&protocol);
+        assert!(writer
+            .try_write_cached_prefix(&frame_rows(i), &req.root)
+            .unwrap());
+        if i == 2 {
+            // The first packed frame ends assembly. The next arrived in the
+            // same read, so its decoder still uses the earlier packing mode.
+            assert!(protocol.wants_packed_rows());
+            sink.mailbox.decline_assembly();
+            let split = writer.output.len() - 1;
+            decoder.push(&writer.output[..split]).unwrap();
+            writer.output.drain(..split);
+            assert!(writer
+                .try_write_cached_prefix(&frame_rows(3), &req.root)
+                .unwrap());
+            assert!(writer.output.len() <= wire::READ_SLICE);
+        }
+        let mut packed = 0;
+        decoder
+            .consume(
+                &writer.output,
+                || true,
+                |frame| {
+                    if matches!(frame.event, Event::Packed { .. }) {
+                        packed += 1;
+                    }
+                    protocol.accept(frame, &req, &sink)
+                },
+            )
+            .unwrap();
+        if i == 2 {
+            assert_eq!(packed, 2);
+            assert!(!sink.mailbox.assembling());
+        }
+        while let Some(response) = sink.mailbox.try_recv() {
+            let IndexResponse::Batch { entries, .. } = response else {
+                panic!("expected batch")
+            };
+            for chunk in entries.chunks(wire::MAX_ENTRIES) {
+                assert_eq!(chunk.len(), wire::MAX_ENTRIES);
+                let path = req.root.join(next.to_string());
+                assert!(chunk.iter().all(|entry| entry.path == path));
+                next += 1;
+            }
+        }
+    }
+    assert_eq!(next, FRAMES);
+    // The exact announced count must fit, and one more shared frame must fail.
+    writer.output.clear();
+    assert!(writer
+        .try_write_cached_prefix(&frame_rows(FRAMES), &req.root)
+        .unwrap());
+    let extra = decoder.consume(
+        &writer.output,
+        || true,
+        |frame| protocol.accept(frame, &req, &sink),
+    );
+    assert_eq!(extra.unwrap_err(), "unexpected index IPC cache prefix");
+    assert!(!sink.mailbox.has_payload());
+}
+
 #[test]
 fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
-    use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
     use crate::entry::EntryKind;
     let mut req = request(1);
     req.use_filelist = true;
-    use End::{Drain, HintSwitch, Hinted, Quiet, Replace, Saturated, Timeout};
+    use End::{Drain, FailAfterDrain, HintSwitch, Hinted, Quiet, Replace, Saturated, Timeout};
     enum End {
         Timeout,
         Replace,
         Drain,
         Saturated,
+        FailAfterDrain,
         Hinted,
         HintSwitch,
         Quiet,
     }
     let run = |prepared: bool, special: usize, long: bool, count: usize, end: End| {
-        let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
-        sink.mailbox = Arc::new(IndexResponseMailbox::new());
-        if prepared {
-            assert!(sink
-                .mailbox
-                .ignore_plan
-                .set(IgnorePlan {
-                    filelist_filter: Some(FileListFilter {
-                        files: true,
-                        dirs: true,
-                        enabled: false,
-                        ignore_case: true
-                    }),
-                    previous: Default::default(),
-                    reload: false,
-                    inherited: false,
-                })
-                .is_ok());
-        }
+        let sink = cache_sink(&req, prepared);
         let mut protocol = Protocol::new();
         let mut sequence = 0;
         let mut send = |protocol: &mut Protocol, event| {
@@ -1354,7 +1464,7 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
                     drained.push(sink.mailbox.try_recv().unwrap());
                 }
             }
-            if (frame == 21 && matches!(end, Saturated | Quiet))
+            if (frame == 21 && matches!(end, Saturated | Quiet | FailAfterDrain))
                 || (frame == 17 && matches!(end, Hinted))
             {
                 // Eight slots filled at frame 19 (15 with hints). The next
@@ -1395,6 +1505,18 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
         }
         if matches!(end, Replace) {
             send(&mut protocol, Event::ReplaceAll { entries: vec![] });
+        } else if matches!(end, FailAfterDrain) {
+            send(
+                &mut protocol,
+                Event::Failed {
+                    error: "fixture failed".into(),
+                },
+            );
+            assert!(!sink.mailbox.has_terminal_response());
+            assert_eq!(
+                protocol.publish_terminal(&sink).unwrap(),
+                ProcessOutcome::Failed
+            );
         } else {
             protocol.flush_cache(&sink).unwrap();
         }
@@ -1423,6 +1545,10 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
                     }
                 }
                 IndexResponse::ReplaceAll { .. } if matches!(end, Replace) => sizes.push(0),
+                IndexResponse::Failed { error, .. } if matches!(end, FailAfterDrain) => {
+                    assert_eq!(error, "fixture failed");
+                    sizes.push(0);
+                }
                 _ => panic!("unexpected response"),
             }
         }
@@ -1446,6 +1572,7 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
     );
     assert_eq!(&run(true, 0, false, 24, Quiet)[8..], &[1, 2, 2]);
     assert_eq!(after_full(0, false, 22), [3]);
+    assert_eq!(&run(true, 0, false, 22, FailAfterDrain)[8..], &[3, 0]);
     for long in [true, false] {
         for special in 20..=22 {
             assert_eq!(after_full(special, long, 23), [2, 2]);
@@ -1467,26 +1594,9 @@ fn tc_235_cached_handoff_uses_spare_bytes_only_for_small_rows_under_pressure() {
 
 #[test]
 fn tc_235_cached_assembly_progresses_past_the_mailbox_without_gui_row_work() {
-    use crate::app::index_mailbox::{FileListFilter, IgnorePlan};
     let mut req = request(1);
     req.use_filelist = true;
-    let mut sink = sink(&req, Arc::new(AtomicBool::new(false)));
-    sink.mailbox = Arc::new(IndexResponseMailbox::new());
-    assert!(sink
-        .mailbox
-        .ignore_plan
-        .set(IgnorePlan {
-            filelist_filter: Some(FileListFilter {
-                files: true,
-                dirs: true,
-                enabled: false,
-                ignore_case: true,
-            }),
-            previous: Default::default(),
-            reload: false,
-            inherited: false,
-        })
-        .is_ok());
+    let sink = cache_sink(&req, true);
     let mut protocol = Protocol::new();
     let mut seq = 0;
     let mut send = |event| {
