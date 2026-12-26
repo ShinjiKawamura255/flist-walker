@@ -1,4 +1,4 @@
-use super::score_run::ScoreRun;
+use super::score_run::{ScoreRun, SkimRuns};
 use super::{
     include_alternatives, parse_include_alternative, parse_terms, split_anchor,
     token_uses_regex_syntax, QueryField, QueryTerm,
@@ -694,10 +694,17 @@ impl CompiledQuery {
     }
 
     pub(crate) fn ranker(&self) -> Ranker<'_> {
+        self.ranker_with_runs(None)
+    }
+
+    pub(crate) fn ranker_with_runs<'a>(&'a self, runs: Option<&'a SkimRuns>) -> Ranker<'a> {
         Ranker {
             query: self,
             matcher: SkimMatcherV2::default(),
-            run: ScoreRun::new(&self.score_query),
+            run: match runs {
+                Some(prefix) => ScoreRun::for_prefix(&self.score_query, prefix),
+                None => ScoreRun::new(&self.score_query),
+            },
             hit_run: 0,
         }
     }
@@ -765,7 +772,7 @@ impl CompiledQuery {
 pub(crate) struct Ranker<'q> {
     query: &'q CompiledQuery,
     matcher: SkimMatcherV2,
-    run: Option<ScoreRun>,
+    run: Option<ScoreRun<'q>>,
     hit_run: u8,
 }
 

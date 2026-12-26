@@ -1,0 +1,279 @@
+use super::*;
+
+fn repeated_letters(
+    entries: &Arc<Vec<Entry>>,
+    work: SearchWork<'_>,
+    limit: usize,
+) -> SearchResultSet {
+    let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
+        entries,
+        "aaa",
+        Path::new("root"),
+        limit,
+        false,
+        true,
+        true,
+        work,
+        SearchSortMode::Score,
+        SearchSortScope::ShownResults,
+        &never_cancel,
+        None,
+    ) else {
+        panic!("search failed")
+    };
+    result
+}
+
+#[test]
+fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
+    let root = Path::new("root");
+    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
+    fn search(entries: &Arc<Vec<Entry>>, work: SearchWork<'_>) -> SearchResultSet {
+        repeated_letters(entries, work, 1)
+    }
+    for warm_bitmap in [false, true] {
+        let mut rows = vec![Entry::file(root.join("caaa"))];
+        rows.extend((1..cap).map(|i| Entry::file(root.join(format!("a-a-a-{i}")))));
+        if warm_bitmap {
+            // With eight threads aa-a and baaa straddle a chunk boundary.
+            rows.resize(20 * 1024 - 1, Entry::file(root.join("miss")));
+        }
+        // The last row of the prefix leaves a word-break bonus in Skim's
+        // compressed score matrix. The first row of the tail can observe it.
+        rows.push(Entry::file(root.join("aa-a")));
+        let entries = Arc::new(rows);
+        let mut page = FileListScorePage::default();
+        let mut cache = SearchPrefixCache::default();
+        let first = search(&entries, SearchWork::Capture(&mut cache, &mut page));
+        assert_eq!(first.total_match_count, cap + 1);
+        assert_eq!(page.kinds.len(), 1);
+        let prefix = page.prefix.as_ref().unwrap();
+        let unchanged = search(&entries, SearchWork::Resume(&mut cache, prefix));
+        assert_eq!(unchanged.results, first.results);
+        assert_eq!(unchanged.total_match_count, first.total_match_count);
+        assert_eq!(unchanged.evaluated_candidate_count, 0);
+        let mut rows = Arc::try_unwrap(entries).unwrap();
+        rows.push(Entry::file(root.join("baaa")));
+        if warm_bitmap {
+            rows.resize(50_000, Entry::file(root.join("miss")));
+        }
+        let entries = Arc::new(rows);
+        if warm_bitmap {
+            // A bitmap collapses the nonmatches into a single serial run.
+            assert!(cache
+                .bitmap_candidates(&entries, "aaa", &never_cancel)
+                .is_none());
+            let candidates = cache
+                .bitmap_candidates(&entries, "aaa", &never_cancel)
+                .unwrap();
+            assert_eq!(candidates.len(), cap + 2);
+        }
+        let completed = search(&entries, SearchWork::Resume(&mut cache, prefix));
+        let one_pass = search(&entries, SearchWork::Uncached);
+        assert_eq!(completed.results, one_pass.results);
+        let width = config::search_parallel_chunk_size(entries.len());
+        let unchanged_chunks = config::search_threads() > 1
+            && prefix.through >= config::search_parallel_threshold()
+            && config::search_parallel_chunk_size(prefix.through) == width;
+        let reusable = if unchanged_chunks {
+            prefix.through / width * width
+        } else {
+            0
+        };
+        assert_eq!(
+            completed.evaluated_candidate_count,
+            entries.len() - reusable
+        );
+        assert_eq!(completed.total_match_count, cap + 2);
+    }
+}
+
+#[test]
+fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
+    // Use a child so the fixed pool and its threshold cannot race other tests.
+    const CHILD: &str = "FLISTWALKER_TEST_RANK_BOUNDARY";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("tc_155_filelist_resume_replays_only_the_crossing_chunk")
+            .env(CHILD, "1")
+            .env("FLISTWALKER_SEARCH_THREADS", "8")
+            .env("FLISTWALKER_SEARCH_PARALLEL_THRESHOLD", "25000")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let root = Path::new("root");
+    let row = |name: &str| Entry::file(root.join(name));
+    let check = |rows: Vec<Entry>, extra: Vec<Entry>, count: usize, evaluated: usize| {
+        let through = rows.len();
+        let entries = Arc::new(rows);
+        let mut cache = SearchPrefixCache::default();
+        let mut page = FileListScorePage::default();
+        let partial = repeated_letters(&entries, SearchWork::Capture(&mut cache, &mut page), 4);
+        assert_eq!(
+            partial.results,
+            repeated_letters(&entries, SearchWork::Uncached, 4).results
+        );
+        let prefix = page.prefix.as_ref().unwrap();
+        let mut rows = Arc::try_unwrap(entries).unwrap();
+        rows.extend(extra);
+        let all = Arc::new(rows);
+        // Cancellation during a parallel resume must leave the same
+        // prefix usable for a retry, without publishing a partial result.
+        if through == 33_791 {
+            let calls = AtomicUsize::new(0);
+            let canceled = rank_search_results_cancellable_with_cache(
+                &all,
+                "aaa",
+                root,
+                4,
+                false,
+                true,
+                true,
+                SearchWork::Resume(&mut cache, prefix),
+                SearchSortMode::Score,
+                SearchSortScope::ShownResults,
+                &|| calls.fetch_add(1, Ordering::Relaxed) >= 2,
+                None,
+            );
+            assert_eq!(canceled, SearchRunOutcome::Canceled);
+        }
+        let completed = repeated_letters(&all, SearchWork::Resume(&mut cache, prefix), 4);
+        let expected = repeated_letters(&all, SearchWork::Uncached, 4);
+        assert_eq!(completed.results, expected.results, "through={through}");
+        assert_eq!(completed.total_match_count, count);
+        assert_eq!(completed.total_match_count, expected.total_match_count);
+        assert_eq!(
+            completed.evaluated_candidate_count, evaluated,
+            "through={through}"
+        );
+    };
+    for (through, expected) in [
+        (32_768, 2048),   // aligned, but the tail alone would be serial
+        (32_769, 2049),   // one preceding row primes the matcher
+        (33_791, 3071),   // all but one row in the crossing chunk
+        (65_536, 67_584), // width changes from 1024 to 1056
+    ] {
+        let mut rows = vec![row("a-a-a"); through];
+        rows[0] = row("caaa");
+        rows[through - 1] = row("aa-a");
+        let mut extra = vec![row("a-a-a"); 2048];
+        extra[0] = row("baaa");
+        // A second identical pair crosses a real one-pass chunk boundary.
+        let width = config::search_parallel_chunk_size(through + extra.len());
+        let boundary = ((through + 1) / width + 1) * width - through;
+        extra[boundary - 1] = row("aa-a");
+        extra[boundary] = row("baaa");
+        check(rows, extra, through + 2048, expected);
+    }
+    // A uniform prefix may cross widths. One different chunk, even if it
+    // looks uniform locally, invalidates that proof for the whole prefix.
+    for mixed in [false, true] {
+        let mut rows = (0..65_536)
+            .map(|i| row(&format!("dir/{i:05}-aaa")))
+            .collect::<Vec<_>>();
+        if mixed {
+            rows[1024..2048].fill(row("aa-a"));
+            rows[2048..3072].fill(row("baaa"));
+        }
+        let mut extra = vec![row("a-a-a"); 2048];
+        extra[0] = row("baaa");
+        check(rows, extra, 67_584, if mixed { 67_584 } else { 2049 });
+    }
+
+    // Keys can differ without any candidate containing adjacent "aa".
+    // The prefix scores are independent but the tail still needs history.
+    let separated = (0..65_536).map(|i| row(&format!("a-{i}-a-a"))).collect();
+    let mut extra = vec![row("miss"); 2048];
+    extra[0] = row("baaa");
+    check(separated, extra, 65_537, 2048 + 64);
+
+    // Misses do not touch Skim. The last matching row may be anywhere
+    // in the partial chunk, so the 64 prior positions must still be visited.
+    let mut sparse = vec![row("aa-a"); 65_536];
+    sparse[65_535] = row("miss");
+    let mut extra = vec![row("miss"); 2048];
+    extra[0] = row("baaa");
+    check(sparse, extra, 65_536, 2048 + 64);
+
+    // Omitting the last aa-a changes the score of baaa. Cover both a
+    // serial run and a change of width with an otherwise nonmatching tail.
+    for through in [20_001, 65_536] {
+        let mut extra = vec![row("miss"); 2048];
+        extra[0] = row("baaa");
+        check(vec![row("aa-a"); through], extra, through + 1, 2049);
+    }
+}
+
+#[test]
+fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
+    let root = Path::new("root");
+    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
+    let entries = Arc::new(vec![Entry::file(root.join("old.txt")); cap + 1]);
+    let capture = |term, regex, limit, sort| {
+        let mut page = FileListScorePage::default();
+        let mut cache = SearchPrefixCache::default();
+        let result = rank_search_results_cancellable_with_cache(
+            &entries,
+            term,
+            root,
+            limit,
+            regex,
+            true,
+            true,
+            SearchWork::Capture(&mut cache, &mut page),
+            sort,
+            SearchSortScope::AllMatches,
+            &never_cancel,
+            None,
+        );
+        let SearchRunOutcome::Completed(matches, None) = result else {
+            panic!("search failed")
+        };
+        assert_eq!(page.kinds.len(), matches.results.len());
+        page.prefix
+    };
+    let score = SearchSortMode::Score;
+    assert!(capture("txt", false, 1024, score).is_some());
+    assert!(capture("txt", false, 1025, score).is_none());
+    assert!(capture("txt", false, 17, SearchSortMode::NameAsc).is_none());
+    assert!(capture("txt", true, 17, score).is_none());
+    assert!(capture("ext:txt", false, 17, score).is_none());
+    assert!(capture("missing", false, 17, score).is_none());
+    let prefix = capture("txt", false, 17, score).unwrap();
+    assert_eq!(prefix.through, cap + 1);
+    assert_eq!(prefix.total, cap + 1);
+    assert_eq!(prefix.best.len(), 17);
+    let mut rows = Arc::try_unwrap(entries).unwrap();
+    rows.push(Entry::file(root.join("txt")));
+    rows.push(Entry::file(root.join("old.txt")));
+    let entries = Arc::new(rows);
+    let mut cache = SearchPrefixCache::default();
+    let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
+        &entries,
+        "txt",
+        root,
+        17,
+        false,
+        true,
+        true,
+        SearchWork::Resume(&mut cache, &prefix),
+        score,
+        SearchSortScope::AllMatches,
+        &never_cancel,
+        None,
+    ) else {
+        panic!("resume failed")
+    };
+    assert_eq!(result.total_match_count, cap + 3);
+    assert_eq!(result.evaluated_candidate_count, 2);
+    assert_eq!(result.results[0].0, root.join("txt"));
+    assert!(cache
+        .lookup_candidates(&entries, root, true, true, "txtX")
+        .is_none());
+}

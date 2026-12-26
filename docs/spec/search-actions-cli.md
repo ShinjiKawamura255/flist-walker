@@ -26,7 +26,7 @@
 - MUST: 既存の query/search/highlight 公開 API は、空 query、無効 regex、相対/絶対表示、case mode を含む既存の戻り値・エラー契約を維持する。
 - MUST: 公開 `has_visible_match` adapter は positive term の成立だけを投影し、除外 term を判定に含めない。公開 highlight adapter は各 positive term の一致 span を独立に投影し、別の positive term の不一致または除外 term の一致を理由に、成立済み span を消してはならない。authoritative search evaluation だけが全 positive term と除外 term を組み合わせた最終 truth を返す。
 - SHOULD: 厳密な prefix/suffix 一致が必要な場合は regex モードを使える。
-- MUST: 上位 `limit` 件を関連度順で返す。FileList の途中検索を利用しても、確定時のパス・スコア・順位・総一致件数は同じ候補を一括検索した結果と一致させる（[TC-155](../../rust/src/search/tests/mod.rs)）。
+- MUST: 上位 `limit` 件を関連度順で返す。FileList の途中検索を利用しても、確定時のパス・スコア・順位・総一致件数は同じ候補を一括検索した結果と一致させる（[TC-155](../../rust/src/search/tests/filelist.rs)）。
 - SHOULD: 大文字小文字差を緩和する。
 
 ### Preconditions / Postconditions

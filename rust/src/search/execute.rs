@@ -1,5 +1,6 @@
 use super::{
     config::{search_parallel_chunk_size, with_search_thread_pool},
+    filelist::Layout,
     match_eval::{evaluate_candidate, evaluate_entry_candidate, SearchContext},
     SearchCandidateScore, SearchScoredMatches,
 };
@@ -102,24 +103,47 @@ fn collect_chunks<T: Sync>(
     cancellation: &(dyn Fn() -> bool + Sync),
     evaluate: impl Fn(&T, usize, &mut Ranker<'_>) -> Option<SearchCandidateScore> + Sync,
 ) -> Option<SearchScoredMatches> {
-    let chunk_size = search_parallel_chunk_size(rows.len());
-    with_search_thread_pool(|| {
-        rows.par_chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_index, chunk)| {
-                let mut ranker = compiled.ranker();
-                let base = chunk_index * chunk_size;
-                let mut scored = Vec::new();
-                for (offset, row) in chunk.iter().enumerate() {
-                    if should_cancel(cancellation, offset) {
-                        return None;
-                    }
-                    if let Some(item) = evaluate(row, base + offset, &mut ranker) {
-                        scored.push(item);
-                    }
+    collect_runs(rows, None, compiled, score_limit, cancellation, evaluate)
+}
+
+fn collect_runs<T: Sync>(
+    rows: &[T],
+    layout: Option<&Layout>,
+    compiled: &CompiledQuery,
+    score_limit: Option<usize>,
+    cancellation: &(dyn Fn() -> bool + Sync),
+    evaluate: impl Fn(&T, usize, &mut Ranker<'_>) -> Option<SearchCandidateScore> + Sync,
+) -> Option<SearchScoredMatches> {
+    let width = layout.map_or_else(|| Some(search_parallel_chunk_size(rows.len())), |l| l.width);
+    let collect = |base: usize, chunk: &[T]| {
+        let mut ranker = compiled.ranker_with_runs(layout.map(|l| &l.runs));
+        let skip = if base == 0 {
+            layout.map_or(0, |l| l.skip)
+        } else {
+            0
+        };
+        let mut matches = SearchScoredMatches::default();
+        for (offset, row) in chunk[skip..].iter().enumerate() {
+            if should_cancel(cancellation, offset) {
+                return None;
+            }
+            if let Some(item) = evaluate(row, base + skip + offset, &mut ranker) {
+                matches.scored.push(item);
+                // Parallel chunks already have a bounded size.
+                if width.is_none() {
+                    matches.trim(score_limit);
                 }
-                Some(SearchScoredMatches { scored, omitted: 0 })
-            })
+            }
+        }
+        Some(matches)
+    };
+    let Some(width) = width else {
+        return collect(0, rows);
+    };
+    with_search_thread_pool(|| {
+        rows.par_chunks(width)
+            .enumerate()
+            .map(|(i, chunk)| collect(i * width, chunk))
             .try_reduce(SearchScoredMatches::default, |mut left, right| {
                 // A dense merge can append and partition many thousands
                 // of scored rows after the last periodic cancellation check.
@@ -130,6 +154,63 @@ fn collect_chunks<T: Sync>(
                 Some(left)
             })
     })
+}
+
+// Use the complete snapshot's chunk boundaries, even when the new tail
+// alone would be serial. Replay the start of a split chunk only to prime
+// the matcher. Exclude those rows before counting or retaining top scores.
+pub(super) fn collect_filelist_runs(
+    entries: &[impl EntryView + Sync],
+    compiled: &CompiledQuery,
+    ctx: SearchContext<'_>,
+    layout: &Layout,
+    score_limit: Option<usize>,
+    cancellation: &(dyn Fn() -> bool + Sync),
+) -> Option<SearchScoredMatches> {
+    collect_runs(
+        entries,
+        Some(layout),
+        compiled,
+        score_limit,
+        cancellation,
+        |entry, i, ranker| {
+            let index = i.saturating_sub(layout.leading);
+            let hit = evaluate_entry_candidate(entry, index, index, ctx, ranker);
+            if i < layout.leading {
+                None
+            } else {
+                hit
+            }
+        },
+    )
+}
+
+// Release the pool between batches so a background snapshot cannot
+// occupy it until completion. Reuse the same compiled query throughout.
+pub(super) const BACKGROUND_BATCH: usize = 32_768;
+
+pub(super) fn collect_background(
+    entries: &[impl EntryView + Sync],
+    compiled: &CompiledQuery,
+    ctx: SearchContext<'_>,
+    score_limit: Option<usize>,
+    cancellation: &(dyn Fn() -> bool + Sync),
+) -> Option<SearchScoredMatches> {
+    let mut matches = SearchScoredMatches::default();
+    for (i, chunk) in entries.chunks(BACKGROUND_BATCH).enumerate() {
+        if cancellation() {
+            return None;
+        }
+        let mut partial =
+            collect_entries_parallel(chunk, compiled, ctx, None, score_limit, cancellation)?;
+        let base = i * BACKGROUND_BATCH;
+        for item in &mut partial.scored {
+            item.index += base;
+            item.ordinal += base;
+        }
+        matches.append(partial, score_limit);
+    }
+    Some(matches)
 }
 
 pub(super) fn collect_parallel(

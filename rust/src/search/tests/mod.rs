@@ -1,3 +1,5 @@
+mod filelist;
+
 use super::*;
 use crate::ui_model::has_visible_match;
 use memory_stats::memory_stats;
@@ -327,7 +329,7 @@ fn tc_155_warm_prefix_ties_keep_original_order_across_limit() {
         SearchExecutionMode::Sequential,
         SearchExecutionMode::Parallel,
     ] {
-        let (matches, _) = try_collect_entry_matches_with_mode_cancellable(
+        let (matches, _) = try_collect_entry_matches_cancellable(
             "abcd",
             &entries,
             SearchCollectOptions {
@@ -338,6 +340,8 @@ fn tc_155_warm_prefix_ties_keep_original_order_across_limit() {
                 candidate_indices: Some(&[1, 0]),
                 mode,
             },
+            false,
+            None,
             None,
             &never_cancel,
         )
@@ -1894,7 +1898,7 @@ fn tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties() {
         SearchExecutionMode::Sequential,
         SearchExecutionMode::Parallel,
     ] {
-        let (matches, _) = try_collect_entry_matches_with_mode_cancellable(
+        let (matches, _) = try_collect_entry_matches_cancellable(
             "foo",
             &entries,
             SearchCollectOptions {
@@ -1905,6 +1909,8 @@ fn tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties() {
                 candidate_indices: Some(&indices),
                 mode,
             },
+            false,
+            None,
             Some(17),
             &never_cancel,
         )
@@ -1916,140 +1922,4 @@ fn tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties() {
         assert_eq!(ranked.len(), 17);
         assert!(ranked.iter().enumerate().all(|(i, row)| row.index == i));
     }
-}
-
-#[test]
-fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
-    let root = Path::new("root");
-    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
-    let search = |entries: &Arc<Vec<Entry>>, work: SearchWork<'_>| {
-        let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
-            entries,
-            "aaa",
-            root,
-            1,
-            false,
-            true,
-            true,
-            work,
-            SearchSortMode::Score,
-            SearchSortScope::ShownResults,
-            &never_cancel,
-            None,
-        ) else {
-            panic!("search failed")
-        };
-        result
-    };
-    for warm_bitmap in [false, true] {
-        let mut rows = vec![Entry::file(root.join("caaa"))];
-        rows.extend((1..cap).map(|i| Entry::file(root.join(format!("a-a-a-{i}")))));
-        if warm_bitmap {
-            // With eight threads aa-a and baaa straddle a chunk boundary.
-            rows.resize(20 * 1024 - 1, Entry::file(root.join("miss")));
-        }
-        // The last row of the prefix leaves a word-break bonus in Skim's
-        // compressed score matrix. The first row of the tail can observe it.
-        rows.push(Entry::file(root.join("aa-a")));
-        let entries = Arc::new(rows);
-        let mut page = FileListScorePage::default();
-        let mut cache = SearchPrefixCache::default();
-        let first = search(&entries, SearchWork::Capture(&mut cache, &mut page));
-        assert_eq!(first.total_match_count, cap + 1);
-        assert_eq!(page.kinds.len(), 1);
-        let prefix = page.prefix.as_ref().unwrap();
-        let unchanged = search(&entries, SearchWork::Resume(&mut cache, prefix));
-        assert_eq!(unchanged.results, first.results);
-        assert_eq!(unchanged.total_match_count, first.total_match_count);
-        assert_eq!(unchanged.evaluated_candidate_count, 0);
-        let mut rows = Arc::try_unwrap(entries).unwrap();
-        rows.push(Entry::file(root.join("baaa")));
-        if warm_bitmap {
-            rows.resize(50_000, Entry::file(root.join("miss")));
-        }
-        let entries = Arc::new(rows);
-        if warm_bitmap {
-            // A bitmap collapses the nonmatches into a single serial run.
-            assert!(cache
-                .bitmap_candidates(&entries, "aaa", &never_cancel)
-                .is_none());
-            let candidates = cache
-                .bitmap_candidates(&entries, "aaa", &never_cancel)
-                .unwrap();
-            assert_eq!(candidates.len(), cap + 2);
-        }
-        let completed = search(&entries, SearchWork::Resume(&mut cache, prefix));
-        let one_pass = search(&entries, SearchWork::Uncached);
-        assert_eq!(completed.results, one_pass.results);
-        assert_eq!(completed.evaluated_candidate_count, entries.len());
-        assert_eq!(completed.total_match_count, cap + 2);
-    }
-}
-
-#[test]
-fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
-    let root = Path::new("root");
-    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
-    let entries = Arc::new(vec![Entry::file(root.join("old.txt")); cap + 1]);
-    let capture = |term, regex, limit, sort| {
-        let mut page = FileListScorePage::default();
-        let mut cache = SearchPrefixCache::default();
-        let result = rank_search_results_cancellable_with_cache(
-            &entries,
-            term,
-            root,
-            limit,
-            regex,
-            true,
-            true,
-            SearchWork::Capture(&mut cache, &mut page),
-            sort,
-            SearchSortScope::AllMatches,
-            &never_cancel,
-            None,
-        );
-        let SearchRunOutcome::Completed(matches, None) = result else {
-            panic!("search failed")
-        };
-        assert_eq!(page.kinds.len(), matches.results.len());
-        page.prefix
-    };
-    let score = SearchSortMode::Score;
-    assert!(capture("txt", false, 1024, score).is_some());
-    assert!(capture("txt", false, 1025, score).is_none());
-    assert!(capture("txt", false, 17, SearchSortMode::NameAsc).is_none());
-    assert!(capture("txt", true, 17, score).is_none());
-    assert!(capture("ext:txt", false, 17, score).is_none());
-    assert!(capture("missing", false, 17, score).is_none());
-    let prefix = capture("txt", false, 17, score).unwrap();
-    assert_eq!(prefix.through, cap + 1);
-    assert_eq!(prefix.total, cap + 1);
-    assert_eq!(prefix.best.len(), 17);
-    let mut rows = Arc::try_unwrap(entries).unwrap();
-    rows.push(Entry::file(root.join("txt")));
-    rows.push(Entry::file(root.join("old.txt")));
-    let entries = Arc::new(rows);
-    let mut cache = SearchPrefixCache::default();
-    let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
-        &entries,
-        "txt",
-        root,
-        17,
-        false,
-        true,
-        true,
-        SearchWork::Resume(&mut cache, &prefix),
-        score,
-        SearchSortScope::AllMatches,
-        &never_cancel,
-        None,
-    ) else {
-        panic!("resume failed")
-    };
-    assert_eq!(result.total_match_count, cap + 3);
-    assert_eq!(result.evaluated_candidate_count, 2);
-    assert_eq!(result.results[0].0, root.join("txt"));
-    assert!(cache
-        .lookup_candidates(&entries, root, true, true, "txtX")
-        .is_none());
 }

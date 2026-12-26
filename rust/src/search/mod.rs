@@ -1,6 +1,7 @@
 mod cache;
 mod config;
 mod execute;
+mod filelist;
 mod match_eval;
 mod rank;
 
@@ -20,6 +21,7 @@ use execute::{
     collect_entries_parallel, collect_entries_sequential, collect_parallel, collect_sequential,
     CANCELLATION_CHECK_INTERVAL,
 };
+pub(crate) use filelist::{FileListScorePage, RankedPrefix};
 use match_eval::{compile_query, SearchContext};
 #[cfg(test)]
 pub(crate) use rank::filter_search_results;
@@ -225,63 +227,6 @@ pub fn rank_search_results_uncached(
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct FileListScorePage {
-    pub(crate) kinds: Vec<Option<crate::entry::EntryKind>>,
-    pub(crate) prefix: Option<Arc<RankedPrefix>>,
-}
-
-// A score page is sufficient to merge two disjoint, ordered sets. Keep
-// only the original row positions and scores, never the lent candidate Vec.
-#[derive(Debug)]
-pub(crate) struct RankedPrefix {
-    through: usize,
-    total: usize,
-    best: Box<[IndexedScore]>,
-}
-
-impl RankedPrefix {
-    fn supports(query: &str, use_regex: bool, sort_mode: SearchSortMode, limit: usize) -> bool {
-        // Kind-dependent queries can resolve differently on the next pass.
-        sort_mode == SearchSortMode::Score
-            && (1..=1024).contains(&limit)
-            && !use_regex
-            && !query.is_empty()
-            && query.chars().all(char::is_alphanumeric)
-    }
-
-    fn can_resume(&self, query: &str, len: usize, limit: usize) -> bool {
-        self.best.len() == limit
-            && (self.through == len
-                || (self.through < len && crate::query::can_split_skim_run(query)))
-    }
-
-    fn capture(through: usize, total: usize, ranked: Vec<IndexedScore>) -> Option<Arc<Self>> {
-        // Smaller sets still need complete membership for the prefix cache.
-        (total > SearchPrefixCache::MAX_MATCHED_INDICES).then(|| {
-            Arc::new(Self {
-                through,
-                total,
-                best: ranked.into_boxed_slice(),
-            })
-        })
-    }
-
-    fn merge(&self, tail: &mut SearchScoredMatches) {
-        for row in &mut tail.scored {
-            row.index += self.through;
-            row.ordinal += self.through;
-        }
-        tail.omitted += self.total - self.best.len();
-        tail.scored
-            .extend(self.best.iter().map(|row| SearchCandidateScore {
-                index: row.index,
-                ordinal: row.index,
-                score: row.score,
-            }));
-    }
-}
-
 pub(crate) enum SearchWork<'a> {
     Cached(&'a mut SearchPrefixCache),
     Capture(&'a mut SearchPrefixCache, &'a mut FileListScorePage),
@@ -310,7 +255,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     if cancellation() {
         return SearchRunOutcome::Canceled;
     }
-    let query_trimmed = query.trim().to_string();
+    let query = query.trim();
     let background = matches!(work, SearchWork::Background);
     let (mut prefix_cache, page, prefix) = match work {
         SearchWork::Cached(cache) => (Some(cache), None, None),
@@ -320,28 +265,32 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     };
     let resuming = prefix.is_some();
     let resumable = (page.is_some() || resuming)
-        && RankedPrefix::supports(&query_trimmed, use_regex, sort_mode, limit);
-    let prefix = prefix.filter(|p| resumable && p.can_resume(&query_trimmed, entries.len(), limit));
-    let start = prefix.map_or(0, |p| p.through);
-    // A rejected resume must score the same contiguous chunks as one pass.
-    // Even a correct membership bitmap can shift the matcher boundaries.
-    let cached_candidates = if use_regex || resuming {
+        && filelist::Scoring::supports(query, use_regex, sort_mode, limit);
+    let scoring = if resumable {
+        filelist::Scoring::new(query, entries.len(), limit, prefix)
+    } else {
+        filelist::Scoring::default()
+    };
+    // Even a correct membership bitmap can shift matcher boundaries.
+    let cached_candidates = if use_regex || resuming || scoring.layout.is_some() {
         None
     } else {
         prefix_cache.as_deref_mut().and_then(|cache| {
             cache
-                .lookup_candidates(entries, root, ignore_case, prefer_relative, &query_trimmed)
-                .or_else(|| cache.bitmap_candidates(entries, &query_trimmed, cancellation))
+                .lookup_candidates(entries, root, ignore_case, prefer_relative, query)
+                .or_else(|| cache.bitmap_candidates(entries, query, cancellation))
         })
     };
-    let evaluated_candidate_count = if query_trimmed.is_empty() {
+    let evaluated_candidate_count = if query.is_empty() {
         0
     } else {
         cached_candidates
             .as_ref()
-            .map_or(entries.len() - start, |candidates| candidates.len())
+            .map_or(scoring.evaluated(entries.len()), |candidates| {
+                candidates.len()
+            })
     };
-    let (mut scored_matches, extension_matches_empty) = if query_trimmed.is_empty() {
+    let (mut scored_matches, extension_matches_empty) = if query.is_empty() {
         let mut scored = Vec::with_capacity(entries.len());
         for (index, _) in entries.iter().enumerate() {
             if index.is_multiple_of(CANCELLATION_CHECK_INTERVAL) && cancellation() {
@@ -357,13 +306,17 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     } else {
         match try_collect_entry_matches_cancellable(
             query,
-            &entries[start..],
-            use_regex,
-            ignore_case,
-            Some(root),
-            prefer_relative,
-            cached_candidates.as_ref().map(|items| items.as_slice()),
+            &entries[scoring.start()..],
+            SearchCollectOptions {
+                use_regex,
+                ignore_case,
+                root: Some(root),
+                prefer_relative,
+                candidate_indices: cached_candidates.as_ref().map(|items| items.as_slice()),
+                mode: SearchExecutionMode::Auto,
+            },
             background,
+            scoring.layout.as_ref(),
             (!sort_scope.sorts_all_matches_before_limit(sort_mode)).then_some(limit),
             cancellation,
         ) {
@@ -377,7 +330,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     if cancellation() {
         return SearchRunOutcome::Canceled;
     }
-    if let Some(prefix) = prefix {
+    if let Some(prefix) = scoring.prefix {
         prefix.merge(&mut scored_matches);
     }
     let total_match_count = scored_matches.total();
@@ -385,7 +338,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
         // Regression guard: regex matches are not a safe candidate superset for a
         // later plain prefix extension. Keep both cache lookup and storage plain-only.
         if !use_regex
-            && SearchPrefixCache::is_cacheable_query(&query_trimmed)
+            && SearchPrefixCache::is_cacheable_query(query)
             && total_match_count <= SearchPrefixCache::MAX_MATCHED_INDICES
         {
             // A prefix supplies membership only. Its scores cannot break ties
@@ -400,7 +353,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
                 root,
                 ignore_case,
                 prefer_relative,
-                &query_trimmed,
+                query,
                 matched_indices,
             );
         }
@@ -444,7 +397,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
                 .filter_map(|score| entries.get(score.index).map(EntryView::kind)),
         );
         if resumable {
-            page.prefix = RankedPrefix::capture(entries.len(), total_match_count, ranked);
+            page.prefix = scoring.capture(entries.len(), total_match_count, ranked);
         }
     }
     if cancellation() {
@@ -637,72 +590,6 @@ fn compare_optional_sort_value<T: Ord>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_collect_entry_matches_cancellable(
-    query: &str,
-    entries: &[impl EntryView + Sync],
-    use_regex: bool,
-    ignore_case: bool,
-    root: Option<&Path>,
-    prefer_relative: bool,
-    candidate_indices: Option<&[usize]>,
-    background: bool,
-    score_limit: Option<usize>,
-    cancellation: &(dyn Fn() -> bool + Sync),
-) -> Result<Option<(SearchScoredMatches, bool)>, String> {
-    // A whole background snapshot submitted as one Rayon job can occupy
-    // the shared pool until completion. Release it between batches and
-    // compile the query only once.
-    const BATCH: usize = 32_768;
-    if background
-        && entries.len() > BATCH
-        && resolve_execution_mode(SearchExecutionMode::Auto, entries.len())
-            == SearchExecutionMode::Parallel
-    {
-        debug_assert!(candidate_indices.is_none());
-        let compiled = compile_query(query.trim(), use_regex, ignore_case)?;
-        let ctx = SearchContext {
-            root,
-            prefer_relative,
-        };
-        let mut matches = SearchScoredMatches::default();
-        for (i, chunk) in entries.chunks(BATCH).enumerate() {
-            if cancellation() {
-                return Ok(None);
-            }
-            let Some(mut partial) =
-                collect_entries_parallel(chunk, &compiled, ctx, None, score_limit, cancellation)
-            else {
-                return Ok(None);
-            };
-            let base = i * BATCH;
-            for item in &mut partial.scored {
-                item.index += base;
-                item.ordinal += base;
-            }
-            matches.append(partial, score_limit);
-        }
-        return Ok(Some((
-            matches,
-            use_regex && compiled.extension_can_match_empty(),
-        )));
-    }
-    try_collect_entry_matches_with_mode_cancellable(
-        query,
-        entries,
-        SearchCollectOptions {
-            use_regex,
-            ignore_case,
-            root,
-            prefer_relative,
-            candidate_indices,
-            mode: SearchExecutionMode::Auto,
-        },
-        score_limit,
-        cancellation,
-    )
-}
-
 pub(crate) fn try_collect_search_matches(
     query: &str,
     entries: &[&Path],
@@ -726,47 +613,55 @@ pub(crate) fn try_collect_search_matches(
     )
 }
 
-fn try_collect_entry_matches_with_mode_cancellable(
+fn try_collect_entry_matches_cancellable(
     query: &str,
     entries: &[impl EntryView + Sync],
     options: SearchCollectOptions<'_>,
+    background: bool,
+    layout: Option<&filelist::Layout>,
     score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(SearchScoredMatches, bool)>, String> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Ok(Some((SearchScoredMatches::default(), false)));
-    }
-
+    debug_assert!(!query.is_empty());
     let compiled = compile_query(query, options.use_regex, options.ignore_case)?;
     let ctx = SearchContext {
         root: options.root,
         prefer_relative: options.prefer_relative,
     };
-    let candidate_count = options
-        .candidate_indices
-        .map_or(entries.len(), |items| items.len());
-    let execution = resolve_execution_mode(options.mode, candidate_count);
-    Ok(match execution {
-        SearchExecutionMode::Sequential => collect_entries_sequential(
-            entries,
-            &compiled,
-            ctx,
-            options.candidate_indices,
-            score_limit,
-            cancellation,
-        ),
-        SearchExecutionMode::Parallel => collect_entries_parallel(
-            entries,
-            &compiled,
-            ctx,
-            options.candidate_indices,
-            score_limit,
-            cancellation,
-        ),
-        SearchExecutionMode::Auto => unreachable!(),
-    }
-    .map(|scores| {
+    let scores = if let Some(layout) = layout {
+        debug_assert!(options.candidate_indices.is_none() && !background && !options.use_regex);
+        execute::collect_filelist_runs(entries, &compiled, ctx, layout, score_limit, cancellation)
+    } else {
+        let candidate_count = options
+            .candidate_indices
+            .map_or(entries.len(), |items| items.len());
+        match resolve_execution_mode(options.mode, candidate_count) {
+            SearchExecutionMode::Parallel
+                if background && entries.len() > execute::BACKGROUND_BATCH =>
+            {
+                debug_assert!(options.candidate_indices.is_none());
+                execute::collect_background(entries, &compiled, ctx, score_limit, cancellation)
+            }
+            SearchExecutionMode::Parallel => collect_entries_parallel(
+                entries,
+                &compiled,
+                ctx,
+                options.candidate_indices,
+                score_limit,
+                cancellation,
+            ),
+            SearchExecutionMode::Sequential => collect_entries_sequential(
+                entries,
+                &compiled,
+                ctx,
+                options.candidate_indices,
+                score_limit,
+                cancellation,
+            ),
+            SearchExecutionMode::Auto => unreachable!(),
+        }
+    };
+    Ok(scores.map(|scores| {
         (
             scores,
             options.use_regex && compiled.extension_can_match_empty(),
