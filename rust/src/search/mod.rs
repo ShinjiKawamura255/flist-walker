@@ -29,6 +29,8 @@ use rank::{
     materialize_scored_entries, scored_indices_to_paths, sort_scored_matches, top_ranked_scores,
 };
 
+const SMALL_SCORE_LIMITS: std::ops::RangeInclusive<usize> = 1..=1_024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexedScore {
     pub index: usize,

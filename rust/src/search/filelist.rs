@@ -50,7 +50,7 @@ impl<'a> Scoring<'a> {
     pub fn supports(query: &str, use_regex: bool, sort_mode: SearchSortMode, limit: usize) -> bool {
         // Kind-dependent queries can resolve differently on the next pass.
         sort_mode == SearchSortMode::Score
-            && (1..=1024).contains(&limit)
+            && super::SMALL_SCORE_LIMITS.contains(&limit)
             && !use_regex
             && !query.is_empty()
             && query.chars().all(char::is_alphanumeric)
