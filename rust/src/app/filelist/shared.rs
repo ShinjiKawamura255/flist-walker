@@ -304,7 +304,8 @@ impl FlistWalkerApp {
         let IndexSource::FileList(path) = &s.source else {
             return None;
         };
-        if !self.shell.runtime.use_filelist
+        if crate::indexer::is_cache_list(path)
+            || !self.shell.runtime.use_filelist
             || s.root != self.shell.runtime.root
             || !self.shell.indexing.index_start_admitted(tab)
             || self.shell.indexing.lifecycle() != TabResourceLifecycle::Ready
@@ -623,7 +624,9 @@ impl FlistWalkerApp {
         let Some(tab) = self.current_tab_id() else {
             return;
         };
-        if self.current_filelist_dialog_kind().is_some() {
+        let dialog = self.current_filelist_dialog_kind();
+        let choose_output = dialog == Some(crate::app::FileListDialogKind::Output);
+        if dialog.is_some() && !choose_output {
             ui.label("If auto-update is already enabled, it stays on.");
         }
         let root = &self.shell.runtime.root;
@@ -641,6 +644,9 @@ impl FlistWalkerApp {
             state.create = enabled.then(|| (tab, root.clone()));
         }
         if enabled {
+            if choose_output {
+                ui.label("Cache only skips auto-update.");
+            }
             ui.label(
                 "Default: 1 h locally, 24 h on remote or unknown storage. Applies to this PC only.",
             );
@@ -676,7 +682,11 @@ impl FlistWalkerApp {
         ui.separator();
         ui.strong("Auto-update");
         let Some(owner) = self.shared_owner() else {
-            if self.filelist_source_selected() {
+            if self.shell.runtime.freshness.as_ref().is_some_and(|snapshot| {
+                matches!(&snapshot.source, IndexSource::FileList(path) if crate::indexer::is_cache_list(path))
+            }) {
+                ui.label("Auto-update requires FileList.txt. Use Create File List to include it.");
+            } else if self.filelist_source_selected() {
                 ui.label("Wait for indexing to finish or use Index... → Refresh Index.");
             } else {
                 self.shared_creation_toggle(ui);

@@ -433,7 +433,7 @@ fn confirm_pending_overwrite_starts_filelist_creation() {
         tab_id,
         root: root.clone(),
         prepared_request_id: 71,
-        existing_path: file_path,
+        existing_path: Some(file_path),
         ancestor_confirmation_needed: false,
     });
 
@@ -1165,6 +1165,9 @@ fn create_filelist_through_linked_gui_root_uses_the_completed_walker_snapshot() 
         app.poll_index_response();
         app.try_finish_active_index_after_pending_drain();
         app.poll_filelist_response();
+        if app.current_filelist_dialog_kind() == Some(FileListDialogKind::Output) {
+            app.confirm_pending_filelist_overwrite();
+        }
         if app
             .shell
             .features
@@ -1224,6 +1227,9 @@ fn create_filelist_reuses_complete_walker_without_index_request() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while app.shell.features.filelist.workflow.in_progress {
         app.poll_filelist_response();
+        if app.current_filelist_dialog_kind() == Some(FileListDialogKind::Output) {
+            app.confirm_pending_filelist_overwrite();
+        }
         if app
             .shell
             .features
@@ -1577,6 +1583,179 @@ fn tc_165_creation_only_failure_restores_ready_and_keeps_pending_search() {
         ),
         (TabResourceLifecycle::Ready, Some(77))
     );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_052_filelist_output_waits_for_choice_and_escape_discards_plan() {
+    let (mut app, root) = settled_walker_for_creation("filelist-output-cancel");
+    app.create_filelist();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.features.filelist.workflow.in_progress {
+        app.poll_filelist_response();
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        thread::yield_now();
+    }
+    assert!(
+        app.can_cancel_create_filelist(),
+        "{}",
+        app.shell.runtime.notice
+    );
+    let ctx = egui::Context::default();
+    let mut frame = || {
+        ctx.run_ui(Default::default(), |ui| {
+            crate::app::render_dialogs::render_filelist_dialogs(&mut app, ui.ctx());
+        })
+    };
+    frame();
+    let output = frame();
+    for label in ["Include FileList.txt", "Cache only", "Cancel"] {
+        assert!(
+            output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text() == label
+            )),
+            "missing {label}"
+        );
+    }
+    run_shortcuts_frame(
+        &mut app,
+        false,
+        vec![crate::app::tests::support::key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )],
+    );
+    assert!(!app.can_cancel_create_filelist());
+    assert!(!root.join("FileList.txt").exists());
+    assert!(!root.join("FileList.cache").exists());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_052_filelist_output_cache_only_reloads_saved_rows() {
+    let (mut app, root) = settled_walker_for_creation("filelist-output-cache");
+    app.create_filelist();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.shell.features.filelist.workflow.in_progress {
+        app.poll_filelist_response();
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        thread::yield_now();
+    }
+    assert_eq!(
+        app.current_filelist_dialog_kind(),
+        Some(FileListDialogKind::Output)
+    );
+    assert!(!root.join("FileList.txt").exists());
+    // A late change distinguishes a reload of the saved list from a fresh walk.
+    fs::write(root.join("alpha-late.txt"), "a").unwrap();
+    for key in [egui::Key::ArrowRight, egui::Key::Enter] {
+        run_shortcuts_frame(
+            &mut app,
+            false,
+            vec![crate::app::tests::support::key_event(
+                key,
+                egui::Modifiers::NONE,
+            )],
+        );
+    }
+    assert!(app.shell.features.filelist.workflow.in_progress);
+    while app.shell.features.filelist.workflow.in_progress
+        || app.shell.indexing.in_progress
+        || app.shell.indexing.pending_finish.is_some()
+        || app.shell.indexing.pending_request_id.is_some()
+    {
+        app.poll_filelist_response();
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_search_response();
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        thread::yield_now();
+    }
+    let path = root.join("FileList.cache");
+    assert!(path.is_file(), "{}", app.shell.runtime.notice);
+    assert!(!root.join("FileList.txt").exists());
+    assert!(app.shell.runtime.use_filelist);
+    assert_eq!(
+        app.shell.runtime.freshness.as_ref().unwrap().source,
+        IndexSource::FileList(path)
+    );
+    assert_eq!(app.shell.runtime.all_entries.len(), 3);
+    assert!(
+        app.shell.runtime.notice.contains("3 entries"),
+        "{}",
+        app.shell.runtime.notice
+    );
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_052_filelist_output_cache_only_skips_auto_update_and_parent_references() {
+    let root = test_root("filelist-output-replace");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let (tx, rx) = mpsc::channel();
+    app.shell.worker_bus.filelist.tx = tx;
+    let tab = app.current_tab_id().unwrap();
+    app.complete_filelist_preflight(
+        tab,
+        root.clone(),
+        31,
+        Some(root.join("FileList.cache")),
+        true,
+    );
+    let ctx = egui::Context::default();
+    let mut frame = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                crate::app::render_dialogs::render_filelist_dialogs(&mut app, ui.ctx());
+                app.dispatch_render_commands(ui.ctx());
+            },
+        )
+    };
+    frame(vec![]);
+    let label = |out: &egui::FullOutput, text: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"))
+    };
+    let click = |pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    };
+    let output = frame(vec![]);
+    label(&output, "Cache only replaces the existing FileList.cache.");
+    label(
+        &output,
+        "FileList.txt takes priority if created. The existing cache is kept.",
+    );
+    frame(click(label(&output, "Enable auto-update on creation")));
+    frame(vec![]);
+    let output = frame(vec![]);
+    label(&output, "Cache only skips auto-update.");
+    frame(click(label(&output, "Cache only")));
+    let request = rx.try_recv().expect("cache-only request");
+    assert_eq!(request.phase, FileListRequestPhase::WriteCache);
+    assert_eq!(request.prepared_request_id, Some(31));
+    assert!(!request.propagate_to_ancestors && !request.managed);
+    assert!(!app.shell.features.filelist.shared.take_creation(tab, &root));
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

@@ -233,6 +233,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
         root: root.clone(),
         tab_accent: Some(TabAccentColor::Emerald),
         protected: false,
+        custom_title: None,
         use_filelist: false,
         require_filelist: false,
         preset_filelist_kind: false,

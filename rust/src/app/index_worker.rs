@@ -52,6 +52,7 @@ pub(crate) mod process;
 mod root_projection;
 
 trait IndexResponseSink {
+    fn record_filelist_cache_hit(&self) {}
     fn try_flat_cache(
         &self,
         _cache: &crate::indexer::CachedFileList,
@@ -232,6 +233,9 @@ fn resolve_ignore_dirs(
 }
 
 impl IndexResponseSink for MailboxResponseSink {
+    fn record_filelist_cache_hit(&self) {
+        self.mailbox.record_filelist_cache_hit();
+    }
     fn record_walked_root(
         &self,
         root: crate::indexer::WalkedRoot,
@@ -768,7 +772,11 @@ fn stream_filelist_index(
         return Err("index receiver closed".to_string());
     }
 
+    let initial_cache_hit = selection.from_cache;
     if !has_nested_filelist_candidate {
+        if initial_cache_hit {
+            sink.record_filelist_cache_hit();
+        }
         return Ok(source);
     }
 
@@ -792,6 +800,16 @@ fn stream_filelist_index(
         )
         .map_err(|err| err.to_string())?;
 
+    // A late child reference can force a second root read. Its provenance
+    // replaces the initial one only when those rows replace the first stream.
+    let cache_hit = if replaced {
+        selection.from_cache
+    } else {
+        initial_cache_hit
+    };
+    if cache_hit {
+        sink.record_filelist_cache_hit();
+    }
     if replaced {
         let mut entries = final_entries.into_iter();
         let first_batch = entries

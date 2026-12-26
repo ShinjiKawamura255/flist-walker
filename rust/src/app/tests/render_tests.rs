@@ -907,7 +907,7 @@ fn dispatch_render_commands_consumes_filelist_dialog_queue() {
         tab_id,
         root: root.clone(),
         prepared_request_id: 91,
-        existing_path: root.join("FileList.txt"),
+        existing_path: Some(root.join("FileList.txt")),
         ancestor_confirmation_needed: false,
     });
     let ctx = egui::Context::default();
@@ -1936,7 +1936,7 @@ fn gui_surface_snapshot_for_dialog_state_is_stable() {
         tab_id,
         root: root.clone(),
         prepared_request_id: 92,
-        existing_path: root.join("FileList.txt"),
+        existing_path: Some(root.join("FileList.txt")),
         ancestor_confirmation_needed: false,
     });
     app.shell.features.update.state.prompt = Some(UpdatePromptState {
@@ -2062,7 +2062,7 @@ fn render_panels_and_dialogs_execute_in_headless_frame() {
         tab_id,
         root: root.clone(),
         prepared_request_id: 93,
-        existing_path: root.join("FileList.txt"),
+        existing_path: Some(root.join("FileList.txt")),
         ancestor_confirmation_needed: false,
     });
     app.shell

@@ -4,6 +4,44 @@
 use super::*;
 
 impl Cache {
+    fn read_all_rows(&mut self, cancel: &impl Fn() -> bool) -> Option<(Hit, Vec<Frame>)> {
+        let mode = ReadMode::Rows(None);
+        let (mut hit, blocks, payload) = self.parse(self.logical_size, mode, cancel)?;
+        read_frames(&mut self.file, &blocks, payload, &mut hit, mode, cancel)?;
+        Some((hit, blocks))
+    }
+
+    // Only an explicitly standalone directory is bound to FileList.cache
+    // itself. A detached accelerator is bound to its original text filename.
+    pub(in crate::indexer::filelist_cache) fn lookup_standalone(
+        list: &Path,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Hit> {
+        use crate::indexer::filelist_writer::file_metadata_fingerprint;
+        let file = shared::open_paths(list, None)?;
+        let before = file_metadata_fingerprint(list, &file.metadata().ok()?).ok()?;
+        let mut cache = Self::read_directory(
+            file,
+            shared::key(list)?,
+            None,
+            Some(list.with_file_name(shared::HEATMAP)),
+            cancel,
+        )?;
+        let Stamp::Content(expected) = cache.stamp else {
+            return None;
+        };
+        // No text fallback or shared update policy. Verify every row before
+        // offering the snapshot, even for a one-shot filtered query.
+        if !cache.prefix.is_empty() {
+            return None;
+        }
+        let (hit, blocks) = cache.read_all_rows(cancel)?;
+        cache.check_rows(list, &hit, &blocks, expected, cancel)?;
+        let after = list.symlink_metadata().ok()?;
+        (!cancel() && after.is_file() && file_metadata_fingerprint(list, &after).ok()? == before)
+            .then_some(hit)
+    }
+
     pub(in crate::indexer::filelist_cache) fn lookup_shared(
         mut self,
         list: &Path,
@@ -48,15 +86,7 @@ impl Cache {
         // verified by the same read; generation-only slots remain unusable.
         let identity_only = matches!(before, version::Observation::Identity(_));
         let fallback = identity_only.then_some(text);
-        let (mut hit, blocks, payload) = self.parse(size, ReadMode::Rows(None), cancel)?;
-        read_frames(
-            &mut self.file,
-            &blocks,
-            payload,
-            &mut hit,
-            ReadMode::Rows(None),
-            cancel,
-        )?;
+        let (hit, blocks) = self.read_all_rows(cancel)?;
         if let Some(text) = fallback {
             if hit.kinds.iter().all(|&kind| kind == 0) {
                 if let Some(cache) =

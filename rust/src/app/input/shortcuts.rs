@@ -26,7 +26,9 @@ impl FlistWalkerApp {
         use egui::{Event, Key};
         let emacs = self.shell.runtime.emacs_keybindings_enabled;
         let update_choice = self.update_choice_visible();
+        let renaming = self.shell.ui.tab_rename.is_some();
         let mut reserved = update_choice
+            || renaming
             || self.shell.features.presets.picker.open
             || egui::Popup::is_any_open(ctx)
             || self.query_composing(ctx)
@@ -63,7 +65,7 @@ impl FlistWalkerApp {
                         if reserved
                             && (*key == Key::Enter
                                 || (emacs && modifiers.ctrl && matches!(key, Key::J | Key::M))
-                                || (update_choice
+                                || ((update_choice || renaming)
                                     && (*key == Key::Escape
                                         || (emacs && modifiers.ctrl && *key == Key::G))))
                         {
@@ -114,6 +116,10 @@ impl FlistWalkerApp {
             return;
         }
         if self.handle_filelist_dialog_shortcuts(ctx) {
+            return;
+        }
+        if self.shell.ui.tab_rename.is_some() {
+            // The rename editor needs the original text and IME events.
             return;
         }
         if self.shell.ui.help_open && self.handle_help_dialog_shortcuts(ctx) {

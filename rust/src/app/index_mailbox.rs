@@ -304,29 +304,28 @@ impl IndexResponseMailbox {
         self.update_perf(|p| p.nested_input_reused = Some(reused));
     }
 
+    // Keep the selected list in the requested lexical root namespace even
+    // when discovery used a resolved alias. This projection performs no I/O.
+    fn project_filelist_source(root: &std::path::Path, source: &mut crate::indexer::IndexSource) {
+        if let crate::indexer::IndexSource::FileList(path) = source {
+            if let Some(name) = path.file_name().filter(|_| {
+                crate::indexer::hierarchy_name_supported(path)
+                    || crate::indexer::is_cache_list(path)
+            }) {
+                *path = root.join(name);
+            }
+        }
+    }
+
     // Called only by the index worker. Filesystem probes occur outside the mutex.
     pub(super) fn record_snapshot_started(
         &self,
         request_id: u64,
         root: std::path::PathBuf,
-        source: crate::indexer::IndexSource,
+        mut source: crate::indexer::IndexSource,
     ) {
         use super::freshness::{observe_file, FileObservation, SnapshotFreshness};
-        // Discovery resolves the root before selecting its root-only FileList.
-        // Keep snapshot/check identity in the requested lexical root namespace
-        // (e.g. /var vs /private/var on macOS), without resolving paths on UI.
-        let source = match source {
-            crate::indexer::IndexSource::FileList(path) => {
-                match path
-                    .file_name()
-                    .filter(|name| *name == "FileList.txt" || *name == "filelist.txt")
-                {
-                    Some(name) => crate::indexer::IndexSource::FileList(root.join(name)),
-                    None => crate::indexer::IndexSource::FileList(path),
-                }
-            }
-            other => other,
-        };
+        Self::project_filelist_source(&root, &mut source);
         let baseline = match &source {
             crate::indexer::IndexSource::FileList(path) => observe_file(path),
             _ => FileObservation::Unavailable,
@@ -337,6 +336,14 @@ impl IndexResponseMailbox {
         self.update_perf(|p| p.started_root = Some(snapshot.root.clone()));
         if let Ok(mut state) = self.state.lock() {
             state.snapshot = Some(snapshot);
+        }
+    }
+
+    pub(super) fn record_filelist_cache_hit(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(snapshot) = &mut state.snapshot {
+                snapshot.filelist_from_cache = true;
+            }
         }
     }
 
@@ -356,16 +363,7 @@ impl IndexResponseMailbox {
 
     // Only child-acquired scalar metadata crosses this boundary; no filesystem I/O.
     pub(super) fn set_snapshot(&self, mut snapshot: super::freshness::SnapshotFreshness) {
-        // Keep the loaded root FileList in the user's lexical namespace even
-        // when discovery resolved an alias; this is a lexical projection only.
-        if let crate::indexer::IndexSource::FileList(path) = &snapshot.source {
-            if let Some(name) = path
-                .file_name()
-                .filter(|name| *name == "FileList.txt" || *name == "filelist.txt")
-            {
-                snapshot.source = crate::indexer::IndexSource::FileList(snapshot.root.join(name));
-            }
-        }
+        Self::project_filelist_source(&snapshot.root, &mut snapshot.source);
         if let Ok(mut state) = self.state.lock() {
             state.snapshot = Some(snapshot);
         }

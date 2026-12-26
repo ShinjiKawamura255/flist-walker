@@ -72,7 +72,7 @@ fn root_change_cancels_pending_filelist_overwrite_confirmation() {
         tab_id,
         root: root_old.clone(),
         prepared_request_id: 81,
-        existing_path: root_old.join("FileList.txt"),
+        existing_path: Some(root_old.join("FileList.txt")),
         ancestor_confirmation_needed: false,
     });
 
@@ -203,6 +203,11 @@ fn filelist_preflight_response_requests_confirmation_before_ancestor_propagation
         })
         .expect("send preflight response");
     app.poll_filelist_response();
+    assert_eq!(
+        app.current_filelist_dialog_kind(),
+        Some(FileListDialogKind::Output)
+    );
+    app.confirm_pending_filelist_overwrite();
 
     assert!(
         app.shell.runtime.notice.contains("ancestor")
@@ -309,6 +314,11 @@ fn create_filelist_skips_ancestor_confirmation_when_child_reference_is_already_p
         })
         .expect("send preflight response");
     app.poll_filelist_response();
+    assert_eq!(
+        app.current_filelist_dialog_kind(),
+        Some(FileListDialogKind::Output)
+    );
+    app.confirm_pending_filelist_overwrite();
 
     assert!(app
         .shell

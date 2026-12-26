@@ -102,6 +102,7 @@ impl FlistWalkerApp {
             || egui::Popup::is_any_open(ctx)
             || self.shell.runtime.query_state.is_history_search_active()
             || self.shell.ui.selection_inspector.is_some()
+            || self.shell.ui.tab_rename.is_some()
             || self.shell.ui.help_open
             || self.settings_dialog.is_open()
             || self.shell.features.presets.picker.open

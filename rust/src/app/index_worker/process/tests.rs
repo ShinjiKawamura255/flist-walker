@@ -373,6 +373,7 @@ fn tc_235_real_supervisor_recovers_stalls_crashes_partial_frames_and_backpressur
             source: Source::Walker,
         },
         Event::Snapshot {
+            filelist_from_cache: false,
             warnings: Vec::new(),
             walked_root: None,
             reusable_walker: false,
@@ -798,6 +799,7 @@ fn walker_reuse_requires_an_untruncated_full_request_across_ipc() {
             sink.mailbox.try_recv().unwrap();
         }
         let result = send(Event::Snapshot {
+            filelist_from_cache: false,
             warnings: Vec::new(),
             reusable_walker: true,
             walked_root: Some((
@@ -860,6 +862,7 @@ fn tc_165_partial_ipc_only_accepts_scoped_creation_warnings() {
         let result = send(
             1,
             Event::Snapshot {
+                filelist_from_cache: false,
                 warnings: vec![crate::indexer::auto::Warning {
                     path: path.into(),
                     reason: "access denied".into(),
@@ -936,6 +939,7 @@ fn tc_165_warning_frames_are_complete_bounded_and_final() {
             continue;
         }
         let snapshot = || Event::Snapshot {
+            filelist_from_cache: false,
             warnings: vec![],
             reusable_walker: false,
             walked_root: Some((
@@ -1975,5 +1979,56 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
         }
         assert!(!sink.mailbox.has_payload());
         assert!(!sink.mailbox.assembling());
+    }
+}
+
+#[test]
+fn tc_235_cache_hit_snapshot_keeps_the_monitored_source() {
+    let mut req = request(1);
+    req.use_filelist = true;
+    let file = IndexSource::FileList(req.root.join("FileList.txt"));
+    for selected in [file, IndexSource::Walker] {
+        let sink = sink(&req, Arc::new(AtomicBool::new(false)));
+        let mut protocol = Protocol::new();
+        let mut send = |sequence, event| {
+            let frame = Frame {
+                shared_root: None,
+                version: 1,
+                request_id: req.request_id,
+                tab_id: req.tab_id,
+                sequence,
+                event,
+            };
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            protocol.accept(serde_json::from_slice(&bytes).unwrap(), &req, &sink)
+        };
+        let source = Source::encode(&selected).unwrap();
+        send(
+            0,
+            Event::Started {
+                source: source.clone(),
+            },
+        )
+        .unwrap();
+        let result = send(
+            1,
+            Event::Snapshot {
+                filelist_from_cache: true,
+                warnings: Vec::new(),
+                reusable_walker: false,
+                walked_root: None,
+                source,
+                baseline: FileObservation::Unavailable,
+                current: FileObservation::Unavailable,
+            },
+        );
+        if selected == IndexSource::Walker {
+            assert!(result.is_err());
+        } else {
+            result.unwrap();
+            let snapshot = sink.mailbox.snapshot().unwrap();
+            assert!(snapshot.filelist_from_cache);
+            assert_eq!(snapshot.source, selected);
+        }
     }
 }

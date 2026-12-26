@@ -44,11 +44,21 @@ pub(in crate::app) fn use_walker_command(
     }
 }
 
+pub(in crate::app) fn output_lines(has_cache: bool) -> Vec<String> {
+    let mut lines = vec!["Also create FileList.txt?".into()];
+    if has_cache {
+        lines.push("Cache only replaces the existing FileList.cache.".into());
+        lines.push("FileList.txt takes priority if created. The existing cache is kept.".into());
+    }
+    lines.push("Auto-update and parent list references require FileList.txt.".into());
+    lines
+}
+
 pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
     let mut overwrite = false;
     let mut cancel_overwrite = false;
     let current_tab_id = app.current_tab_id().unwrap_or_default();
-    if let Some((existing_path, prepared_id)) = app
+    if let Some((existing_path, prepared_id, kind)) = app
         .shell
         .features
         .filelist
@@ -56,9 +66,46 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
         .pending_confirmation
         .as_ref()
         .filter(|pending| pending.tab_id == current_tab_id)
-        .map(|pending| (pending.existing_path.clone(), pending.prepared_request_id))
+        .map(|pending| {
+            (
+                pending.existing_path.clone(),
+                pending.prepared_request_id,
+                pending.dialog_kind(),
+            )
+        })
     {
-        app.sync_filelist_dialog_selection(FileListDialogKind::Overwrite);
+        app.sync_filelist_dialog_selection(kind);
+        if kind == FileListDialogKind::Output {
+            egui::Window::new("Create File List")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    use crate::app::render::{
+                        RenderCommand, RenderFileListDialogCommand as Action,
+                    };
+                    for line in output_lines(existing_path.is_some()) {
+                        ui.label(line);
+                    }
+                    app.shared_creation_toggle(ui);
+                    super::right_actions(ui, |ui| {
+                        let selected = app.shell.features.filelist.workflow.active_dialog_button;
+                        for (index, label, action) in [
+                            (2, "Cancel", Action::CancelOverwrite),
+                            (1, "Cache only", Action::ConfirmCacheOnly),
+                            (0, "Include FileList.txt", Action::ConfirmOverwrite),
+                        ] {
+                            if app.dialog_button(ui, label, selected == index).clicked() {
+                                app.queue_render_command(RenderCommand::FileListDialog(action));
+                            }
+                        }
+                    });
+                });
+            return;
+        }
+        let Some(existing_path) = existing_path else {
+            return;
+        };
         egui::Window::new("Overwrite FileList?")
             .collapsible(false)
             .resizable(false)

@@ -805,13 +805,21 @@ impl StatefulHarness {
                 }
             }
             (
-                FileListRequestPhase::Write | FileListRequestPhase::WriteFull,
+                FileListRequestPhase::Write
+                | FileListRequestPhase::WriteFull
+                | FileListRequestPhase::WriteCache,
                 TerminalOutcome::Finished,
             ) => FileListResponse::Finished {
                 warning: String::new(),
                 cache_skip: None,
                 request_id: request.request_id,
-                path: request.root.join("FileList.txt"),
+                path: request
+                    .root
+                    .join(if request.phase == FileListRequestPhase::WriteCache {
+                        "FileList.cache"
+                    } else {
+                        "FileList.txt"
+                    }),
                 root: request.root,
                 count: 1,
             },
@@ -830,6 +838,9 @@ impl StatefulHarness {
             .send(response)
             .expect("send filelist response");
         self.app.poll_filelist_response();
+        if self.app.current_filelist_dialog_kind() == Some(crate::app::FileListDialogKind::Output) {
+            self.app.confirm_pending_filelist_overwrite();
+        }
     }
 
     fn deliver_stale_index(&mut self) {

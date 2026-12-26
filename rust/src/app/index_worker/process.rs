@@ -474,6 +474,7 @@ struct ChildSink {
     utf8_entries: bool,
     prefix_entries: bool,
     report_cache_capacity: bool,
+    filelist_from_cache: std::cell::Cell<bool>,
     walked_root: OnceLock<(crate::indexer::WalkedRoot, bool)>,
     writer: Mutex<ChildWriter<std::io::Stdout>>,
 }
@@ -538,6 +539,7 @@ impl ChildSink {
             }
         }
         self.emit(Event::Snapshot {
+            filelist_from_cache: self.filelist_from_cache.get(),
             warnings,
             reusable_walker: self
                 .walked_root
@@ -568,6 +570,9 @@ impl ChildSink {
     }
 }
 impl IndexResponseSink for ChildSink {
+    fn record_filelist_cache_hit(&self) {
+        self.filelist_from_cache.set(true);
+    }
     fn try_flat_cache(
         &self,
         cache: &crate::indexer::CachedFileList,
@@ -684,6 +689,7 @@ pub(crate) fn run_internal_if_requested() -> anyhow::Result<bool> {
         utf8_entries,
         prefix_entries,
         report_cache_capacity,
+        filelist_from_cache: Default::default(),
         walked_root: OnceLock::new(),
         writer: Mutex::new(ChildWriter::new(
             std::io::stdout(),

@@ -86,6 +86,21 @@ pub(super) fn open_paths(list: &Path, local_digest: Option<&[u8]>) -> Option<fs:
     Some(file)
 }
 
+// The source name is part of the checksummed directory. An accelerator
+// left behind after removing its text source must never become a listing.
+pub(in crate::indexer) fn standalone(path: &Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    if path.file_name().is_none_or(|name| name != CACHE) {
+        return false;
+    }
+    open(path, PATHS).is_some_and(|mut file| {
+        let mut source = [0; 32];
+        file.seek(SeekFrom::Start(16)).is_ok()
+            && file.read_exact(&mut source).is_ok()
+            && Some(source) == key(path)
+    })
+}
+
 pub(in crate::indexer) fn generated(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
@@ -137,6 +152,10 @@ pub(super) fn save(
     let cache = root.join(CACHE);
     let maps = root.join(HEATMAP);
     let prev_cache = existing(&cache, PATHS)?;
+    if prev_cache.is_some() && standalone(&cache) {
+        // Publishing a disposable accelerator grants no overwrite consent.
+        return None;
+    }
     let prev_maps = existing(&maps, MAPS)?;
     let put = |path: &Path,
                magic: &[u8; 8],
@@ -172,14 +191,7 @@ pub(super) fn save(
         )
         .ok()
     };
-    let head = bytes.len() - 32;
-    bytes[..8].copy_from_slice(PATHS);
-    bytes[16..48].copy_from_slice(&key(list)?);
-    bytes[48..80].copy_from_slice(&digest);
-    let tag = checksum(&bytes[..head], cancel)?;
-    bytes[head..].copy_from_slice(&tag);
-    let mut header = MAPS.to_vec();
-    codec::put(&mut header, image.ascii.len() + image.japanese.len());
+    let header = portable_headers(list, digest, image, bytes, cancel)?;
     put(
         &maps,
         MAPS,
@@ -188,6 +200,124 @@ pub(super) fn save(
         &[&image.ascii, &image.japanese],
     )?;
     put(&cache, PATHS, prev_cache, bytes, &[&image.frames])
+}
+
+fn portable_headers(
+    list: &Path,
+    digest: [u8; 32],
+    image: &Image,
+    bytes: &mut [u8],
+    cancel: &impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let head = bytes.len() - 32;
+    bytes[..8].copy_from_slice(PATHS);
+    bytes[16..48].copy_from_slice(&key(list)?);
+    bytes[48..80].copy_from_slice(&digest);
+    let tag = checksum(&bytes[..head], cancel)?;
+    bytes[head..].copy_from_slice(&tag);
+    let mut header = MAPS.to_vec();
+    codec::put(&mut header, image.ascii.len() + image.japanese.len());
+    Some(header)
+}
+
+// The two destinations share staged frames. The normal write transaction
+// owns replacement, cancellation, and restoration of both prior files.
+#[derive(Clone, Debug)]
+pub(in crate::indexer) struct StandalonePart {
+    pub(in crate::indexer) name: &'static str,
+    header: Vec<u8>,
+    data: std::sync::Arc<Generated>,
+}
+
+impl StandalonePart {
+    fn sections(&self) -> impl Iterator<Item = &Spool> {
+        let image = &self.data.image;
+        if self.name == CACHE {
+            [Some(&image.frames), None]
+        } else {
+            [Some(&image.ascii), Some(&image.japanese)]
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    pub(in crate::indexer) fn write(
+        &self,
+        file: &mut fs::File,
+        cancel: &impl Fn() -> bool,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(&self.header)?;
+        for part in self.sections() {
+            part.copy(file, cancel)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::indexer) fn matches(&self, path: &Path) -> std::io::Result<bool> {
+        let mut file = fs::File::open(path)?;
+        let mut header = vec![0; self.header.len()];
+        file.read_exact(&mut header)?;
+        if header != self.header {
+            return Ok(false);
+        }
+        for part in self.sections() {
+            if !part.matches_prefix(&mut file)? {
+                return Ok(false);
+            }
+        }
+        Ok(file.read(&mut [0])? == 0)
+    }
+}
+
+pub(in crate::indexer) fn standalone_parts(
+    path: &Path,
+    generated: Option<&std::sync::Arc<Generated>>,
+    text: &[u8],
+    kinds: &[u8],
+    cancel: &impl Fn() -> bool,
+) -> anyhow::Result<[StandalonePart; 2]> {
+    use anyhow::{ensure, Context};
+    let data = if let Some(generated) = generated {
+        generated.clone()
+    } else {
+        // Small lists normally skip acceleration. Here this is the only copy.
+        ensure!(
+            text.len() <= MAX && kinds.len() <= MAX_ROWS,
+            "Cache limit exceeded. Choose FileList.txt instead."
+        );
+        let image = encoder::build_with_kinds(path, [0; 32], text, cancel, None, kinds).map_err(
+            |reason| {
+                anyhow::anyhow!(
+                    "Cannot encode FileList.cache ({reason:?}). Choose FileList.txt instead."
+                )
+            },
+        )?;
+        std::sync::Arc::new(Generated {
+            image,
+            size: text.len(),
+            digest: checksum(text, cancel).context("Canceled")?,
+            needs_filter: false,
+        })
+    };
+    let mut header = data
+        .image
+        .header([0; 32], Stamp::Content(data.digest), cancel)
+        .context("Canceled")?;
+    let maps = portable_headers(path, data.digest, &data.image, &mut header, cancel)
+        .context("Canceled")?;
+    Ok([
+        StandalonePart {
+            name: HEATMAP,
+            header: maps,
+            data: data.clone(),
+        },
+        StandalonePart {
+            name: CACHE,
+            header,
+            data,
+        },
+    ])
 }
 
 // A peer has a different path, device ID and possibly a different change

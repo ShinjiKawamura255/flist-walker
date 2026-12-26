@@ -86,6 +86,8 @@ pub(crate) struct SavedTabState {
     pub(crate) tab_accent: Option<TabAccentColor>,
     #[serde(default)]
     pub(crate) protected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) custom_title: Option<String>,
 }
 
 fn default_ignore_case() -> bool {

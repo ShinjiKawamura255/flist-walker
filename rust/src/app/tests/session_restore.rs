@@ -24,6 +24,7 @@ fn sanitize_saved_tabs_keeps_missing_roots_lazy_and_clamps_active_tab() {
             query_history: Vec::new(),
             tab_accent: Some(TabAccentColor::Teal),
             protected: false,
+            custom_title: None,
         },
         SavedTabState {
             root: missing_root.to_string_lossy().to_string(),
@@ -38,6 +39,7 @@ fn sanitize_saved_tabs_keeps_missing_roots_lazy_and_clamps_active_tab() {
             query_history: Vec::new(),
             tab_accent: Some(TabAccentColor::Amber),
             protected: false,
+            custom_title: None,
         },
     ];
 
@@ -304,6 +306,7 @@ fn choose_startup_root_prefers_restored_tab_over_last_root() {
         query_history: Vec::new(),
         tab_accent: Some(TabAccentColor::Emerald),
         protected: false,
+        custom_title: None,
     }];
 
     let chosen = FlistWalkerApp::choose_startup_root(
@@ -344,6 +347,7 @@ fn initialize_tabs_from_saved_restores_active_tab_and_defers_background_refresh(
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Azure),
                 protected: false,
+                custom_title: None,
             },
             SavedTabState {
                 root: root_b.to_string_lossy().to_string(),
@@ -358,6 +362,7 @@ fn initialize_tabs_from_saved_restores_active_tab_and_defers_background_refresh(
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Crimson),
                 protected: false,
+                custom_title: None,
             },
         ],
         1,
@@ -416,6 +421,7 @@ fn initialize_tabs_from_saved_keeps_current_row_empty_until_results_exist_regres
             query_history: Vec::new(),
             tab_accent: None,
             protected: false,
+            custom_title: None,
         }],
         0,
     );
@@ -450,6 +456,7 @@ fn switching_to_restored_background_tab_triggers_lazy_refresh() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Olive),
                 protected: false,
+                custom_title: None,
             },
             SavedTabState {
                 root: root_b.to_string_lossy().to_string(),
@@ -464,6 +471,7 @@ fn switching_to_restored_background_tab_triggers_lazy_refresh() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Indigo),
                 protected: false,
+                custom_title: None,
             },
         ],
         1,
@@ -515,6 +523,7 @@ fn restored_tab_lazy_refresh_starts_for_query_and_source_matrix() {
                     query_history: Vec::new(),
                     tab_accent: None,
                     protected: false,
+                    custom_title: None,
                 },
                 SavedTabState {
                     root: root_b.to_string_lossy().to_string(),
@@ -529,6 +538,7 @@ fn restored_tab_lazy_refresh_starts_for_query_and_source_matrix() {
                     query_history: Vec::new(),
                     tab_accent: None,
                     protected: false,
+                    custom_title: None,
                 },
             ],
             1,
@@ -577,6 +587,7 @@ fn restored_tab_activation_prioritizes_active_batch_over_background_backlog_regr
                 query_history: Vec::new(),
                 tab_accent: None,
                 protected: false,
+                custom_title: None,
             },
             SavedTabState {
                 root: root_b.to_string_lossy().to_string(),
@@ -591,6 +602,7 @@ fn restored_tab_activation_prioritizes_active_batch_over_background_backlog_regr
                 query_history: Vec::new(),
                 tab_accent: None,
                 protected: false,
+                custom_title: None,
             },
         ],
         1,
@@ -705,6 +717,7 @@ fn background_tab_activation_consumes_dormant_lifecycle_once() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Olive),
                 protected: false,
+                custom_title: None,
             },
             SavedTabState {
                 root: root_b.to_string_lossy().to_string(),
@@ -719,6 +732,7 @@ fn background_tab_activation_consumes_dormant_lifecycle_once() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Indigo),
                 protected: false,
+                custom_title: None,
             },
         ],
         1,
@@ -913,6 +927,7 @@ fn close_tab_triggers_dormant_survivor_refresh() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Olive),
                 protected: false,
+                custom_title: None,
             },
             SavedTabState {
                 root: root_b.to_string_lossy().to_string(),
@@ -927,6 +942,7 @@ fn close_tab_triggers_dormant_survivor_refresh() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Indigo),
                 protected: false,
+                custom_title: None,
             },
         ],
         1,
@@ -977,6 +993,7 @@ fn restoring_closed_startup_restored_background_tab_triggers_lazy_refresh() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Olive),
                 protected: false,
+                custom_title: None,
             },
             SavedTabState {
                 root: root_b.to_string_lossy().to_string(),
@@ -991,6 +1008,7 @@ fn restoring_closed_startup_restored_background_tab_triggers_lazy_refresh() {
                 query_history: Vec::new(),
                 tab_accent: Some(TabAccentColor::Indigo),
                 protected: false,
+                custom_title: None,
             },
         ],
         1,
@@ -1188,4 +1206,41 @@ fn unprotect_targets_only_its_own_guidance_after_a_tab_switch() {
         .unwrap()
         .notice
         .contains("Unprotect tab"));
+}
+
+#[test]
+fn custom_tab_title_follows_its_tab_across_restore_reorder_and_close() {
+    let scope = test_settings_scope("tab-title-session");
+    let root = test_root("tab-title-session").join("Reports");
+    let mut app = scope.app(root.clone(), 30, String::new());
+    let legacy = serde_json::json!({
+        "root":root, "use_filelist":true, "use_regex":false,
+        "include_files":true, "include_dirs":true, "query":""
+    });
+    let mut renamed = legacy.clone();
+    renamed["custom_title"] = "集計".into();
+    let tabs =
+        serde_json::from_value::<Vec<SavedTabState>>(serde_json::json!([renamed, legacy])).unwrap();
+    let (tabs, active) = FlistWalkerApp::sanitize_saved_tabs(&tabs, Some(0), false).unwrap();
+    app.initialize_tabs_from_saved(tabs, active);
+    let title = |app: &FlistWalkerApp, i| app.tab_title(app.shell.tabs.get(i).unwrap(), i);
+    assert_eq!(title(&app, 0), "集計");
+    assert_eq!(title(&app, 1), "Reports");
+    app.move_tab(0, 1);
+    app.switch_to_tab_index(0);
+    let saved = serde_json::to_value(app.saved_tabs_for_ui_state()).unwrap();
+    assert!(saved[0].get("custom_title").is_none());
+    assert_eq!(saved[1]["custom_title"], "集計");
+    app.close_tab_index(1);
+    app.restore_recently_closed_tab();
+    assert_eq!(title(&app, 1), "集計");
+    let saved = serde_json::to_value(app.saved_tabs_for_ui_state()).unwrap();
+    assert_eq!(saved[1]["custom_title"], "集計");
+    app.create_new_tab();
+    assert_eq!(title(&app, 2), "Reports");
+    app.switch_to_tab_index(1);
+    assert!(app.try_retire_active_root_resources(root.join("Archive")));
+    assert_eq!(title(&app, 1), "集計");
+    app.rename_tab(app.current_tab_id().unwrap(), "");
+    assert_eq!(title(&app, 1), "Archive");
 }

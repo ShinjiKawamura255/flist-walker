@@ -35,6 +35,24 @@ impl FileListManager {
         )
     }
 
+    pub(in crate::app::filelist) fn start_cache_only_commands(
+        &mut self,
+        tab_id: u64,
+        root: PathBuf,
+        prepared_request_id: u64,
+    ) -> Vec<FileListCommand> {
+        self.shared.clear_creation();
+        self.workflow.partial_overwrite = None;
+        self.start_request_commands_for_phase(
+            tab_id,
+            root,
+            None,
+            Some(prepared_request_id),
+            FileListRequestPhase::WriteCache,
+            false,
+        )
+    }
+
     pub(in crate::app::filelist) fn start_preflight_commands(
         &mut self,
         tab_id: u64,

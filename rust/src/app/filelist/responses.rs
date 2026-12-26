@@ -94,6 +94,7 @@ impl FlistWalkerApp {
         use crate::indexer::CacheSkip::*;
         let details;
         let cache = match cache_skip {
+            None if crate::indexer::is_cache_list(&path) => "Cache only",
             None => "Cache saved next to FileList.txt",
             Some(TooSmall) => "Cache skipped: under 256 KiB",
             Some(TooLarge) => "Cache skipped: over 512 MiB",
@@ -115,6 +116,7 @@ impl FlistWalkerApp {
             Some(Canceled) => "Cache creation canceled",
         };
         let warning = crate::indexer::hierarchy_name_warning(&path)
+            .filter(|_| !crate::indexer::is_cache_list(&path))
             .map_or_else(String::new, |s| format!(" · {s}"));
         match context.root_scope {
             FileListResponseScope::PreviousRoot => {

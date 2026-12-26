@@ -89,6 +89,9 @@ pub(super) struct SnapshotFreshness {
     pub(super) request_id: u64,
     pub(super) root: PathBuf,
     pub(super) source: IndexSource,
+    // The display label follows the validated read. The monitored source
+    // remains the authoritative list, including when it is a text file.
+    pub(super) filelist_from_cache: bool,
     pub(super) acquired_at: SystemTime,
     pub(super) baseline: FileObservation,
     pub(super) latest: FileObservation,
@@ -113,6 +116,7 @@ impl SnapshotFreshness {
             request_id,
             root,
             source,
+            filelist_from_cache: false,
             walked_root: None,
             reusable_walker_follow_links: None,
             acquired_at,
@@ -233,6 +237,9 @@ impl FlistWalkerApp {
         };
         let age = age_label(snapshot.acquired_at.elapsed().unwrap_or_default());
         let text = match &snapshot.source {
+            IndexSource::FileList(_) if snapshot.filelist_from_cache => {
+                format!("Source: FileList (FileList.cache) · Loaded {age}")
+            }
             IndexSource::FileList(path) => format!(
                 "Source: FileList ({}) · Loaded {age}",
                 path.file_name().unwrap_or_default().to_string_lossy()

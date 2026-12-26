@@ -101,6 +101,7 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         let mut add_rect = egui::Rect::NOTHING;
         let mut create_tab = false;
         let mut switch_to: Option<usize> = None;
+        let mut rename = None;
         let mut close_tab: Option<usize> = None;
         let mut reorder_tab: Option<(usize, usize)> = None;
         // A tab shortcut can mutate indices now or when queued edits commit.
@@ -244,17 +245,16 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                                             .min_size(egui::vec2(0.0, tab_control_height))
                                             .sense(egui::Sense::click_and_drag()),
                                         ));
-                                        let title_response = title_response.on_hover_text(
-                                            app.shell
-                                                .tabs
-                                                .get(i)
-                                                .map(|tab| {
+                                        let title_response = title_response.on_hover_ui(|ui| {
+                                            if let Some(tab) = app.shell.tabs.get(i) {
+                                                ui.label(
                                                     crate::ui_model::normalize_path_for_display(
                                                         &tab.root,
-                                                    )
-                                                })
-                                                .unwrap_or_default(),
-                                        );
+                                                    ),
+                                                );
+                                            }
+                                            ui.weak("Double-click to rename");
+                                        });
                                         let close_response = if protected {
                                             render_tab_lock(
                                                 ui,
@@ -288,6 +288,11 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                                         }
                                         if title_response.clicked_by(egui::PointerButton::Middle) {
                                             close_tab = Some(i);
+                                        } else if title_response.double_clicked()
+                                            && is_active
+                                            && pointer.position.is_some()
+                                        {
+                                            rename = app.current_tab_id();
                                         } else if title_response.clicked() {
                                             switch_to = Some(i);
                                         }
@@ -445,10 +450,115 @@ pub(super) fn render_tab_bar(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
             }));
             return;
         }
-        if let Some(idx) = switch_to {
+        if let Some(id) = rename {
+            app.queue_render_command(RenderCommand::TabBar(RenderTabBarCommand::RenameTab(id)));
+        } else if let Some(idx) = switch_to {
             app.queue_render_command(RenderCommand::TabBar(RenderTabBarCommand::SwitchToTab(idx)));
         }
     });
+}
+
+pub(super) struct TabRename {
+    tab_id: u64,
+    draft: String,
+    select_all: bool,
+    composing: bool,
+}
+
+impl FlistWalkerApp {
+    pub(super) fn start_tab_rename(&mut self, tab_id: u64) {
+        let index = self.shell.tabs.active_tab_index();
+        let Some(tab) = self.shell.tabs.get(index).filter(|tab| tab.id == tab_id) else {
+            return;
+        };
+        self.shell.ui.tab_rename = Some(TabRename {
+            tab_id,
+            draft: self.tab_title(tab, index),
+            select_all: true,
+            composing: false,
+        });
+    }
+
+    pub(super) fn render_tab_rename(&mut self, ctx: &egui::Context) {
+        let Some(mut edit) = self.shell.ui.tab_rename.take() else {
+            return;
+        };
+        if self.current_tab_id() != Some(edit.tab_id) {
+            return;
+        }
+        self.clear_focus_query_request();
+        let field = egui::Id::new("rename-tab-title");
+        // The IME may commit and send Enter in the same frame.
+        let ime = edit.composing || self.query_composing(ctx);
+        ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                        edit.composing = !text.is_empty();
+                    }
+                    egui::Event::Ime(_) | egui::Event::WindowFocused(false) => {
+                        edit.composing = false
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut cancel = self.consume_gui_cancel(ctx) && !ime;
+        let mut save = ctx.memory(|m| m.has_focus(field)) && self.consume_gui_accept(ctx) && !ime;
+        egui::Modal::new(egui::Id::new("rename-tab")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(160., 320.));
+            ui.heading("Rename tab");
+            let output = Self::emacs_singleline_text_edit(
+                ui,
+                &mut edit.draft,
+                &mut self.shell.runtime.query_state.kill_buffer,
+                self.shell.runtime.emacs_keybindings_enabled,
+                ime,
+                super::render::EmacsSinglelineOptions::new(Some(field), f32::INFINITY, None),
+            );
+            if edit.select_all {
+                let mut state = egui::text_edit::TextEditState::default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(edit.draft.chars().count()),
+                    )));
+                state.store(ctx, field);
+                output.response.request_focus();
+                edit.select_all = !output.response.enabled();
+            }
+            ui.label("Leave blank to use the folder name.");
+            ui.horizontal(|ui| {
+                save |= ui
+                    .add_enabled(!ime, super::render::action_button("Save"))
+                    .clicked();
+                cancel |= ui.add(super::render::action_button("Cancel")).clicked();
+            });
+        });
+        // No editor input should reach the query on the closing frame.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Copy
+                        | egui::Event::Ime(_)
+                )
+            })
+        });
+        if cancel || save {
+            self.queue_render_command(RenderCommand::FinishTabRename {
+                tab_id: edit.tab_id,
+                draft: (!cancel).then_some(edit.draft),
+            });
+        } else {
+            self.shell.ui.tab_rename = Some(edit);
+        }
+    }
 }
 
 pub(super) fn tab_close_button_visuals(
