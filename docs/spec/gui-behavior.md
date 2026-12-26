@@ -141,6 +141,7 @@
 - MUST: `Apply` / `OK` と `Set as default` は filesystem write と path canonicalize を persistence worker へ委譲し、UI frame は完了を待ってはならない。保存成功を受信してから live saved-root/default-root state と成功 notice を更新し、保存失敗または request identity 不一致では live state を維持して理由を表示する。`Manage list` の draft と管理ウィンドウは失敗後も再試行できる状態で保持する。
 - SHOULD: タブ復元時は active tab のみ起動直後に Loading とし、background tab は Dormant のまま初回 activate 時に遅延 load する。
 - MUST: 起動時復元された background tab は初回 activate まで index/search 候補を構築しない。初回 activate した generation は Active mailbox として Warm より先に処理し、Warm の Full data lane や stale terminal によって開始・応答適用を待たせてはならない。
+- タブ名のダブルクリックで名前を編集する。Enter または `Save` で前後の空白を除いて確定し、空欄ならフォルダー名に戻す。Esc または `Cancel` で破棄する。改名は検索語とルートに影響せず、同じタブでルートを変えても指定した名前を保つ。[操作試験](../../rust/src/app/tests/ux_contracts.rs) の `double_click_tab_renames_only_its_title_and_empty_restores_root` と TC-040 で確認する。
 - タブのドラッグでは、押した時点のタイトルで移動元を決め、解放位置で並べ替える。押下・移動・解放が同じ描画フレームにまとまっても、処理を複数のフレームに分けても、結果は同じにする。押した位置まで戻って解放した場合は並べ替えない。解放後のポインター移動で移動先を変えない。操作中にフォーカスを失った場合や、同じフレームで[タブのショートカットを受理した場合](../../rust/src/app/tests/ux_contracts.rs)は並べ替えを取り消す（[短いドラッグの回帰試験](../../rust/src/app/tests/text_geometry.rs)、GSM-007）。
 - 右クリックしたタブのメニュー上段には、閉じた鍵と「Protect tab」または開いた鍵と「Unprotect tab」を全幅のボタンに表示する。下段の「Tab Color」は既存8色と右下の「No color」を等寸の3列×3行に並べ、現在の選択にチェックと太枠を表示する。選択すると対象タブだけに反映して閉じる。色の変更・解除と保護は独立し、非アクティブなタブを編集してもタブを切り替えない（[メニュー描画・操作試験](../../rust/src/app/tests/text_geometry.rs)、GSM-007）。
 - MUST: タブの右クリックメニューで `Protect tab` を選ぶと × を鍵に替え、`Unprotect tab` を選ぶまで中クリックや閉じるショートカットでも閉じない。保護を解除すると、そのタブの保護案内だけを消し、別の通知は残す（[回帰テスト](../../rust/src/app/tests/session_restore.rs)）。保護はタブごとに設定し、並べ替えやセッション復元で維持する。新規タブと旧形式のタブは未保護とする。ウィンドウの終了、タブ復元設定、検索結果の PIN 操作には影響しない（TC-040）。
@@ -312,6 +313,7 @@
 - 設定の問題は `Source` 横のアイコンで示す。未知キーは黄色い三角に !、記法エラーや本文の変更による停止は赤い丸に × とし、停止を優先する。ホバーで概要、クリックで正本パス、該当する行番号と原文、理由、修正方法を英語で示す。利用者のパス・原文はそのまま表示する。`Recheck` で再確認し、問題解消後はアイコンを消す。変更通知と停止が重なる場合は詳細内に `Refresh Index` を置く（TC-239）。
 ### Requirements
 - MUST: 成功したsnapshotがない初回index要求では、受付からsnapshot公開までSource欄に `Indexing...` を表示する。source確定前は `Detecting...`、workerのStarted応答後は選択されたFileList名またはWalkerを表示し、取得成功前のLoaded/Indexedや取得時刻は表示しない。未取得かつindex要求がない場合は `None · Not loaded` とする。
+- キャッシュからルートの一覧を復元した場合は `Source: FileList (FileList.cache)` に取得からの経過時間を添える。テキスト解析に戻った場合は実際の一覧名を表示する。変更確認とツールチップは正本のパスを使う（[TC-237](../../rust/src/app/tests/freshness_refresh.rs) の `tc_237_freshness_reports_the_cache_hit_and_then_text_fallback`）。
 - MUST: 成功して公開したindex snapshotにsource、root、request generation、取得時刻を保持する。FileListは Loaded、Walkerは Indexed と相対経過時間を表示し、tooltipでpathとUTC取得時刻を示す。取得情報は独立した幅制約付きrowへ配置し、長い更新・失敗表示も折り返して表示する。更新中・失敗時は直前の取得情報を維持し、起動間の永続化は行わない。
 - MUST: 読込に選ばれたroot直下のFileListについて、取得時のfile ID・size・mtimeをworkerで記録し、foregroundのactive tabで約5秒間隔に比較する。child FileList、未選択の新規FileList、tree内の増減は監視対象としない。最新性の保証とは表現しない。
 - MUST: 変更・置換・削除は変更通知を一度表示して保持する。確認失敗は確認不能と表示する。通知はmodalを開かず、手動管理ではRefresh Indexからだけ更新する。通知からの更新ではquery・filters・sortを保持し、同じpathが残る場合は選択を復元する。

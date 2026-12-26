@@ -20,6 +20,7 @@ fn restored_index_app(mode: usize) -> (FlistWalkerApp, PathBuf, u64) {
             query_history: Vec::new(),
             tab_accent: None,
             protected: false,
+            custom_title: None,
         }],
         0,
     );

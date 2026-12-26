@@ -247,9 +247,11 @@ fn freshness_initial_indexing_source_is_visible_at_compact_widths() {
 fn freshness_source_is_visible_and_hoverable_at_compact_widths() {
     use crate::app::freshness::{FileListChange, FileObservation, SnapshotFreshness};
     for width in [640.0, 1000.0] {
-        for source in [
-            IndexSource::Walker,
-            IndexSource::FileList(PathBuf::from("fixture/FileList.txt")),
+        let list = IndexSource::FileList(PathBuf::from("fixture/FileList.txt"));
+        for (source, from_cache) in [
+            (IndexSource::Walker, false),
+            (list.clone(), false),
+            (list, true),
         ] {
             for lifecycle in [
                 TabResourceLifecycle::Ready,
@@ -268,6 +270,7 @@ fn freshness_source_is_visible_and_hoverable_at_compact_widths() {
                     FileObservation::Unavailable,
                 );
                 snapshot.change = FileListChange::Unchanged;
+                snapshot.filelist_from_cache = from_cache;
                 app.shell.runtime.set_snapshot_freshness(snapshot);
                 app.shell.indexing.set_lifecycle_for_test(lifecycle);
                 let ctx = egui::Context::default();
@@ -299,6 +302,10 @@ fn freshness_source_is_visible_and_hoverable_at_compact_widths() {
                     .find_map(|shape| {
                         if let egui::epaint::Shape::Text(text) = &shape.shape {
                             if text.galley.job.text.starts_with("Source:") {
+                                assert_eq!(
+                                    text.galley.job.text.contains("FileList.cache"),
+                                    from_cache
+                                );
                                 return Some((
                                     egui::Rect::from_min_size(text.pos, text.galley.size()),
                                     shape.clip_rect,
@@ -342,17 +349,16 @@ fn freshness_source_is_visible_and_hoverable_at_compact_widths() {
 fn freshness_mailbox_records_loaded_filelist_under_requested_root_alias() {
     let mailbox = crate::app::index_mailbox::IndexResponseMailbox::new();
     let root = PathBuf::from("chosen/link");
-    mailbox.record_snapshot_started(
-        7,
-        root.clone(),
-        IndexSource::FileList(PathBuf::from("physical/root/FileList.txt")),
-    );
-    let snapshot = mailbox.snapshot().unwrap();
-    assert_eq!(
-        snapshot.source,
-        IndexSource::FileList(root.join("FileList.txt"))
-    );
-    assert_eq!(snapshot.root, root);
+    for name in ["FileList.txt", "FileList.cache"] {
+        mailbox.record_snapshot_started(
+            7,
+            root.clone(),
+            IndexSource::FileList(PathBuf::from("physical/root").join(name)),
+        );
+        let snapshot = mailbox.snapshot().unwrap();
+        assert_eq!(snapshot.source, IndexSource::FileList(root.join(name)));
+        assert_eq!(snapshot.root, root);
+    }
 }
 
 #[test]
@@ -567,6 +573,56 @@ fn freshness_banner_pointer_refresh_preserves_state_after_success() {
     let snapshot = app.shell.runtime.freshness.as_ref().unwrap();
     assert_ne!(snapshot.request_id, acquired);
     assert_eq!(snapshot.change, FileListChange::Unchanged);
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_237_freshness_reports_the_cache_hit_and_then_text_fallback() {
+    use crate::indexer::{
+        execute_filelist_write_plan_with_cache, plan_snapshot, with_test_filelist_cache,
+        WalkSnapshot,
+    };
+    let scope = test_settings_scope("freshness-cache-source");
+    let root = test_root("freshness-cache-source");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("FileList.txt");
+    with_test_filelist_cache(&root.join("private"), || {
+        let root = root.canonicalize().unwrap();
+        let mut entries = WalkSnapshot::for_root(&root).unwrap();
+        for n in 0..10000 {
+            entries.push(
+                root.join(format!("report_{n:06}_test_document.txt")),
+                Some(EntryKind::file()),
+            );
+        }
+        let plan = plan_snapshot(&root, &entries, Default::default(), &|| false).unwrap();
+        assert_eq!(
+            execute_filelist_write_plan_with_cache(&plan, &|| false).1,
+            None
+        );
+    });
+    assert!(root.join("FileList.cache").is_file());
+    let mut app = scope.app(root.clone(), 50, String::new());
+    settle_freshness_indexes(&mut app);
+    assert!(
+        app.source_text()
+            .starts_with("Source: FileList (FileList.cache) · Loaded"),
+        "{}",
+        app.source_text()
+    );
+    assert_eq!(
+        app.shell.runtime.freshness.as_ref().unwrap().source,
+        IndexSource::FileList(list.clone())
+    );
+
+    fs::write(list, "other.txt\n").unwrap();
+    app.request_index_refresh();
+    assert!(app.source_text().contains("FileList.cache"));
+    settle_freshness_indexes(&mut app);
+    assert!(app
+        .source_text()
+        .starts_with("Source: FileList (FileList.txt) · Loaded"));
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

@@ -432,6 +432,8 @@ pub(super) enum Event {
         walked_root: Option<(NativePath, crate::indexer::FileSystemObjectIdentity)>,
         #[serde(default)]
         reusable_walker: bool,
+        #[serde(default)]
+        filelist_from_cache: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<crate::indexer::auto::Warning>,
         source: Source,
@@ -965,6 +967,7 @@ impl Protocol {
                     .collect::<Result<_, _>>()?,
             },
             Event::Snapshot {
+                filelist_from_cache,
                 warnings,
                 reusable_walker,
                 walked_root,
@@ -982,6 +985,10 @@ impl Protocol {
                     baseline,
                     current,
                 );
+                if filelist_from_cache && !matches!(source, Source::FileList(_)) {
+                    return Err("unexpected FileList cache source".into());
+                }
+                snapshot.filelist_from_cache = filelist_from_cache;
                 let warnings = if self.warning_total == 0 {
                     warnings
                 } else {

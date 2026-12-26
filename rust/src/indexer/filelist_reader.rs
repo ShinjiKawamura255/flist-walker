@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use super::filelist_cache::CACHE_NAME;
 use super::filelist_hierarchy::apply_nested_filelist_overrides;
 use super::filelist_writer::filelist_modified_time;
 use super::{hierarchy_name_supported, MaxDepth};
@@ -193,7 +194,15 @@ where
     if should_cancel() {
         return Err(FileListDiscoveryCanceled);
     }
-    Ok(select_preferred_filelist_path(matches))
+    if let Some(text) = select_preferred_filelist_path(matches) {
+        return Ok(Some(text));
+    }
+    let cache = root.join(CACHE_NAME);
+    let found = super::filelist_cache::standalone(&cache);
+    if should_cancel() {
+        return Err(FileListDiscoveryCanceled);
+    }
+    Ok(found.then_some(cache))
 }
 
 pub fn find_filelist_in_first_level(root: &Path) -> Option<PathBuf> {
@@ -836,6 +845,7 @@ pub(crate) struct FileListSelection {
     required: Option<String>,
     folder_references: Option<Vec<PathBuf>>,
     report_capacity: bool,
+    pub(crate) from_cache: bool,
 }
 
 impl FileListSelection {
@@ -908,6 +918,7 @@ impl FileListSelection {
             managed_child: false,
             folder_references: None,
             report_capacity: false,
+            from_cache: false,
         }
     }
 
@@ -1025,7 +1036,10 @@ pub(super) fn read_stream(
     } else {
         batch_query.and_then(required_subsequence)
     };
-    if both || (selection.required.is_some() && max_depth.is_unlimited()) {
+    if both
+        || (selection.required.is_some() && max_depth.is_unlimited())
+        || super::is_cache_list(filelist_path)
+    {
         // The projected count spans all depths. A limited scan needs every
         // cached row to count in-scope candidates before applying the query.
         let projection = if !max_depth.is_unlimited() {
@@ -1038,6 +1052,7 @@ pub(super) fn read_stream(
         let base = filelist_path.parent().unwrap_or(root);
         match lookup(filelist_path, base, projection, &should_cancel)? {
             Some(Lookup::Cached(mut hit)) => {
+                selection.from_cache = true;
                 selection.header = Some(std::mem::take(&mut hit.header));
                 if selection.report_capacity
                     && both
@@ -1090,7 +1105,9 @@ pub(super) fn read_stream(
                             }
                             on_entry(FileListRow::Entry(path, hint));
                         }
-                    } else if selection.possible(&path, root) {
+                    } else if max_depth.includes_path(root, &path)
+                        && selection.possible(&path, root)
+                    {
                         if let Some(is_dir) = selection.live_kind(&path) {
                             selection.emit_typed(path, is_dir, root, &mut on_entry);
                         }

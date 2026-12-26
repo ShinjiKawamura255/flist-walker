@@ -80,27 +80,24 @@ impl FlistWalkerApp {
         existing_path: Option<PathBuf>,
         ancestor_confirmation_needed: bool,
     ) {
-        if let Some(existing_path) = existing_path {
-            self.shell.features.filelist.workflow.pending_confirmation =
-                Some(PendingFileListConfirmation {
-                    tab_id,
-                    root,
-                    prepared_request_id,
-                    existing_path: existing_path.clone(),
-                    ancestor_confirmation_needed,
-                });
-            self.set_notice(format!(
-                "{} already exists. Choose overwrite or cancel.",
-                existing_path.display()
-            ));
-            return;
-        }
-        self.request_filelist_creation_after_overwrite_check(
-            tab_id,
-            root,
-            prepared_request_id,
-            ancestor_confirmation_needed,
-        );
+        let notice = match existing_path.as_deref() {
+            Some(path) if !crate::indexer::is_cache_list(path) => {
+                format!(
+                    "{} already exists. Choose overwrite or cancel.",
+                    path.display()
+                )
+            }
+            _ => "Choose whether to create FileList.txt".to_owned(),
+        };
+        self.shell.features.filelist.workflow.pending_confirmation =
+            Some(PendingFileListConfirmation {
+                tab_id,
+                root,
+                prepared_request_id,
+                existing_path,
+                ancestor_confirmation_needed,
+            });
+        self.set_notice(notice);
     }
 
     pub(in crate::app) fn request_filelist_creation_after_overwrite_check(
@@ -190,7 +187,7 @@ impl FlistWalkerApp {
             .pending_confirmation
             .is_some()
         {
-            self.set_notice("Confirm overwrite or cancel first");
+            self.set_notice("Choose a File List action or cancel first");
             return;
         }
         if self

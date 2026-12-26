@@ -1,5 +1,5 @@
-//! Disposable local and portable accelerators for canonical writer output. Never
-//! discover FileLists through cache files or publish a partially decoded hit.
+//! Local and portable accelerators plus standalone portable lists. Only the
+//! latter may be discovered without their text source. Never publish a partial hit.
 mod codec;
 mod encoder;
 #[cfg(test)]
@@ -13,7 +13,8 @@ pub(super) use encoder::{Generated, Generator};
 pub(super) use spool::Spool;
 mod version;
 use super::filelist_writer::FileSystemObjectIdentity;
-pub(super) use shared::{artifact_name, generated};
+pub(super) use shared::{artifact_name, generated, standalone, standalone_parts, StandalonePart};
+pub(super) const CACHE_NAME: &str = shared::CACHE;
 
 use crate::path_bitmap::BLOCK;
 #[cfg(test)]
@@ -750,6 +751,19 @@ fn lookup_for(
     mode: ReadMode<'_>,
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<Option<Lookup>> {
+    if super::is_cache_list(list) {
+        anyhow::ensure!(!cancel(), "superseded");
+        anyhow::ensure!(
+            list.parent() == Some(root),
+            "invalid standalone FileList root"
+        );
+        let hit = reader::Cache::lookup_standalone(list, cancel);
+        anyhow::ensure!(!cancel(), "superseded");
+        // Binary data must never fall through to the text parser.
+        return hit.map(|hit| Some(Lookup::Cached(hit))).ok_or_else(|| {
+            anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display())
+        });
+    }
     // Shared caches still require the full row-by-row proof on first contact.
     let q = match mode {
         ReadMode::Rows(q) => q,

@@ -309,6 +309,7 @@ impl FlistWalkerApp {
                     },
                     tab_accent: tab.tab_accent,
                     protected: tab.protected,
+                    custom_title: tab.custom_title.as_deref().and_then(Self::custom_tab_title),
                 })
             })
             .collect();

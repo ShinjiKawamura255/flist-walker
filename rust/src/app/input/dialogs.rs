@@ -17,7 +17,7 @@ impl FlistWalkerApp {
                 3
             }
             FileListDialogKind::Overwrite => 2,
-            FileListDialogKind::Ancestor => 3,
+            FileListDialogKind::Output | FileListDialogKind::Ancestor => 3,
             FileListDialogKind::UseWalker => 2,
         }
     }
@@ -161,16 +161,16 @@ impl FlistWalkerApp {
 
     pub(in crate::app) fn current_filelist_dialog_kind(&self) -> Option<FileListDialogKind> {
         let current_tab_id = self.current_tab_id()?;
-        if self
+        if let Some(pending) = self
             .shell
             .features
             .filelist
             .workflow
             .pending_confirmation
             .as_ref()
-            .is_some_and(|pending| pending.tab_id == current_tab_id)
+            .filter(|pending| pending.tab_id == current_tab_id)
         {
-            return Some(FileListDialogKind::Overwrite);
+            return Some(pending.dialog_kind());
         }
         if self
             .shell
@@ -217,7 +217,11 @@ impl FlistWalkerApp {
             self.shell.features.filelist.workflow.active_dialog,
             self.shell.features.filelist.workflow.active_dialog_button,
         ) {
-            (Some(FileListDialogKind::Overwrite), 0) => self.confirm_pending_filelist_overwrite(),
+            (Some(FileListDialogKind::Output | FileListDialogKind::Overwrite), 0) => {
+                self.confirm_pending_filelist_overwrite()
+            }
+            (Some(FileListDialogKind::Output), 1) => self.confirm_pending_filelist_cache_only(),
+            (Some(FileListDialogKind::Output), _) => self.cancel_pending_filelist_overwrite(),
             (Some(FileListDialogKind::Overwrite), 2) => {
                 if let Some(choice) = self
                     .shell
@@ -248,7 +252,9 @@ impl FlistWalkerApp {
 
     fn cancel_active_filelist_dialog(&mut self) {
         match self.shell.features.filelist.workflow.active_dialog {
-            Some(FileListDialogKind::Overwrite) => self.cancel_pending_filelist_overwrite(),
+            Some(FileListDialogKind::Output | FileListDialogKind::Overwrite) => {
+                self.cancel_pending_filelist_overwrite()
+            }
             Some(FileListDialogKind::Ancestor) => {
                 self.cancel_pending_filelist_ancestor_confirmation()
             }

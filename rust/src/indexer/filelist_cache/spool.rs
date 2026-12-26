@@ -44,6 +44,10 @@ impl Spool {
     }
     pub(in crate::indexer) fn matches(&self, path: &std::path::Path) -> io::Result<bool> {
         let mut file = File::open(path)?;
+        Ok(self.matches_prefix(&mut file)? && file.read(&mut [0])? == 0)
+    }
+
+    pub(super) fn matches_prefix(&self, file: &mut impl Read) -> io::Result<bool> {
         self.read(|saved| {
             let mut a = [0; super::CHUNK];
             let mut b = [0; super::CHUNK];
@@ -57,7 +61,7 @@ impl Spool {
                 }
                 left -= n;
             }
-            Ok(file.read(&mut [0])? == 0)
+            Ok(true)
         })
     }
     pub(in crate::indexer) fn len(&self) -> usize {

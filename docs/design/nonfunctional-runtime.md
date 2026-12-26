@@ -190,6 +190,7 @@
 - 結果ペイン上部に `Sort` ドロップダウンを配置し、`Score` / `Name (A-Z)` / `Name (Z-A)` / `Path (A-Z)` / `Path (Z-A)` / `Modified (New)` / `Modified (Old)` / `Created (New)` / `Created (Old)` / `Size (Large)` / `Size (Small)` を選択可能にする。併せて `Scope` ドロップダウンを配置し、`Shown results` / `All matches` を選択可能にする。
 - `Created` 属性は取得失敗を正常系として扱い、notice ではなく並び順の末尾送りだけで吸収する。
 - `Size` 属性は通常ファイルだけを値ありとして扱い、フォルダや取得不可項目は notice ではなく並び順の末尾送りだけで吸収する。
+- タブ名の編集中はタブ ID と入力中の文字列を GUI が保持する。確定した名前は `AppTabState` に持たせ、`SavedTabState.custom_title` として保存する。既定名の場合はキーを省き、キーのない旧データではフォルダー名を使う。
 - タブ保護は `AppTabState` が所有し、タブ ID で切り替える。閉じる操作は要求の取消や履歴への移動より前に保護を確認する。`SavedTabState.protected` は旧データで省略されていれば false とする。
 - タブ復元は runtime config の `restore_tabs_enabled` が有効で、root/query/depth の明示起動値がないときだけ有効化する。`restore_queries_enabled` が無効なら起動時の復元用intentのqueryだけを空にし、保存済みqueryと履歴・同一プロセスのclosed-tab restoreには手を加えない。永続化対象は `root/query/use_filelist/use_regex/ignore_case/include_files/include_dirs/max_depth/follow_links/tab_accent/protected/active_tab` の intent に限定し、entry/result snapshot と closed-tab history は保存しない。
 - 起動優先順位は、明示 root >（明示 query/depth を含む session 抑止時）`Set as default` > last root > 通常 root、有効 session restore 時は saved active root > last root > default > 通常 root、Restore Tabs 有効だが有効 session がない場合は last root > default > 通常 root とする。

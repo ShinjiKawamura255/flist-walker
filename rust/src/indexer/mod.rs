@@ -13,6 +13,11 @@ mod depth;
 mod filelist_cache;
 mod filelist_hierarchy;
 
+pub(crate) fn is_cache_list(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == filelist_cache::CACHE_NAME)
+}
+
 pub(crate) fn hierarchy_name_supported(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|n| n.to_str()),

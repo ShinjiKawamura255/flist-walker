@@ -18,6 +18,7 @@ use sections::Sections;
 
 pub(super) struct Cache {
     file: fs::File,
+    logical_size: usize,
     bytes: Vec<u8>,
     prefix: Range<usize>,
     payload: Option<usize>,
@@ -61,7 +62,7 @@ impl Cache {
         if !private(path.parent()?) || !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
-        Self::read_directory(fs::File::open(path).ok()?, key, size, None, cancel)
+        Self::read_directory(fs::File::open(path).ok()?, key, Some(size), None, cancel)
     }
 
     pub(super) fn portable(list: &Path, size: usize, cancel: &impl Fn() -> bool) -> Option<Self> {
@@ -78,7 +79,7 @@ impl Cache {
         Self::read_directory(
             file,
             shared::key(list)?,
-            size,
+            Some(size),
             Some(list.with_file_name(shared::HEATMAP)),
             cancel,
         )
@@ -87,7 +88,7 @@ impl Cache {
     fn read_directory(
         mut file: fs::File,
         key: [u8; 32],
-        size: usize,
+        expected_size: Option<usize>,
         external: Option<PathBuf>,
         cancel: &impl Fn() -> bool,
     ) -> Option<Self> {
@@ -106,7 +107,7 @@ impl Cache {
         let split = portable || magic == INDEXED || magic == CONTENT;
         // Legacy writers never emitted larger images. Keep their allocation bound.
         const LEGACY_MAX: usize = 128 * 1024 * 1024;
-        if !split && (len > LEGACY_MAX || size > LEGACY_MAX) {
+        if !split && (len > LEGACY_MAX || expected_size? > LEGACY_MAX) {
             return None;
         }
         let (head, mut payload) = if split || magic == INLINE_INDEXED || magic == INLINE_CONTENT {
@@ -126,7 +127,11 @@ impl Cache {
         read(&mut file, &mut bytes[12..], cancel)?;
         let (body, tag) = bytes.split_at(head - 32);
         let mut src = &body[if payload.is_some() { 12 } else { 8 }..];
-        if number(&mut src)? != size || take(&mut src, 32)? != key || checksum(body, cancel)? != tag
+        let size = number(&mut src)?;
+        if size > MAX
+            || expected_size.is_some_and(|expected| expected != size)
+            || take(&mut src, 32)? != key
+            || checksum(body, cancel)? != tag
         {
             return None;
         }
@@ -159,6 +164,7 @@ impl Cache {
         }
         Some(Self {
             file,
+            logical_size: size,
             bytes,
             prefix: pos..pos + prefix_len,
             payload,

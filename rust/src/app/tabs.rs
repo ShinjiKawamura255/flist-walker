@@ -2155,7 +2155,26 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn tab_title(&self, tab: &AppTabState, _index: usize) -> String {
-        Self::tab_root_label(&tab.root)
+        tab.custom_title
+            .clone()
+            .unwrap_or_else(|| Self::tab_root_label(&tab.root))
+    }
+
+    pub(super) fn custom_tab_title(text: &str) -> Option<String> {
+        let title = text.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    }
+
+    pub(super) fn rename_tab(&mut self, tab_id: u64, text: &str) {
+        let Some(tab) = self.shell.tabs.iter_mut().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let title = Self::custom_tab_title(text);
+        if tab.custom_title != title {
+            tab.custom_title = title;
+            self.mark_ui_state_dirty();
+            self.persist_ui_state_now();
+        }
     }
 
     // Other work keeps its normal cadence even when a preview is pending.

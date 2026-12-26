@@ -209,14 +209,27 @@ pub(super) fn gui_surface_snapshot(app: &FlistWalkerApp) -> GuiSurfaceSnapshot {
         .pending_confirmation
         .as_ref()
     {
-        filelist_dialogs.push(DialogSnapshot {
-            title: "Overwrite FileList?".to_string(),
-            lines: vec![format!(
-                "{} already exists. Overwrite it?",
-                normalize_path_for_display(&pending.existing_path)
-            )],
-            buttons: vec!["Overwrite".to_string(), "Cancel".to_string()],
-        });
+        if pending.dialog_kind() == super::FileListDialogKind::Output {
+            use super::render_dialogs::filelist::output_lines;
+            filelist_dialogs.push(DialogSnapshot {
+                title: "Create File List".into(),
+                lines: output_lines(pending.existing_path.is_some()),
+                buttons: vec![
+                    "Include FileList.txt".into(),
+                    "Cache only".into(),
+                    "Cancel".into(),
+                ],
+            });
+        } else if let Some(path) = &pending.existing_path {
+            filelist_dialogs.push(DialogSnapshot {
+                title: "Overwrite FileList?".to_string(),
+                lines: vec![format!(
+                    "{} already exists. Overwrite it?",
+                    normalize_path_for_display(path)
+                )],
+                buttons: vec!["Overwrite".to_string(), "Cancel".to_string()],
+            });
+        }
     }
     if app
         .shell

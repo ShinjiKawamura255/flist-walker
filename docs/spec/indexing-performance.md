@@ -6,6 +6,9 @@
 - 自動更新では下位の `FileList.txt` が通常のディレクトリなら子を走査する。ロックの時刻だけでは所有者を断定せず、15分後の再試行を案内する。
 ### Requirements
 - MUST: FileList 優先モード有効時のみ、検索ルート直下で `FileList.txt` と `filelist.txt` を検出する。
+- GUI の `Create File List` では、ルートにテキスト一覧がなければ保存前に `Include FileList.txt`、`Cache only`、`Cancel` を提示する。選択は今回限り。テキストを選ぶと従来の作成手順に進む。既存のテキスト一覧は上書き確認を維持し、自動削除しない。単独保存した一覧が既にある場合、テキストを選ぶとその一覧は残り、`Cache only` を選ぶと置き換える（TC-052、TC-165）。
+- `Cache only` ではルート直下に `FileList.cache` と `FileList.heatmap` を保存する。空の一覧から 500 万件・512 MiB までを対象とし、キャッシュ形式で表現できない場合は保存せずに知らせる。自動更新や親一覧への追記は行わない。既存の単独一覧があり走査に警告が出た場合は旧一覧を保持する。作成の取消、ルート・保存先の変更、確認後のテキスト一覧の出現を検出した場合、単独一覧を置換しない。
+- GUI・CLI・TUI は FileList 優先時、大小文字違いを含むテキスト一覧がない場合に限り、単独保存した `FileList.cache` を検索に使う。テキスト一覧用のキャッシュだけが残っていても採用しない。単独一覧では全行の検証が完了するまで候補を公開しない（TC-237）。
 - MUST: 両方ある場合は `FileList.txt` を優先する。
 - 親一覧に改名前の表記が残っていても、大小文字の異なるフォルダーが同じ実体だと確認できれば新しい子一覧で置換する。大小文字を区別する別のフォルダーや、リンク経由の別名はまとめない（TC-161）。
 - 一覧中の別名一覧は同じ階層の候補を置換しない。明示参照された下位フォルダーの新しい一覧だけがその配下を置換できる（[TC-161](../../rust/src/indexer/tests/mod.rs) の `tc_161_same_directory_list_is_never_a_subtree_override`）。
@@ -36,7 +39,7 @@
 - 手動作成では、改行・復帰文字、Unix のファイル名中の `\`、UTF-8 に変換できない名前、引用後に 1 MiB を超える行など、再現できないパスを含む場合は対象を示して確定前に中止する。既存の一覧は維持する（TC-161 [書き込み試験](../../rust/src/indexer/tests/mod.rs)）。
 - 作成時はキャッシュ対象のパスを重複除去後の順にブロック化し、中間生成時に無圧縮・LZ4 一段・二段から選択する。並列処理でも行順・種類・圧縮結果を保ち、取消時には途中の結果を公開しない（[TC-237](../../rust/src/indexer/filelist_cache/measurements.rs)）。本文を順次復元し、同じ圧縮ブロックを端末と共有先で再利用する。キャッシュ対象外の一覧も本文を保存できる。取消・失敗時の復旧条件は従来と同じ（[TC-165、TC-237](../../rust/src/indexer/tests/filelist_cache.rs)）。
 - 作成・更新時にファイル・フォルダー・リンク・不明をキャッシュに保存する。リンクは判別できたリンク先の種類も保存する。部分更新で残す旧行は保存済みの種類を維持する。[子リストの反映](../../rust/src/app/index_worker/tests/mod.rs)や[更新間隔・自動更新の設定変更](../../rust/src/indexer/filelist_writer/auto/tests.rs)でも、各行の種類を引き継ぐ。[GUI の手動絞り込み](gui-behavior.md)は保存値を使う。プリセットの種類限定、CLI・TUI、`ext:`、操作対象の解決と実行可否には保存値を使わない。自動更新では同じパスの種類だけが変わった場合も、正本を変更せずにキャッシュを更新し、GUI は一覧を自動で読み直す（[TC-241](../../rust/src/indexer/filelist_writer/auto/tests.rs) の `tc_241_same_paths_refresh_display_kinds_without_rewriting_list`）。共有キャッシュだけ保存できなかった場合はその旨を通知し、保存したローカルキャッシュから再読込する。
-- 作成・更新時にルートの正本を確定してから、同じフォルダーに `FileList.cache` と `FileList.heatmap` を保存する。通常の読み込みでは共有先に書き込まない。自分で生成した両ファイルを手動再作成・自動更新の一覧から除く。同名の別用途ファイルやリンクには上書きしない。端末側の保存に失敗しても共有側への保存は試みる。
+- テキスト一覧の作成・更新時にルートの正本を確定してから、同じフォルダーに `FileList.cache` と `FileList.heatmap` を保存する。通常の読み込みでは共有先に書き込まない。自分で生成した両ファイルを手動再作成・自動更新の一覧から除く。同名の別用途ファイルやリンクには上書きしない。端末側の保存に失敗しても共有側への保存は試みる。
 - 別の端末では初回に原文全体を読み、共有索引から復元した内容と照合する。検証済みの索引と正本の識別情報・変更世代が一致すれば、次の検索では原文の内容を読まない。サイズと更新日時だけでは判定しない。確認できない場合は原文を使用する（TC-237 [端末間の検証・同名ファイル・改ざん](../../rust/src/indexer/tests/filelist_cache.rs)）。
 - 設定ディレクトリの `filelist-cache` には端末ごとの圧縮索引や検証記録を保存する。キャッシュの失敗・取消は確定済みの書き込み結果を変更しない。圧縮索引が原文以上でも保存する。GUI の作成・上書き完了通知に保存結果または見送り理由を表示する（TC-237）。管理ヘッダーのない一覧では、空行・コメント行の除外、前後の空白と引用符の扱いをテキスト読込と揃える。解釈後の重複や未対応のパスでは保存を見送り、完了通知に該当行番号を示す。手動管理の一覧は読み込みだけでは圧縮索引を作成しない。共有更新を有効にした一覧では、他の端末も本文を検証できたときにローカルキャッシュを作成できる。
 - ルート直下の正本と内容が一致し、ファイル・フォルダー両方を読む場合は深さの上限を適用しながらキャッシュを使う。下記の種類限定検索では深さ無制限の場合に使う。パスの復元に必要なデータの欠損・破損、正本との不一致、未対応形式では従来のテキスト解析に戻る。照合と展開が完了するまで候補を通知せず、取消時は旧要求の結果を破棄する。階層 FileList の優先規則は維持する（TC-237）。
@@ -72,8 +75,8 @@
 - GUI の作成用走査で部分更新する場合も既存の上書き確認と確定直前の検証を行う。部分走査の結果は通常検索の再利用対象にしない。旧一覧が 512 MiB または 500 万行を超えて安全に保持できない場合は部分更新を中止する。作成専用走査が失敗しても通常検索は停止しない。CLI/TUI は従来どおり不完全な走査から作成しない（[TC-165](../../rust/src/app/index_worker/tests/mod.rs) の `tc_165_creation_reports_unreadable_subtree_but_search_continues`、[再作成](../../rust/src/app/tests/index_pipeline/filelist_creation.rs) の `tc_165_gui_partial_rebuild_preserves_old_rows_and_updates_siblings`、[TC-166](../../rust/src/cli_tui/tests.rs)）。
 - MUST: 上記の FileList 作成完了後再インデックスは、元タブが非アクティブに変わっていても元タブに対して継続しなければならない。一方、完了前にその元タブの root が変更されていた場合は、旧 root 向けの再インデックスや `use_filelist` 復帰を行ってはならない。
 - MUST: Create File List worker 応答は request_id と requested root の組で相関し、requested root と一致しない stale completion / failure / cancel では pending / in_progress cleanup 以外の follow-up（`use_filelist` 復帰、再インデックス、notice 更新）を行ってはならない。
-- MUST: FileList create は root detection precedence で選択した既存 root target を再利用し、target が無い場合だけ `FileList.txt` を新規 target とする。canonical names と case variant が併存する fixture でも write plan は決定論的で、lower-priority target を暗黙に上書きしてはならない。
-- MUST: FileList create は全 contents と root/ancestor target metadata を commit 前に precompute する。既存 root target は `--overwrite-filelist` または interactive overwrite consent 無しに 0 write で拒否し、ancestor は root-only を既定とし、propagation consent は precomputed ancestor target set だけを認可する。
+- MUST: テキスト一覧の作成では、検出順で選ばれた既存のテキスト一覧を再利用する。なければ `FileList.txt` を作成し、単独保存したキャッシュは保持する。canonical names と case variant が併存する fixture でも write plan は決定論的で、lower-priority target を暗黙に上書きしてはならない。
+- MUST: FileList create は全 contents と root/ancestor target metadata を commit 前に precompute する。選択した形式の既存 root target は `--overwrite-filelist` または interactive overwrite consent 無しに 0 write で拒否し、ancestor は root-only を既定とし、propagation consent は precomputed ancestor target set だけを認可する。
 - MUST: replacement の直前ごとに cancellation を確認する。write/read error は failure とし、partial failure/cancel では committed target の全てを rollback するよう試行する。success は exit 0、commit 前 cancel または rollback 完了済み clean cancel は exit 130、write/read/rollback error は cancel 起因でも exit 1 とする。committed/failed/rolled-back/rollback-failed display path は stderr にのみ報告し、stdout は空にする。
 - MUST: 複数 target の commit 順は root に近い祖先から上位祖先へ進め、root target を最後の commit point とする。各 target は同一 directory の一時ファイルへ新 bytes と必要 metadata（既存 permissions、祖先では既存 mtime を含む）を適用して同期してから atomic replace する。replace 後の directory sync failure は current target を変更済みとして transaction report と rollback 対象へ含め、durability error 自体は失わない。root commit 前の hard abort では root の旧状態または不在を維持し、先行した祖先には既存論理行を失わない append-only の子参照だけを許容する。再実行は既存参照を重複させず root commit まで収束しなければならない。root commit 後は全祖先更新済みの完了状態とする。
 - SHOULD: 相対パスはルート起点で絶対化する。

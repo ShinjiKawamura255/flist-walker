@@ -47,7 +47,7 @@ fn close_tab_clears_filelist_and_request_routing_for_removed_tab() {
         tab_id: removed_tab_id,
         root: root.clone(),
         prepared_request_id: 101,
-        existing_path: root.join("FileList.txt"),
+        existing_path: Some(root.join("FileList.txt")),
         ancestor_confirmation_needed: false,
     });
     app.shell

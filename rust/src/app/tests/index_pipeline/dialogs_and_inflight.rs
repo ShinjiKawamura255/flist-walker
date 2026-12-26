@@ -1693,7 +1693,7 @@ fn tc_165_keyboard_full_choice_needs_separate_confirmation() {
         tab_id: app.current_tab_id().unwrap(),
         root: root.clone(),
         prepared_request_id: 42,
-        existing_path: root.join("FileList.txt"),
+        existing_path: Some(root.join("FileList.txt")),
         ancestor_confirmation_needed: false,
     });
     app.shell.features.filelist.workflow.partial_overwrite =

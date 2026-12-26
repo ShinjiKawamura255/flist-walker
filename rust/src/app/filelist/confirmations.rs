@@ -119,7 +119,7 @@ impl FlistWalkerApp {
                 .filelist
                 .discard_prepared_commands(prepared_request_id);
             self.dispatch_filelist_commands(commands);
-            self.set_notice("Pending FileList overwrite canceled because root changed");
+            self.set_notice("Pending FileList creation canceled because root changed");
         }
     }
 
@@ -164,6 +164,22 @@ impl FlistWalkerApp {
         self.cancel_stale_pending_filelist_confirmation();
         self.cancel_stale_pending_filelist_ancestor_confirmation();
         self.cancel_stale_pending_filelist_use_walker_confirmation();
+    }
+
+    pub(in crate::app) fn confirm_pending_filelist_cache_only(&mut self) {
+        if self.current_filelist_dialog_kind() != Some(crate::app::FileListDialogKind::Output) {
+            return;
+        }
+        let filelist = &mut self.shell.features.filelist;
+        let Some(pending) = filelist.workflow.pending_confirmation.take() else {
+            return;
+        };
+        let commands = filelist.start_cache_only_commands(
+            pending.tab_id,
+            pending.root,
+            pending.prepared_request_id,
+        );
+        self.dispatch_filelist_commands(commands);
     }
 
     pub(in crate::app) fn confirm_pending_filelist_overwrite(&mut self) {

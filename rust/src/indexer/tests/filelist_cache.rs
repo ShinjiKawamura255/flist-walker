@@ -1620,3 +1620,176 @@ fn tc_235_flat_cache_builds_requested_paths_only_without_hierarchy() {
         }
     });
 }
+
+#[test]
+fn tc_237_standalone_requires_its_own_key_and_validates_before_delivery() {
+    let tmp = TempDir::new("standalone-key");
+    let root = tmp.path().canonicalize().unwrap();
+    let cache = root.join("FileList.cache");
+    let entries: Vec<_> = (0..12000)
+        .map(|i| root.join(format!("report_{i:06}_from_inventory.txt")))
+        .collect();
+    let list = write_filelist(&root, &entries, "FileList.txt", false).unwrap();
+    assert!(cache.is_file());
+    fs::remove_file(list).unwrap();
+    assert_eq!(
+        find_filelist(&root),
+        None,
+        "a leftover accelerator is not a list"
+    );
+
+    plan_filelist_write(&root, &entries, FileListWriteOptions::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    fs::remove_file(root.join("FileList.heatmap")).unwrap();
+    assert_eq!(find_filelist(&root).as_ref(), Some(&cache));
+    assert_eq!(build_index(&root, true, true, true).unwrap(), entries);
+
+    let check = |cancel: &dyn Fn() -> bool| {
+        let mut delivered = 0;
+        let result =
+            parse_filelist_stream(&cache, &root, true, true, cancel, |_, _| delivered += 1);
+        assert!(result.is_err());
+        assert_eq!(delivered, 0);
+    };
+    let calls = std::cell::Cell::new(0);
+    check(&|| {
+        calls.set(calls.get() + 1);
+        calls.get() >= 8
+    });
+    let mut image = fs::read(&cache).unwrap();
+    *image.last_mut().unwrap() ^= 1;
+    fs::write(&cache, image).unwrap();
+    check(&|| false);
+}
+
+#[test]
+fn tc_237_standalone_roundtrip_preserves_text_priority_and_live_filters() {
+    let tmp = TempDir::new("standalone-filters");
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("資料");
+    let file = root.join("#note.txt");
+    let inner = dir.join("deep.txt");
+    fs::create_dir(&dir).unwrap();
+    fs::write(&file, "").unwrap();
+    fs::write(&inner, "").unwrap();
+    let entries = [dir.clone(), file.clone(), inner.clone()];
+    plan_filelist_write(&root, &entries, FileListWriteOptions::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    assert!(!root.join("FileList.txt").exists());
+    assert_eq!(find_filelist(&root), Some(root.join("FileList.cache")));
+    fs::write(root.join("added-later.txt"), "").unwrap();
+    assert_eq!(build_index(&root, true, true, true).unwrap(), entries);
+    assert_eq!(build_index(&root, true, false, true).unwrap(), [dir]);
+    assert_eq!(
+        build_index_with_max_depth(&root, true, true, false, MaxDepth::limited(1).unwrap())
+            .unwrap(),
+        [file]
+    );
+    fs::write(root.join("FILELIST.TXT"), "replacement.txt\n").unwrap();
+    assert_eq!(
+        build_index(&root, true, true, true).unwrap(),
+        [root.join("replacement.txt")]
+    );
+}
+
+#[test]
+fn tc_237_standalone_empty_list_is_a_snapshot() {
+    let tmp = TempDir::new("standalone-empty");
+    let root = tmp.path().canonicalize().unwrap();
+    plan_filelist_write(&root, &[], FileListWriteOptions::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    assert_eq!(find_filelist(&root), Some(root.join("FileList.cache")));
+    assert!(build_index(&root, true, true, true).unwrap().is_empty());
+}
+
+#[test]
+fn tc_165_standalone_cancel_before_cache_commit_restores_maps() {
+    let tmp = TempDir::new("cache-cancel");
+    let root = tmp.path().canonicalize().unwrap();
+    let plan =
+        plan_filelist_write(&root, &[root.join("item")], FileListWriteOptions::default()).unwrap();
+    let maps = root.join("FileList.heatmap");
+    let result = plan.write_standalone(&|| maps.exists());
+    assert!(result.is_err());
+    assert!(!root.join("FileList.cache").exists());
+    assert!(!maps.exists(), "canceled creation left the heatmap");
+}
+
+#[test]
+fn tc_165_standalone_directory_sync_error_restores_both_files() {
+    let tmp = TempDir::new("cache-sync");
+    let root = tmp.path().canonicalize().unwrap();
+    let plan = |entry: &str| {
+        plan_filelist_write(&root, &[root.join(entry)], FileListWriteOptions::default()).unwrap()
+    };
+    plan("old").write_standalone(&|| false).unwrap();
+    let snapshot =
+        || ["FileList.cache", "FileList.heatmap"].map(|name| fs::read(root.join(name)).unwrap());
+    let old = snapshot();
+    for fail_at in 0..=1 {
+        let plan = plan("new").standalone_plan(&|| false).unwrap();
+        let mut writes = 0;
+        let report =
+            execute_filelist_write_plan_with(&plan, &|| false, &mut |target, bytes, phase, fp| {
+                if matches!(phase, FileListReplacementPhase::Commit) {
+                    writes += 1;
+                    if writes == fail_at + 1 {
+                        return write_filelist_target_with_sync_for_test(
+                            target,
+                            bytes,
+                            phase,
+                            fp,
+                            |_| Err(std::io::Error::other("injected sync failure")),
+                        );
+                    }
+                }
+                write_filelist_target_atomically(target, bytes, phase, fp)
+            });
+        assert_eq!(report.status, FileListWriteStatus::Failed);
+        assert!(
+            report.summary().contains("injected sync failure"),
+            "{report:?}"
+        );
+        assert_eq!(report.rolled_back.len(), fail_at + 1);
+        assert!(report.rollback_failed.is_empty());
+        assert_eq!(snapshot(), old);
+    }
+}
+
+#[test]
+fn tc_165_standalone_final_cancel_check_follows_root_enumeration() {
+    let tmp = TempDir::new("cache-late-cancel");
+    let root = tmp.path().canonicalize().unwrap();
+    let entries: Vec<_> = (0..32).map(|i| root.join(format!("entry{i}"))).collect();
+    for entry in &entries {
+        fs::write(entry, "").unwrap();
+    }
+    let plan = plan_filelist_write(&root, &entries, Default::default()).unwrap();
+    let maps = root.join("FileList.heatmap");
+    let cache = root.join("FileList.cache");
+    // The second temporary file is in the directory while checking names.
+    // Request cancellation after several entries, before the final rename.
+    let checks = std::cell::Cell::new(0);
+    let result = plan.write_standalone(&|| {
+        if maps.exists()
+            && fs::read_dir(&root).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|s| s == "tmp")
+            })
+        {
+            checks.set(checks.get() + 1);
+        }
+        checks.get() >= 12
+    });
+    assert_eq!(result.unwrap_err().exit_code(), 130);
+    assert!(!cache.exists() && !maps.exists());
+}

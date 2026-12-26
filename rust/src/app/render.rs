@@ -258,6 +258,7 @@ pub(super) enum RenderPresetPickerCommand {
 
 #[derive(Clone, Copy)]
 pub(super) enum RenderFileListDialogCommand {
+    ConfirmCacheOnly,
     ConfirmOverwrite,
     CancelOverwrite,
     ConfirmAncestorPropagation,
@@ -309,6 +310,7 @@ pub(super) enum RenderTabBarCommand {
         to_index: usize,
     },
     SwitchToTab(usize),
+    RenameTab(u64),
     SetTabAccent {
         tab_id: u64,
         accent: Option<TabAccentColor>,
@@ -326,6 +328,7 @@ pub(super) enum RenderCommand {
     UpdateDialog(RenderUpdateDialogCommand),
     RootListDialog(RenderRootListDialogCommand),
     TabBar(RenderTabBarCommand),
+    FinishTabRename { tab_id: u64, draft: Option<String> },
     TabAfterEdit(RenderTabBarCommand, Vec<egui::Event>),
 }
 
@@ -917,6 +920,12 @@ impl FlistWalkerApp {
             render_dialogs::render_help_dialog(self, &ctx);
             render_dialogs::render_preset_picker_dialog(self, &ctx);
             self.render_selection_inspector(&ctx);
+            if !update_check_failure_visible
+                && !update_install_failure_visible
+                && self.current_filelist_dialog_kind().is_none()
+            {
+                self.render_tab_rename(&ctx);
+            }
         }
 
         // Let selectable failure details see Copy, but never the query behind the modal.
@@ -1106,6 +1115,9 @@ impl FlistWalkerApp {
                 RenderCommand::TopAction(RenderTopActionCommand::OpenHelp) => {
                     self.shell.ui.help_open = true;
                 }
+                RenderCommand::FileListDialog(RenderFileListDialogCommand::ConfirmCacheOnly) => {
+                    self.confirm_pending_filelist_cache_only();
+                }
                 RenderCommand::FileListDialog(RenderFileListDialogCommand::ConfirmOverwrite) => {
                     self.confirm_pending_filelist_overwrite();
                 }
@@ -1197,6 +1209,16 @@ impl FlistWalkerApp {
                         ctx.request_repaint();
                     }
                 }
+                RenderCommand::FinishTabRename { tab_id, draft } => {
+                    if self.current_tab_id() == Some(tab_id) {
+                        if let Some(draft) = draft {
+                            self.rename_tab(tab_id, &draft);
+                        }
+                        // Restore the query once the modal no longer owns its layer.
+                        self.request_focus_query();
+                        ctx.request_repaint();
+                    }
+                }
                 RenderCommand::TabBar(command) => {
                     let source = self.current_tab_id();
                     let composing = self.query_composing(ctx);
@@ -1229,6 +1251,7 @@ impl FlistWalkerApp {
                 to_index,
             } => self.move_tab(from_index, to_index),
             SwitchToTab(index) => self.switch_to_tab_index(index),
+            RenameTab(tab_id) => self.start_tab_rename(tab_id),
             SetTabAccent { tab_id, accent } => {
                 if let Some(index) = self.find_tab_index_by_id(tab_id) {
                     self.set_tab_accent(index, accent);

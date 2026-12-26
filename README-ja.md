@@ -24,7 +24,7 @@ GUIのResultsではCtrl＋クリック（macOSはCommand＋クリック）でTab
 - プレビュー（オンデマンドファイルは自動スキップ）。テキストは行番号付きで段階的に表示し、本文だけを選択・コピーできます。`Load more` で追加、`Reload preview` で先頭から再読込、`Color: on/off` で当該GUIセッションの色分けを切り替えます。Rust、Python、JavaScript、TypeScript、JSON、TOML、YAML、Markdown、shell、PowerShell、C、C++、HTMLに対応します。
 - Root の保存、既定 root 設定
 - 検索履歴（全タブ共通）
-- `File List...` → `Create File List` で現在の Root から `FileList.txt` を生成
+- `File List...` → `Create File List` で現在の Root の一覧を作成
 - 共通・検索ルート別の Ignore List
 - Windows では `%LocalAppData%\flistwalker\`、Linux/macOS では `~/.flistwalker/` による runtime config / session files
 
@@ -33,6 +33,15 @@ GUIのSource表示には、FileListを読み込んだ時刻／Walkerで取得し
 GUI の `Index...` メニューで、`Refresh Index` は現在のタブを再試行します。応答待ちの探索を止めるには `Stop Indexing`、全タブを止めるには `Stop All Indexing` を使います。停止後も直前の確定結果は残り、明示的なRefreshで対象タブだけを再開できます。全停止後は新規タブも自動で探索を始めません。サーバ停止中は読み取りに失敗します。OSが子処理を終了できず資源上限に達した場合は、理由を表示して再試行を停止します。
 
 作成中も元の一覧を検索でき、上書きを取り消せば元の一覧が残ります。GUI ではアクセスを拒否された子フォルダーがあっても、読めた範囲を保存します。再作成・更新時は読めなかった範囲の前回の行を残し、ほかの範囲では追加・削除を反映します。`File List...` → `View details` で対象パスと理由を確認・コピーできます。アクセスが戻ると次の走査で差分が反映されます。
+
+### FileList の保存方法
+
+GUI の `File List...` → `Create File List` で、新規作成時に保存方法を選びます。
+
+- `Include FileList.txt` でテキスト一覧を保存します。自動更新や親一覧からの参照にはこちらを選びます。既存のテキスト一覧がある場合は上書きを確認します。
+- `Cache only` で `FileList.cache` と `FileList.heatmap` を保存します。小さな一覧にも使えます。`FileList.cache` が一覧本体なので、削除すると再作成が必要です。
+
+検索時はルート直下のテキスト一覧が優先されます。テキスト一覧がないときは `Cache only` で作った一覧を使います。キャッシュから読み込んだ場合、画面には `Source: FileList (FileList.cache)` と表示されます。
 
 ### FileList の自動更新
 
@@ -162,6 +171,7 @@ macOS では次の「主要ショートカット」を `Ctrl` から `Cmd` に�
 
 CLI の `--check-update` と `--update` も保存済みの `disable_self_update=true` を尊重します。これらのコマンドだけでは設定ファイルを作成・書き換えしません。更新後に画面が戻らない場合や復旧状態が不明な場合は、[復旧手順](docs/UPDATER_RECOVERY.md)に従ってください。
 
+- タブ名をダブルクリックし、名前を入力して Enter で確定します。Esc で取り消し、空欄で確定するとフォルダー名に戻ります。タブを復元すると名前も戻ります。
 - タブを右クリックすると「Tab Color」で8色から選べます。現在の選択にはチェックと太枠が付きます。「No color」で色だけを解除でき、タブの保護は変わりません。
 - タブを右クリックして「Protect tab」を選ぶと、× が鍵に変わり、中クリックや Ctrl+W（macOS は Cmd+W）でも閉じなくなります。解除は同じメニューの「Unprotect tab」です。再起動後も保護したタブを使うには、設定の「Restore previous tabs」をオンにしてください。
 - 「Restore previous tabs」の子設定「Restore search queries」（`restore_queries_enabled`、既定オン）をオフにすると、検索欄を空にしてタブを復元します。テーマは「System / Dark / Light」（`theme`: `system` / `dark` / `light`、既定 `system`）から選べます。テーマは保存後すぐに反映し、クエリ復元設定は次回のタブ復元に使います。
@@ -237,10 +247,10 @@ CLI では:
 - `--action print|open|reveal` の既定は `print` です。open/reveal は診断だけを標準エラーへ出し、複数対象には `--action-all` が必要です。これらの action で `--absolute` と `--print0` は使えません。
 - `-x` / `--exec` は以後の引数を command template として受け取り、独立した `{}` 引数1個を post-limit の全結果へ展開します。各パスは正規化済み絶対パスの独立 argv とし、実行環境の command-line 上限まで貪欲にまとめて直列実行します。`--exec-max-args N` で1 batch のパス数をさらに制限でき、`--dry-run` は command を起動せず件数だけを表示します。結果0件では command を起動しません。shell は暗黙起動せず、FlistWalker 側の option はすべて `-x` より前に指定します。
 - child process は FlistWalker のユーザ権限、環境変数、標準 stream を継承します。Windows では暗黙の shell 起動を防ぐため `.bat` / `.cmd` の直接指定を拒否します。shell interpreter と batch script は独自の引数解釈を持つため、`sh -c`、`cmd.exe /C script.cmd`、PowerShell command string の指定はその解釈への明示的な opt-in です。
-- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。対象は 256 KiB～512 MiB、500 万行以内の一覧です。キャッシュが元の一覧より大きくても保存できます。 手動管理の一覧は上限を超えても作成・検索できます。
+- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。テキスト一覧に付けるキャッシュは 256 KiB～512 MiB、500 万行以内が対象です。`Cache only` では下限はありません。キャッシュが元の一覧より大きくても保存できます。 手動管理の一覧は上限を超えても作成・検索できます。
 - 作成・更新した一覧と同じフォルダーに、圧縮した相対パスと走査時の種類を `FileList.cache`、検索用ヒートマップを `FileList.heatmap` として保存します。同じ共有フォルダーを使う別の PC でも利用できます。GUI は保存された FILE・DIR・LINK を先に表示し、表示中の項目を確認して実際の種類に更新します。種類のない旧キャッシュでも、表示中の項目から確認して種類を表示します。`Update Now` で種類だけが更新された場合も自動で読み直します。
 - `Use FileList` がオンでも、保存した種類を使える一覧の読み込みが終わると `Files` と `Folders` を切り替えられます。再走査は行いません。LINK は保存されたリンク先の種類で絞り込みます。種類やリンク先が不明な行を見るには両方をオンにします。保存した種類を使えない一覧では、プリセットで指定した場合を除き、両方がオンで固定されます。
-- 初めて使う PC は原文と照合します。ファイルの変更を識別できる共有先なら、次回からは変更がない限り原文全体の読み込みを省きます。識別できない場合や破損時は原文を確認します。検索に必要なときだけヒートマップを読みます。
+- テキスト一覧がある場合、初めて使う PC は原文と照合します。ファイルの変更を識別できる共有先なら、次回からは変更がない限り原文全体の読み込みを省きます。識別できない場合や破損時は原文を確認します。検索に必要なときだけヒートマップを読みます。
 - 端末側の保存先は Windows では `%LOCALAPPDATA%\flistwalker\filelist-cache`、macOS と Linux では `~/.flistwalker/filelist-cache` です。最大8枠のキャッシュと検証記録を再利用します。共有・端末のキャッシュは一覧を削除しても残ることがあり、相対パスを含むため共有範囲に注意してください。正本の `FileList.txt` を残せば、生成したキャッシュは削除できます。
 - `--create-filelist` は prompt を出さず walker ベースで root の FileList を作成し、標準出力には書き込みません。既存 root FileList の置換には `--overwrite-filelist`、既存 ancestor FileList の更新には `--propagate-ancestors` が必要です。作成時は query/search/output/action の指定を拒否し、成功は exit 0、完全 rollback を伴う clean cancel は 130、read/write/rollback failure は 1 です。
 

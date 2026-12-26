@@ -3163,3 +3163,88 @@ fn tc188_update_progress_replaces_choice_and_allows_search() {
         "{title:?} {details:?}"
     );
 }
+
+#[test]
+fn double_click_tab_renames_only_its_title_and_empty_restores_root() {
+    use egui::{Event, Key, Modifiers as M};
+    let scope = test_settings_scope("rename-tab");
+    let root = test_root("rename-tab").join("Reports");
+    let mut app = scope.app(root.clone(), 50, "item".into());
+    prepare(&mut app, &[root.join("item.txt")]);
+    let (tx, rx) = bounded_request_channel::<ActionRequest>(8);
+    app.shell.worker_bus.action.tx = tx;
+    let mut gui = Gui::default();
+    let mut edit = |app: &mut FlistWalkerApp, label: &str, text: &str, key: Key| {
+        gui.time += 1.;
+        gui.idle(app);
+        let pos = text_rect(&gui.idle(app), |s| s == label).center();
+        gui.click(app, pos, M::NONE);
+        assert!(maybe_text_rect(&gui.idle(app), |s| s == "Rename tab").is_none());
+        gui.click(app, pos, M::NONE);
+        gui.idle(app);
+        text_rect(&gui.idle(app), |s| s == "Rename tab");
+        gui.frame(
+            app,
+            vec![Event::Text(text.into()), key_event(key, M::NONE)],
+            M::NONE,
+        );
+        gui.frame(app, vec![key_event(key, M::NONE)], M::NONE);
+        gui.frame(app, vec![release_key(key, M::NONE)], M::NONE);
+        assert!(
+            gui.ctx.memory(|m| m.has_focus(app.shell.ui.query_input_id)),
+            "focus must return to the query after {key:?}"
+        );
+        assert_eq!(app.shell.runtime.query_state.query, "item");
+        assert_eq!(app.shell.runtime.root, root);
+        assert!(rx.try_recv().is_err());
+        gui.idle(app)
+    };
+    let out = edit(&mut app, "Reports", "  集計  ", Key::Enter);
+    text_rect(&out, |s| s == "集計");
+    let out = edit(&mut app, "集計", "discard", Key::Escape);
+    text_rect(&out, |s| s == "集計");
+    let out = edit(&mut app, "集計", " ", Key::Enter);
+    text_rect(&out, |s| s == "Reports");
+}
+
+#[test]
+fn regression_emacs_tab_rename_owns_ime_and_confirmation_on_a_background_tab() {
+    use egui::{Event, ImeEvent, Key, Modifiers as M};
+    let scope = test_settings_scope("rename-ime");
+    let root = test_root("rename-ime").join("Reports");
+    let mut app = scope.app(root.clone(), 50, "item".into());
+    prepare(&mut app, &[root.join("item.txt")]);
+    app.shell.runtime.emacs_keybindings_enabled = true;
+    let owner = app.current_tab_id();
+    app.create_new_tab();
+    let mut gui = Gui::default();
+    gui.idle(&mut app);
+    let pos = text_rect(&gui.idle(&mut app), |s| s == "Reports").center();
+    gui.click(&mut app, pos, M::NONE);
+    assert_eq!(app.current_tab_id(), owner);
+    gui.click(&mut app, pos, M::NONE);
+    gui.idle(&mut app);
+    text_rect(&gui.idle(&mut app), |s| s == "Rename tab");
+    for event in [
+        Event::Ime(ImeEvent::Preedit {
+            text: "か".into(),
+            active_range_chars: None,
+        }),
+        Event::Ime(ImeEvent::Commit("課".into())),
+    ] {
+        gui.frame(
+            &mut app,
+            vec![event, key_event(Key::Enter, M::NONE)],
+            M::NONE,
+        );
+        gui.frame(&mut app, vec![release_key(Key::Enter, M::NONE)], M::NONE);
+        text_rect(&gui.idle(&mut app), |s| s == "Rename tab");
+    }
+    gui.frame(&mut app, vec![key_event(Key::A, M::CTRL)], M::CTRL);
+    gui.frame(&mut app, vec![Event::Text("経理".into())], M::NONE);
+    gui.frame(&mut app, vec![key_event(Key::J, M::CTRL)], M::CTRL);
+    let out = gui.idle(&mut app);
+    text_rect(&out, |s| s == "経理課");
+    assert_eq!(app.shell.runtime.query_state.query, "item");
+    assert_eq!(app.tab_title(app.shell.tabs.get(1).unwrap(), 1), "Reports");
+}

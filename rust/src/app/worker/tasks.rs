@@ -916,7 +916,9 @@ pub(in crate::app) fn spawn_filelist_worker(
             if req.cancel.load(Ordering::Relaxed) {
                 if matches!(
                     req.phase,
-                    FileListRequestPhase::Write | FileListRequestPhase::WriteFull
+                    FileListRequestPhase::Write
+                        | FileListRequestPhase::WriteFull
+                        | FileListRequestPhase::WriteCache
                 ) && prepared_write
                     .as_ref()
                     .is_some_and(|prepared| Some(prepared.request_id) == req.prepared_request_id)
@@ -1026,8 +1028,22 @@ pub(in crate::app) fn spawn_filelist_worker(
                         },
                         &cancellation_requested,
                     ) {
-                        Ok(plan) => {
-                            let existing_path = plan.existing_root_target().map(Path::to_path_buf);
+                        Ok(plan) => 'preflight: {
+                            let existing_path = plan.existing_output();
+                            if existing_path
+                                .as_deref()
+                                .is_some_and(crate::indexer::is_cache_list)
+                                && req
+                                    .walked_root
+                                    .as_ref()
+                                    .is_some_and(|w| !w.warnings.is_empty())
+                            {
+                                break 'preflight FileListResponse::Failed {
+                                    request_id: req.request_id,
+                                    root: req.root.clone(),
+                                    error: "Incomplete scan. FileList.cache was preserved. Resolve the scan warnings and try again.".into(),
+                                };
+                            }
                             let ancestor_confirmation_needed = plan
                                 .targets()
                                 .iter()
@@ -1067,7 +1083,9 @@ pub(in crate::app) fn spawn_filelist_worker(
                         },
                     }
                 }
-                FileListRequestPhase::Write | FileListRequestPhase::WriteFull => {
+                FileListRequestPhase::Write
+                | FileListRequestPhase::WriteFull
+                | FileListRequestPhase::WriteCache => 'write: {
                     let prepared_matches = prepared_write.as_ref().is_some_and(|prepared| {
                         Some(prepared.request_id) == req.prepared_request_id
                             && prepared.tab_id == req.tab_id
@@ -1081,12 +1099,33 @@ pub(in crate::app) fn spawn_filelist_worker(
                             error: "prepared FileList write plan is unavailable or stale"
                                 .to_string(),
                         };
-                        if tx_res.send(msg).is_err() {
-                            trace_worker_receiver_closed("filelist", req.request_id);
-                            break;
-                        }
-                        continue;
+                        break 'write msg;
                     };
+                    if req.phase == FileListRequestPhase::WriteCache {
+                        break 'write match prepared.plan.write_standalone(&cancellation_requested) {
+                            Ok(()) => FileListResponse::Finished {
+                                request_id: req.request_id,
+                                root: req.root.clone(),
+                                path: prepared.plan.root_target().with_file_name("FileList.cache"),
+                                cache_skip: None,
+                                count: prepared.plan.created_entries,
+                                warning: if prepared.warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " · {} scan warnings. Only verified entries saved.",
+                                        prepared.warnings.len()
+                                    )
+                                },
+                            },
+                            Err(report) if report.exit_code() == 130 => canceled_response(),
+                            Err(error) => FileListResponse::Failed {
+                                request_id: req.request_id,
+                                root: req.root.clone(),
+                                error: error.summary(),
+                            },
+                        };
+                    }
                     let plan = if req.propagate_to_ancestors {
                         prepared.plan
                     } else {
@@ -1117,24 +1156,13 @@ pub(in crate::app) fn spawn_filelist_worker(
                         };
                         match prepare() {
                             Ok(plan) => plan,
-                            Err(_) if cancellation_requested() => {
-                                if tx_res.send(canceled_response()).is_err() {
-                                    break;
-                                }
-                                continue;
-                            }
+                            Err(_) if cancellation_requested() => break 'write canceled_response(),
                             Err(error) => {
-                                if tx_res
-                                    .send(FileListResponse::Failed {
-                                        request_id: req.request_id,
-                                        root: req.root.clone(),
-                                        error: error.to_string(),
-                                    })
-                                    .is_err()
-                                {
-                                    break;
+                                break 'write FileListResponse::Failed {
+                                    request_id: req.request_id,
+                                    root: req.root.clone(),
+                                    error: error.to_string(),
                                 }
-                                continue;
                             }
                         }
                     };
@@ -1978,6 +2006,64 @@ mod filelist_worker_tests {
         assert!(
             matches!(response, FileListResponse::Failed { error, .. } if error.contains("Walker root changed") && error.contains("Refresh Index"))
         );
+    }
+
+    #[test]
+    fn tc_165_worker_cache_only_checks_consent_and_never_writes_text() {
+        let root = test_root("worker-cache-only");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let cache = root.join("FileList.cache");
+        let text = root.join("FileList.txt");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx, handle) = spawn_filelist_worker(Arc::clone(&shutdown));
+        let run = |id, phase, previous: Option<u64>| {
+            tx.send(request(
+                id,
+                9,
+                root.clone(),
+                phase,
+                previous.is_none().then(|| vec![root.join("entry.txt")]),
+                previous,
+                false,
+            ))
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        use FileListRequestPhase::{Preflight, WriteCache};
+        use FileListResponse::{Failed, Finished, PreflightFinished};
+        assert!(matches!(
+            run(1, Preflight, None),
+            PreflightFinished {
+                existing_path: None,
+                ..
+            }
+        ));
+        assert!(
+            matches!(run(2, WriteCache, Some(1)), Finished { path, count: 1, .. } if path == cache)
+        );
+        assert!(cache.is_file() && !text.exists());
+        assert!(
+            matches!(run(3, Preflight, None), PreflightFinished { existing_path: Some(path), .. } if path == cache)
+        );
+        std::fs::write(&cache, b"unrelated").unwrap();
+        assert!(matches!(run(4, WriteCache, Some(3)), Failed { .. }));
+        assert_eq!(std::fs::read(&cache).unwrap(), b"unrelated");
+        assert!(!text.exists());
+        std::fs::remove_file(&cache).unwrap();
+        assert!(matches!(
+            run(5, Preflight, None),
+            PreflightFinished {
+                existing_path: None,
+                ..
+            }
+        ));
+        std::fs::write(&text, b"keep").unwrap();
+        assert!(matches!(run(6, WriteCache, Some(5)), Failed { .. }));
+        assert_eq!(std::fs::read(&text).unwrap(), b"keep");
+        assert!(!cache.exists());
+        stop_worker(&shutdown, tx, handle);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

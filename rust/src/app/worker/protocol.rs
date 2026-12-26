@@ -259,6 +259,7 @@ pub(in crate::app) enum FileListRequestPhase {
     Preflight,
     Write,
     WriteFull,
+    WriteCache,
     Discard,
 }
 

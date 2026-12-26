@@ -166,6 +166,7 @@ pub struct FileListWriteTarget {
     content: Vec<u8>,
     kinds: Vec<u8>,
     generated: Option<std::sync::Arc<Generated>>,
+    cache_part: Option<super::filelist_cache::StandalonePart>,
     prior: PriorFileState,
     parent_identity: FileSystemObjectIdentity,
     requested_root: Option<PathBuf>,
@@ -178,6 +179,8 @@ pub struct FileListWritePlan {
     root: PathBuf,
     root_target: PathBuf,
     targets: Vec<FileListWriteTarget>,
+    // Snapshot the alternative output before requesting overwrite consent.
+    prior_cache: Option<FileMetadataFingerprint>,
     // Root paths emitted by Create File List, excluding headers and ancestor edits.
     pub(crate) created_entries: usize,
 }
@@ -211,6 +214,104 @@ impl WalkedRoot {
 }
 
 impl FileListWritePlan {
+    pub(crate) fn existing_output(&self) -> Option<PathBuf> {
+        self.existing_root_target().map(Path::to_owned).or_else(|| {
+            let cache = self.root.join(super::filelist_cache::CACHE_NAME);
+            (self.prior_cache.is_some() && super::filelist_cache::standalone(&cache))
+                .then_some(cache)
+        })
+    }
+
+    pub(super) fn standalone_plan(&self, cancel: &impl Fn() -> bool) -> Result<Self> {
+        let root = self
+            .targets
+            .iter()
+            .find(|target| target.kind == FileListWriteTargetKind::Root)
+            .context("Missing FileList root")?;
+        anyhow::ensure!(root.prior.bytes.is_none(), "FileList.txt already exists");
+        validate_requested_root(root)?;
+        let cache = self.root.join(super::filelist_cache::CACHE_NAME);
+        let parts = super::filelist_cache::standalone_parts(
+            &cache,
+            root.generated.as_ref(),
+            &root.content,
+            &root.kinds,
+            cancel,
+        )?;
+        let mut targets = Vec::with_capacity(2);
+        for part in parts {
+            let path = self.root.join(part.name);
+            let check = || -> Result<()> {
+                anyhow::ensure!(!cancel(), "Canceled");
+                if let Some(meta) = inspect_filelist_target(&path)? {
+                    anyhow::ensure!(
+                        super::filelist_cache::generated(&path),
+                        "Refusing to replace unrelated {}",
+                        path.display()
+                    );
+                    if path == cache {
+                        anyhow::ensure!(
+                            Some(file_metadata_fingerprint(&path, &meta)?) == self.prior_cache,
+                            "FileList.cache changed after confirmation"
+                        );
+                    }
+                } else if path == cache {
+                    anyhow::ensure!(
+                        self.prior_cache.is_none(),
+                        "FileList.cache disappeared after confirmation"
+                    );
+                }
+                Ok(())
+            };
+            check()?;
+            let mut target = prepare_filelist_target(path.clone(), TargetRead::Manual, cancel)?;
+            check()?;
+            anyhow::ensure!(
+                target.parent_identity == root.parent_identity,
+                "FileList root changed"
+            );
+            target.requested_root.clone_from(&root.requested_root);
+            target.cache_part = Some(part);
+            targets.push(target);
+        }
+        Ok(Self {
+            root: self.root.clone(),
+            root_target: cache,
+            prior_cache: None,
+            targets,
+            created_entries: self.created_entries,
+        })
+    }
+
+    pub(crate) fn write_standalone(
+        &self,
+        cancel: &impl Fn() -> bool,
+    ) -> std::result::Result<(), Box<FileListWriteReport>> {
+        let cache = self.root.join(super::filelist_cache::CACHE_NAME);
+        let plan = self.standalone_plan(cancel).map_err(|error| {
+            Box::new(if cancel() {
+                FileListWriteReport::canceled(cache.clone())
+            } else {
+                FileListWriteReport::preflight_failed(cache.clone(), cache.clone(), error)
+            })
+        })?;
+        let report =
+            execute_filelist_write_plan_with(&plan, cancel, &mut |target, bytes, phase, fp| {
+                write_filelist_target_checked(target, bytes, phase, fp, || {
+                    if cancel() {
+                        Err(std::io::Error::other(ReplacementCanceled))
+                    } else {
+                        Ok(())
+                    }
+                })
+            });
+        if report.status == FileListWriteStatus::Completed {
+            Ok(())
+        } else {
+            Err(Box::new(report))
+        }
+    }
+
     // Reuse the preflight target (including its original fingerprint, parent
     // identity and rollback data). Never re-open an edited list as a new baseline.
     pub(crate) fn use_observed_rows<'a>(
@@ -1210,10 +1311,20 @@ where
     root_write_target.generated = generated.map(std::sync::Arc::new);
     let created_entries = auto::preserve_policy(&mut root_write_target, entry_count, should_cancel)
         .map_err(planning_error)?;
+    let prior_cache = if root_write_target.prior.bytes.is_none() {
+        let cache = destination.join(super::filelist_cache::CACHE_NAME);
+        inspect_filelist_target(&cache)
+            .ok()
+            .flatten()
+            .and_then(|meta| file_metadata_fingerprint(&cache, &meta).ok())
+    } else {
+        None
+    };
     targets.push(root_write_target);
 
     Ok(FileListWritePlan {
         root: destination,
+        prior_cache,
         root_target,
         targets,
         created_entries,
@@ -1319,23 +1430,25 @@ where
     ) -> std::io::Result<()>,
 {
     let mut report = FileListWriteReport::completed(plan.root_target.clone());
-    match preferred_root_filelist_write_target(&plan.root) {
-        Ok(current_target) if path_key(&current_target) == path_key(&plan.root_target) => {}
-        Ok(current_target) => {
-            report.status = FileListWriteStatus::Failed;
-            report.failed.push(FileListWriteFailure {
-                path: current_target,
-                error: "preferred FileList target changed after planning".to_string(),
-            });
-            return report;
-        }
-        Err(error) => {
-            report.status = FileListWriteStatus::Failed;
-            report.failed.push(FileListWriteFailure {
-                path: plan.root.clone(),
-                error: error.to_string(),
-            });
-            return report;
+    if !super::is_cache_list(&plan.root_target) {
+        match preferred_root_filelist_write_target(&plan.root) {
+            Ok(current_target) if path_key(&current_target) == path_key(&plan.root_target) => {}
+            Ok(current_target) => {
+                report.status = FileListWriteStatus::Failed;
+                report.failed.push(FileListWriteFailure {
+                    path: current_target,
+                    error: "preferred FileList target changed after planning".to_string(),
+                });
+                return report;
+            }
+            Err(error) => {
+                report.status = FileListWriteStatus::Failed;
+                report.failed.push(FileListWriteFailure {
+                    path: plan.root.clone(),
+                    error: error.to_string(),
+                });
+                return report;
+            }
         }
     }
     let mut committed_indexes = Vec::new();
@@ -1431,8 +1544,18 @@ fn write_filelist_target_checked(
         |file| write_content(target, bytes, phase, file, &check_commit),
         filelist_write_metadata(target, phase),
         |tmp| {
+            let committing = matches!(phase, FileListReplacementPhase::Commit);
+            if committing && target.cache_part.is_some() {
+                // Any spelling of a text list would shadow the new output.
+                for entry in fs::read_dir(target.path.parent().unwrap())? {
+                    check_commit()?;
+                    if filelist_candidate(&entry?).is_some() {
+                        return Err(std::io::Error::other("FileList selection changed"));
+                    }
+                }
+            }
             capture_prepared_filelist_target(target, tmp, phase, fingerprint)?;
-            if matches!(phase, FileListReplacementPhase::Commit) {
+            if committing {
                 check_commit()?;
             }
             Ok(())
@@ -1449,6 +1572,11 @@ fn write_content(
 ) -> std::io::Result<()> {
     use std::io::Write;
     if matches!(phase, FileListReplacementPhase::Commit) {
+        if let Some(part) = &target.cache_part {
+            let result = part.write(file, &|| check_commit().is_err());
+            check_commit()?;
+            return result;
+        }
         if let Some(generated) = &target.generated {
             return generated.write_text(file, check_commit);
         }
@@ -1479,7 +1607,7 @@ fn capture_prepared_filelist_target(
 ) -> std::io::Result<()> {
     match phase {
         FileListReplacementPhase::Commit => {
-            if target.kind == FileListWriteTargetKind::Root {
+            if target.kind == FileListWriteTargetKind::Root && target.cache_part.is_none() {
                 check_root_selection(target)?;
             }
             revalidate_filelist_target(target)?;
@@ -1862,7 +1990,9 @@ fn revalidate_filelist_state(
             {
                 return Err(changed());
             }
-            let matches = if let Some(generated) = target.generated.as_ref().filter(|_| committed) {
+            let matches = if let Some(part) = target.cache_part.as_ref().filter(|_| committed) {
+                part.matches(&target.path)?
+            } else if let Some(generated) = target.generated.as_ref().filter(|_| committed) {
                 generated.matches(&target.path)?
             } else if let Some(backup) = target.prior.backup.as_ref().filter(|_| !committed) {
                 backup.matches(&target.path)?
@@ -2014,6 +2144,7 @@ fn prepare_filelist_target(
         content: Vec::new(),
         kinds: Vec::new(),
         generated: None,
+        cache_part: None,
         prior,
         parent_identity,
         requested_root: None,

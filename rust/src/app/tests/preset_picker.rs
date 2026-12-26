@@ -2613,6 +2613,9 @@ fn preset_ignore_is_tab_local_through_creation_and_session_save() {
             app.poll_index_response();
             app.try_finish_active_index_after_pending_drain();
             app.poll_filelist_response();
+            if app.current_filelist_dialog_kind() == Some(FileListDialogKind::Output) {
+                app.confirm_pending_filelist_overwrite();
+            }
             if app
                 .shell
                 .features

@@ -85,8 +85,22 @@ pub(super) struct PendingFileListConfirmation {
     pub(super) tab_id: u64,
     pub(super) root: PathBuf,
     pub(super) prepared_request_id: u64,
-    pub(super) existing_path: PathBuf,
+    pub(super) existing_path: Option<PathBuf>,
     pub(super) ancestor_confirmation_needed: bool,
+}
+
+impl PendingFileListConfirmation {
+    pub(super) fn dialog_kind(&self) -> FileListDialogKind {
+        if self
+            .existing_path
+            .as_deref()
+            .is_none_or(crate::indexer::is_cache_list)
+        {
+            FileListDialogKind::Output
+        } else {
+            FileListDialogKind::Overwrite
+        }
+    }
 }
 
 pub(super) struct PendingFileListAncestorConfirmation {
@@ -148,6 +162,7 @@ pub(super) struct UpdateInstallFailureState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FileListDialogKind {
+    Output,
     Overwrite,
     Ancestor,
     UseWalker,

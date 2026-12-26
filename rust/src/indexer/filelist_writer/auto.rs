@@ -819,6 +819,7 @@ fn run_checked(
         ensure!(!cancel(), "Canceled");
     }
     let plan = FileListWritePlan {
+        prior_cache: None,
         root: root.clone(),
         root_target: list.clone(),
         targets: vec![target],

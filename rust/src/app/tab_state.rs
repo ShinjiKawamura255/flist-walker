@@ -505,6 +505,7 @@ pub(crate) struct AppTabState {
     pub(super) root: PathBuf,
     pub(super) tab_accent: Option<TabAccentColor>,
     pub(super) protected: bool,
+    pub(super) custom_title: Option<String>,
     pub(super) use_filelist: bool,
     // Preset-only policy stays with this tab, outside the saved session schema.
     pub(super) require_filelist: bool,
@@ -853,19 +854,13 @@ impl AppTabState {
 
     #[cfg(test)]
     pub(super) fn from_shell(shell: &FlistWalkerApp, id: u64) -> Self {
+        let tab = shell.shell.tabs.get(shell.shell.tabs.active_tab_index());
         Self {
             id,
             root: shell.shell.runtime.root.clone(),
-            protected: shell
-                .shell
-                .tabs
-                .get(shell.shell.tabs.active_tab_index())
-                .is_some_and(|tab| tab.protected),
-            tab_accent: shell
-                .shell
-                .tabs
-                .get(shell.shell.tabs.active_tab_index())
-                .and_then(|tab| tab.tab_accent),
+            custom_title: tab.and_then(|tab| tab.custom_title.clone()),
+            protected: tab.is_some_and(|tab| tab.protected),
+            tab_accent: tab.and_then(|tab| tab.tab_accent),
             use_filelist: shell.shell.runtime.use_filelist,
             use_regex: shell.shell.runtime.use_regex,
             ignore_case: shell.shell.runtime.ignore_case,
@@ -902,6 +897,7 @@ impl AppTabState {
             root: normalize_windows_path_buf(PathBuf::from(&saved.root)),
             tab_accent: saved.tab_accent,
             protected: saved.protected,
+            custom_title: saved.custom_title.clone(),
             use_filelist: saved.use_filelist,
             use_regex: saved.use_regex,
             ignore_case: saved.ignore_case,
@@ -989,6 +985,7 @@ impl AppTabState {
             root: shell.shell.runtime.root.clone(),
             tab_accent: None,
             protected: false,
+            custom_title: None,
             use_filelist: true,
             use_regex: shell.shell.runtime.use_regex,
             ignore_case: shell.shell.runtime.ignore_case,
@@ -1184,6 +1181,7 @@ impl AppTabState {
             },
             tab_accent: self.tab_accent,
             protected: self.protected,
+            custom_title: self.custom_title.clone(),
         }
     }
 
@@ -1191,6 +1189,7 @@ impl AppTabState {
         shell: &FlistWalkerApp,
         history_persist_disabled: bool,
     ) -> SavedTabState {
+        let tab = shell.shell.tabs.get(shell.shell.tabs.active_tab_index());
         SavedTabState {
             root: shell.shell.runtime.root.to_string_lossy().to_string(),
             use_filelist: shell.shell.runtime.use_filelist,
@@ -1213,16 +1212,9 @@ impl AppTabState {
                     .cloned()
                     .collect()
             },
-            protected: shell
-                .shell
-                .tabs
-                .get(shell.shell.tabs.active_tab_index())
-                .is_some_and(|tab| tab.protected),
-            tab_accent: shell
-                .shell
-                .tabs
-                .get(shell.shell.tabs.active_tab_index())
-                .and_then(|tab| tab.tab_accent),
+            custom_title: tab.and_then(|tab| tab.custom_title.clone()),
+            protected: tab.is_some_and(|tab| tab.protected),
+            tab_accent: tab.and_then(|tab| tab.tab_accent),
         }
     }
 }
