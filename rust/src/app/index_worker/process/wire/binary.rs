@@ -291,20 +291,24 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
     let packed = matches!(format, Format::PackedRoot) && count == MAX_ENTRIES;
     let mut block = FrameText::new();
     let mut spans = Vec::new();
+    let mut suffix_bytes = 0;
     if packed {
-        let path_bytes = data
+        suffix_bytes = data
             .len()
             .checked_sub(count * RECORD)
-            .ok_or("short index frame")?
-            + count * prefix.len();
-        block.reserve_exact(path_bytes);
+            .ok_or("short index frame")?;
+        block.reserve_exact(suffix_bytes + count * prefix.len());
         spans.reserve_exact(count);
     }
+    // Validate the common text once. Short suffixes also have ASCII
+    // length/kind headers, so one UTF-8 pass over the remaining wire bytes
+    // often suffices. Arbitrary binary headers still allow valid paths.
     #[cfg(windows)]
-    let root_text = if packed {
-        std::str::from_utf8(prefix).map_err(|_| "invalid UTF-8 IPC prefix")?
+    let (root_text, encoded) = if packed {
+        let root = std::str::from_utf8(prefix).map_err(|_| "invalid UTF-8 IPC prefix")?;
+        (root, std::str::from_utf8(data).ok())
     } else {
-        ""
+        ("", None)
     };
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
@@ -319,20 +323,29 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
         let (path, rest) = data.split_at(len);
         data = rest;
         if packed {
-            // Both boundaries are complete native strings. The expanded
-            // frame was capped at MAX_DATA before reserving its storage.
-            let start = block.len() as u32;
+            // Leave room for every remaining header in this frame.
+            suffix_bytes = suffix_bytes
+                .checked_sub(len)
+                .ok_or("invalid index data path length")?;
             #[cfg(windows)]
             {
                 block.push_str(root_text);
-                block.push_str(std::str::from_utf8(path).map_err(|_| "invalid UTF-8 IPC path")?);
+                let suffix = if let Some(frame) = encoded {
+                    // Check both boundaries even if the adjacent binary
+                    // length could complete a partial character.
+                    let end = frame.len() - data.len();
+                    frame.get(end - len..end).ok_or("invalid UTF-8 IPC path")?
+                } else {
+                    std::str::from_utf8(path).map_err(|_| "invalid UTF-8 IPC path")?
+                };
+                block.push_str(suffix);
             }
             #[cfg(unix)]
             {
                 block.extend_from_slice(prefix);
                 block.extend_from_slice(path);
             }
-            spans.push((start..block.len() as u32, kind, kind_known));
+            spans.push((block.len() as u32, kind, kind_known));
             continue;
         }
         let path = if utf8 {
@@ -375,13 +388,18 @@ pub(super) fn decode(mut data: &[u8], format: Format) -> Result<Frame, String> {
             return Err("NUL in index data path".into());
         }
         let text = Arc::new(block);
-        entries.extend(spans.into_iter().map(|(bytes, kind, kind_known)| Entry {
-            path: EntryPath::Packed(PackedPath {
-                text: Arc::clone(&text),
-                bytes,
-            }),
-            kind,
-            kind_known,
+        let mut start = 0;
+        entries.extend(spans.into_iter().map(|(end, kind, kind_known)| {
+            let bytes = start..end;
+            start = end;
+            Entry {
+                path: EntryPath::Packed(PackedPath {
+                    text: Arc::clone(&text),
+                    bytes,
+                }),
+                kind,
+                kind_known,
+            }
         }));
     }
     let event = if replace {
@@ -571,8 +589,7 @@ mod tests {
         assert!(take_record(&mut &bytes[..]).is_err());
     }
 
-    #[test]
-    fn tc_235_cached_frame_rejects_malformed_spans_and_preserves_native_names() {
+    fn packed_test_frame() -> (Vec<u8>, usize) {
         let mut body = vec![0; HEADER - MAGIC.len()];
         let count = body.len() - 2;
         body[count..].copy_from_slice(&(MAX_ENTRIES as u16).to_le_bytes());
@@ -584,14 +601,80 @@ mod tests {
             body.extend_from_slice(&1u32.to_le_bytes());
             body.extend_from_slice(&[if i == 0 { 0 } else { 7 }, 0, b'a']);
         }
-        let field = first + RECORD;
-        let read = |body: &[u8]| {
-            let Event::Batch { entries } = decode(body, Format::PackedRoot)?.event else {
-                panic!("missing batch")
-            };
-            Ok::<_, String>(entries)
+        (body, first)
+    }
+
+    fn read_packed(body: &[u8]) -> Result<Vec<Entry>, String> {
+        let Event::Batch { entries } = decode(body, Format::PackedRoot)?.event else {
+            panic!("missing batch")
         };
-        let mut entries = read(&body).unwrap().into_iter();
+        Ok(entries)
+    }
+
+    #[test]
+    fn tc_235_cached_frame_checks_record_lengths_and_character_boundaries() {
+        let (body, first) = packed_test_frame();
+        let field = first + RECORD;
+        // Even a syntactically complete first path may not consume bytes
+        // needed for the headers of later rows in a packed frame.
+        let mut overrun = body.clone();
+        let length = (body.len() - field) as u32;
+        overrun[first..first + 4].copy_from_slice(&length.to_le_bytes());
+        assert!(matches!(read_packed(&overrun), Err(e) if e == "invalid index data path length"));
+        #[cfg(windows)]
+        {
+            // Prefix and suffix must each end on a character boundary
+            // even if the whole frame appears to be valid UTF-8.
+            let mut split = body.clone();
+            split[first - 1] = 0xc3;
+            for i in 0..MAX_ENTRIES {
+                split[field + i * (RECORD + 1)] = 0xa9;
+            }
+            assert!(matches!(read_packed(&split), Err(e) if e == "invalid UTF-8 IPC prefix"));
+            for i in [0, MAX_ENTRIES / 2, MAX_ENTRIES - 1] {
+                let mut truncated = body.clone();
+                truncated[field + i * (RECORD + 1)] = 0xc3;
+                assert!(matches!(read_packed(&truncated), Err(e) if e == "invalid UTF-8 IPC path"));
+            }
+        }
+        // A binary length with the high bit set must not invalidate text
+        // on either side. Packed offsets are byte lengths, not characters.
+        let mut varied = body[..first].to_vec();
+        let long = [b'a'; 128];
+        let names = ["あ".as_bytes(), &long, "い".as_bytes(), b""];
+        for name in names {
+            varied.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            varied.extend_from_slice(&[0, 0]);
+            varied.extend_from_slice(name);
+        }
+        varied.extend_from_slice(&body[first + names.len() * (RECORD + 1)..]);
+        let mut decoded = read_packed(&varied).unwrap().into_iter();
+        for name in names {
+            let row = decoded.next().unwrap().into_packed().unwrap();
+            assert_eq!(
+                row.path()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .strip_prefix(b"x/"),
+                Some(name)
+            );
+        }
+        #[cfg(windows)]
+        {
+            // A length byte (0x80) must not complete a partial character.
+            // Change あ (E3 81 82) into an unfinished four-byte sequence.
+            varied[field] = 0xf0;
+            varied[field + 1] = 0x90;
+            assert!(std::str::from_utf8(&varied[first..]).is_ok());
+            assert!(matches!(read_packed(&varied), Err(e) if e == "invalid UTF-8 IPC path"));
+        }
+    }
+
+    #[test]
+    fn tc_235_cached_frame_rejects_malformed_spans_and_preserves_native_names() {
+        let (mut body, first) = packed_test_frame();
+        let field = first + RECORD;
+        let mut entries = read_packed(&body).unwrap().into_iter();
         let plain = entries.next().unwrap().into_packed().unwrap();
         let dir = entries.next().unwrap().into_packed().unwrap();
         drop(entries);
@@ -607,7 +690,7 @@ mod tests {
         assert_eq!(other.into_path(), PathBuf::from("x/a"));
         for (code, known) in [(1, 0), (0, 1), (6, 1), (3, 0), (5, 0), (255, 0)] {
             body[first + 4..field].copy_from_slice(&[code, known]);
-            let entry = read(&body).unwrap().remove(0);
+            let entry = read_packed(&body).unwrap().remove(0);
             assert!(!entry.packable());
             assert_eq!(
                 entry.decode().is_err(),
@@ -623,13 +706,13 @@ mod tests {
             body.len() - 1,
         ] {
             body[offset] = 0;
-            assert!(read(&body).is_err());
+            assert!(read_packed(&body).is_err());
             body[offset] = b'a';
         }
         body[field] = 0xff;
         #[cfg(unix)]
         assert_eq!(
-            read(&body)
+            read_packed(&body)
                 .unwrap()
                 .remove(0)
                 .into_packed()
@@ -640,14 +723,14 @@ mod tests {
             b"x/\xff"
         );
         #[cfg(windows)]
-        assert!(read(&body).is_err());
+        assert!(read_packed(&body).is_err());
         body[field] = b'a';
-        assert!(read(&body[..body.len() - 1]).is_err());
+        assert!(read_packed(&body[..body.len() - 1]).is_err());
         body.push(b'b');
-        assert!(read(&body).is_err());
+        assert!(read_packed(&body).is_err());
         body.pop();
         body[first..first + 4].copy_from_slice(&(MAX_PATH_UNITS as u32).to_le_bytes());
-        assert!(read(&body).is_err());
+        assert!(read_packed(&body).is_err());
     }
 
     #[test]
