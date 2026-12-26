@@ -1604,3 +1604,87 @@ fn tc_151_prepared_filelist_assembly_searches_an_unclaimed_loan_at_handoff() {
     assert_eq!(latest.entries.len(), 1026 + 22 * 1024);
     assert!(searches.try_recv().is_err());
 }
+
+#[test]
+fn tc_151_prepared_filelist_assembly_continues_packed_rows_while_reader_is_busy() {
+    let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-packed-run");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.resume_ready_filelist_search();
+    let first = searches.try_recv().unwrap();
+    let start = first.entries.len();
+    let allocation = first.entries.as_ptr();
+    // More than the ordinary pending limit, while the full search snapshot
+    // is still in use. The index owns the only copy of these packed rows.
+    for _ in 0..40 {
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    }
+    // A later partial frame must keep its exclusions and its original order.
+    let additional = ["last", "hidden", "last"]
+        .map(|name| IndexEntry {
+            path: req.root.join(name),
+            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind_known: false,
+        })
+        .to_vec();
+    let (batch, rows) = worker.prepare_frame(additional, || true).unwrap();
+    assert!(!job.append(batch, rows).unwrap());
+    app.poll_index_response();
+    let total = start + 40 * 1024 + 2;
+    assert_eq!(
+        mailbox.assembly_progress_for_test(),
+        Some((total + 2, total))
+    );
+    assert_eq!(
+        entries_count_from_status(&app.status_line_text()),
+        total + 2
+    );
+    assert_eq!(first.entries.len(), start);
+    app.shell.runtime.query_state.query = "last".into();
+    app.update_results();
+    assert!(first.cancel.load(std::sync::atomic::Ordering::Acquire));
+    drop(first);
+    transfer_staged_filelist(&mut app, job);
+    let next = searches.try_recv().unwrap();
+    assert_eq!(next.entries.as_ptr(), allocation);
+    assert_eq!(next.entries.len(), total);
+    assert_eq!(next.entries[start].path(), req.root.join("sample-0000"));
+    assert_eq!(next.entries[total - 3].path(), req.root.join("sample-1023"));
+    assert_eq!(next.entries[total - 2].path(), req.root.join("last"));
+    assert_eq!(next.entries[total - 1].path(), req.root.join("last"));
+    assert_eq!(next.query, "last");
+}
+
+#[test]
+fn tc_151_prepared_filelist_packed_run_aborts_or_replays_if_reader_stays_busy() {
+    for canceled in [false, true] {
+        let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-packed-unreleased");
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "needle".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        let reader = searches.try_recv().unwrap();
+        for _ in 0..3 {
+            assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        }
+        let len = reader.entries.len();
+        let result = job.finish(|| !canceled);
+        if canceled {
+            assert!(result.is_err());
+        } else {
+            let (rows, sent) = result.unwrap().unwrap();
+            assert_eq!(sent, 1024);
+            assert_eq!(rows.len(), len + 1 + 3 * 1024);
+            assert_eq!(rows[sent].path(), req.root.join("hidden"));
+            assert_eq!(rows.last().unwrap().path(), req.root.join("sample-1023"));
+        }
+        assert!(!mailbox.assembling());
+        assert_eq!(reader.entries.len(), len);
+    }
+}
