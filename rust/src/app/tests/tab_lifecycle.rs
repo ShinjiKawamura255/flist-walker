@@ -2603,8 +2603,10 @@ fn restoring_closed_tab_reissues_interrupted_sort_without_reindex() {
 
 #[test]
 fn tc_207_restoring_partial_selection_through_finished_respects_navigation() {
-    for navigate in [false, true] {
-        let root = test_root(&format!("tc-207-restoring-partial-{navigate}"));
+    for (finish_first, navigate) in [(false, false), (false, true), (true, false), (true, true)] {
+        let root = test_root(&format!(
+            "tc-207-restoring-partial-{finish_first}-{navigate}"
+        ));
         let mut app = FlistWalkerApp::new(root.clone(), 50, "needle".into());
         let a = root.join("needle-a");
         let b = root.join("needle-b");
@@ -2633,6 +2635,23 @@ fn tc_207_restoring_partial_selection_through_finished_respects_navigation() {
                 })
                 .unwrap();
         };
+        app.shell.indexing.build.index.entries = vec![
+            file_entry(a.clone()),
+            file_entry(b.clone()),
+            file_entry(z.clone()),
+        ];
+        let finish = || IndexResponse::Finished {
+            request_id: 73,
+            source: IndexSource::Walker,
+        };
+        if finish_first {
+            // The terminal message has arrived, but the search still
+            // holds its prefix or the final drain has not run yet.
+            crate::app::index_response_effects::IndexResponseApplicationOwner::new(&mut app)
+                .apply_active(finish());
+            assert!(!app.shell.indexing.in_progress);
+            assert!(app.shell.indexing.pending_finish.is_some());
+        }
         respond(90, &[&b, &z]);
         app.poll_search_response();
         assert_eq!(app.shell.runtime.current_row, Some(0));
@@ -2641,26 +2660,88 @@ fn tc_207_restoring_partial_selection_through_finished_respects_navigation() {
             app.move_row(1);
         }
         let expected = if navigate { &b } else { &a };
-        app.shell.indexing.build.index.entries = vec![
-            file_entry(a.clone()),
-            file_entry(b.clone()),
-            file_entry(z.clone()),
-        ];
-        tx.send(IndexResponse::Finished {
-            request_id: 73,
-            source: IndexSource::Walker,
-        })
-        .unwrap();
-        app.poll_index_response();
+        if finish_first {
+            assert!(app.try_finish_active_index_after_pending_drain());
+        } else {
+            tx.send(finish()).unwrap();
+            app.poll_index_response();
+        }
         let search = search_rx.try_recv().unwrap();
         respond(search.request_id, &[&a, &b, &z]);
         app.poll_search_response();
         let row = app.shell.runtime.current_row.unwrap();
         assert_eq!(
             &app.shell.runtime.results[row].0, expected,
-            "navigation={navigate}"
+            "finish_first={finish_first}, navigation={navigate}"
         );
         assert!(app.shell.runtime.evicted_selected_path.is_none());
+        // Capture the eventual action without launching anything.
+        let (requests, captured) = bounded_request_channel::<ActionRequest>(1);
+        app.shell.worker_bus.action.tx = requests;
+        app.execute_selected();
+        assert_eq!(captured.try_recv().unwrap().paths, vec![expected.clone()]);
+    }
+}
+
+#[test]
+fn tc_207_restoring_partial_metadata_waits_for_the_final_snapshot() {
+    let root = test_root("tc-207-late-metadata");
+    let mut app = FlistWalkerApp::new(root.clone(), 50, "needle".into());
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    let saved = root.join("needle-last");
+    let first = root.join("needle-first");
+    let mode = ResultSortMode::SizeDesc;
+    let response = || SortMetadataResponse {
+        request_id: 91,
+        mode,
+        entries: vec![(first.clone(), SortMetadata::default())],
+    };
+    let finish = PendingActiveIndexFinish {
+        request_id: 73,
+        source: IndexSource::Walker,
+    };
+    for staged in [false, true] {
+        app.shell.indexing.pending_request_id = Some(73);
+        app.shell.indexing.pending_finish = staged.then(|| finish.clone());
+        app.shell.runtime.result_sort_mode = mode;
+        app.shell.runtime.evicted_selected_path = Some(saved.clone());
+        app.shell.runtime.committed_for_test_mut().base_results = vec![(first.clone(), 1.0)];
+        app.shell.worker_bus.sort.pending_request_id = Some(91);
+        app.shell.worker_bus.sort.in_progress = true;
+        assert!(crate::app::result_reducer::apply_active_sort_response(
+            &mut app,
+            &response()
+        ));
+        assert_eq!(app.shell.runtime.results[0].0, first);
+        assert_eq!(
+            app.shell.runtime.evicted_selected_path.as_ref(),
+            Some(&saved)
+        );
+    }
+
+    for (pending, staged) in [(true, true), (true, false), (false, false)] {
+        let tab = app.shell.tabs.get_mut(0).unwrap();
+        let tab_id = tab.id;
+        tab.index_state.index_in_progress = false;
+        // A full finalizer can put Finished back in the mailbox with
+        // only the request id remaining on the tab.
+        tab.index_state.pending_index_request_id = pending.then_some(73);
+        tab.index_state.pending_index_finish = staged.then(|| finish.clone());
+        tab.result_state.result_sort_mode = mode;
+        tab.result_state.evicted_selected_path = Some(saved.clone());
+        tab.result_state.committed.base_results = vec![(first.clone(), 1.0)];
+        tab.result_state.pending_sort_request_id = Some(91);
+        tab.result_state.sort_in_progress = true;
+        app.bind_sort_request_to_tab(91, tab_id);
+        crate::app::result_reducer::apply_background_sort_response(&mut app, response());
+        let state = &app.shell.tabs.get(0).unwrap().result_state;
+        assert!(state.pending_sort_request_id.is_none());
+        assert_eq!(state.committed.results[0].0, first);
+        assert_eq!(
+            state.evicted_selected_path.as_ref(),
+            pending.then_some(&saved)
+        );
     }
 }
 

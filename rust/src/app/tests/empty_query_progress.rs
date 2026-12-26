@@ -1805,6 +1805,63 @@ fn live_search_before_finish(
 }
 
 #[test]
+fn tc_151_live_score_keeps_a_page_received_while_away_from_the_tab() {
+    for failed in [false, true] {
+        let (mut app, root, id) = restored_index_app(0);
+        app.clear_query_and_selection();
+        ingest_files(&mut app, &root, id, 60);
+        app.apply_incremental_empty_query_results();
+        let (tx, rx) = mpsc::channel();
+        app.shell.search.tx = tx;
+        let (answers, inbox) = mpsc::channel();
+        app.shell.search.rx = inbox;
+        app.shell.runtime.query_state.query = "file".into();
+        app.update_results();
+        let req = rx.try_recv().unwrap();
+        let owner = app.current_tab_id();
+        app.create_new_tab();
+        assert_ne!(app.current_tab_id(), owner);
+        let selected = root.join("file-32.txt");
+        answers
+            .send(SearchResponse {
+                request_id: req.request_id,
+                results: vec![(selected.clone(), 4.0)],
+                total_match_count: 1,
+                sort_mode: req.sort_mode,
+                sort_scope: req.sort_scope,
+                error: failed.then(|| "rejected search".into()),
+            })
+            .unwrap();
+        drop(req);
+        app.poll_search_response();
+        assert!(app.shell.runtime.results.is_empty());
+        app.switch_to_tab_index(0);
+        assert_eq!(app.current_tab_id(), owner);
+        assert!(rx.try_recv().is_err());
+        if failed {
+            assert!(app.shell.indexing.build.live_score.is_none());
+            continue;
+        }
+        assert_eq!(app.shell.runtime.results[0].0, selected);
+        let rows = app.shell.runtime.results.as_ptr();
+        ingest_files(&mut app, &root, id, 3);
+        app.shell.indexing.pending_finish = Some(PendingActiveIndexFinish {
+            request_id: id,
+            source: IndexSource::FileList(root.join("FileList.txt")),
+        });
+        app.shell.indexing.in_progress = false;
+        assert!(app.try_finish_active_index_after_pending_drain());
+        let final_req = rx.try_recv().unwrap();
+        assert_eq!(final_req.entries.len(), 63);
+        assert_eq!(app.shell.runtime.total_match_count, 1);
+        assert_eq!(app.shell.runtime.results.as_ptr(), rows);
+        assert_eq!(app.shell.runtime.results[0].0, selected);
+        assert!(!app.row_activation_enabled());
+        assert!(!app.selection_activation_enabled());
+    }
+}
+
+#[test]
 fn tc_151_live_score_keeps_the_same_rows_until_the_terminal_search_replies() {
     for mode in [0, 1, 2] {
         let (mut app, rx, root) = live_search_before_finish(mode);
