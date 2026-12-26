@@ -43,6 +43,9 @@ pub(in crate::app) struct Assembly {
     mailbox: Arc<IndexResponseMailbox>,
     build: Box<TabBuildPayload>,
     page_limit: usize,
+    // The original index owns these consecutive, fully accepted packed
+    // rows. Their position is between the lent prefix and the bounded tail.
+    packed_run: std::ops::Range<usize>,
 }
 
 // Only the producer owns the job, including while it awaits a handoff.
@@ -113,6 +116,7 @@ impl Assembly {
             mailbox: mailbox.clone(),
             build,
             page_limit,
+            packed_run: 0..0,
         }))
     }
 
@@ -125,6 +129,52 @@ impl Assembly {
         self.build.filtered_len() != 0 || self.build.entry_kind_cache.hints.len() >= FIRST / 2
     }
 
+    fn record_packed_run(&mut self, batch: &mut PreparedBatch, rows: usize) {
+        let Some(prefix) = self.build.filtered_prefix.as_ref() else {
+            return;
+        };
+        let base = self.build.live_len();
+        // The first exclusion, gap or ordinary tail ends this run. The
+        // original allocation must still fit a full tail after the run.
+        if rows != FIRST
+            || batch.visible.len() != rows
+            || !self.build.incremental_filtered_entries.is_empty()
+            || (!self.packed_run.is_empty() && self.packed_run.end != base)
+            || prefix.capacity() - prefix.len()
+                < self.packed_run.len() + rows + MAX_PENDING_INDEX_ENTRIES
+        {
+            return;
+        }
+        if self.packed_run.is_empty() {
+            self.packed_run.start = base;
+        }
+        self.packed_run.end = base + rows;
+        batch.visible.clear();
+    }
+
+    fn join_candidates(&mut self, current: &impl Fn() -> bool) -> Result<bool, ()> {
+        if self.packed_run.is_empty() {
+            return Ok(self.build.try_join_search_prefix());
+        }
+        // Recover the allocation without appending later rows ahead of the
+        // run. Only the producer does this work, outside the mailbox lock.
+        let build = &mut self.build;
+        let mut tail = std::mem::take(&mut build.incremental_filtered_entries);
+        if !build.try_join_search_prefix() {
+            build.incremental_filtered_entries = tail;
+            return Ok(false);
+        }
+        let rows = &build.index.entries[std::mem::take(&mut self.packed_run)];
+        for chunk in rows.chunks(FIRST) {
+            if !current() {
+                return Err(());
+            }
+            build.incremental_filtered_entries.extend_from_slice(chunk);
+        }
+        build.incremental_filtered_entries.append(&mut tail);
+        Ok(true)
+    }
+
     // Include frames already sent to the helper. The worker rejoins the
     // allocation once the reader releases it. Never wait on a GUI frame.
     pub(in crate::app) fn wait_for_room(
@@ -135,20 +185,41 @@ impl Assembly {
         if self.build.filtered_prefix.is_none() {
             return Ok(true);
         }
+        self.wait_for_reader(Some(inflight), &current)
+    }
+
+    // During assembly there is room for a bounded tail. At handoff the
+    // entire packed run must already be in the returned candidate array.
+    fn wait_for_reader(
+        &mut self,
+        inflight: Option<usize>,
+        current: &impl Fn() -> bool,
+    ) -> Result<bool, ()> {
         let start = Instant::now();
-        while !self.build.try_join_search_prefix()
-            && self.build.borrowed_tail_len() + inflight > MAX_PENDING_INDEX_ENTRIES
-        {
+        while !self.join_candidates(current)? {
+            if inflight
+                .is_some_and(|n| self.build.borrowed_tail_len() + n <= MAX_PENDING_INDEX_ENTRIES)
+            {
+                return Ok(true);
+            }
             if !current() {
                 return Err(());
             }
-            let state = self.mailbox.state.lock().map_err(|_| ())?;
+            let mut state = self.mailbox.state.lock().map_err(|_| ())?;
             if state.closed {
                 return Err(());
             }
-            if state.assembly.as_ref().is_none_or(|o| {
-                !matches!(o.phase, Phase::Building | Phase::Warm | Phase::Searching)
-            }) || start.elapsed() >= Duration::from_millis(100)
+            let offer = state.assembly.as_mut().ok_or(())?;
+            if start.elapsed() >= Duration::from_millis(100) {
+                if !self.packed_run.is_empty() {
+                    // Replay from the raw index instead of waiting again
+                    // or giving an incomplete candidate array to the GUI.
+                    offer.phase = Phase::Declined;
+                }
+                return Ok(false);
+            }
+            if !offer.pending()
+                || (inflight.is_some() && matches!(offer.phase, Phase::Lend | Phase::Requested))
             {
                 return Ok(false);
             }
@@ -174,14 +245,17 @@ impl Assembly {
 
     pub(in crate::app) fn append(
         &mut self,
-        batch: PreparedBatch,
+        mut batch: PreparedBatch,
         entries: Vec<impl Into<Entry>>,
     ) -> Result<bool, ()> {
-        let mailbox = &self.mailbox;
         let extend_page = self.needs_page();
         let packed = batch.packed;
         let track = batch.plan.needs_candidates();
+        if packed {
+            self.record_packed_run(&mut batch, entries.len());
+        }
         batch.append_rows(&mut self.build, track, entries);
+        let mailbox = &self.mailbox;
         let mut state = mailbox.state.lock().map_err(|_| ())?;
         if state.closed {
             return Err(());
@@ -222,7 +296,7 @@ impl Assembly {
         offer.packed |= packed;
         offer.raw = self.build.live_len();
         offer.visible = if track {
-            self.build.filtered_len()
+            self.build.filtered_len() + self.packed_run.len()
         } else {
             offer.raw
         };
@@ -261,8 +335,10 @@ impl Assembly {
         mut self,
         current: impl Fn() -> bool,
     ) -> Result<Option<(Vec<Entry>, usize)>, ()> {
-        self.build.try_join_search_prefix();
-        let mailbox = &self.mailbox;
+        if self.packed_run.is_empty() {
+            self.build.try_join_search_prefix();
+        }
+        let mailbox = Arc::clone(&self.mailbox);
         let mut state = mailbox.state.lock().map_err(|_| ())?;
         let offer = state.assembly.as_mut().ok_or(())?;
         // Only a dispatched loan can defer the next search to the terminal
@@ -270,6 +346,19 @@ impl Assembly {
         if offer.snapshot.take().is_some() && offer.phase == Phase::Searching {
             offer.phase = Phase::Requested;
         }
+        if !self.packed_run.is_empty() {
+            drop(state);
+            let joined = self.wait_for_reader(None, &current)?;
+            state = mailbox.state.lock().map_err(|_| ())?;
+            if state.closed {
+                return Err(());
+            }
+            if !joined {
+                let sent = state.assembly.as_ref().ok_or(())?.sent;
+                return Ok(Some((std::mem::take(&mut self.build.index.entries), sent)));
+            }
+        }
+        let offer = state.assembly.as_mut().ok_or(())?;
         offer.ready = Some(std::mem::take(&mut self.build));
         let wake = state.take_repaint();
         drop(state);
