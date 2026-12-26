@@ -150,10 +150,11 @@ fn collect_runs<T: Sync>(
                 if !right.scored.is_empty() && cancellation() {
                     return None;
                 }
-                // Once complete membership cannot be cached, each side's
-                // top page suffices. Trim before growing the receiving Vec.
-                if let Some(limit) = score_limit.filter(|_| {
-                    layout.is_some()
+                // Once membership cannot be cached, keep small pages before
+                // growing the receiving Vec. Larger limits amortize selection
+                // in append, where two full pages can already be expensive.
+                if let Some(limit) = score_limit.filter(|limit| {
+                    super::SMALL_SCORE_LIMITS.contains(limit)
                         && left.total() + right.total() > SearchPrefixCache::MAX_MATCHED_INDICES
                 }) {
                     left.keep_best(limit);
@@ -275,6 +276,58 @@ pub(super) fn collect_entries_parallel(
             cancellation,
             |entry, index, ranker| evaluate_entry_candidate(entry, index, index, ctx, ranker),
         ),
+    }
+}
+
+#[test]
+fn tc_155_ordinary_parallel_merge_limits_growth_only_for_small_score_pages() {
+    let compiled = super::match_eval::compile_query("bulk-", false, true).unwrap();
+    let collect = |rows: &[()], hits: usize, limit| {
+        let matches = collect_chunks(rows, &compiled, limit, &|| false, |_, index, _| {
+            (index < hits).then_some(SearchCandidateScore {
+                index,
+                ordinal: index,
+                score: if index + 1 == hits { 1.0 } else { 0.0 },
+            })
+        })
+        .unwrap();
+        assert_eq!(matches.total(), hits);
+        matches.scored
+    };
+
+    // Force two full, adjacent scoring chunks without allocating input rows.
+    let width = 16_384;
+    let rows = vec![(); width * 8 * super::config::search_threads()];
+    assert_eq!(search_parallel_chunk_size(rows.len()), width);
+    let hits = 2 * width;
+    let scored = collect(&rows, hits, Some(1_024));
+    assert!(scored.capacity() < hits);
+    let ranked = super::top_ranked_scores(scored, 1_024);
+    assert_eq!(ranked.len(), 1_024);
+    assert_eq!(ranked[0].index, hits - 1);
+    assert!(ranked[1..]
+        .iter()
+        .enumerate()
+        .all(|(i, row)| row.index == i));
+
+    // Cacheable sets and all-match sorts need every row. Larger limits keep
+    // the existing post-merge selection threshold of max(cap, 2 * limit).
+    let cap = SearchPrefixCache::MAX_MATCHED_INDICES;
+    assert_eq!(collect(&rows[..cap], cap, Some(100)).len(), cap);
+    let count = cap + 1;
+    for (limit, kept) in [
+        (None, count),
+        (Some(0), 0),
+        (Some(1_025), 1_025),
+        (Some(cap / 2), cap / 2),
+        (Some(cap / 2 + 1), count),
+        (Some(usize::MAX), count),
+    ] {
+        assert_eq!(
+            collect(&rows[..count], count, limit).len(),
+            kept,
+            "{limit:?}"
+        );
     }
 }
 
