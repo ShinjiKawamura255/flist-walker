@@ -2407,6 +2407,14 @@ impl FlistWalkerApp {
         let request_id = pending_finish.request_id;
         self.shell.indexing.build.index.source = pending_finish.source.clone();
         let incremental_filter_current = self.incremental_entry_filter_current();
+        let ranked_prefix = self
+            .shell
+            .indexing
+            .build
+            .live_score
+            .as_ref()
+            .filter(|_| !reload && finalization.is_none() && incremental_filter_current)
+            .and_then(|page| page.completion_prefix(self, &pending_finish));
         self.shell.indexing.build.live_results_only = false;
         self.shell.indexing.build.provisional = None;
         self.shell.indexing.build.live_score = None;
@@ -2498,7 +2506,8 @@ impl FlistWalkerApp {
                         self.replace_results_snapshot(results, true);
                     }
                 } else {
-                    self.update_results();
+                    self.pipeline_owner()
+                        .enqueue_search_with_prefix(ranked_prefix);
                 }
             } else {
                 self.apply_entry_filters(true);

@@ -225,12 +225,43 @@ pub fn rank_search_results_uncached(
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct FileListScorePage {
+    pub(crate) kinds: Vec<Option<crate::entry::EntryKind>>,
+    pub(crate) prefix: Option<Arc<RankedPrefix>>,
+}
+
+// A score page is sufficient to merge two disjoint, ordered sets. Keep
+// only the original row positions and scores, never the lent candidate Vec.
+#[derive(Debug)]
+pub(crate) struct RankedPrefix {
+    through: usize,
+    total: usize,
+    best: Box<[IndexedScore]>,
+}
+
+impl RankedPrefix {
+    fn merge(&self, tail: &mut SearchScoredMatches) {
+        for row in &mut tail.scored {
+            row.index += self.through;
+            row.ordinal += self.through;
+        }
+        tail.omitted += self.total - self.best.len();
+        tail.scored
+            .extend(self.best.iter().map(|row| SearchCandidateScore {
+                index: row.index,
+                ordinal: row.index,
+                score: row.score,
+            }));
+    }
+}
+
 pub(crate) enum SearchWork<'a> {
     Cached(&'a mut SearchPrefixCache),
-    CachedWithKinds(
-        &'a mut SearchPrefixCache,
-        &'a mut Vec<Option<crate::entry::EntryKind>>,
-    ),
+    Capture(&'a mut SearchPrefixCache, &'a mut FileListScorePage),
+    // The caller has verified the request, query, policy and append-only
+    // membership of the exact FileList that supplied the score page.
+    Resume(&'a mut SearchPrefixCache, &'a RankedPrefix),
     Uncached,
     Background,
 }
@@ -255,12 +286,25 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     }
     let query_trimmed = query.trim().to_string();
     let background = matches!(work, SearchWork::Background);
-    let (mut prefix_cache, page_kinds) = match work {
-        SearchWork::Cached(cache) => (Some(cache), None),
-        SearchWork::CachedWithKinds(cache, kinds) => (Some(cache), Some(kinds)),
-        SearchWork::Uncached | SearchWork::Background => (None, None),
+    let (mut prefix_cache, page, prefix) = match work {
+        SearchWork::Cached(cache) => (Some(cache), None, None),
+        SearchWork::Capture(cache, page) => (Some(cache), Some(page), None),
+        SearchWork::Resume(cache, prefix) => (Some(cache), None, Some(prefix)),
+        SearchWork::Uncached | SearchWork::Background => (None, None, None),
     };
-    let cached_candidates = if use_regex {
+    // Only unqualified plain terms: a kind-dependent query can resolve
+    // differently on the next pass. Keep the page bounded even for callers
+    // outside the GUI.
+    let resumable = (page.is_some() || prefix.is_some())
+        && sort_mode == SearchSortMode::Score
+        && (1..=1024).contains(&limit)
+        && !use_regex
+        && !query_trimmed.is_empty()
+        && query_trimmed.chars().all(char::is_alphanumeric);
+    let prefix =
+        prefix.filter(|p| resumable && p.through <= entries.len() && p.best.len() == limit);
+    let start = prefix.map_or(0, |p| p.through);
+    let cached_candidates = if use_regex || prefix.is_some() {
         None
     } else {
         prefix_cache.as_deref_mut().and_then(|cache| {
@@ -274,9 +318,9 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     } else {
         cached_candidates
             .as_ref()
-            .map_or(entries.len(), |candidates| candidates.len())
+            .map_or(entries.len() - start, |candidates| candidates.len())
     };
-    let (scored_matches, extension_matches_empty) = if query_trimmed.is_empty() {
+    let (mut scored_matches, extension_matches_empty) = if query_trimmed.is_empty() {
         let mut scored = Vec::with_capacity(entries.len());
         for (index, _) in entries.iter().enumerate() {
             if index.is_multiple_of(CANCELLATION_CHECK_INTERVAL) && cancellation() {
@@ -292,7 +336,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     } else {
         match try_collect_entry_matches_cancellable(
             query,
-            entries,
+            &entries[start..],
             use_regex,
             ignore_case,
             Some(root),
@@ -311,6 +355,9 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     };
     if cancellation() {
         return SearchRunOutcome::Canceled;
+    }
+    if let Some(prefix) = prefix {
+        prefix.merge(&mut scored_matches);
     }
     let total_match_count = scored_matches.total();
     if let Some(prefix_cache) = prefix_cache {
@@ -362,20 +409,28 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
         }
         _ => top_ranked_scores(scored_matches.scored, limit),
     };
-    if let Some(kinds) = page_kinds {
-        kinds.extend(
-            ranked
-                .iter()
-                .take(limit)
-                .filter_map(|score| entries.get(score.index).map(EntryView::kind)),
-        );
-    }
     let results = scored_indices_to_paths(
         entries,
         &ranked,
         limit,
         row_directories.filter(|_| extension_matches_empty),
     );
+    if let Some(page) = page {
+        page.kinds.extend(
+            ranked
+                .iter()
+                .take(limit)
+                .filter_map(|score| entries.get(score.index).map(EntryView::kind)),
+        );
+        // Small sets still need complete membership for the prefix cache.
+        if resumable && total_match_count > SearchPrefixCache::MAX_MATCHED_INDICES {
+            page.prefix = Some(Arc::new(RankedPrefix {
+                through: entries.len(),
+                total: total_match_count,
+                best: ranked.into_boxed_slice(),
+            }));
+        }
+    }
     if cancellation() {
         return SearchRunOutcome::Canceled;
     }

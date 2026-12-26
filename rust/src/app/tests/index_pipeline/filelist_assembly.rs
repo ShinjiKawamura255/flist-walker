@@ -1688,3 +1688,91 @@ fn tc_151_prepared_filelist_packed_run_aborts_or_replays_if_reader_stays_busy() 
         assert_eq!(reader.entries.len(), len);
     }
 }
+
+#[test]
+fn tc_151_prepared_filelist_assembly_reranks_only_new_candidates_after_a_dense_page() {
+    for changed in [false, true] {
+        let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-packed-finish");
+        app.shell.search.perf_enabled = true;
+        app.shell.runtime.query_state.query = "keep".into();
+        app.update_results();
+        assert!(!dense_search_frame(&mut job, &worker, &req.root));
+        app.poll_index_response();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.shell.search.in_progress() {
+            assert!(Instant::now() < deadline);
+            app.poll_search_response();
+            thread::yield_now();
+        }
+        assert_eq!(app.shell.runtime.total_match_count, 21 * 1024);
+        let last = ["keep", "hidden", "other", "keep-1"]
+            .map(|name| IndexEntry {
+                path: req.root.join(name),
+                kind: EntryKind::filelist_hint(1).unwrap(),
+                kind_known: false,
+            })
+            .to_vec();
+        let (batch, rows) = worker.prepare_frame(last, || true).unwrap();
+        assert!(!job.append(batch, rows).unwrap());
+        transfer_staged_filelist(&mut app, job);
+        if changed {
+            app.shell.runtime.query_state.query = "other".into();
+        }
+        mailbox
+            .try_publish(IndexResponse::Finished {
+                request_id: req.request_id,
+                source: IndexSource::FileList(req.root.join("FileList.txt")),
+            })
+            .unwrap();
+        while app.shell.indexing.pending_request_id.is_some()
+            || app.shell.search.in_progress()
+            || app.active_entry_filter_pending()
+        {
+            assert!(Instant::now() < deadline);
+            app.poll_search_response();
+            app.poll_active_entry_filter();
+            app.poll_index_response();
+            thread::yield_now();
+        }
+        let rt = &app.shell.runtime;
+        let query = if changed { "other" } else { "keep" };
+        assert_eq!(
+            rt.total_match_count,
+            if changed { 1 } else { 21 * 1024 + 2 }
+        );
+        assert_eq!(rt.results[0].0, req.root.join(query));
+        use crate::search::{
+            rank_search_results_cancellable_with_cache, SearchRunOutcome, SearchWork,
+        };
+        let SearchRunOutcome::Completed(all, None) = rank_search_results_cancellable_with_cache(
+            &rt.entries,
+            query,
+            &req.root,
+            rt.limit,
+            false,
+            rt.ignore_case,
+            app.prefer_relative_display(),
+            SearchWork::Uncached,
+            rt.result_sort_mode,
+            rt.result_sort_scope,
+            &|| false,
+            None,
+        ) else {
+            panic!("full ranking failed")
+        };
+        assert_eq!(rt.results.as_slice(), all.results.as_slice());
+        let mut costs: Vec<_> = app
+            .shell
+            .search
+            .perf_workers
+            .values()
+            .map(|work| {
+                let item = work.lock().unwrap();
+                (item.candidates, item.evaluated_candidates)
+            })
+            .collect();
+        costs.sort_unstable();
+        let n = 1026 + 21 * 1024;
+        assert_eq!(costs, [(n, n), (n + 3, if changed { n + 3 } else { 3 })]);
+    }
+}

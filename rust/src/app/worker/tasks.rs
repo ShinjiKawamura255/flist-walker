@@ -273,13 +273,13 @@ fn run_search_requests(
                 .expect("search perf observation")
                 .begin(req.entries.len(), cancellation_requested());
         }
-        let mut kinds = Vec::new();
-        let work = if req.background {
-            SearchWork::Background
-        } else if req.page_kinds.is_some() {
-            SearchWork::CachedWithKinds(&mut prefix_cache, &mut kinds)
-        } else {
-            SearchWork::Cached(&mut prefix_cache)
+        use super::protocol::FileListPageWork;
+        let mut live = crate::search::FileListScorePage::default();
+        let work = match &req.filelist {
+            _ if req.background => SearchWork::Background,
+            Some(FileListPageWork::Capture(_)) => SearchWork::Capture(&mut prefix_cache, &mut live),
+            Some(FileListPageWork::Resume(prefix)) => SearchWork::Resume(&mut prefix_cache, prefix),
+            None => SearchWork::Cached(&mut prefix_cache),
         };
         let SearchRunOutcome::Completed(result_set, error) =
             rank_search_results_cancellable_with_cache(
@@ -355,8 +355,8 @@ fn run_search_requests(
         let Some(tx_res) = mailbox.lock().expect("search mailbox").responses.clone() else {
             break;
         };
-        if let Some(page) = req.page_kinds {
-            let _ = page.set(kinds);
+        if let Some(FileListPageWork::Capture(page)) = req.filelist {
+            let _ = page.set(live);
         }
         if tx_res
             .send(SearchResponse {

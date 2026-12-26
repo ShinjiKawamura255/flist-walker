@@ -32,6 +32,7 @@
 - prefix cache は query 延長時の候補 index だけを保存し、全件の複製・再ソートを行わない。逐次・並列とも同点判定には元 snapshot の index を使用する。cache 対象件数を超える集合は保存しない。
 - 検索ランキングは score 降順 + 元の候補順序で決定し、`limit` が小さい場合は partial selection で top-N のみを整列する。
 - 検索語があり、スコアで表示対象を決めるときは、逐次評価中や並列結果の結合時に保持件数が2万件と表示上限の2倍の両方を超えるたび、同じ順位規則で上位 `limit` 件を残す。除いた行も一致総数に含める。候補をすべて保持した2万件以下の結果だけを後続の絞り込みに使う。名前・パス・日時などで全一致を並べ替える場合は全候補を渡す（TC-155 `tc_155_dense_score_pages_keep_the_total_and_only_cache_complete_membership`、`tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties`）。
+- FileList の索引作成中に貸し出した候補で検索が完了し、同じタブ・要求・絞り込み条件のまま同じ索引を末尾まで受け取った場合、確定時は追加行だけを照合できる。対象は表示上限1～1,024件のスコア順で、文字と数字だけで構成される単一語の通常検索に2万件を超えて一致し、先頭の結果を表示済みの場合。先頭分の一致総数と上位の行番号・スコアだけを種別情報とともに保持し、追加分を元の行番号に戻して順位を決める。検索条件が変わった場合、配列の再送や置換があった場合、結果が未確認の場合は全体から検索し直す（TC-151 `tc_151_prepared_filelist_assembly_reranks_only_new_candidates_after_a_dense_page`、TC-155 `tc_155_filelist_continuation_keeps_only_dense_plain_score_pages`）。
 - 並列検索では候補を分割し、各区間で照合器と結果の配列を使い回す。同点時の順序には全体の行番号を使う。担当する区間が連続しない場合も、各区間の先頭から256候補ごとにキャンセルを確認し、取り消された部分結果は返さない（TC-155 `tc_155_parallel_chunks_preserve_indices_ties_and_cancellation`、`tc_155_parallel_chunks_check_cancellation_from_each_start`）。
 - 並列検索は候補数が閾値以上の場合だけ有効化し、`FLISTWALKER_SEARCH_THREADS` で worker 内の検索スレッド数を調整できる。
 - 非アクティブタブは `results` と preview のような表示キャッシュを compact し、再表示時は `base_results` と現在の sort mode から復元する。`all_entries` / `entries` / index 本体は保持してタブ復帰で再インデックスを避ける。
