@@ -2738,3 +2738,63 @@ fn tc_151_prepared_filelist_reedit_includes_the_last_buffered_match_on_idle() {
     );
     assert!(searches.try_recv().is_err());
 }
+
+#[test]
+fn tc_151_prepared_filelist_clear_keeps_the_last_reported_count_before_the_next_poll() {
+    for filtered in [true, false] {
+        let (mut app, req, _, mut job, worker) = if filtered {
+            dense_filelist("tc-151-clear-count-filtered")
+        } else {
+            unfiltered_filelist("tc-151-clear-count-raw")
+        };
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "sample".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        let old = searches.try_recv().unwrap();
+        let visible = old.entries.len();
+        let known = entries_count_from_status(&app.status_line_text());
+        assert_eq!(known, visible + usize::from(filtered));
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.shell.runtime.query_state.query.clear();
+        app.update_results();
+        // The header is drawn in the input frame, before another poll.
+        assert_eq!(
+            app.shell.runtime.total_match_count, visible,
+            "filtered={filtered}"
+        );
+        assert_eq!(entries_count_from_status(&app.status_line_text()), known);
+        assert_eq!(app.shell.runtime.results.len(), app.shell.runtime.limit);
+        assert!(old.cancel.load(std::sync::atomic::Ordering::Acquire));
+        app.poll_index_response();
+        assert_eq!(app.shell.runtime.total_match_count, visible + 1024);
+        drop(old);
+        transfer_staged_filelist(&mut app, job);
+        assert_eq!(app.shell.runtime.total_match_count, visible + 1024);
+        assert!(searches.try_recv().is_err());
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_dense_counts_follow_the_request_and_filter_policy() {
+    let (mut app, req, _mailbox, _job, _worker) = dense_filelist("tc-151-count-policy");
+    let reported = app.shell.runtime.total_match_count;
+    assert!(reported > app.shell.indexing.build.filtered_len());
+    let page = app.shell.indexing.build.assembly_page.as_ref().unwrap();
+    assert_eq!(page.capacity(), 0, "a full page needs no extra paths");
+    app.shell.indexing.pending_request_id = Some(req.request_id + 1);
+    assert!(!app.try_publish_live_empty_query_results(false));
+    app.shell.indexing.pending_request_id = Some(req.request_id);
+    app.shell.runtime.ignore_list_terms = Arc::new(vec!["item".to_string()].into());
+    assert!(!app.try_publish_live_empty_query_results(false));
+
+    let (mut raw, req, _mailbox, _job, _worker) = unfiltered_filelist("tc-151-count-raw-request");
+    let mirrored = raw.shell.indexing.build.live_len();
+    assert!(raw.shell.runtime.total_match_count > mirrored);
+    raw.shell.indexing.pending_request_id = Some(req.request_id + 1);
+    assert!(raw.try_publish_live_empty_query_results(false));
+    assert_eq!(raw.shell.runtime.total_match_count, mirrored);
+}
