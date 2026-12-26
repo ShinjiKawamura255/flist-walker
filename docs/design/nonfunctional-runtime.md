@@ -32,6 +32,7 @@
 - 非空クエリで indexing 中の自動再検索は、差分件数と時間の両閾値（既定: 2048件・1500ms）を満たす場合のみ実行し、indexing スループット低下を抑える。
 - 検索は絞り込み後にスコア計算し、上位 `limit` を返す。
 - prefix cache は query 延長時の候補 index だけを保存し、全件の複製・再ソートを行わない。逐次・並列とも同点判定には元 snapshot の index を使用する。cache 対象件数を超える集合は保存しない。
+  - 通常検索では、ビットマップや prefix cache で絞り込んだ後の候補数で直列・並列の実行方式を選ぶ。正規化した採点語から Skim の履歴が得点に影響し得ると判定した場合、採点区間は同じ設定で全件を検索するときに揃える。元の件数で直列になる場合は全体を1区間とし、並列なら元の行番号と区間幅で区切る。非一致行を飛ばしても同一区間内では履歴を保ち、区間が変わるときだけ履歴をリセットする（[TC-155 の候補絞り込み試験](../../rust/src/search/tests/filelist.rs)）。
 - 検索ランキングは score 降順 + 元の候補順序で決定し、`limit` が小さい場合は partial selection で top-N のみを整列する。
 - 検索語があり、スコアで表示対象を決めるときは、逐次評価中や並列結果の結合時に保持件数が2万件と表示上限の2倍の両方を超えるたび、同じ順位規則で上位 `limit` 件を残す。除いた行も一致総数に含める。候補をすべて保持した2万件以下の結果だけを後続の絞り込みに使う。名前・パス・日時などで全一致を並べ替える場合は全候補を渡す（TC-155 `tc_155_dense_score_pages_keep_the_total_and_only_cache_complete_membership`、`tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties`）。
   - 通常検索と FileList の途中検索で並列に採点し、スコア順で表示対象を選べる場合、表示上限が1～1,024件で結合する左右の一致総数が合計2万件を超えたら、結合前に左右それぞれで上位 `limit` 件を残す。結合先の配列の拡張を抑え、同点時の元の行順と一致総数を保つ。全一致の並べ替えが先に必要な場合は結合前に候補を減らさない（[TC-155 `tc_155_ordinary_parallel_merge_limits_growth_only_for_small_score_pages`](../../rust/src/search/execute.rs)、[`tc_155_filelist_dense_merge_avoids_allocating_the_combined_scores`](../../rust/src/search/tests/filelist.rs)）。
