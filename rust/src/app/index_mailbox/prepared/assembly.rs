@@ -1,6 +1,6 @@
-//! Send the first page through the ordinary mailbox until the visible
-//! rows cover the viewport. The producer builds the complete arrays and
-//! publishes their actual lengths. Only the producer waits for a transfer.
+//! Send at most four raw frames through the ordinary mailbox, then fill
+//! remaining display slots with selected rows. The producer builds the
+//! complete arrays and publishes their actual lengths. Only it may wait.
 use super::*;
 use crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES;
 use crate::app::tab_state::{ReplayRows, TabBuildPayload};
@@ -61,6 +61,7 @@ pub(in crate::app::index_mailbox) struct Offer {
     raw: usize,
     packed: bool,
     sent: usize,
+    page_tail: Vec<Entry>,
     reported: usize,
     last_count_update: Option<Instant>,
     snapshot: Option<Arc<Vec<Entry>>>,
@@ -136,6 +137,7 @@ impl Assembly {
             raw: FIRST,
             packed: false,
             sent: FIRST,
+            page_tail: Vec::new(),
             reported: FIRST,
             last_count_update: None,
             snapshot: None,
@@ -152,7 +154,11 @@ impl Assembly {
     }
 
     pub(in crate::app) fn needs_page(&self) -> bool {
-        self.build.filtered_len() < self.page_limit
+        self.build.live_len() < MAX_PAGE_ROWS && self.page_incomplete()
+    }
+
+    pub(in crate::app) fn page_incomplete(&self) -> bool {
+        self.page_limit != 0 && self.build.filtered_len() + self.packed_run.len() < self.page_limit
     }
 
     // A plain unfiltered stream only moves the decoded paths.
@@ -307,6 +313,19 @@ impl Assembly {
         let extend_page = self.needs_page();
         let packed = batch.packed;
         let track = batch.plan.needs_candidates();
+        // After the last raw mirror, copy only missing display rows. A
+        // single match must not keep a whole packed frame alive on replay.
+        let mut page_tail = Vec::new();
+        if !extend_page && self.page_incomplete() {
+            let used = self.build.filtered_len() + self.packed_run.len();
+            page_tail.extend(
+                batch
+                    .visible
+                    .iter()
+                    .take(self.page_limit - used)
+                    .map(|row| Entry::new(row.path.to_path_buf(), row.kind)),
+            );
+        }
         if packed {
             self.record_packed_run(&mut batch, entries.len());
         }
@@ -347,6 +366,13 @@ impl Assembly {
         }
         let offer = state.assembly.as_mut().ok_or(())?;
         offer.packed |= packed;
+        if !page_tail.is_empty() {
+            if offer.page_tail.is_empty() {
+                offer.page_tail = page_tail;
+            } else {
+                offer.page_tail.append(&mut page_tail);
+            }
+        }
         offer.raw = self.build.live_len();
         offer.visible = if track {
             self.build.filtered_len() + self.packed_run.len()
@@ -395,7 +421,7 @@ impl Assembly {
             // not report the new count until the GUI has consumed them.
             offer.sent = offer.raw;
             offer.reported = offer.raw;
-            return Ok(requested || (offer.sent >= MAX_PAGE_ROWS && self.needs_page()));
+            return Ok(requested);
         }
         let wake = state.take_repaint();
         drop(state);
@@ -554,6 +580,7 @@ fn tc_151_prepared_filelist_coalesces_only_repeat_count_wakes() {
 }
 
 fn exchange_arrays(build: &mut TabBuildPayload, ready: &mut TabBuildPayload) {
+    std::mem::swap(&mut build.assembly_page, &mut ready.assembly_page);
     std::mem::swap(&mut build.search_prefix, &mut ready.search_prefix);
     std::mem::swap(&mut build.index.entries, &mut ready.index.entries);
     std::mem::swap(
@@ -576,7 +603,8 @@ impl Offer {
         let unreported = self.raw.saturating_sub(self.reported);
         match self.phase {
             Phase::Building | Phase::Lend => {
-                count_repaint_due(unreported, self.last_count_update.map(|at| at.elapsed()))
+                (self.phase == Phase::Building && !self.page_tail.is_empty())
+                    || count_repaint_due(unreported, self.last_count_update.map(|at| at.elapsed()))
             }
             Phase::Searching if !self.plan.needs_candidates() => {
                 unreported >= FIRST
@@ -673,6 +701,7 @@ impl FlistWalkerApp {
             return;
         }
         index.build.assembled_count = None;
+        index.build.assembly_page = None;
         if index.search_resume_pending && self.assembly_needs_search() {
             self.enqueue_search_request();
         }
@@ -868,7 +897,12 @@ impl FlistWalkerApp {
             build.assembled_count = Some((request_id, offer.raw));
             let refresh_due = offer.phase == Phase::Searching
                 && self.should_refresh_incremental_search_at(offer.visible);
+            let extra = std::mem::take(&mut offer.page_tail);
+            let visible = offer.visible;
             drop(state);
+            // Store the empty-query page before dispatching a search.
+            // Clearing its results can run before the next index poll.
+            self.save_assembly_page(extra, visible);
             if let Some(snapshot) = snapshot {
                 crate::app::pipeline_owner::PipelineOwner::new(self)
                     .search_assembled_prefix(snapshot);
@@ -883,15 +917,23 @@ impl FlistWalkerApp {
             offer.phase = Phase::Requested;
         } else if build.live_results_only
             && (build.assembled_count != Some((request_id, offer.raw))
-                || self.shell.runtime.total_match_count != offer.visible)
+                || self.shell.runtime.total_match_count != offer.visible
+                || !offer.page_tail.is_empty())
         {
             offer.reported = offer.raw;
             offer.last_count_update = Some(Instant::now());
             build.assembled_count = Some((request_id, offer.raw));
             let visible = offer.visible;
+            let extra = std::mem::take(&mut offer.page_tail);
             drop(state);
-            self.shell.runtime.set_total_match_count(visible);
-            self.refresh_status_line();
+            let appended = !extra.is_empty();
+            self.save_assembly_page(extra, visible);
+            if appended {
+                self.apply_incremental_empty_query_results();
+            } else {
+                self.shell.runtime.set_total_match_count(visible);
+                self.refresh_status_line();
+            }
         }
     }
 }

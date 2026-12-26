@@ -37,7 +37,8 @@ impl Stream {
     }
 
     pub(super) fn can_pack(&self) -> bool {
-        // Only the initial visible page needs separate rows for the GUI.
+        // Only the first four mirrored frames need separate raw rows.
+        // Further matches can fill a sparse page from packed frames.
         !self.job.needs_page()
     }
 
@@ -83,7 +84,7 @@ impl Stream {
         if !self.wait_for_room(rows.len(), sink)? {
             return Ok(Append::Unprepared(rows));
         }
-        if self.job.needs_page()
+        if self.job.page_incomplete()
             && (rows.len() != MAX_ENTRIES
                 || rows
                     .iter()

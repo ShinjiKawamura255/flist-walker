@@ -1225,6 +1225,7 @@ fn render_result_row(
                 .live_score
                 .as_ref()
                 .and_then(|page| page.display_hint(app, row, path))
+                .or_else(|| app.assembly_page_hint(path))
                 .or_else(|| {
                     build.entry_kind_cache.hints.get_split(
                         path,

@@ -1731,12 +1731,21 @@ fn tc_235_cached_assembly_overlaps_preparation_and_drains_before_fallback() {
             continue;
         }
         if matches!(end, End::Excluded) {
-            // No GUI accepts the fourth batch. Fall back after the bounded
-            // wait, and publish exactly once from the fifth batch onward.
+            // Stop duplicating at four batches, but retain the fifth in
+            // the worker. A control frame forces handoff with no GUI.
             for i in 1..=4 {
                 send(&mut protocol, batch(i, false));
             }
             protocol.flush_cache(&sink).unwrap();
+            assert!(sink.mailbox.assembling());
+            assert_eq!(progress(), (5120, 1023));
+            assert!(protocol.wants_packed_rows());
+            send(
+                &mut protocol,
+                Event::Phase {
+                    phase: "drain".into(),
+                },
+            );
             assert!(!sink.mailbox.assembling());
             for i in 1..=4 {
                 let frame = sink.mailbox.try_recv_admitted(true, usize::MAX).unwrap();
