@@ -10,6 +10,11 @@ const FILE: &str = ".flistwalkerignore";
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_RULES: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    static REGEX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug)]
 struct LegacyReadError;
 
@@ -30,10 +35,43 @@ pub(crate) enum IgnoreSource {
 }
 
 #[derive(Debug)]
+enum NameRule {
+    Exact(String),
+    Star(String, String),
+}
+
+impl NameRule {
+    fn matches(&self, leaf: &[u8], fold: bool) -> bool {
+        let eq = |text: &[u8], rule: &str| {
+            if fold {
+                text.eq_ignore_ascii_case(rule.as_bytes())
+            } else {
+                text == rule.as_bytes()
+            }
+        };
+        match self {
+            Self::Exact(name) => eq(leaf, name),
+            Self::Star(start, end) => {
+                leaf.len() >= start.len() + end.len()
+                    && eq(&leaf[..start.len()], start)
+                    && eq(&leaf[leaf.len() - end.len()..], end)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FileNames {
+    Literals {
+        names: Box<[String]>,
+        tails: Option<Box<[u64]>>,
+    },
+    Globs(Box<[NameRule]>),
+}
+
+#[derive(Debug)]
 pub(crate) struct Patterns {
-    // A cheap negative test for small sets of unanchored file names.
-    literal_names: Option<Box<[String]>>,
-    literal_tails: Option<Box<[u64]>>,
+    file_names: Option<FileNames>,
     sensitive: RegexSet,
     insensitive: RegexSet,
     // Each directory rule emits both a path prefix and a directory-only suffix.
@@ -42,29 +80,40 @@ pub(crate) struct Patterns {
 }
 
 impl Patterns {
-    fn literal_names(lines: &[(String, bool)]) -> Option<Box<[String]>> {
+    fn file_names(lines: &[(String, bool)]) -> Option<FileNames> {
         // Both the parser and IPC supply regexes. Recognize only the exact
-        // escaping produced by List::add; a wildcard or a directory prefix
-        // must still go through the full matcher.
+        // escaping produced by List::add. A single star between two
+        // literal strings can never cross a component boundary.
         if lines.len() > 8 {
             return None;
         }
-        lines
+        let literal = |s: &str| {
+            let name = s.replace('\\', "");
+            (!name.contains('/') && regex::escape(&name) == s).then_some(name)
+        };
+        let mut names = Vec::new();
+        let mut globs = Vec::new();
+        for (s, dir) in lines {
+            let body = s.strip_prefix("(?:^|/)")?.strip_suffix('$')?;
+            if *dir || body.is_empty() || body.len() > 256 || !body.is_ascii() {
+                return None;
+            }
+            if let Some((start, end)) = body.split_once("[^/]*") {
+                globs.push(NameRule::Star(literal(start)?, literal(end)?));
+            } else {
+                names.push(literal(body)?);
+            }
+        }
+        if !globs.is_empty() {
+            globs.extend(names.into_iter().map(NameRule::Exact));
+            return Some(FileNames::Globs(globs.into_boxed_slice()));
+        }
+        let names = names.into_boxed_slice();
+        let tails = names
             .iter()
-            .map(|(s, dir)| {
-                let body = s.strip_prefix("(?:^|/)")?.strip_suffix('$')?;
-                if *dir
-                    || body.is_empty()
-                    || body.len() > 256
-                    || !body.is_ascii()
-                    || body.contains('/')
-                {
-                    return None;
-                }
-                let name = body.replace('\\', "");
-                (regex::escape(&name) == body).then_some(name)
-            })
-            .collect()
+            .map(|name| name.as_bytes().last_chunk().map(Self::tail_key))
+            .collect();
+        Some(FileNames::Literals { names, tails })
     }
 
     pub(crate) fn compile(lines: &[(String, bool)]) -> Result<Option<Arc<Self>>> {
@@ -78,16 +127,8 @@ impl Patterns {
                 .build()
                 .context("Ignore List patterns exceed the matcher limit")
         };
-        let literal_names = Self::literal_names(lines);
-        let literal_tails = literal_names.as_ref().and_then(|names| {
-            names
-                .iter()
-                .map(|name| name.as_bytes().last_chunk().map(Self::tail_key))
-                .collect()
-        });
         Ok(Some(Arc::new(Self {
-            literal_names,
-            literal_tails,
+            file_names: Self::file_names(lines),
             sensitive: compile(false)?,
             insensitive: compile(true)?,
             has_directories: lines.iter().any(|(_, dir)| *dir),
@@ -95,7 +136,29 @@ impl Patterns {
         })))
     }
 
+    // Unanchored file rules cannot inspect the parent. Ask the caller
+    // for the name only if every rule has this property.
+    pub(crate) fn matches_glob_name<'a>(
+        &self,
+        fold: bool,
+        leaf: impl FnOnce() -> Option<&'a [u8]>,
+    ) -> Option<bool> {
+        let FileNames::Globs(rules) = self.file_names.as_ref()? else {
+            return None;
+        };
+        let raw = leaf()?;
+        if raw.is_ascii() {
+            return Some(rules.iter().any(|r| r.matches(raw, fold)));
+        }
+        // Use the original Unicode matcher. Invalid native bytes must
+        // go through the normal lossy display conversion.
+        let name = std::str::from_utf8(raw).ok()?;
+        Some(self.matches(name, fold, || false))
+    }
+
     pub(crate) fn matches(&self, path: &str, fold: bool, is_dir: impl FnOnce() -> bool) -> bool {
+        #[cfg(test)]
+        REGEX_SCANS.set(REGEX_SCANS.get() + 1);
         let set = if fold {
             &self.insensitive
         } else {
@@ -119,7 +182,7 @@ impl Patterns {
     }
 
     pub(crate) fn misses_literal_names(&self, path: &Path, fold: bool) -> bool {
-        let Some(names) = &self.literal_names else {
+        let Some(FileNames::Literals { names, tails }) = &self.file_names else {
             return false;
         };
         // Relativizing can remove the entire name, but cannot introduce a
@@ -129,7 +192,7 @@ impl Patterns {
         // When every literal has at least eight bytes, an intact ASCII
         // suffix of the final component must match one of their tails.
         // Relativizing can remove the entire name, never change its end.
-        if let (Some(tails), Some(word)) = (&self.literal_tails, raw.last_chunk::<8>()) {
+        if let (Some(tails), Some(word)) = (tails, raw.last_chunk::<8>()) {
             if word.is_ascii()
                 && !word.contains(&b'/')
                 && !word.contains(&b'\\')
@@ -521,6 +584,138 @@ mod wire_patterns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_155_simple_file_globs_match_without_a_regex_scan() {
+        let list = List::parse(
+            "Zeta-*.txt\nbulk-000*.txt\n*.bak\nskip*\naba*aba\n\"raw*\"\nk*.s\nS+1",
+            true,
+        )
+        .unwrap();
+        let patterns = Patterns::compile(&list.patterns).unwrap().unwrap();
+        let check = |path: &str, fold: bool| {
+            let expected = if fold {
+                &patterns.insensitive
+            } else {
+                &patterns.sensitive
+            }
+            .is_match(path);
+            let before = REGEX_SCANS.get();
+            let hit = patterns
+                .matches_glob_name(fold, || path.as_bytes().rsplit(|&c| c == b'/').next())
+                .unwrap();
+            assert_eq!(hit, expected, "{path:?}, folded={fold}");
+            REGEX_SCANS.get() - before
+        };
+        for fold in [false, true] {
+            for name in [
+                "",
+                "Zeta-.txt",
+                "zeta-A.TXT",
+                "Zeta-a\nb.txt",
+                "bulk-0000001.txt",
+                "bulk-9999999.txt",
+                "a.bak",
+                "skip",
+                "SKIPandmore",
+                "aba",
+                "ababa",
+                "abaaba",
+                "raw*",
+                "rawX",
+                "K.s",
+                "S+1",
+                "s+1",
+                "other",
+            ] {
+                for parent in ["", "目録/", "Zeta-0.txt/", "sub/skip/"] {
+                    let path = format!("{parent}{name}");
+                    assert_eq!(check(&path, fold), 0, "{path:?}");
+                }
+            }
+            for path in [
+                "dir/KeY.ſ",
+                "Zeta-é.txt",
+                "a/ſkip",
+                "ß.BAK",
+                "dir/💻",
+                "bulk-000/b.txt",
+            ] {
+                check(path, fold);
+            }
+        }
+    }
+
+    #[test]
+    fn tc_155_simple_file_globs_require_a_complete_unanchored_name_set() {
+        let parse = |input: &str| {
+            let list = List::parse(input, true).unwrap();
+            Patterns::compile(&list.patterns).unwrap().unwrap()
+        };
+        // Each escaped dot costs two bytes, the star costs five.
+        // Test the encoded body, excluding the fixed boundary anchors.
+        for (suffix, fast) in [("aa", true), ("a.", false)] {
+            let prefix = format!("{}{suffix}", "a.".repeat(83));
+            let patterns = parse(&format!("*.tmp\n{prefix}*"));
+            assert_eq!(patterns.file_names.is_some(), fast);
+            assert!(patterns.matches(&format!("{prefix}x"), false, || panic!()));
+        }
+        for rule in [
+            "*/src",
+            "/file*",
+            "file*/",
+            "a?",
+            "*x*",
+            "資料*",
+            "a\nb\nc\nd\ne\nf\ng\nh",
+        ] {
+            let patterns = parse(&format!("*.tmp\n{rule}"));
+            assert!(patterns.file_names.is_none(), "{rule:?}");
+        }
+        for custom in [
+            r"(?:^|/)a.[^/]*$",
+            r"(?:^|/)a[^/]*[0-9]$",
+            r"(?:^|/)a[^/]*|bad$",
+            r"(?:^|/)(?i:k)[^/]*$",
+        ] {
+            let patterns = Patterns::compile(&[(custom.into(), false)])
+                .unwrap()
+                .unwrap();
+            assert!(patterns.file_names.is_none(), "{custom:?}");
+        }
+        for rule in ["*", "*.bak", "a*a", "*.a\n\"only?\"", "temp.$*"] {
+            let patterns = parse(rule);
+            for fold in [false, true] {
+                for s in [
+                    "",
+                    "dir/",
+                    "dir/a",
+                    "dir/aaa",
+                    "other/a/",
+                    "only?",
+                    "dir/temp.$",
+                    "dir/temp.$\n",
+                    "AKa",
+                    "x.bak",
+                    "foo+bar",
+                ] {
+                    let expected = if fold {
+                        &patterns.insensitive
+                    } else {
+                        &patterns.sensitive
+                    }
+                    .is_match(s);
+                    assert_eq!(
+                        patterns
+                            .matches_glob_name(fold, || s.as_bytes().rsplit(|&c| c == b'/').next())
+                            .unwrap(),
+                        expected,
+                        "{rule:?}: {s:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn tc_155_literal_tail_rejects_only_impossible_names() {
