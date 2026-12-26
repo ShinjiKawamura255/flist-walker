@@ -6,8 +6,8 @@ use crate::indexer::IndexSource;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// A page is reusable only after its own response populated the visible rows.
-/// Keep the request identity without retaining the worker's candidate array.
+/// Retaining visible rows requires a confirmed response. Scores published
+/// by a current request can be merged earlier, without holding its candidates.
 #[derive(Clone, Debug)]
 pub(super) struct LiveScorePage {
     request_id: u64,
@@ -84,9 +84,12 @@ impl LiveScorePage {
     }
 
     fn matches(&self, app: &FlistWalkerApp) -> bool {
+        self.confirmed && !app.shell.runtime.results.is_empty() && self.same_inputs(app)
+    }
+
+    fn same_inputs(&self, app: &FlistWalkerApp) -> bool {
         let runtime = &app.shell.runtime;
-        self.confirmed
-            && self.source == app.shell.indexing.build.index.source
+        self.source == app.shell.indexing.build.index.source
             && self.membership.is_prefix_of(app)
             && self.query.as_ref() == runtime.query_state.query
             && self.use_regex == runtime.use_regex
@@ -96,7 +99,6 @@ impl LiveScorePage {
             && runtime.query_state.search_error.is_none()
             && !runtime.query_state.sort_failed
             && !app.shell.worker_bus.sort.in_progress
-            && !runtime.results.is_empty()
     }
 
     pub(super) fn completion_prefix(
@@ -106,10 +108,17 @@ impl LiveScorePage {
     ) -> Option<Arc<crate::search::RankedPrefix>> {
         let prefix = self.filelist_page.as_ref()?.get()?.prefix.as_ref()?;
         let build = &app.shell.indexing.build;
-        // A declined or replaced assembly may still have the same lengths.
-        // Require an accepted handoff by this request and an unchanged filter.
-        (build.accepted_filelist == Some((finish.request_id, build.live_len()))
-            && self.can_retain(app, finish))
+        // The worker can publish the scores just before the GUI polls
+        // its response. Only the current, uncancelled search may supply
+        // such scores. They do not authorize retaining unconfirmed rows.
+        let available = if app.shell.search.pending_request_id().is_some() {
+            app.shell.search.active_request_is_current(self.request_id) && self.same_inputs(app)
+        } else {
+            self.matches(app)
+        };
+        (available
+            && build.accepted_filelist == Some((finish.request_id, build.live_len()))
+            && self.current_finish(app, finish))
         .then(|| Arc::clone(prefix))
     }
 
@@ -118,9 +127,16 @@ impl LiveScorePage {
         app: &FlistWalkerApp,
         finish: &super::PendingActiveIndexFinish,
     ) -> bool {
+        self.matches(app) && self.current_finish(app, finish)
+    }
+
+    fn current_finish(
+        &self,
+        app: &FlistWalkerApp,
+        finish: &super::PendingActiveIndexFinish,
+    ) -> bool {
         let index = &app.shell.indexing;
-        self.matches(app)
-            && (index.build.live_results_only || app.shell.runtime.provisional_entries)
+        (index.build.live_results_only || app.shell.runtime.provisional_entries)
             && index.pending_request_id == Some(finish.request_id)
             && self.source == finish.source
             && !index.search_resume_pending

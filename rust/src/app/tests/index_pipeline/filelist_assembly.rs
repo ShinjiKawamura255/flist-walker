@@ -580,8 +580,18 @@ fn tc_151_prepared_filelist_packed_loan_handles_a_nearly_full_candidate_array() 
     assert!(mailbox.assembling());
     assert!(!job.stop_requested());
     assert_eq!(reading.entries[1024].path(), req.root.join("needle"));
-    drop(reading);
+    // The early reservation only guaranteed room for an ordinary tail.
+    // It must still transfer without replay when the reader stays busy.
+    for _ in 0..crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES / 1024 {
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    }
+    let expected = reading.entries.len() + crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES;
     transfer_staged_filelist(&mut app, job);
+    assert!(app.shell.indexing.build.search_prefix_in_use());
+    drop(reading);
+    assert!(app.shell.indexing.build.try_join_search_prefix());
+    assert_eq!(app.shell.indexing.build.filtered_len(), expected);
 }
 
 #[test]
@@ -1576,17 +1586,7 @@ fn tc_151_prepared_filelist_assembly_searches_the_tail_once_after_an_empty_page(
     assert_eq!(dispatches, [1026 + 21 * 1024, 1027 + 21 * 1024]);
 }
 
-#[test]
-fn tc_151_prepared_filelist_assembly_searches_an_unclaimed_loan_at_handoff() {
-    let (mut app, req, _, mut job, worker) = dense_filelist("tc-151-assembly-unclaimed");
-    let (tx, searches) = mpsc::channel::<SearchRequest>();
-    app.shell.search.tx = tx;
-    app.shell.runtime.query_state.query = "needle".into();
-    app.update_results();
-    for _ in 0..2 {
-        assert!(!dense_search_frame(&mut job, &worker, &req.root));
-    }
-    assert!(searches.try_recv().is_err());
+fn transfer_unclaimed_filelist(app: &mut FlistWalkerApp, job: Assembly) {
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let wait = scope.spawn(move || {
@@ -1599,6 +1599,20 @@ fn tc_151_prepared_filelist_assembly_searches_an_unclaimed_loan_at_handoff() {
         app.resume_ready_filelist_search();
         assert!(wait.join().unwrap().unwrap().is_none());
     });
+}
+
+#[test]
+fn tc_151_prepared_filelist_assembly_searches_an_unclaimed_loan_at_handoff() {
+    let (mut app, req, _, mut job, worker) = dense_filelist("tc-151-assembly-unclaimed");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "needle".into();
+    app.update_results();
+    for _ in 0..2 {
+        assert!(!dense_search_frame(&mut job, &worker, &req.root));
+    }
+    assert!(searches.try_recv().is_err());
+    transfer_unclaimed_filelist(&mut app, job);
     let latest = searches.try_recv().unwrap();
     assert_eq!(latest.query, "needle");
     assert_eq!(latest.entries.len(), 1026 + 22 * 1024);
@@ -1774,5 +1788,148 @@ fn tc_151_prepared_filelist_assembly_reranks_only_new_candidates_after_a_dense_p
         costs.sort_unstable();
         let n = 1026 + 21 * 1024;
         assert_eq!(costs, [(n, n), (n + 3, if changed { n + 3 } else { 3 })]);
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_packed_run_keeps_room_for_the_last_partial_frame() {
+    for earlier in [0, 64, 84] {
+        let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-packed-last");
+        // Also cover an edit with less than one ordinary tail remaining.
+        for _ in 0..earlier {
+            assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        }
+        app.poll_index_response();
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "needle".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        if earlier == 64 {
+            // Not quite enough room for the entire tail. A stalled stream
+            // must still hand off immediately. A busy stream can reduce
+            // the remainder by ten frames before lending.
+            assert!(job.stop_requested());
+            app.resume_ready_filelist_search();
+            assert!(searches.try_recv().is_err());
+            for _ in 0..10 {
+                assert!(!append_packed_frame(&mut job, &worker, &req.root));
+            }
+        }
+        app.resume_ready_filelist_search();
+        let reader = searches.try_recv().unwrap();
+        let allocation = reader.entries.as_ptr();
+        // The catalog has exactly one excluded row before the loan. With a
+        // reader still active, even a short final frame fits the original Vec.
+        const RAW: usize = 131_072;
+        assert!(reader.entries.capacity() >= RAW - 1);
+        let mut left = RAW - 1 - reader.entries.len();
+        assert_eq!(
+            left > crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES,
+            earlier == 0
+        );
+        while left >= 1024 {
+            assert!(job.wait_for_room(1024, || true).unwrap());
+            assert!(!append_packed_frame(&mut job, &worker, &req.root));
+            left -= 1024;
+        }
+        assert!((1..1024).contains(&left));
+        assert!(job.wait_for_room(left, || true).unwrap());
+        let last = vec![
+            IndexEntry {
+                path: req.root.join("last"),
+                kind: EntryKind::filelist_hint(1).unwrap(),
+                kind_known: false,
+            };
+            left
+        ];
+        let (batch, rows) = worker.prepare_frame(last, || true).unwrap();
+        assert!(!job.append(batch, rows).unwrap());
+        assert_eq!(mailbox.assembly_progress_for_test(), Some((RAW, RAW - 1)));
+        // Include helper frames in the bound before the allocation is returned.
+        let excess = reader.entries.capacity() - (RAW - 1) + 1;
+        assert!(job.wait_for_room(excess, || false).is_err());
+        app.poll_index_response();
+        assert_eq!(entries_count_from_status(&app.status_line_text()), RAW);
+        if earlier > 0 {
+            // The ordinary bounded tail can be transferred while a reader
+            // still holds the entire prefix. Do not replay the raw index.
+            transfer_staged_filelist(&mut app, job);
+            assert!(app.shell.indexing.build.search_prefix_in_use());
+            drop(reader);
+            assert!(app.shell.indexing.build.try_join_search_prefix());
+        } else {
+            drop(reader);
+            transfer_staged_filelist(&mut app, job);
+        }
+        let entries = &app.shell.indexing.build.incremental_filtered_entries;
+        assert_eq!(entries.as_ptr(), allocation);
+        assert_eq!(entries.len(), RAW - 1);
+        assert_eq!(entries.last().unwrap().path(), req.root.join("last"));
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_reuses_finished_work_before_or_after_response_poll() {
+    for (polled, canceled) in [(false, false), (true, false), (false, true)] {
+        let (mut app, req, mailbox, mut job, worker) = dense_filelist("tc-151-full-search");
+        app.shell.search.perf_enabled = true;
+        app.shell.runtime.query_state.query = "keep".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        // The producer reaches EOF before the GUI can dispatch the loan.
+        // The resulting request searches the entire accepted allocation.
+        transfer_unclaimed_filelist(&mut app, job);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let n = 1026 + 21 * 1024;
+        assert!(app.shell.search.in_progress());
+        while app.shell.indexing.build.search_prefix_in_use() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        if canceled {
+            // Even completed scores cannot cross a revoked request.
+            app.shell.search.clear_for_tab(req.tab_id);
+        }
+        if polled {
+            while app.shell.search.in_progress() {
+                assert!(Instant::now() < deadline);
+                app.poll_search_response();
+                thread::yield_now();
+            }
+        }
+        mailbox
+            .try_publish(IndexResponse::Finished {
+                request_id: req.request_id,
+                source: IndexSource::FileList(req.root.join("FileList.txt")),
+            })
+            .unwrap();
+        while app.shell.indexing.pending_request_id.is_some()
+            || app.shell.search.in_progress()
+            || app.active_entry_filter_pending()
+        {
+            assert!(Instant::now() < deadline);
+            app.poll_index_response();
+            app.poll_search_response();
+            app.poll_active_entry_filter();
+            thread::yield_now();
+        }
+        let rt = &app.shell.runtime;
+        assert_eq!(rt.entries.len(), n);
+        assert_eq!(rt.total_match_count, 20 * 1024);
+        assert_eq!(rt.results.len(), rt.limit);
+        assert_eq!(rt.results[0].0, req.root.join("keep-0"));
+        let cost = app
+            .shell
+            .search
+            .perf_workers
+            .values()
+            .map(|w| w.lock().unwrap().evaluated_candidates)
+            .sum::<usize>();
+        assert_eq!(
+            cost,
+            if canceled { 2 * n } else { n },
+            "polled={polled}, canceled={canceled}"
+        );
     }
 }
