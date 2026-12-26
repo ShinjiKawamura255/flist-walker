@@ -1,4 +1,4 @@
-//! One previous Skim score for a single chunk and a single score query.
+//! Local Skim score reuse for a single chunk and a single score query.
 //! This never skips the query filters, field bonuses or span calculation.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,12 +73,82 @@ impl SkimRuns {
     }
 }
 
-#[derive(Clone, Copy)]
 enum Reuse<'a> {
     Consecutive,
     Initial(&'a SkimRuns, &'a [u8]),
+    Pair(&'a SkimRuns, &'a [u8], Box<ScorePair>),
     Observe(&'a SkimRuns, &'a [u8]),
     Disabled,
+}
+
+// In Skim 0.3.7 each physical bonus cell is reset (including truncation)
+// or raised to a fixed minimum. In A X A the last A therefore makes the
+// first A redundant for the final state. Once both keys have occurred,
+// only their last order matters. Cache the four transitions lazily.
+struct ScorePair {
+    raw: [[u8; MAX_INPUT]; 2],
+    lengths: [usize; 2],
+    scores: [[Option<Option<i64>>; 2]; 2],
+    logical: usize,
+    actual: usize,
+}
+
+impl ScorePair {
+    fn new(second: &str) -> Self {
+        let mut raw = [[0; MAX_INPUT]; 2];
+        raw[1][..second.len()].copy_from_slice(second.as_bytes());
+        Self {
+            raw,
+            lengths: [0, second.len()],
+            scores: [[None; 2]; 2],
+            logical: 1,
+            actual: 1,
+        }
+    }
+
+    fn score(
+        &mut self,
+        text: &str,
+        first: bool,
+        classes: &[u8; 128],
+        evaluate: &mut impl FnMut(&str) -> Option<i64>,
+    ) -> Result<Option<i64>, ()> {
+        let next = if first {
+            Some(0)
+        } else if text.len() == self.lengths[1]
+            && text.is_ascii()
+            && text
+                .bytes()
+                .zip(&self.raw[1])
+                .all(|(a, &b)| classes[a as usize] == classes[b as usize])
+        {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(i) = next {
+            if let Some(score) = self.scores[self.logical][i] {
+                self.logical = i;
+                return Ok(score);
+            }
+        }
+        // Before an unseen transition or a third key, one real input
+        // restores the exact state the last skipped row would have left.
+        if self.actual != self.logical {
+            let raw = &self.raw[self.logical][..self.lengths[self.logical]];
+            evaluate(std::str::from_utf8(raw).expect("ASCII key"));
+        }
+        let i = next.ok_or(())?;
+        if self.lengths[i] == 0 {
+            self.lengths[i] = text.len();
+            self.raw[i][..text.len()].copy_from_slice(text.as_bytes());
+        }
+        let score = evaluate(text);
+        self.scores[self.logical][i] = Some(score);
+        self.logical = i;
+        self.actual = i;
+        Ok(score)
+    }
 }
 
 pub(super) struct ScoreRun<'a> {
@@ -140,15 +210,15 @@ impl<'a> ScoreRun<'a> {
     pub(super) fn score(
         &mut self,
         text: &str,
-        evaluate: impl FnOnce() -> Option<i64>,
+        mut evaluate: impl FnMut(&str) -> Option<i64>,
     ) -> Option<i64> {
         match self.reuse {
-            Reuse::Disabled => return evaluate(),
+            Reuse::Disabled => return evaluate(text),
             Reuse::Observe(runs, pattern) => {
                 if !runs.observe(pattern, text) {
                     self.reuse = Reuse::Disabled;
                 }
-                return evaluate();
+                return evaluate(text);
             }
             _ => {}
         }
@@ -157,40 +227,52 @@ impl<'a> ScoreRun<'a> {
         if self.misses >= MISS_LIMIT {
             self.misses = (self.misses + 1) % RETRY_PERIOD;
             self.len = 0;
-            return evaluate();
+            return evaluate(text);
         }
         let n = text.len();
         let valid = n != 0 && n <= MAX_INPUT && text.is_ascii();
-        if valid
+        let first = valid
             && self.len == n
             && text
                 .bytes()
                 .zip(&self.previous[..n])
-                .all(|(b, &key)| self.classes[b as usize] == key)
-        {
+                .all(|(b, &key)| self.classes[b as usize] == key);
+        if let Reuse::Pair(runs, pattern, ref mut pair) = self.reuse {
+            if let Ok(score) = pair.score(text, first, &self.classes, &mut evaluate) {
+                return score;
+            }
+            self.reuse = if runs.observe(pattern, text) {
+                Reuse::Observe(runs, pattern)
+            } else {
+                Reuse::Disabled
+            };
+            return evaluate(text);
+        }
+        if first {
             self.misses = 0;
             return self.score;
         }
         // Even repeated letters are safe for one identical run starting
         // with an empty matcher. Each column can only reset its bonus or
         // raise it to that column's fixed word bonus. The next identical
-        // row therefore scores and leaves the same state. A different
-        // key ends reuse for the rest of this matcher, including retries.
+        // row therefore scores and leaves the same state.
         if let Reuse::Initial(runs, pattern) = self.reuse {
             let independent = runs.observe(pattern, text);
             if !valid || self.len != 0 {
                 runs.mixed.store(true, Ordering::Relaxed);
-                self.reuse = if independent {
+                self.reuse = if valid {
+                    Reuse::Pair(runs, pattern, Box::new(ScorePair::new(text)))
+                } else if independent {
                     Reuse::Observe(runs, pattern)
                 } else {
                     Reuse::Disabled
                 };
-                return evaluate();
+                return evaluate(text);
             }
         }
         if !valid {
             self.len = 0;
-            return evaluate();
+            return evaluate(text);
         }
         self.misses += 1;
         self.len = n;
@@ -200,7 +282,7 @@ impl<'a> ScoreRun<'a> {
         if let Reuse::Initial(runs, _) = self.reuse {
             runs.register(&self.previous[..n]);
         }
-        self.score = evaluate();
+        self.score = evaluate(text);
         self.score
     }
 }
@@ -234,11 +316,11 @@ mod tests {
                 format!("x{separated}"),
                 format!("y-{separated}"),
             ] {
-                run.score(&text, || Some(1));
+                run.score(&text, |_| Some(1));
                 assert!(runs.independent());
             }
             assert!(!runs.uniform());
-            run.score(adjacent, || Some(1));
+            run.score(adjacent, |_| Some(1));
             assert!(!runs.independent());
         }
     }
@@ -255,7 +337,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
             {
-                let score = run.score(text, || {
+                let score = run.score(text, |text| {
                     calls += 1;
                     matcher.fuzzy_match(text, "aaa")
                 });
@@ -267,12 +349,51 @@ mod tests {
     }
 
     #[test]
+    fn tc_155_skim_prefix_pair_replays_the_last_key_before_a_miss_or_exit() {
+        fn check(rows: &[&str]) -> usize {
+            let runs = SkimRuns::default();
+            let mut run = ScoreRun::for_prefix("llt", &runs).unwrap();
+            let matcher = SkimMatcherV2::default();
+            let original = SkimMatcherV2::default();
+            let mut calls = 0;
+            for &text in rows {
+                let score = run.score(text, |text| {
+                    calls += 1;
+                    matcher.fuzzy_match(text, "llt")
+                });
+                assert_eq!(score, original.fuzzy_match(text, "llt"), "{rows:?}");
+            }
+            assert!(!runs.uniform());
+            calls
+        }
+
+        // Only A leaves the word-boundary bonus that bllt can see.
+        let (a, b, c) = ("ll-t", "llt-", "bllt");
+        assert_eq!(check(&[a, b].repeat(20)), 4);
+        assert_eq!(check(&[a, a, b, b].repeat(20)), 6);
+        assert_eq!(check(&[a, "miss"].repeat(20)), 4);
+        assert_eq!(check(&[a, b, a, b, a, a]), 6);
+        assert_eq!(check(&[a, b, a, b, a, a, b, b]), 8);
+        let long = format!("{}llt", "v".repeat(126));
+        for exit in [c, &long, "あllt", "Llt-", ""] {
+            assert_eq!(check(&[a, b, a, b, a, exit, c]), 7);
+            assert_eq!(check(&[b, a, b, a, b, exit, c]), 7);
+        }
+        for order in 0..256 {
+            let mut rows = vec![a, b];
+            rows.extend((0..8).map(|i| if order & (1 << i) == 0 { a } else { b }));
+            rows.extend([c, "ll-t", c]);
+            assert!(check(&rows) <= 12);
+        }
+    }
+
+    #[test]
     fn tc_155_skim_uniformity_requires_the_same_key_in_every_chunk() {
         let prefix = SkimRuns::default();
         assert!(!prefix.uniform());
         for text in ["ab12-aaa", "az37-aaa", "aZ37-aaa"] {
             let mut run = ScoreRun::for_prefix("aaa", &prefix).unwrap();
-            run.score(text, || Some(1));
+            run.score(text, |_| Some(1));
             assert_eq!(prefix.uniform(), text != "aZ37-aaa");
         }
         assert!(ScoreRun::for_prefix("ああい", &prefix).is_none());
@@ -287,7 +408,7 @@ mod tests {
         let mut run = ScoreRun::new("a1").unwrap();
         let mut calls = 0;
         let mut apply = |text: &str| {
-            run.score(text, || {
+            run.score(text, |_| {
                 calls += 1;
                 None
             });
@@ -317,20 +438,20 @@ mod tests {
         let mut run = ScoreRun::new("x").unwrap();
         // Unique keys, then a run that would match the last stored key.
         for size in 1..=32 {
-            assert_eq!(run.score(&"x".repeat(size), || Some(10)), Some(10));
+            assert_eq!(run.score(&"x".repeat(size), |_| Some(10)), Some(10));
         }
         let text = "x".repeat(32);
         let mut calls = 0;
         for _ in 0..96 {
-            run.score(&text, || {
+            run.score(&text, |_| {
                 calls += 1;
                 Some(10)
             });
         }
         assert_eq!(calls, 96);
         // The first score after the pause must be obtained afresh.
-        assert_eq!(run.score(&text, || Some(20)), Some(20));
-        assert_eq!(run.score(&text, || panic!("same key")), Some(20));
+        assert_eq!(run.score(&text, |_| Some(20)), Some(20));
+        assert_eq!(run.score(&text, |_| panic!("same key")), Some(20));
     }
 
     #[test]
@@ -351,7 +472,7 @@ mod tests {
                     ] {
                         let path = format!("{head}{mid}{end}");
                         assert_eq!(
-                            run.score(&path, || matcher.fuzzy_match(&path, query)),
+                            run.score(&path, |text| matcher.fuzzy_match(text, query)),
                             original.fuzzy_match(&path, query),
                             "{query:?} in {path:?}"
                         );

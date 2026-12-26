@@ -1340,14 +1340,14 @@ fn score_entry(
     let mut score = if compiled.score_query.is_empty() {
         0.0
     } else {
-        let evaluate = || {
+        let evaluate = |text: &str| {
             #[cfg(test)]
             SKIM_CALLS.set(SKIM_CALLS.get() + 1);
-            matcher.fuzzy_match(candidate.full, &compiled.score_query)
+            matcher.fuzzy_match(text, &compiled.score_query)
         };
         match run {
             Some(run) => run.score(candidate.full, evaluate),
-            None => evaluate(),
+            None => evaluate(candidate.full),
         }
         .map(|value| value as f64)
         .unwrap_or_else(|| fallback_score(&compiled.score_query, candidate.full))
@@ -1613,6 +1613,64 @@ fn collect_spans(compiled: &CompiledQuery, candidate: &PreparedCandidate) -> Vec
         return mapped;
     }
     spans.into_iter().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn tc_155_filelist_score_run_pair_keeps_matches_and_misses_in_order() {
+    for query in ["aaa", "llt", "00t"] {
+        let compiled = CompiledQuery::compile(
+            query,
+            QueryOptions {
+                use_regex: false,
+                ignore_case: false,
+            },
+        )
+        .unwrap();
+        let runs = SkimRuns::default();
+        let mut actual = compiled.ranker_with_runs(Some(&runs));
+        let mut original = compiled.ranker();
+        original.run = None;
+        let mut calls = 0;
+        for i in 0..100 {
+            let first = i % 2 == 0;
+            let path = match (query, first) {
+                _ if i % 7 == 6 => "other.txt".to_owned(),
+                ("aaa", true) => format!("part0000/keep-aaa-{i:07}.txt"),
+                ("aaa", false) => "keep-aaa-1.txt".to_owned(),
+                ("llt", true) => format!("items/{:07}-ll-t.txt", 1200 + i),
+                ("llt", false) => format!("items/{:07}-bllt.txt", 1200 + i),
+                (_, true) => "000.txt".to_owned(),
+                (_, false) => "x0-0-t".to_owned(),
+            };
+            let rank = |r: &mut Ranker<'_>| {
+                r.rank_path(
+                    Path::new(&path),
+                    None,
+                    false,
+                    Some(false),
+                    || unreachable!(),
+                )
+            };
+            let before = SKIM_CALLS.get();
+            let score = rank(&mut actual);
+            calls += SKIM_CALLS.get() - before;
+            assert_eq!(score, rank(&mut original), "{query} {path}");
+        }
+        assert!(!runs.uniform());
+        assert_eq!(runs.independent(), query == "00t");
+        assert!(calls <= 8, "{query} made {calls} calls");
+        if query == "00t" {
+            actual.rank_path(
+                Path::new("b00Tt"),
+                None,
+                false,
+                Some(false),
+                || unreachable!(),
+            );
+            assert!(!runs.independent());
+        }
+    }
 }
 
 #[cfg(test)]
