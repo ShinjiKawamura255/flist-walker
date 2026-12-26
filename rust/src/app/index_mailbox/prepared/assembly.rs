@@ -134,14 +134,20 @@ impl Assembly {
             return;
         };
         let base = self.build.live_len();
-        // The first exclusion, gap or ordinary tail ends this run. The
-        // original allocation must still fit a full tail after the run.
+        // The first exclusion, gap or ordinary tail ends this run.
+        // In-flight rows are charged against this same allocation on entry.
+        // A late loan can hand the bounded tail to the GUI even if a
+        // slow reader has not released the prefix. Starting a new range
+        // here would instead force a replay of the entire raw index.
+        let remaining = self.build.index.entries.capacity().saturating_sub(base);
+        let free = prefix.capacity() - prefix.len();
         if rows != FIRST
+            || (self.packed_run.is_empty()
+                && remaining.min(free) < rows + MAX_PENDING_INDEX_ENTRIES)
             || batch.visible.len() != rows
             || !self.build.incremental_filtered_entries.is_empty()
             || (!self.packed_run.is_empty() && self.packed_run.end != base)
-            || prefix.capacity() - prefix.len()
-                < self.packed_run.len() + rows + MAX_PENDING_INDEX_ENTRIES
+            || free < self.packed_run.len() + rows
         {
             return;
         }
@@ -197,9 +203,16 @@ impl Assembly {
     ) -> Result<bool, ()> {
         let start = Instant::now();
         while !self.join_candidates(current)? {
-            if inflight
-                .is_some_and(|n| self.build.borrowed_tail_len() + n <= MAX_PENDING_INDEX_ENTRIES)
-            {
+            // Charge the ordinary tail and the helper's outstanding frames
+            // once. Near EOF the lent Vec may fit all remaining rows but
+            // have less than a full tail's worth of unused space.
+            if inflight.is_some_and(|n| {
+                let pending = self.build.borrowed_tail_len() + n;
+                pending <= MAX_PENDING_INDEX_ENTRIES
+                    && self.build.filtered_prefix.as_ref().is_some_and(|prefix| {
+                        self.packed_run.len() + pending <= prefix.capacity() - prefix.len()
+                    })
+            }) {
                 return Ok(true);
             }
             if !current() {
@@ -260,18 +273,17 @@ impl Assembly {
         if state.closed {
             return Err(());
         }
-        let can_lend = !extend_page
-            && track
-            && self.build.filtered_prefix.is_none()
-            && self
-                .build
-                .index
-                .entries
-                .capacity()
-                .saturating_sub(self.build.live_len())
-                >= 2 * MAX_PENDING_INDEX_ENTRIES;
+        let remaining = self
+            .build
+            .index
+            .entries
+            .capacity()
+            .saturating_sub(self.build.live_len());
+        let can_lend = !extend_page && track && self.build.filtered_prefix.is_none();
+        let near_end = remaining < 2 * MAX_PENDING_INDEX_ENTRIES;
         let candidates = &self.build.incremental_filtered_entries;
         if can_lend
+            && !near_end
             && packed
             && candidates.capacity() - candidates.len() < MAX_PENDING_INDEX_ENTRIES
             && state
@@ -301,10 +313,23 @@ impl Assembly {
             offer.raw
         };
         if offer.phase == Phase::Lend {
-            // Keep room for the tail without growing the lent allocation.
-            // Near EOF it is cheaper to use the regular final handoff.
+            // At the very end lend only if the original allocation
+            // already fits every remaining row, including the helper's.
             let candidates = &self.build.incremental_filtered_entries;
-            if can_lend && candidates.capacity() - candidates.len() >= MAX_PENDING_INDEX_ENTRIES {
+            let free = candidates.capacity() - candidates.len();
+            let fits = if near_end {
+                packed && remaining > 0 && free >= remaining
+            } else {
+                free >= MAX_PENDING_INDEX_ENTRIES
+            };
+            if can_lend && fits {
+                // Finish at most one tail's worth of already streaming
+                // work before lending near EOF. This keeps the remaining
+                // rows within the ordinary tail even for a slow search.
+                // An idle pipe still hands off immediately via stop_requested.
+                if near_end && remaining > MAX_PENDING_INDEX_ENTRIES {
+                    return Ok(false);
+                }
                 offer.snapshot = self.build.lend_filtered_entries();
             }
             offer.phase = if offer.snapshot.is_some() {

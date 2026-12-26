@@ -99,9 +99,21 @@ impl<'a> PipelineOwner<'a> {
                 return;
             }
         }
-        let filelist = prefix
-            .filter(|_| !live)
-            .map(super::worker::protocol::FileListPageWork::Resume);
+        use super::worker::protocol::FileListPageWork;
+        let filelist = if !live {
+            prefix.map(FileListPageWork::Resume)
+        } else if filtered
+            && live_entries.is_some()
+            && self.app.shell.indexing.build.accepted_filelist.is_some()
+            && runtime.limit <= 1024
+            && runtime.result_sort_mode == super::ResultSortMode::Score
+        {
+            // EOF may beat the GUI to a loan. The first search then
+            // already covers the entire accepted array.
+            Some(FileListPageWork::Capture(Default::default()))
+        } else {
+            None
+        };
         self.start_search(live, live_entries, filelist);
     }
 

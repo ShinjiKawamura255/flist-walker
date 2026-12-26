@@ -114,6 +114,15 @@ impl SearchCoordinator {
         (request_id, cancel)
     }
 
+    pub(super) fn active_request_is_current(&self, id: u64) -> bool {
+        self.in_progress
+            && self.pending_request_id == Some(id)
+            && self
+                .request_cancellations
+                .get(&id)
+                .is_some_and(|cancel| !cancel.load(Ordering::Acquire))
+    }
+
     pub(super) fn pending_request_id(&self) -> Option<u64> {
         self.pending_request_id
     }
