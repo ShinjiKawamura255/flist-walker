@@ -31,6 +31,7 @@
 - 検索は絞り込み後にスコア計算し、上位 `limit` を返す。
 - prefix cache は query 延長時の候補 index だけを保存し、全件の複製・再ソートを行わない。逐次・並列とも同点判定には元 snapshot の index を使用する。cache 対象件数を超える集合は保存しない。
 - 検索ランキングは score 降順 + 元の候補順序で決定し、`limit` が小さい場合は partial selection で top-N のみを整列する。
+- 並列検索では候補を分割し、各区間で照合器と結果の配列を使い回す。同点時の順序には全体の行番号を使う。担当する区間が連続しない場合も、各区間の先頭から256候補ごとにキャンセルを確認し、取り消された部分結果は返さない（TC-155 `tc_155_parallel_chunks_preserve_indices_ties_and_cancellation`、`tc_155_parallel_chunks_check_cancellation_from_each_start`）。
 - 並列検索は候補数が閾値以上の場合だけ有効化し、`FLISTWALKER_SEARCH_THREADS` で worker 内の検索スレッド数を調整できる。
 - 非アクティブタブは `results` と preview のような表示キャッシュを compact し、再表示時は `base_results` と現在の sort mode から復元する。`all_entries` / `entries` / index 本体は保持してタブ復帰で再インデックスを避ける。
 - tab 保存状態は query/history、index 状態、result/selection を別 struct で保持し、tab 切替や復元時に必要な束だけ同期する。

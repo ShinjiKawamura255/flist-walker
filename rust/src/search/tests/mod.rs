@@ -773,6 +773,40 @@ fn tc_057b_tc_163_shared_sort_returns_query_errors_without_partial_results() {
 }
 
 #[test]
+fn tc_155_parallel_chunks_preserve_indices_ties_and_cancellation() {
+    // A partial last chunk and ties on both sides of every boundary.
+    let entries = vec![Entry::file("root/needle.txt".into()); 16_387];
+    let paths: Vec<_> = entries.iter().map(Entry::path).collect();
+    let mut indices: Vec<_> = (0..entries.len()).rev().collect();
+    indices.insert(1, entries.len());
+    let compiled = compile_query("needle", false, true).unwrap();
+    let ctx = SearchContext {
+        root: Some(Path::new("root")),
+        prefer_relative: true,
+    };
+    for subset in [None, Some(indices.as_slice())] {
+        let by_entry =
+            collect_entries_parallel(&entries, &compiled, ctx, subset, &never_cancel).unwrap();
+        let by_path = collect_parallel(&paths, &compiled, ctx, subset, &never_cancel).unwrap();
+        assert_eq!(by_entry.scored.len(), entries.len());
+        assert_eq!(by_path.scored.len(), entries.len());
+        assert_eq!(
+            by_entry,
+            collect_entries_sequential(&entries, &compiled, ctx, subset, &never_cancel).unwrap()
+        );
+        assert_eq!(
+            by_path,
+            collect_sequential(&paths, &compiled, ctx, subset, &never_cancel).unwrap()
+        );
+        let checks = AtomicUsize::new(0);
+        let cancel = || checks.fetch_add(1, Ordering::Relaxed) >= 2;
+        assert!(collect_entries_parallel(&entries, &compiled, ctx, subset, &cancel).is_none());
+        checks.store(0, Ordering::Relaxed);
+        assert!(collect_parallel(&paths, &compiled, ctx, subset, &cancel).is_none());
+    }
+}
+
+#[test]
 fn parallel_collection_matches_sequential_ranking() {
     let entries: Vec<PathBuf> = (0..50_000)
         .map(|i| PathBuf::from(format!("/tmp/src/module_{i:05}.rs")))

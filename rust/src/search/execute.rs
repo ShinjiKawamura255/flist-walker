@@ -15,19 +15,6 @@ fn should_cancel(check: &(dyn Fn() -> bool + Sync), ordinal: usize) -> bool {
     ordinal.is_multiple_of(CANCELLATION_CHECK_INTERVAL) && check()
 }
 
-#[derive(Default)]
-struct SearchChunkResult {
-    scored: Vec<SearchCandidateScore>,
-}
-
-fn merge_chunk_results(
-    mut left: SearchChunkResult,
-    mut right: SearchChunkResult,
-) -> SearchChunkResult {
-    left.scored.append(&mut right.scored);
-    left
-}
-
 pub(super) fn collect_sequential(
     entries: &[&Path],
     compiled: &CompiledQuery,
@@ -103,6 +90,40 @@ pub(super) fn collect_entries_sequential(
     Some(SearchScoredMatches { scored })
 }
 
+// Keep the matcher and the output vector local to a chunk. Moving this
+// state through a fallible fold per row dominates cheap misses on large
+// FileLists. A worker can steal a nonadjacent chunk, so check cancellation
+// from its first row and keep global ordinals for tie breaking only.
+fn collect_chunks<T: Sync>(
+    rows: &[T],
+    cancellation: &(dyn Fn() -> bool + Sync),
+    evaluate: impl Fn(&T, usize, &SkimMatcherV2) -> Option<SearchCandidateScore> + Sync,
+) -> Option<SearchScoredMatches> {
+    let chunk_size = search_parallel_chunk_size(rows.len());
+    with_search_thread_pool(|| {
+        rows.par_chunks(chunk_size)
+            .enumerate()
+            .map(|(chunk_index, chunk)| {
+                let matcher = SkimMatcherV2::default();
+                let base = chunk_index * chunk_size;
+                let mut scored = Vec::new();
+                for (offset, row) in chunk.iter().enumerate() {
+                    if should_cancel(cancellation, offset) {
+                        return None;
+                    }
+                    if let Some(item) = evaluate(row, base + offset, &matcher) {
+                        scored.push(item);
+                    }
+                }
+                Some(SearchScoredMatches { scored })
+            })
+            .try_reduce(SearchScoredMatches::default, |mut left, mut right| {
+                left.scored.append(&mut right.scored);
+                Some(left)
+            })
+    })
+}
+
 pub(super) fn collect_parallel(
     entries: &[&Path],
     compiled: &CompiledQuery,
@@ -110,60 +131,14 @@ pub(super) fn collect_parallel(
     candidate_indices: Option<&[usize]>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Option<SearchScoredMatches> {
-    let candidate_count = candidate_indices.map_or(entries.len(), |items| items.len());
-    let chunk_size = search_parallel_chunk_size(candidate_count);
-
-    let scored = with_search_thread_pool(|| match candidate_indices {
-        Some(indices) => indices
-            .par_chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| -> Result<SearchChunkResult, ()> {
-                let matcher = SkimMatcherV2::default();
-                let base_ordinal = chunk_idx.saturating_mul(chunk_size);
-                let mut scored = Vec::new();
-                for (offset, index) in chunk.iter().copied().enumerate() {
-                    let ordinal = base_ordinal + offset;
-                    if should_cancel(cancellation, ordinal) {
-                        return Err(());
-                    }
-                    if let Some(item) = entries.get(index).and_then(|path| {
-                        evaluate_candidate(path, index, ordinal, compiled, ctx, &matcher)
-                    }) {
-                        scored.push(item);
-                    }
-                }
-                Ok(SearchChunkResult { scored })
-            })
-            .try_reduce(SearchChunkResult::default, |left, right| {
-                Ok(merge_chunk_results(left, right))
-            })
-            .ok()
-            .map(|result| result.scored),
-        None => (0..entries.len())
-            .into_par_iter()
-            .with_min_len(chunk_size)
-            .try_fold(
-                || (SkimMatcherV2::default(), Vec::<SearchCandidateScore>::new()),
-                |(matcher, mut scored), index| {
-                    if should_cancel(cancellation, index) {
-                        return Err(());
-                    }
-                    if let Some(item) =
-                        evaluate_candidate(entries[index], index, index, compiled, ctx, &matcher)
-                    {
-                        scored.push(item);
-                    }
-                    Ok((matcher, scored))
-                },
-            )
-            .map(|result| result.map(|(_, scored)| SearchChunkResult { scored }))
-            .try_reduce(SearchChunkResult::default, |left, right| {
-                Ok(merge_chunk_results(left, right))
-            })
-            .ok()
-            .map(|result| result.scored),
-    });
-    scored.map(|scored| SearchScoredMatches { scored })
+    match candidate_indices {
+        Some(indices) => collect_chunks(indices, cancellation, |&index, ordinal, matcher| {
+            evaluate_candidate(entries.get(index)?, index, ordinal, compiled, ctx, matcher)
+        }),
+        None => collect_chunks(entries, cancellation, |path, index, matcher| {
+            evaluate_candidate(path, index, index, compiled, ctx, matcher)
+        }),
+    }
 }
 
 pub(super) fn collect_entries_parallel(
@@ -173,63 +148,32 @@ pub(super) fn collect_entries_parallel(
     candidate_indices: Option<&[usize]>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Option<SearchScoredMatches> {
-    let candidate_count = candidate_indices.map_or(entries.len(), |items| items.len());
-    let chunk_size = search_parallel_chunk_size(candidate_count);
+    match candidate_indices {
+        // A prefix cache narrows membership only. Ties use the source index.
+        Some(indices) => collect_chunks(indices, cancellation, |&index, _, matcher| {
+            evaluate_entry_candidate(entries.get(index)?, index, index, compiled, ctx, matcher)
+        }),
+        None => collect_chunks(entries, cancellation, |entry, index, matcher| {
+            evaluate_entry_candidate(entry, index, index, compiled, ctx, matcher)
+        }),
+    }
+}
 
-    let scored = with_search_thread_pool(|| match candidate_indices {
-        Some(indices) => indices
-            .par_chunks(chunk_size)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| -> Result<SearchChunkResult, ()> {
-                let matcher = SkimMatcherV2::default();
-                let base_ordinal = chunk_idx.saturating_mul(chunk_size);
-                let mut scored = Vec::new();
-                for (offset, index) in chunk.iter().copied().enumerate() {
-                    let ordinal = base_ordinal + offset;
-                    if should_cancel(cancellation, ordinal) {
-                        return Err(());
-                    }
-                    if let Some(item) = entries.get(index).and_then(|entry| {
-                        evaluate_entry_candidate(entry, index, index, compiled, ctx, &matcher)
-                    }) {
-                        scored.push(item);
-                    }
-                }
-                Ok(SearchChunkResult { scored })
-            })
-            .try_reduce(SearchChunkResult::default, |left, right| {
-                Ok(merge_chunk_results(left, right))
-            })
-            .ok()
-            .map(|result| result.scored),
-        None => (0..entries.len())
-            .into_par_iter()
-            .with_min_len(chunk_size)
-            .try_fold(
-                || (SkimMatcherV2::default(), Vec::<SearchCandidateScore>::new()),
-                |(matcher, mut scored), index| {
-                    if should_cancel(cancellation, index) {
-                        return Err(());
-                    }
-                    if let Some(item) = evaluate_entry_candidate(
-                        &entries[index],
-                        index,
-                        index,
-                        compiled,
-                        ctx,
-                        &matcher,
-                    ) {
-                        scored.push(item);
-                    }
-                    Ok((matcher, scored))
-                },
-            )
-            .map(|result| result.map(|(_, scored)| SearchChunkResult { scored }))
-            .try_reduce(SearchChunkResult::default, |left, right| {
-                Ok(merge_chunk_results(left, right))
-            })
-            .ok()
-            .map(|result| result.scored),
-    });
-    scored.map(|scored| SearchScoredMatches { scored })
+#[test]
+fn tc_155_parallel_chunks_check_cancellation_from_each_start() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Exercise a chunk length between two cancellation checkpoints.
+    let rows = vec![(); 20_000 * super::config::search_threads() + 1];
+    let checks = AtomicUsize::new(0);
+    let cancel = || {
+        checks.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    assert!(collect_chunks(&rows, &cancel, |_, _, _| None).is_some());
+    let expected: usize = rows
+        .chunks(search_parallel_chunk_size(rows.len()))
+        .map(|chunk| chunk.len().div_ceil(CANCELLATION_CHECK_INTERVAL))
+        .sum();
+    assert_eq!(checks.load(Ordering::Relaxed), expected);
 }
