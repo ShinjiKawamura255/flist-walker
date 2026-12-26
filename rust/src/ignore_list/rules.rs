@@ -33,6 +33,7 @@ pub(crate) enum IgnoreSource {
 pub(crate) struct Patterns {
     // A cheap negative test for small sets of unanchored file names.
     literal_names: Option<Box<[String]>>,
+    literal_tails: Option<Box<[u64]>>,
     sensitive: RegexSet,
     insensitive: RegexSet,
     // Each directory rule emits both a path prefix and a directory-only suffix.
@@ -77,8 +78,16 @@ impl Patterns {
                 .build()
                 .context("Ignore List patterns exceed the matcher limit")
         };
+        let literal_names = Self::literal_names(lines);
+        let literal_tails = literal_names.as_ref().and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_bytes().last_chunk().map(Self::tail_key))
+                .collect()
+        });
         Ok(Some(Arc::new(Self {
-            literal_names: Self::literal_names(lines),
+            literal_names,
+            literal_tails,
             sensitive: compile(false)?,
             insensitive: compile(true)?,
             has_directories: lines.iter().any(|(_, dir)| *dir),
@@ -103,6 +112,12 @@ impl Patterns {
         set.matches(path).iter().any(|i| !self.directory_only[i]) || is_dir()
     }
 
+    // Discard the ASCII case bit for a negative test only. Collisions
+    // (including punctuation) still go through the normal comparison.
+    fn tail_key(bytes: &[u8; 8]) -> u64 {
+        u64::from_ne_bytes(*bytes) | 0x2020_2020_2020_2020
+    }
+
     pub(crate) fn misses_literal_names(&self, path: &Path, fold: bool) -> bool {
         let Some(names) = &self.literal_names else {
             return false;
@@ -111,6 +126,18 @@ impl Patterns {
         // match for a different final component. Leave trailing separators,
         // dot components, Unicode folding and namespace rewrites to display.
         let raw = path.as_os_str().as_encoded_bytes();
+        // When every literal has at least eight bytes, an intact ASCII
+        // suffix of the final component must match one of their tails.
+        // Relativizing can remove the entire name, never change its end.
+        if let (Some(tails), Some(word)) = (&self.literal_tails, raw.last_chunk::<8>()) {
+            if word.is_ascii()
+                && !word.contains(&b'/')
+                && !word.contains(&b'\\')
+                && !tails.contains(&Self::tail_key(word))
+            {
+                return true;
+            }
+        }
         let leaf = raw
             .rsplit(|c| matches!(c, b'/' | b'\\'))
             .next()
@@ -494,6 +521,57 @@ mod wire_patterns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tc_155_literal_tail_rejects_only_impossible_names() {
+        let build = |input: &str| {
+            let list = List::parse(input, true).unwrap();
+            Patterns::compile(&list.patterns).unwrap().unwrap()
+        };
+        let patterns = build("report-0001.txt\nbackup-0002.txt\nk-report.txt\nlong-s.txt");
+        // An ASCII tail can prove a miss even when the rest of the name
+        // requires Unicode folding.
+        assert!(patterns.misses_literal_names(Path::new("dir/日本語-0038.txt"), true));
+        for raw in [
+            "dir/report-0001.txt",
+            "BACKUP-0002.TXT",
+            "dir/K-report.txt",
+            "dir/long-ſ.txt",
+            "dir/long-s.txt/.",
+            "dir/long-s.txt/",
+            r"dir\long-s.txt",
+        ] {
+            assert!(
+                !patterns.misses_literal_names(Path::new(raw), true),
+                "{raw}"
+            );
+        }
+        // The quick test deliberately folds punctuation too. Neither a
+        // collision nor a common suffix can decide that a path is ignored.
+        let punctuation = build("abc@.txt");
+        for name in ["abc`.txt", "different-abc@.txt"] {
+            assert!(punctuation.misses_literal_names(Path::new(name), true));
+        }
+        for mix in ["key.txt", "x*.txt", "dir/", "資料-0038.txt"] {
+            let mixed = build(&format!("report-0001.txt\n{mix}"));
+            let name = mix.replace('*', "y");
+            assert!(!mixed.misses_literal_names(Path::new(&name), true));
+        }
+        for fold in [false, true] {
+            for name in [
+                "report-0001.txt",
+                "REPORT-0001.TXT",
+                "x-0001.txt",
+                "résumé-0038.txt",
+                "K-report.txt",
+                "long-ſ.txt",
+            ] {
+                let hit = patterns.matches(name, fold, || panic!("not a directory rule"));
+                let miss = patterns.misses_literal_names(Path::new(name), fold);
+                assert!(!hit || !miss, "{name}, folded={fold}");
+            }
+        }
+    }
 
     #[test]
     fn v2_literal_name_prefilter_requires_the_entire_pattern_set() {
