@@ -199,14 +199,9 @@ impl<'a> ScoreRun<'a> {
         if pattern.is_empty() || pattern.len() > MAX_INPUT || !pattern.is_ascii() {
             return None;
         }
-        // Repeated letters can carry a bonus across calls. Only the
-        // initial run starts with a provably empty matcher.
-        if matches!(reuse, Reuse::Consecutive)
-            && pattern
-                .as_bytes()
-                .windows(2)
-                .any(|s| s[0].eq_ignore_ascii_case(&s[1]))
-        {
+        // Repeating a key leaves its bonus cells unchanged. Its first
+        // score must also be independent of the key that preceded it.
+        if matches!(reuse, Reuse::Consecutive) && !can_split_skim_run(pattern) {
             return None;
         }
         // SkimMatcherV2 scores depend on match positions, case and word
@@ -471,8 +466,45 @@ mod tests {
     }
 
     #[test]
+    fn tc_155_skim_consecutive_keys_reuse_safe_repeated_letters_after_other_inputs() {
+        // A final pair has no next character to score. The doubled letters
+        // in abcDD, keep and foo straddle two pairs in the two-row matrix.
+        for pattern in ["aa", "00", "abcDD", "keep", "foo"] {
+            let mut run = ScoreRun::new(pattern).expect(pattern);
+            let actual = SkimMatcherV2::default();
+            let original = SkimMatcherV2::default();
+            let first = format!("x1/{pattern}");
+            let same = format!("y2/{pattern}");
+            let changed = pattern.to_ascii_uppercase().replace('0', "1");
+            for prior in [
+                format!("X1/{pattern}"),
+                format!("xx/{pattern}"),
+                format!("x1-{pattern}"),
+                format!("x1/{changed}"),
+                format!("{pattern}-{pattern}"),
+                format!("あ/{pattern}"),
+                format!("{pattern:>129}"),
+            ] {
+                let mut calls = 0;
+                for (text, expected) in [(&prior, 1), (&first, 2), (&same, 2)] {
+                    let score = run.score(text, |row| {
+                        calls += 1;
+                        actual.fuzzy_match(row, pattern)
+                    });
+                    assert_eq!(
+                        score,
+                        original.fuzzy_match(text, pattern),
+                        "{prior} / {text}"
+                    );
+                    assert_eq!(calls, expected, "{prior} / {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tc_155_skim_run_excludes_ambiguous_inputs_and_resets_at_boundaries() {
-        for pattern in ["", "aa", "aAB", "00", "aaab", "abcDD", "かな"] {
+        for pattern in ["", "aaa", "aAB", "00t", "aaab", "abaaa", "かな"] {
             assert!(ScoreRun::new(pattern).is_none(), "{pattern:?}");
         }
         assert!(ScoreRun::new(&"xy".repeat(65)).is_none());
