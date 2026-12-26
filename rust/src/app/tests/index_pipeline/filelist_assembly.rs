@@ -2,37 +2,42 @@ use super::mailbox_arbitration::prepared_request;
 use super::*;
 use crate::app::index_mailbox::{Assembly, FileListBuilder, IndexResponseMailbox};
 
-fn staged_filelist(
-    name: &str,
-) -> (
-    FlistWalkerApp,
-    IndexRequest,
-    Arc<IndexResponseMailbox>,
-    Assembly,
-) {
-    let (mut app, req, mailbox) = prepared_request(name);
-    mailbox.enable_perf_observation();
-    let request_id = req.request_id;
+fn start_cached_filelist(
+    app: &FlistWalkerApp,
+    req: &IndexRequest,
+    mailbox: &Arc<IndexResponseMailbox>,
+) -> impl Fn(IndexResponse) -> Result<(), ()> {
     let send = crate::app::index_worker::mailbox_response_sink_for_test(
-        &req,
+        req,
         mailbox.clone(),
         app.shell.indexing.latest_request_ids.clone(),
         Arc::new(false.into()),
     );
     send(IndexResponse::Started {
-        request_id,
+        request_id: req.request_id,
         source: IndexSource::FileList(req.root.join("FileList.txt")),
     })
     .unwrap();
     mailbox.record_cache_rows(131_072).unwrap();
-    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
-    let entries = (0..1024)
+    send
+}
+
+fn initial_rows(req: &IndexRequest, hint: u8) -> Vec<IndexEntry> {
+    (0..1024)
         .map(|i| IndexEntry {
             path: req.root.join(format!("item-{i}")),
-            kind: EntryKind::filelist_hint(1).unwrap(),
+            kind: EntryKind::filelist_hint(hint).unwrap(),
             kind_known: false,
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+#[test]
+fn tc_151_prepared_filelist_checks_capacity_and_restarts_after_partial_page_drop() {
+    let (app, req, mailbox) = prepared_request("tc-151-partial-restart");
+    let _send = start_cached_filelist(&app, &req, &mailbox);
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let entries = initial_rows(&req, 1);
     assert!(Assembly::start(&mailbox, &worker, &entries, 1024, || true)
         .unwrap()
         .is_none());
@@ -45,6 +50,28 @@ fn staged_filelist(
         .unwrap();
     assert!(partial.needs_page());
     drop(partial);
+    assert!(!mailbox.assembling());
+    let restarted = Assembly::start(&mailbox, &worker, &entries, 131_072, || true)
+        .unwrap()
+        .unwrap();
+    assert!(!restarted.needs_page());
+    assert!(mailbox.assembling());
+}
+
+fn staged_filelist(
+    name: &str,
+) -> (
+    FlistWalkerApp,
+    IndexRequest,
+    Arc<IndexResponseMailbox>,
+    Assembly,
+) {
+    let (mut app, req, mailbox) = prepared_request(name);
+    mailbox.enable_perf_observation();
+    let request_id = req.request_id;
+    let send = start_cached_filelist(&app, &req, &mailbox);
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let entries = initial_rows(&req, 1);
     let mut job = Assembly::start(&mailbox, &worker, &entries, 131_072, || true)
         .unwrap()
         .unwrap();
@@ -190,18 +217,7 @@ fn tc_155_shared_filelist_paths_do_not_merge_search_snapshot_identities() {
 fn tc_151_prepared_filelist_assembly_fills_sparse_pages_without_skipping_rows() {
     let (mut app, req, mailbox) = prepared_request("tc-151-sparse-page");
     let request_id = req.request_id;
-    let send = crate::app::index_worker::mailbox_response_sink_for_test(
-        &req,
-        mailbox.clone(),
-        app.shell.indexing.latest_request_ids.clone(),
-        Arc::new(false.into()),
-    );
-    send(IndexResponse::Started {
-        request_id,
-        source: IndexSource::FileList(req.root.join("FileList.txt")),
-    })
-    .unwrap();
-    mailbox.record_cache_rows(131_072).unwrap();
+    let send = start_cached_filelist(&app, &req, &mailbox);
     let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
     let rows = |start: usize, first: usize| {
         (start..start + 1024)
@@ -285,18 +301,7 @@ fn staged_sparse_prefix(
 ) {
     let (mut app, req, mailbox) = prepared_request("tc-151-sparse-entries");
     let request_id = req.request_id;
-    let send = crate::app::index_worker::mailbox_response_sink_for_test(
-        &req,
-        mailbox.clone(),
-        app.shell.indexing.latest_request_ids.clone(),
-        Arc::new(false.into()),
-    );
-    send(IndexResponse::Started {
-        request_id,
-        source: IndexSource::FileList(req.root.join("FileList.txt")),
-    })
-    .unwrap();
-    mailbox.record_cache_rows(131_072).unwrap();
+    let send = start_cached_filelist(&app, &req, &mailbox);
     let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
     let frame = |chunk: usize, accepted: usize| {
         (0..1024)
@@ -1614,26 +1619,9 @@ fn unfiltered_filelist(
         super::mailbox_arbitration::prepared_request_with_ignore(name, false);
     mailbox.enable_perf_observation();
     let request_id = req.request_id;
-    let send = crate::app::index_worker::mailbox_response_sink_for_test(
-        &req,
-        mailbox.clone(),
-        app.shell.indexing.latest_request_ids.clone(),
-        Arc::new(false.into()),
-    );
-    send(IndexResponse::Started {
-        request_id,
-        source: IndexSource::FileList(req.root.join("FileList.txt")),
-    })
-    .unwrap();
-    mailbox.record_cache_rows(131_072).unwrap();
+    let send = start_cached_filelist(&app, &req, &mailbox);
     let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
-    let entries = (0..1024)
-        .map(|i| IndexEntry {
-            path: req.root.join(format!("item-{i}")),
-            kind: EntryKind::filelist_hint(2).unwrap(),
-            kind_known: false,
-        })
-        .collect::<Vec<_>>();
+    let entries = initial_rows(&req, 2);
     let mut job = Assembly::start(&mailbox, &worker, &entries, 131_072, || true)
         .unwrap()
         .unwrap();
@@ -1666,6 +1654,51 @@ fn dense_filelist(
     }
     app.poll_index_response();
     (app, req, mailbox, job, worker)
+}
+
+#[test]
+fn tc_151_prepared_filelist_raw_loan_replays_distinct_frames_in_source_order() {
+    let (mut app, req, mailbox, mut job, worker) = unfiltered_filelist("tc-151-replay-order");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "sample".into();
+    app.update_results();
+    let append = |job: &mut Assembly, frame: usize| {
+        let mut rows = packed_test_entries(
+            (0..1024).map(|row| req.root.join(format!("frame-{frame}-{row:04}"))),
+        );
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.kind = EntryKind::filelist_hint(1 + (i % 2) as u8);
+        }
+        assert!(job.wait_for_room(rows.len(), || true).unwrap());
+        let (batch, rows) = worker.prepare_packed(rows, || true).unwrap();
+        assert!(!job.append(batch, rows).unwrap());
+    };
+    append(&mut job, 1);
+    app.resume_ready_filelist_search();
+    let reader = searches.try_recv().unwrap();
+    append(&mut job, 2);
+    append(&mut job, 3);
+    mailbox.decline_assembly();
+    let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    assert_eq!(sent, 1024);
+    let mut replay = rows.into_rows().skip(sent);
+    // The reader still owns the first two unsent frames. The last two
+    // are in the separate tail and must follow them exactly once.
+    for frame in 0..4 {
+        for i in 0..1024 {
+            let row = replay.next().expect("missing replay row");
+            let (name, code) = if frame == 0 {
+                (format!("sample-{i:04}"), 1)
+            } else {
+                (format!("frame-{frame}-{i:04}"), 1 + (i % 2) as u8)
+            };
+            assert_eq!(row.path(), req.root.join(name));
+            assert_eq!(row.kind, EntryKind::filelist_hint(code));
+        }
+    }
+    assert!(replay.next().is_none());
+    assert_eq!(reader.entries.len(), 3072);
 }
 
 #[test]
