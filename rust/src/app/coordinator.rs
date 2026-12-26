@@ -385,8 +385,16 @@ impl FlistWalkerApp {
             return false;
         }
         self.commit_query_history_if_needed(false);
+        let armed_index = self.shell.indexing.pending_request_id;
         self.schedule_frame_repaint(&ctx);
         self.run_ui_frame(ui);
+        // A root selection, reload or tab switch can start a different
+        // index during input. Arm its mailbox before returning to the
+        // event loop, even if the previous view was idle.
+        let active_index = self.shell.indexing.pending_request_id;
+        if active_index.is_some() && active_index != armed_index {
+            self.schedule_frame_repaint(&ctx);
+        }
         true
     }
 }
