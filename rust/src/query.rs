@@ -3,7 +3,7 @@ use std::path::Path;
 mod compiled;
 mod score_run;
 pub(crate) use compiled::{has_kana_decomposition, ignore_relative_path, Ranker};
-pub(crate) use score_run::can_split_skim_run;
+pub(crate) use score_run::{can_split_skim_run, SkimRuns};
 
 #[cfg(test)]
 pub(crate) use compiled::{ignore_compile_count, query_compile_count, reset_compile_counts};

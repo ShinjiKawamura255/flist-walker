@@ -1,6 +1,9 @@
 //! One previous Skim score for a single chunk and a single score query.
 //! This never skips the query filters, field bonuses or span calculation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
 const MAX_INPUT: usize = 128;
 const MISS_LIMIT: u8 = 32;
 const RETRY_PERIOD: u8 = 4 * MISS_LIMIT;
@@ -22,7 +25,64 @@ pub(crate) fn can_split_skim_run(pattern: &str) -> bool {
     true
 }
 
-pub(super) struct ScoreRun {
+// Per FileList search. Each matcher registers its initial key and stops
+// reporting once it finds a counterexample. Both flags are monotonic;
+// only the owner reads the final verdict after all chunks have joined.
+#[derive(Default)]
+pub(crate) struct SkimRuns {
+    first: OnceLock<Box<[u8]>>,
+    mixed: AtomicBool,
+    adjacent: AtomicBool,
+}
+
+impl SkimRuns {
+    pub(crate) fn uniform(&self) -> bool {
+        self.first.get().is_some() && !self.mixed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn independent(&self) -> bool {
+        self.first.get().is_some() && !self.adjacent.load(Ordering::Relaxed)
+    }
+
+    // A carried bonus needs a consecutive match: for "00t" the text
+    // must actually contain "0t". Skim's smart case can also use "0T".
+    // Check each possible pair until the first counterexample.
+    fn observe(&self, pattern: &[u8], text: &str) -> bool {
+        if self.adjacent.load(Ordering::Relaxed) {
+            return false;
+        }
+        let possible = text.len() > MAX_INPUT
+            || !text.is_ascii()
+            || pattern.windows(3).step_by(2).any(|triple| {
+                triple[0].eq_ignore_ascii_case(&triple[1])
+                    && text
+                        .as_bytes()
+                        .windows(2)
+                        .any(|pair| pair.eq_ignore_ascii_case(&triple[1..]))
+            });
+        if possible {
+            self.adjacent.store(true, Ordering::Relaxed);
+        }
+        !possible
+    }
+
+    fn register(&self, key: &[u8]) {
+        if self.first.get_or_init(|| key.into()).as_ref() != key {
+            self.mixed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Reuse<'a> {
+    Consecutive,
+    Initial(&'a SkimRuns, &'a [u8]),
+    Observe(&'a SkimRuns, &'a [u8]),
+    Disabled,
+}
+
+pub(super) struct ScoreRun<'a> {
+    reuse: Reuse<'a>,
     classes: [u8; 128],
     previous: [u8; MAX_INPUT],
     len: usize,
@@ -30,15 +90,23 @@ pub(super) struct ScoreRun {
     score: Option<i64>,
 }
 
-impl ScoreRun {
+impl<'a> ScoreRun<'a> {
     pub(super) fn new(pattern: &str) -> Option<Self> {
-        // The compressed matrix in fuzzy-matcher 0.3.7 can carry a
-        // consecutive bonus across calls with repeated adjacent letters.
-        // Keep the exact call sequence for these patterns.
-        if pattern.is_empty()
-            || pattern.len() > MAX_INPUT
-            || !pattern.is_ascii()
-            || pattern
+        Self::start(pattern, Reuse::Consecutive)
+    }
+
+    pub(super) fn for_prefix(pattern: &'a str, runs: &'a SkimRuns) -> Option<Self> {
+        Self::start(pattern, Reuse::Initial(runs, pattern.as_bytes()))
+    }
+
+    fn start(pattern: &str, reuse: Reuse<'a>) -> Option<Self> {
+        if pattern.is_empty() || pattern.len() > MAX_INPUT || !pattern.is_ascii() {
+            return None;
+        }
+        // Repeated letters can carry a bonus across calls. Only the
+        // initial run starts with a provably empty matcher.
+        if matches!(reuse, Reuse::Consecutive)
+            && pattern
                 .as_bytes()
                 .windows(2)
                 .any(|s| s[0].eq_ignore_ascii_case(&s[1]))
@@ -60,6 +128,7 @@ impl ScoreRun {
             }
         }
         Some(Self {
+            reuse,
             classes,
             previous: [0; MAX_INPUT],
             len: 0,
@@ -73,6 +142,16 @@ impl ScoreRun {
         text: &str,
         evaluate: impl FnOnce() -> Option<i64>,
     ) -> Option<i64> {
+        match self.reuse {
+            Reuse::Disabled => return evaluate(),
+            Reuse::Observe(runs, pattern) => {
+                if !runs.observe(pattern, text) {
+                    self.reuse = Reuse::Disabled;
+                }
+                return evaluate();
+            }
+            _ => {}
+        }
         // On unrelated names, build keys for only one quarter of a long
         // run. Retry periodically so a later sequence still benefits.
         if self.misses >= MISS_LIMIT {
@@ -81,11 +160,9 @@ impl ScoreRun {
             return evaluate();
         }
         let n = text.len();
-        if n == 0 || n > MAX_INPUT || !text.is_ascii() {
-            self.len = 0;
-            return evaluate();
-        }
-        if self.len == n
+        let valid = n != 0 && n <= MAX_INPUT && text.is_ascii();
+        if valid
+            && self.len == n
             && text
                 .bytes()
                 .zip(&self.previous[..n])
@@ -94,10 +171,34 @@ impl ScoreRun {
             self.misses = 0;
             return self.score;
         }
+        // Even repeated letters are safe for one identical run starting
+        // with an empty matcher. Each column can only reset its bonus or
+        // raise it to that column's fixed word bonus. The next identical
+        // row therefore scores and leaves the same state. A different
+        // key ends reuse for the rest of this matcher, including retries.
+        if let Reuse::Initial(runs, pattern) = self.reuse {
+            let independent = runs.observe(pattern, text);
+            if !valid || self.len != 0 {
+                runs.mixed.store(true, Ordering::Relaxed);
+                self.reuse = if independent {
+                    Reuse::Observe(runs, pattern)
+                } else {
+                    Reuse::Disabled
+                };
+                return evaluate();
+            }
+        }
+        if !valid {
+            self.len = 0;
+            return evaluate();
+        }
         self.misses += 1;
         self.len = n;
         for (key, b) in self.previous.iter_mut().zip(text.bytes()) {
             *key = self.classes[b as usize];
+        }
+        if let Reuse::Initial(runs, _) = self.reuse {
+            runs.register(&self.previous[..n]);
         }
         self.score = evaluate();
         self.score
@@ -106,7 +207,7 @@ impl ScoreRun {
 
 #[cfg(test)]
 mod tests {
-    use super::{can_split_skim_run, ScoreRun};
+    use super::{can_split_skim_run, ScoreRun, SkimRuns};
     use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 
     #[test]
@@ -117,6 +218,64 @@ mod tests {
         for query in ["a", "aa", "foo", "keep", "txt", "azbb", "東京", "日本語"] {
             assert!(can_split_skim_run(query), "{query}");
         }
+    }
+
+    #[test]
+    fn tc_155_skim_mixed_keys_check_every_sensitive_pair_including_smart_case() {
+        for (query, separated, adjacent) in [
+            ("00t", "000.txt", "00Tt"),
+            ("00bbt", "0-0-b-b-t", "0-0-b-bt"),
+            ("00bbt", "0-0-b-b-t", "0-0b-b-t"),
+        ] {
+            let runs = SkimRuns::default();
+            let mut run = ScoreRun::for_prefix(query, &runs).unwrap();
+            for text in [
+                separated.to_owned(),
+                format!("x{separated}"),
+                format!("y-{separated}"),
+            ] {
+                run.score(&text, || Some(1));
+                assert!(runs.independent());
+            }
+            assert!(!runs.uniform());
+            run.score(adjacent, || Some(1));
+            assert!(!runs.independent());
+        }
+    }
+
+    #[test]
+    fn tc_155_skim_initial_run_stops_permanently_on_the_first_different_key() {
+        for different in ["ab-a", "AA-A", "あああ", "aaa", "aa_a", ""] {
+            let prefix = SkimRuns::default();
+            let mut run = ScoreRun::for_prefix("aaa", &prefix).unwrap();
+            let matcher = SkimMatcherV2::default();
+            let original = SkimMatcherV2::default();
+            let mut calls = 0;
+            for (i, text) in ["aa-a", "aa-a", different, "aa-a", "aa-a", "baaa"]
+                .into_iter()
+                .enumerate()
+            {
+                let score = run.score(text, || {
+                    calls += 1;
+                    matcher.fuzzy_match(text, "aaa")
+                });
+                assert_eq!(score, original.fuzzy_match(text, "aaa"));
+                assert_eq!(prefix.uniform(), i < 2);
+            }
+            assert_eq!(calls, 5);
+        }
+    }
+
+    #[test]
+    fn tc_155_skim_uniformity_requires_the_same_key_in_every_chunk() {
+        let prefix = SkimRuns::default();
+        assert!(!prefix.uniform());
+        for text in ["ab12-aaa", "az37-aaa", "aZ37-aaa"] {
+            let mut run = ScoreRun::for_prefix("aaa", &prefix).unwrap();
+            run.score(text, || Some(1));
+            assert_eq!(prefix.uniform(), text != "aZ37-aaa");
+        }
+        assert!(ScoreRun::for_prefix("ああい", &prefix).is_none());
     }
 
     #[test]
