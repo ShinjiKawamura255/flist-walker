@@ -230,9 +230,65 @@ impl FileListBuilder {
     }
 }
 
+// For a run of siblings the component comparison reduces to the name.
+// Require an exact parent spelling ending in a separator. Mixed directories,
+// dot segments and non-canonical suffixes use the ordinary component walk.
+fn ordered_sibling_prefix(rows: &[impl EntryView]) -> usize {
+    let Some(first) = rows.first() else {
+        return 0;
+    };
+    let path = first.path();
+    let Some(name) = path.file_name() else {
+        return 0;
+    };
+    let Some(parent) = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_suffix(name.as_encoded_bytes())
+    else {
+        return 0;
+    };
+    if !parent
+        .last()
+        .is_some_and(|&c| std::path::is_separator(c as char))
+    {
+        return 0;
+    }
+    let mut previous: &[u8] = &[];
+    for (i, row) in rows.iter().enumerate() {
+        if !row.kind().is_some_and(EntryKind::needs_resolution) {
+            return i;
+        }
+        let Some(name) = row
+            .path()
+            .as_os_str()
+            .as_encoded_bytes()
+            .strip_prefix(parent)
+        else {
+            return i;
+        };
+        if previous >= name
+            || matches!(name, b"." | b"..")
+            || name.contains(&b'/')
+            || (cfg!(windows) && name.contains(&b'\\'))
+        {
+            return i;
+        }
+        previous = name;
+    }
+    rows.len()
+}
+
 // Only called for a bounded frame on the preparation thread. Comparing
 // full paths per row repeats the common parent walk for every sibling.
 fn increasing_hints(rows: &[impl EntryView]) -> bool {
+    let proven = ordered_sibling_prefix(rows);
+    if proven == rows.len() {
+        return true;
+    }
+    // Include the last proven row so a change of parent cannot hide
+    // a duplicate or inversion at the boundary.
+    let rows = &rows[proven.saturating_sub(1)..];
     let mut previous: Option<(&Path, &Path, &std::ffi::OsStr)> = None;
     for row in rows {
         if !row.kind().is_some_and(EntryKind::needs_resolution) {
@@ -459,4 +515,70 @@ fn tc_151_prepared_filelist_order_matches_native_components() {
         ..row("b")
     };
     assert!(!increasing_hints(&[row("a"), unknown]));
+}
+
+#[test]
+fn tc_151_prepared_filelist_order_proves_only_strict_siblings() {
+    let increasing_siblings = |rows: &[IndexEntry]| ordered_sibling_prefix(rows) == rows.len();
+    let row = |path: PathBuf| IndexEntry {
+        path,
+        kind: crate::entry::EntryKind::filelist_hint(1).unwrap(),
+        kind_known: false,
+    };
+    let mut rows: Vec<_> = (0..34)
+        .map(|i| row(PathBuf::from(format!("folder/file{i:03}"))))
+        .collect();
+    rows.push(row("folder/z".into()));
+    rows.push(row("folder/あ".into()));
+    assert!(increasing_siblings(&rows));
+    for other in [
+        "folder/.",
+        "folder/",
+        "folder/..",
+        "folder/あ",
+        "folder/い/子",
+        "folder/い/",
+        "folder/z",
+        "other/い",
+    ] {
+        let mut mixed = rows.clone();
+        mixed.push(row(other.into()));
+        assert_eq!(ordered_sibling_prefix(&mixed), rows.len(), "{other}");
+        assert_eq!(
+            increasing_hints(&mixed),
+            mixed.windows(2).all(|pair| pair[0].path < pair[1].path),
+            "{other}"
+        );
+    }
+    let mut mixed = rows.clone();
+    mixed.push(row("other/b".into()));
+    mixed.push(row("other/a".into()));
+    assert_eq!(ordered_sibling_prefix(&mixed), rows.len());
+    assert!(!increasing_hints(&mixed));
+    rows[32].kind_known = true;
+    rows[32].kind = crate::entry::EntryKind::file();
+    assert!(!increasing_siblings(&rows));
+    // Raw path bytes and native component order can disagree here.
+    assert!(!increasing_siblings(&[
+        row("d/a.b".into()),
+        row("d/a/z".into())
+    ]));
+    #[cfg(windows)]
+    {
+        for root in [r"C:\d", r"\\?\C:\d", r"\\server\share\d"] {
+            assert!(increasing_siblings(&[
+                row(PathBuf::from(root).join("a")),
+                row(PathBuf::from(root).join("b"))
+            ]));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let path = std::ffi::OsString::from_vec(b"folder/\xff".to_vec());
+        assert!(increasing_siblings(&[
+            row("folder/x".into()),
+            row(path.into())
+        ]));
+    }
 }
