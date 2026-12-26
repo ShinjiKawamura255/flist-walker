@@ -494,6 +494,78 @@ fn tc_151_prepared_filelist_packed_run_keeps_room_for_the_last_partial_frame() {
 }
 
 #[test]
+fn tc_151_prepared_filelist_raw_reedit_revokes_only_an_unclaimed_loan() {
+    for dispatched in [false, true] {
+        let (mut app, req, _, mut job, worker) = unfiltered_filelist("tc-151-raw-reedit");
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "item".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        let first = dispatched.then(|| {
+            app.resume_ready_filelist_search();
+            searches.try_recv().unwrap()
+        });
+        assert!(job.wait_for_room(1024, || true).unwrap());
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.shell.runtime.query_state.query = "sample".into();
+        app.update_results();
+        // Cancelling a reader does not release the allocation. A snapshot
+        // that never left the mailbox, however, must be reusable immediately.
+        let original = first.map(|reading| {
+            assert!(reading.cancel.load(std::sync::atomic::Ordering::Acquire));
+            assert!(job.handoff_on_idle(|| true).unwrap());
+            app.resume_ready_filelist_search();
+            assert!(searches.try_recv().is_err());
+            reading.entries.as_ptr()
+        });
+        assert!(!job.handoff_on_idle(|| true).unwrap());
+        app.resume_ready_filelist_search();
+        let latest = searches.try_recv().unwrap();
+        assert_eq!(latest.query, "sample");
+        assert_eq!(latest.entries.len(), 4096);
+        if let Some(original) = original {
+            assert_eq!(latest.entries.as_ptr(), original);
+        }
+        assert!(searches.try_recv().is_err());
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_unclaimed_loan_survives_until_handoff_or_replay() {
+    for decline in [false, true] {
+        let (mut app, req, mailbox, mut job, worker) = unfiltered_filelist("tc-151-unclaimed");
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.set_result_sort_scope(ResultSortScope::ShownResults);
+        app.shell.runtime.query_state.query = "sample".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        if decline {
+            mailbox.decline_assembly();
+        } else {
+            app.set_result_sort_mode(ResultSortMode::NameDesc);
+            app.poll_filelist_assembly();
+        }
+        // Probe one beyond the tail budget. An early release would let the
+        // producer rejoin the prefix instead of stopping for the handoff.
+        let over_budget = crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES + 1;
+        assert!(!job.wait_for_room(over_budget, || true).unwrap());
+        assert!(searches.try_recv().is_err());
+        if decline {
+            let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+            assert_eq!((rows.into_rows().count(), sent), (3072, 1024));
+        } else {
+            transfer_staged_filelist(&mut app, job);
+            let latest = searches.try_recv().unwrap();
+            assert_eq!(latest.query, "sample");
+            assert_eq!(latest.entries.len(), 3072);
+        }
+        assert!(searches.try_recv().is_err());
+    }
+}
+
+#[test]
 fn tc_151_prepared_filelist_idle_reedit_relends_the_returned_prefix_with_its_tail() {
     for filtered in [false, true] {
         let (mut app, req, mailbox, mut job, worker) = if filtered {
