@@ -3,7 +3,7 @@
 //! publishes their actual lengths. Only the producer waits for a transfer.
 use super::*;
 use crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES;
-use crate::app::tab_state::TabBuildPayload;
+use crate::app::tab_state::{ReplayRows, TabBuildPayload};
 use crate::app::ResultSortMode;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,35 @@ const FIRST: usize = crate::app::index_worker::FILELIST_BATCH_SIZE;
 const MIN_ROWS: usize = 128 * FIRST;
 // Bound the duplicated prefix even when the filter rejects every row.
 const MAX_PAGE_ROWS: usize = 4 * FIRST;
+
+const READER_LIMIT: Duration = Duration::from_millis(100);
+
+// Unlike a filtered loan, the raw loan has no separate backing index.
+// Keep slots available for real progress during a slow search. Admit the
+// helper pipeline immediately, then spread the rest over the existing reader
+// deadline. A returned prefix or a tail that fits through EOF needs no pacing.
+fn raw_tail_room(free: usize, age: Duration) -> usize {
+    const START: usize = 4 * FIRST;
+    if free <= MAX_PENDING_INDEX_ENTRIES {
+        return free;
+    }
+    let rest = MAX_PENDING_INDEX_ENTRIES - START;
+    START + rest * age.min(READER_LIMIT).as_millis() as usize / READER_LIMIT.as_millis() as usize
+}
+
+#[test]
+fn tc_151_prepared_filelist_raw_loan_preserves_slots_for_progress_while_reading() {
+    let limit = MAX_PENDING_INDEX_ENTRIES;
+    assert_eq!(raw_tail_room(limit, Duration::ZERO), limit);
+    assert_eq!(raw_tail_room(17, Duration::ZERO), 17);
+    let free = 2 * limit;
+    let initial = raw_tail_room(free, Duration::ZERO);
+    assert!((3 * FIRST..limit).contains(&initial));
+    let middle = raw_tail_room(free, Duration::from_millis(50));
+    assert!(middle > initial && middle < limit);
+    assert_eq!(raw_tail_room(free, Duration::from_millis(100)), limit);
+    assert_eq!(raw_tail_room(free, Duration::MAX), limit);
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -46,6 +75,7 @@ pub(in crate::app) struct Assembly {
     // The original index owns these consecutive, fully accepted packed
     // rows. Their position is between the lent prefix and the bounded tail.
     packed_run: std::ops::Range<usize>,
+    raw_loan_at: Option<Instant>,
 }
 
 // Only the producer owns the job, including while it awaits a handoff.
@@ -117,6 +147,7 @@ impl Assembly {
             build,
             page_limit,
             packed_run: 0..0,
+            raw_loan_at: None,
         }))
     }
 
@@ -160,7 +191,11 @@ impl Assembly {
 
     fn join_candidates(&mut self, current: &impl Fn() -> bool) -> Result<bool, ()> {
         if self.packed_run.is_empty() {
-            return Ok(self.build.try_join_search_prefix());
+            let joined = self.build.try_join_search_prefix();
+            if joined {
+                self.raw_loan_at = None;
+            }
+            return Ok(joined);
         }
         // Recover the allocation without appending later rows ahead of the
         // run. Only the producer does this work, outside the mailbox lock.
@@ -188,7 +223,7 @@ impl Assembly {
         inflight: usize,
         current: impl Fn() -> bool,
     ) -> Result<bool, ()> {
-        if self.build.filtered_prefix.is_none() {
+        if self.build.filtered_prefix.is_none() && self.build.search_prefix.is_none() {
             return Ok(true);
         }
         self.wait_for_reader(Some(inflight), &current)
@@ -201,13 +236,19 @@ impl Assembly {
         inflight: Option<usize>,
         current: &impl Fn() -> bool,
     ) -> Result<bool, ()> {
-        let start = Instant::now();
+        let start = self.raw_loan_at.unwrap_or_else(Instant::now);
         while !self.join_candidates(current)? {
+            // Pacing reaches full capacity at the deadline. Evaluate both
+            // decisions at the same instant, even across a lock wait.
+            let age = start.elapsed();
             // Charge the ordinary tail and the helper's outstanding frames
             // once. Near EOF the lent Vec may fit all remaining rows but
             // have less than a full tail's worth of unused space.
             if inflight.is_some_and(|n| {
                 let pending = self.build.borrowed_tail_len() + n;
+                if let Some(prefix) = &self.build.search_prefix {
+                    return pending <= raw_tail_room(prefix.capacity() - prefix.len(), age);
+                }
                 pending <= MAX_PENDING_INDEX_ENTRIES
                     && self.build.filtered_prefix.as_ref().is_some_and(|prefix| {
                         self.packed_run.len() + pending <= prefix.capacity() - prefix.len()
@@ -223,7 +264,7 @@ impl Assembly {
                 return Err(());
             }
             let offer = state.assembly.as_mut().ok_or(())?;
-            if start.elapsed() >= Duration::from_millis(100) {
+            if age >= READER_LIMIT {
                 if !self.packed_run.is_empty() {
                     // Replay from the raw index instead of waiting again
                     // or giving an incomplete candidate array to the GUI.
@@ -277,9 +318,7 @@ impl Assembly {
         }
         let remaining = self
             .build
-            .index
-            .entries
-            .capacity()
+            .live_capacity()
             .saturating_sub(self.build.live_len());
         let can_lend = !extend_page && track && self.build.filtered_prefix.is_none();
         let near_end = remaining < 2 * MAX_PENDING_INDEX_ENTRIES;
@@ -317,7 +356,8 @@ impl Assembly {
         // The previous reader may still be releasing the allocation. Keep
         // admitting bounded frames until wait_for_room rejoins the run and
         // tail, even if this edit raced with a batch already in flight.
-        let awaiting_prefix = offer.packed && self.build.filtered_prefix.is_some();
+        let awaiting_prefix = offer.packed
+            && (self.build.filtered_prefix.is_some() || self.build.search_prefix.is_some());
         if offer.phase == Phase::Lend && !awaiting_prefix {
             // At the very end lend only if the original allocation
             // already fits every remaining row, including the helper's.
@@ -328,7 +368,12 @@ impl Assembly {
             } else {
                 free >= MAX_PENDING_INDEX_ENTRIES
             };
-            if can_lend && fits {
+            if !track && packed && remaining != 0 {
+                // A plain search can borrow the raw allocation itself.
+                // Appending a bounded tail never needs a second index.
+                offer.snapshot = self.build.lend_search_entries();
+                self.raw_loan_at = Some(Instant::now());
+            } else if can_lend && fits {
                 // Finish at most one tail's worth of already streaming
                 // work before lending near EOF. This keeps the remaining
                 // rows within the ordinary tail even for a slow search.
@@ -365,7 +410,7 @@ impl Assembly {
     pub(in crate::app) fn finish(
         mut self,
         current: impl Fn() -> bool,
-    ) -> Result<Option<(Vec<Entry>, usize)>, ()> {
+    ) -> Result<Option<(ReplayRows, usize)>, ()> {
         if self.packed_run.is_empty() {
             self.build.try_join_search_prefix();
         }
@@ -386,7 +431,7 @@ impl Assembly {
             }
             if !joined {
                 let sent = state.assembly.as_ref().ok_or(())?.sent;
-                return Ok(Some((std::mem::take(&mut self.build.index.entries), sent)));
+                return Ok(Some((self.build.take_live_rows(), sent)));
             }
         }
         let offer = state.assembly.as_mut().ok_or(())?;
@@ -418,7 +463,7 @@ impl Assembly {
             if offer.phase == Phase::Declined || timed_out {
                 offer.phase = Phase::Declined;
                 let build = offer.ready.as_mut().ok_or(())?;
-                return Ok(Some((std::mem::take(&mut build.index.entries), offer.sent)));
+                return Ok(Some((build.take_live_rows(), offer.sent)));
             }
             // Same bounded cancellation check as a full mailbox.
             drop(
@@ -509,6 +554,7 @@ fn tc_151_prepared_filelist_coalesces_only_repeat_count_wakes() {
 }
 
 fn exchange_arrays(build: &mut TabBuildPayload, ready: &mut TabBuildPayload) {
+    std::mem::swap(&mut build.search_prefix, &mut ready.search_prefix);
     std::mem::swap(&mut build.index.entries, &mut ready.index.entries);
     std::mem::swap(
         &mut build.incremental_filtered_entries,
@@ -531,6 +577,12 @@ impl Offer {
         match self.phase {
             Phase::Building | Phase::Lend => {
                 count_repaint_due(unreported, self.last_count_update.map(|at| at.elapsed()))
+            }
+            Phase::Searching if !self.plan.needs_candidates() => {
+                unreported >= FIRST
+                    && self
+                        .last_count_update
+                        .is_none_or(|at| at.elapsed() >= Duration::from_millis(4))
             }
             Phase::Searching => unreported >= MAX_PENDING_INDEX_ENTRIES,
             _ => false,
@@ -590,7 +642,7 @@ impl FlistWalkerApp {
             let can_lend = matches!(offer.phase, Phase::Building | Phase::Warm | Phase::Lend)
                 || (offer.phase == Phase::Searching && offer.packed && offer.plan.compatible(self));
             offer.phase = if can_lend
-                && offer.plan.needs_candidates()
+                && (offer.plan.needs_candidates() || offer.packed)
                 && self.shell.runtime.result_sort_mode == ResultSortMode::Score
                 && !self.shell.runtime.query_state.query.trim().is_empty()
             {

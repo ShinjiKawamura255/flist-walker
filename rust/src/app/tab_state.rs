@@ -109,13 +109,29 @@ impl TabResourceState {
     }
 }
 
+// A declined transfer can race a reader that still owns the raw prefix.
+// Forward the requested rows lazily without a second full allocation.
+pub(super) struct ReplayRows {
+    prefix: Option<Arc<Vec<Entry>>>,
+    tail: Vec<Entry>,
+}
+
+impl ReplayRows {
+    pub(super) fn into_rows(self) -> impl Iterator<Item = Entry> {
+        self.prefix
+            .into_iter()
+            .flat_map(|rows| (0..rows.len()).map(move |i| rows[i].clone()))
+            .chain(self.tail)
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct TabBuildPayload {
     pub(super) active_filter: Option<super::active_filter::ActiveFilterContinuation>,
     // A live search lends the immutable prefix to the existing search worker.
     // While borrowed, index.entries contains only newly ingested rows.
-    search_prefix: Option<Arc<Vec<Entry>>>,
+    pub(super) search_prefix: Option<Arc<Vec<Entry>>>,
     pub(super) filtered_prefix: Option<Arc<Vec<Entry>>>,
     pub(super) index: LiveIndex,
     pub(super) pending_entries: VecDeque<IndexEntry>,
@@ -191,6 +207,20 @@ impl TabBuildPayload {
 
     pub(super) fn live_len(&self) -> usize {
         self.prefix().len() + self.index.entries.len()
+    }
+
+    pub(super) fn live_capacity(&self) -> usize {
+        self.search_prefix
+            .as_deref()
+            .unwrap_or(&self.index.entries)
+            .capacity()
+    }
+
+    pub(super) fn take_live_rows(&mut self) -> ReplayRows {
+        ReplayRows {
+            prefix: self.search_prefix.take(),
+            tail: mem::take(&mut self.index.entries),
+        }
     }
 
     pub(super) fn live_entry(&self, row: usize) -> &Entry {

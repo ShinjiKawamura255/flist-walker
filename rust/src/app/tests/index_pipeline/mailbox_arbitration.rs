@@ -476,6 +476,13 @@ fn tc_206_cache_capacity_reserves_only_for_the_active_generation_without_countin
 pub(super) fn prepared_request(
     name: &str,
 ) -> (FlistWalkerApp, IndexRequest, Arc<IndexResponseMailbox>) {
+    prepared_request_with_ignore(name, true)
+}
+
+pub(super) fn prepared_request_with_ignore(
+    name: &str,
+    ignore: bool,
+) -> (FlistWalkerApp, IndexRequest, Arc<IndexResponseMailbox>) {
     let root = test_root(name);
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
@@ -485,7 +492,7 @@ pub(super) fn prepared_request(
     app.shell.runtime.include_files = true;
     app.shell.runtime.include_dirs = true;
     app.shell.runtime.ignore_case = true;
-    app.shell.ui.ignore_list_enabled = true;
+    app.shell.ui.ignore_list_enabled = ignore;
     app.shell.runtime.ignore_list_terms = Arc::new(vec!["hidden".into()].into());
     app.request_index_refresh();
     let req = rx.try_recv().unwrap();

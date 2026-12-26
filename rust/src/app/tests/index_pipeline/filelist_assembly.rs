@@ -505,6 +505,7 @@ fn tc_151_prepared_filelist_assembly_declines_a_new_policy_without_losing_raw_ro
     app.poll_index_response();
     assert!(job.stop_requested());
     let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    let rows: Vec<_> = rows.into_rows().collect();
     assert_eq!(sent, 1024);
     assert_eq!(rows.len(), 1027);
     assert_eq!(rows[1024].path, req.root.join("hidden"));
@@ -519,6 +520,7 @@ fn tc_151_prepared_filelist_assembly_stops_on_demotion_and_does_not_publish_to_a
     assert_ne!(app.current_tab_id(), Some(req.tab_id));
     assert!(job.stop_requested());
     let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    let rows: Vec<_> = rows.into_rows().collect();
     assert_eq!(sent, 1024);
     assert_eq!(rows[1025].path, req.root.join("needle"));
     assert!(!mailbox.assembling());
@@ -638,7 +640,7 @@ fn tc_151_prepared_filelist_warm_assembly_rejects_a_different_filter_before_hand
             .expect("replay only the unsent rows")
     });
     assert_eq!(sent, 1024);
-    assert_eq!(raw.len(), 3075);
+    assert_eq!(raw.into_rows().count(), 3075);
     let index = &app.shell.tabs.get(0).unwrap().index_state;
     assert_eq!(index.build.live_len(), sent);
     assert!(index.build.accepted_filelist.is_none());
@@ -1033,7 +1035,7 @@ fn tc_151_prepared_filelist_startup_window_release_restores_normal_replay_and_ca
             // the same bounded replay as a later folder change.
             let deadline = Instant::now() + Duration::from_secs(2);
             let (rows, sent) = job.finish(|| Instant::now() < deadline).unwrap().unwrap();
-            assert_eq!((rows.len(), sent), (1027, 1024));
+            assert_eq!((rows.into_rows().count(), sent), (1027, 1024));
         }
         assert!(!mailbox.assembling());
     }
@@ -1044,6 +1046,7 @@ fn tc_151_prepared_filelist_assembly_waits_for_the_reported_prefix_on_replay() {
     let (mut app, req, mailbox, job) = staged_filelist("tc-151-assembly-replay");
     mailbox.decline_assembly();
     let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    let rows: Vec<_> = rows.into_rows().collect();
     assert_eq!(sent, 1024);
     app.shell.runtime.query_state.query = "needle".into();
     app.update_results();
@@ -1311,6 +1314,55 @@ fn dense_search_frame(
     job.append(batch, rows).unwrap()
 }
 
+fn unfiltered_filelist(
+    name: &str,
+) -> (
+    FlistWalkerApp,
+    IndexRequest,
+    Arc<IndexResponseMailbox>,
+    Assembly,
+    FileListBuilder,
+) {
+    let (mut app, req, mailbox) =
+        super::mailbox_arbitration::prepared_request_with_ignore(name, false);
+    mailbox.enable_perf_observation();
+    let request_id = req.request_id;
+    let send = crate::app::index_worker::mailbox_response_sink_for_test(
+        &req,
+        mailbox.clone(),
+        app.shell.indexing.latest_request_ids.clone(),
+        Arc::new(false.into()),
+    );
+    send(IndexResponse::Started {
+        request_id,
+        source: IndexSource::FileList(req.root.join("FileList.txt")),
+    })
+    .unwrap();
+    mailbox.record_cache_rows(131_072).unwrap();
+    let worker = FileListBuilder::new(&mailbox, &req.root).unwrap();
+    let entries = (0..1024)
+        .map(|i| IndexEntry {
+            path: req.root.join(format!("item-{i}")),
+            kind: EntryKind::filelist_hint(2).unwrap(),
+            kind_known: false,
+        })
+        .collect::<Vec<_>>();
+    let mut job = Assembly::start(&mailbox, &worker, &entries, 131_072, || true)
+        .unwrap()
+        .unwrap();
+    send(IndexResponse::Batch {
+        request_id,
+        entries,
+    })
+    .unwrap();
+    drop(send);
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.poll_index_response();
+    assert_eq!(app.shell.runtime.total_match_count, 2048);
+    (app, req, mailbox, job, worker)
+}
+
 fn dense_filelist(
     name: &str,
 ) -> (
@@ -1327,6 +1379,178 @@ fn dense_filelist(
     }
     app.poll_index_response();
     (app, req, mailbox, job, worker)
+}
+
+#[test]
+fn tc_151_prepared_filelist_raw_loan_keeps_the_tail_bounded_and_replays_both_parts() {
+    const LIMIT: usize = crate::app::pipeline::MAX_PENDING_INDEX_ENTRIES;
+    for decline in [false, true] {
+        let (mut app, req, mailbox, mut job, worker) = unfiltered_filelist("tc-151-raw-reader");
+        let (tx, searches) = mpsc::channel::<SearchRequest>();
+        app.shell.search.tx = tx;
+        app.shell.runtime.query_state.query = "sample".into();
+        app.update_results();
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        app.resume_ready_filelist_search();
+        let reading = searches.try_recv().unwrap();
+        let n = reading.entries.len();
+        let original = reading.entries.as_ptr();
+        assert_eq!(n, 3072);
+        if decline {
+            // Simulate being descheduled between the capacity check and
+            // taking the mailbox lock. The entire tail now fits, even
+            // though the earlier observation would have delayed it.
+            assert!(job
+                .wait_for_room(LIMIT, || {
+                    std::thread::sleep(std::time::Duration::from_millis(110));
+                    true
+                })
+                .unwrap());
+        }
+        for _ in 0..LIMIT / 1024 {
+            assert!(job.wait_for_room(1024, || true).unwrap());
+            assert!(!append_packed_frame(&mut job, &worker, &req.root));
+        }
+        assert!(job.wait_for_room(1, || false).is_err());
+        app.poll_index_response();
+        assert_eq!(
+            entries_count_from_status(&app.status_line_text()),
+            n + LIMIT
+        );
+        if decline {
+            mailbox.decline_assembly();
+            assert!(!job.wait_for_room(1, || true).unwrap());
+            let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+            assert_eq!(sent, 1024);
+            let paths: Vec<_> = rows.into_rows().skip(sent).map(|e| e.into_path()).collect();
+            assert_eq!(paths.len(), n + LIMIT - sent);
+            for (i, path) in paths.into_iter().enumerate() {
+                assert_eq!(path, req.root.join(format!("sample-{:04}", i % 1024)));
+            }
+            assert_eq!(reading.entries.len(), n);
+            continue;
+        }
+        transfer_staged_filelist(&mut app, job);
+        let build = &mut app.shell.indexing.build;
+        assert_eq!(build.borrowed_tail_len(), LIMIT);
+        assert_eq!(build.live_len(), n + LIMIT);
+        assert_eq!(build.incremental_filtered_entries.capacity(), 0);
+        let hints = &build.entry_kind_cache.hints;
+        assert_eq!(
+            hints.get_split(
+                &req.root.join("sample-1023"),
+                build.prefix(),
+                &build.index.entries
+            ),
+            EntryKind::filelist_hint(1)
+        );
+        drop(reading);
+        assert!(build.try_join_search_prefix());
+        assert_eq!(build.index.entries.as_ptr(), original);
+        assert_eq!(build.live_len(), n + LIMIT);
+        assert_eq!(mailbox.perf_observation().batches, 1);
+    }
+}
+
+#[test]
+fn tc_151_prepared_filelist_raw_loan_resumes_the_latest_edit_after_a_warm_handoff() {
+    let (mut app, req, mailbox, mut job, worker) = unfiltered_filelist("tc-151-raw-warm");
+    let (tx, searches) = mpsc::channel::<SearchRequest>();
+    app.shell.search.tx = tx;
+    app.shell.runtime.query_state.query = "sample".into();
+    app.update_results();
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.resume_ready_filelist_search();
+    let first = searches.try_recv().unwrap();
+    let allocation = first.entries.as_ptr();
+    app.shell.runtime.query_state.query = "item".into();
+    app.update_results();
+    assert!(first.cancel.load(std::sync::atomic::Ordering::Acquire));
+    assert!(job.wait_for_room(3 * 1024, || true).unwrap());
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.resume_ready_filelist_search();
+    assert!(!app.row_activation_enabled());
+    app.create_new_tab();
+    transfer_staged_filelist(&mut app, job);
+    assert_ne!(app.current_tab_id(), Some(req.tab_id));
+    let previous = &app.shell.tabs.get(0).unwrap().index_state;
+    assert_eq!(previous.build.live_len(), 4096);
+    assert_eq!(previous.build.borrowed_tail_len(), 1024);
+    assert!(previous.search_resume_pending);
+    assert!(searches.try_recv().is_err());
+    assert!(matches!(
+        app.shell.search.route_response(first.request_id),
+        SearchResponseRoute::Stale
+    ));
+    drop(first);
+    app.switch_to_tab_index(0);
+    app.poll_index_response();
+    let latest = searches.try_recv().unwrap();
+    assert_eq!(latest.query, "item");
+    assert_eq!(latest.entries.len(), 4096);
+    assert_eq!(latest.entries.as_ptr(), allocation);
+    assert!(!app.row_activation_enabled());
+    assert_eq!(mailbox.perf_observation().batches, 1);
+}
+
+#[test]
+fn tc_151_prepared_filelist_raw_loan_ranks_only_the_unseen_tail_at_completion() {
+    let (mut app, req, mailbox, mut job, worker) = unfiltered_filelist("tc-151-raw-completion");
+    for _ in 0..19 {
+        assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    }
+    app.poll_index_response();
+    app.shell.search.perf_enabled = true;
+    app.shell.runtime.query_state.query = "sample".into();
+    app.update_results();
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    app.resume_ready_filelist_search();
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.shell.search.in_progress() {
+        assert!(Instant::now() < until);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.total_match_count, 21 * 1024);
+    assert!(job.wait_for_room(1024, || true).unwrap());
+    assert!(!append_packed_frame(&mut job, &worker, &req.root));
+    transfer_staged_filelist(&mut app, job);
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id: req.request_id,
+            source: IndexSource::FileList(req.root.join("FileList.txt")),
+        })
+        .unwrap();
+    while app.shell.indexing.pending_request_id.is_some()
+        || app.shell.search.in_progress()
+        || app.active_entry_filter_pending()
+    {
+        assert!(Instant::now() < until);
+        app.poll_search_response();
+        app.poll_active_entry_filter();
+        app.poll_index_response();
+        thread::yield_now();
+    }
+    let rt = &app.shell.runtime;
+    assert_eq!(rt.total_match_count, 22 * 1024);
+    assert_eq!(rt.entries.len(), 23 * 1024);
+    assert!(Arc::ptr_eq(&rt.entries, &rt.all_entries));
+    assert_eq!(rt.results.len(), rt.limit);
+    assert!(rt.results.iter().all(|(path, _)| path
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("sample-")));
+    let mut scanned: Vec<_> = app
+        .shell
+        .search
+        .perf_workers
+        .values()
+        .map(|w| w.lock().unwrap().evaluated_candidates)
+        .collect();
+    scanned.sort_unstable();
+    assert_eq!(scanned, [1024, 22 * 1024]);
 }
 
 #[test]
@@ -1453,6 +1677,7 @@ fn tc_151_prepared_filelist_assembly_replays_only_raw_rows_when_loan_is_demoted(
     assert_ne!(app.current_tab_id(), Some(req.tab_id));
     assert!(job.stop_requested());
     let (rows, sent) = job.finish(|| true).unwrap().unwrap();
+    let rows: Vec<_> = rows.into_rows().collect();
     assert_eq!(rows.len(), 1027 + 22 * 1024);
     assert_eq!(sent, 1024);
     assert_eq!(rows[sent].path(), req.root.join("hidden"));
@@ -1817,6 +2042,7 @@ fn tc_151_prepared_filelist_packed_run_aborts_or_replays_if_reader_stays_busy() 
             assert!(result.is_err());
         } else {
             let (rows, sent) = result.unwrap().unwrap();
+            let rows: Vec<_> = rows.into_rows().collect();
             assert_eq!(sent, 1024);
             assert_eq!(rows.len(), len + 1 + 3 * 1024);
             assert_eq!(rows[sent].path(), req.root.join("hidden"));

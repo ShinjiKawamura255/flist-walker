@@ -102,8 +102,7 @@ impl<'a> PipelineOwner<'a> {
         use super::worker::protocol::FileListPageWork;
         let filelist = if !live {
             prefix.map(FileListPageWork::Resume)
-        } else if filtered
-            && live_entries.is_some()
+        } else if live_entries.is_some()
             && self.app.shell.indexing.build.accepted_filelist.is_some()
             && runtime.limit <= 1024
             && runtime.result_sort_mode == super::ResultSortMode::Score

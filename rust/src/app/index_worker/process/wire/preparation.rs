@@ -149,7 +149,7 @@ impl Stream {
     pub(super) fn finish(
         mut self,
         sink: &MailboxResponseSink,
-    ) -> Result<Option<(Vec<crate::app::Entry>, usize)>, String> {
+    ) -> Result<Option<(crate::app::tab_state::ReplayRows, usize)>, String> {
         self.flush(sink)?;
         drop(self.helper);
         self.job

@@ -585,7 +585,7 @@ impl Protocol {
         };
         // The page is already in the ordinary stream. All staged rows are
         // unprobed FileList records, so their hint codes are reversible.
-        let mut rows = rows.into_iter().skip(sent);
+        let mut rows = rows.into_rows().skip(sent);
         loop {
             if !sink.request_is_current() {
                 return Err("superseded".into());

@@ -2407,13 +2407,23 @@ impl FlistWalkerApp {
         let request_id = pending_finish.request_id;
         self.shell.indexing.build.index.source = pending_finish.source.clone();
         let incremental_filter_current = self.incremental_entry_filter_current();
+        let needs_filtering = !self.shell.runtime.include_files
+            || !self.shell.runtime.include_dirs
+            || (self.shell.ui.ignore_list_enabled
+                && !self.shell.runtime.ignore_list_terms.is_empty());
+        // An unfiltered loan is a prefix of the accepted raw index.
+        // It has no separate filter snapshot to certify.
         let ranked_prefix = self
             .shell
             .indexing
             .build
             .live_score
             .as_ref()
-            .filter(|_| !reload && finalization.is_none() && incremental_filter_current)
+            .filter(|_| {
+                !reload
+                    && finalization.is_none()
+                    && (!needs_filtering || incremental_filter_current)
+            })
             .and_then(|page| page.completion_prefix(self, &pending_finish));
         self.shell.indexing.build.live_results_only = false;
         self.shell.indexing.build.provisional = None;
@@ -2469,10 +2479,6 @@ impl FlistWalkerApp {
             .indexing
             .apply_resource_transition(TabResourceTransition::Success);
 
-        let needs_filtering = !self.shell.runtime.include_files
-            || !self.shell.runtime.include_dirs
-            || (self.shell.ui.ignore_list_enabled
-                && !self.shell.runtime.ignore_list_terms.is_empty());
         let has_incremental_filter_snapshot =
             needs_filtering && (finalized_filter_snapshot || incremental_filter_current);
         self.shell.indexing.settle_active_terminal_state();
@@ -2551,7 +2557,8 @@ impl FlistWalkerApp {
                     self.replace_results_snapshot(results, true);
                 }
             } else {
-                self.update_results();
+                self.pipeline_owner()
+                    .enqueue_search_with_prefix(ranked_prefix);
             }
         }
 
