@@ -579,6 +579,7 @@ impl Hit {
 }
 
 impl Block {
+    #[cfg(test)]
     fn prepare(&self) -> DecodedBlock {
         // The validated block length includes a delimiter per row.
         DecodedBlock {
@@ -588,27 +589,99 @@ impl Block {
         }
     }
 
+    fn child_candidate(path: &str) -> bool {
+        // Decide before streaming the first batch, including a child in
+        // the last frame. Portable caches can use either separator.
+        path.strip_suffix("FileList.txt")
+            .or_else(|| path.strip_suffix("filelist.txt"))
+            .is_some_and(|parent| parent.ends_with(['/', '\\']))
+    }
+
+    fn kind(&self, kinds: &[u8], i: usize) -> Option<u8> {
+        let code = match self.packing {
+            KindPacking::Absent => 0,
+            KindPacking::Legacy => (kinds.get(i / 4)? >> (2 * (i % 4))) & 3,
+            KindPacking::Targets => (kinds.get(i / 2)? >> (4 * (i % 2))) & 15,
+        };
+        (code <= 5).then_some(code)
+    }
+
     fn decode(&self, portable: bool, raw: &[u8], kinds: &[u8]) -> Option<DecodedBlock> {
-        let mut part = self.prepare();
-        let mut len = 0;
-        paths::decode(raw, self.count, self.front, |i, path| {
-            len += path.len() + 1;
-            if len > self.len {
-                return None;
+        if self.masks.is_empty() {
+            self.decode_rows::<false>(portable, raw, kinds)
+        } else {
+            self.decode_rows::<true>(portable, raw, kinds)
+        }
+    }
+
+    fn decode_rows<const MASKED: bool>(
+        &self,
+        portable: bool,
+        raw: &[u8],
+        kinds: &[u8],
+    ) -> Option<DecodedBlock> {
+        let mut remaining = self.len.checked_sub(self.count)?;
+        let mut bytes = Vec::with_capacity(remaining);
+        let mut paths = PathBlock::new(0, self.count);
+        let mut common = [0u16; BLOCK];
+        let shared = common.get_mut(..self.count)?;
+        let mut values = Vec::with_capacity(self.count);
+        let mut previous = 0;
+        let mut kept = 0;
+        paths::segments(raw, self.count, self.front, |i, key, dir, suffix| {
+            let size = key + dir.len() + suffix.len();
+            remaining = remaining.checked_sub(size)?;
+            let code = self.kind(kinds, i)?;
+            let keep = !MASKED || *self.masks.get(i / 64)? & (1 << (i % 64)) != 0;
+            if self.front {
+                // An omitted predecessor is scratch space at the end
+                // of the buffer. A retained one must remain untouched.
+                if MASKED && previous == kept {
+                    bytes.truncate(previous + key);
+                } else {
+                    bytes.extend_from_within(previous..previous + key);
+                }
+            } else if keep {
+                bytes.extend_from_slice(dir);
+            } else {
+                return Some(());
             }
-            let code = match self.packing {
-                KindPacking::Absent => 0,
-                KindPacking::Legacy => (kinds.get(i / 4)? >> (2 * (i % 4))) & 3,
-                KindPacking::Targets => (kinds.get(i / 2)? >> (4 * (i % 2))) & 15,
-            };
-            if code > 5 {
-                return None;
+            bytes.extend_from_slice(suffix);
+            previous = kept;
+            if keep {
+                kept = bytes.len();
+                paths.offsets.push(u16::try_from(kept).ok()?);
+                paths.longest = paths.longest.max(size);
+                if !MASKED {
+                    shared[i] = u16::try_from(key).ok()?;
+                }
+                values.push(code);
             }
-            self.select(&mut part, portable, i, path, code)
+            Some(())
         })?;
-        if len != self.len {
+        if remaining != 0 {
             return None;
         }
+        if MASKED {
+            bytes.truncate(kept);
+        }
+        // UTF-8 can span adjacent rows in a malformed block. Check each
+        // boundary too. With masks a predecessor may have been skipped,
+        // so all prefix lengths stay zero and we validate entire rows.
+        paths.text = String::from_utf8(bytes).ok()?;
+        let mut has_child_candidate = false;
+        for (bounds, &key) in paths.offsets.windows(2).zip(shared.iter()) {
+            let path = paths.text.get(bounds[0] as usize..bounds[1] as usize)?;
+            if !paths::relative_after(path, portable, key as usize) {
+                return None;
+            }
+            has_child_candidate |= Self::child_candidate(path);
+        }
+        let mut part = DecodedBlock {
+            paths,
+            kinds: values,
+            has_child_candidate,
+        };
         self.compact_selection(&mut part);
         Some(part)
     }
@@ -621,6 +694,7 @@ impl Block {
         }
     }
 
+    #[cfg(test)]
     fn select(
         &self,
         part: &mut DecodedBlock,
@@ -636,15 +710,7 @@ impl Block {
         if !paths::relative(path, portable) {
             return None;
         }
-        // Decide before streaming the first batch, including a child in
-        // the last frame. Portable caches can use either separator.
-        if path
-            .strip_suffix("FileList.txt")
-            .or_else(|| path.strip_suffix("filelist.txt"))
-            .is_some_and(|parent| parent.ends_with(['/', '\\']))
-        {
-            part.has_child_candidate = true;
-        }
+        part.has_child_candidate |= Self::child_candidate(path);
         part.paths.push(path)?;
         part.kinds.push(code);
         Some(())
@@ -748,6 +814,109 @@ mod tests {
     use super::codec::{pack, put};
     use super::*;
     use crate::indexer::tests::TempDir;
+
+    #[test]
+    fn tc_237_full_block_checks_utf8_per_path_and_preserves_kind_order() {
+        for front in [false, true] {
+            let mut bad = Vec::new();
+            if !front {
+                put(&mut bad, 1);
+                put(&mut bad, 0);
+            }
+            // Together a valid UTF-8 character, separately two bad rows.
+            for suffix in [b"a\xe3".as_slice(), b"\x81\x82"] {
+                put(&mut bad, 0);
+                put(&mut bad, suffix.len());
+                bad.extend_from_slice(suffix);
+            }
+            let mut block = Block {
+                count: 2,
+                len: 6,
+                front,
+                packing: KindPacking::Targets,
+                masks: Vec::new(),
+            };
+            assert!(block.decode(true, &bad, &[0x12]).is_none());
+            let rows = ["sub/あ", "sub/い", "sub/FileList.txt", "root.ext"];
+            let (directory, shared) = paths::candidates(&rows);
+            let raw = if front { &shared } else { &directory };
+            block.len = rows.iter().map(|r| r.len() + 1).sum();
+            block.count = rows.len();
+            let hints = [0x12, 0x54];
+            let part = block.decode(true, raw, &hints).unwrap();
+            assert!(part.has_child_candidate);
+            assert_eq!(part.kinds, [2, 1, 4, 5]);
+            assert_eq!(part.paths.longest, rows[2].len());
+            assert!(part.paths.rows_from(0).eq(rows));
+            assert!(block.decode(true, raw, &[0x12, 0x64]).is_none());
+            assert!(block.decode(true, raw, &[0x12]).is_none());
+            block.len -= 1;
+            assert!(block.decode(true, raw, &hints).is_none());
+            block.len += 2;
+            assert!(block.decode(true, raw, &hints).is_none());
+        }
+    }
+
+    #[test]
+    fn tc_237_masked_rows_keep_their_own_boundaries_after_skipped_fronts() {
+        // The two skipped rows extend the common prefix of the next retained
+        // row, including part of a multibyte character. The last row is skipped.
+        let rows = [
+            "dir/a",
+            "dir/long",
+            "dir/long/あ",
+            "dir/long/い",
+            "dir/long/い/b",
+            "dir/FileList.txt",
+        ];
+        let (dict, front) = paths::candidates(&rows);
+        for (is_front, raw) in [(true, &front), (false, &dict)] {
+            let block = Block {
+                count: rows.len(),
+                packing: KindPacking::Targets,
+                front: is_front,
+                len: rows.iter().map(|r| r.len() + 1).sum(),
+                masks: vec![0b011001],
+            };
+            let part = block.decode(true, raw, &[0x21, 0x43, 0x05]).unwrap();
+            assert!(part.paths.rows_from(0).eq([rows[0], rows[3], rows[4]]));
+            assert_eq!(part.paths.longest, rows[4].len());
+            assert_eq!(part.kinds, [1, 4, 5]);
+            assert!(!part.has_child_candidate);
+            // Kind codes still have to be valid on skipped rows.
+            assert!(block.decode(true, raw, &[0x21, 0x43, 0xf5]).is_none());
+        }
+    }
+
+    #[test]
+    fn tc_237_front_rechecks_changed_components_and_skipped_predecessors() {
+        for (first, next, masked) in [
+            ("foo/..fine", "foo/..", false),
+            ("foo/.fine", "foo/./file", false),
+            ("foo/a", "foo/", false),
+            ("foo/a", "foo//b", false),
+            ("aX", "a:/root", false),
+            ("ok/a", "ok/a/../file", false),
+            ("ok/a", "ok/a\0x", false),
+            ("ok/a", "ok/a\n", false),
+            ("ok/a", "ok/a\r", false),
+            ("../foo/old", "../foo/new", true),
+            (r"foo\..\old", r"foo\..\other", true),
+        ] {
+            let block = Block {
+                count: 2,
+                packing: KindPacking::Absent,
+                front: true,
+                len: first.len() + next.len() + 2,
+                masks: if masked { vec![2] } else { Vec::new() },
+            };
+            let (_, raw) = paths::candidates(&[first, next]);
+            assert!(
+                block.decode(true, &raw, &[]).is_none(),
+                "{first:?} -> {next:?}"
+            );
+        }
+    }
 
     #[test]
     fn tc_237_shared_frames_accept_peer_separators_but_not_traversal() {
