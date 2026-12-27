@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import gzip
 import io
 import json
 import os
@@ -14,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 
 MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
 MAX_DEPTH = 5
@@ -23,7 +23,7 @@ HOME = re.compile(rb'(?:(?:/Users/|/home/)|(?i:[a-z]:[\\/]+Users[\\/]+))([^\\/\s
 EMAIL = re.compile(rb'(?i)\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,190}\.[A-Z]{2,24}\b')
 LAN = re.compile(rb'(?<![\d.])(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?![\d.])')
 SECRET = re.compile(rb'(?:-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----|\b(?:gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{30,}|sk-(?:proj-|svcacct-)?[a-zA-Z0-9_-]{30,}|AKIA[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{20,}))')
-CREDENTIAL_ASSIGNMENT = re.compile(rb'(?i)\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|auth[_-]?token|secret[_-]?key)\s*[:=]\s*["\x27][A-Za-z0-9_+/=.-]{16,}["\x27]')
+CREDENTIAL_ASSIGNMENT = re.compile(rb'(?i)\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|auth[_-]?token|secret[_-]?key)["\x27]?\s*[:=]\s*["\x27][A-Za-z0-9_+/=.-]{16,}["\x27]')
 CREDENTIAL_URL = re.compile(rb'(?i)https?://[^\s/:@"]{1,100}:[^\s/@"]{4,100}@')
 HOST_FIELD = re.compile(rb'(?i)"(?:host|hostname|computername|computer_name|machine_name)"\s*:\s*"([^"]+)"')
 SAFE_HOST = re.compile(rb'(?i)^(?:localhost|macos-lab|windows-lab|linux-lab|local-host|redacted|unknown|.*-latest|runner|runner-[a-z0-9-]+|fv-az[0-9-]+|macos|windows|linux)$')
@@ -87,10 +87,42 @@ def inspect(data: bytes, denied: tuple[bytes, ...], budget: Budget, depth: int =
     if depth > MAX_DEPTH:
         raise EvidenceError("nested-archive-limit")
     if data.startswith(b"\x1f\x8b"):
-        # Header can itself contain the original filename.
-        findings = scan_bytes(data[:128], denied)
-        with gzip.GzipFile(fileobj=io.BytesIO(data)) as source:
-            return findings | inspect(budget.read(source), denied, budget, depth + 1)
+        findings = set()
+        # Gzip supports concatenated members, each with its own variable-length
+        # filename/comment/extra header. Never assume a fixed-size prefix.
+        remaining = data
+        payload = bytearray()
+        while remaining:
+            if len(remaining) < 10 or remaining[:2] != b"\x1f\x8b":
+                raise EvidenceError("invalid-gzip-member")
+            flags = remaining[3]
+            offset = 10
+            if flags & 4:
+                if len(remaining) < offset + 2:
+                    raise EvidenceError("truncated-gzip-extra")
+                size = int.from_bytes(remaining[offset:offset + 2], "little")
+                offset += 2 + size
+            for flag in (8, 16):
+                if flags & flag:
+                    end = remaining.find(b"\0", offset)
+                    if end < 0:
+                        raise EvidenceError("truncated-gzip-header")
+                    offset = end + 1
+            if flags & 2:
+                offset += 2
+            if offset > len(remaining):
+                raise EvidenceError("truncated-gzip-header")
+            findings |= scan_bytes(remaining[:offset], denied)
+            decoder = zlib.decompressobj(wbits=31)
+            expanded = decoder.decompress(remaining, budget.remaining + 1)
+            budget.remaining -= len(expanded)
+            if budget.remaining < 0:
+                raise EvidenceError("expanded-size-limit")
+            if not decoder.eof:
+                raise EvidenceError("incomplete-gzip-member")
+            payload.extend(expanded)
+            remaining = decoder.unused_data.lstrip(b"\0")
+        return findings | inspect(bytes(payload), denied, budget, depth + 1)
     if data.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         findings = set()
         with zipfile.ZipFile(io.BytesIO(data)) as z:
@@ -110,6 +142,8 @@ def inspect(data: bytes, denied: tuple[bytes, ...], budget: Budget, depth: int =
                 findings |= scan_bytes("\n".join(fields).encode(), denied)
                 if member.uname not in ("", "root", "runner", "local-user", "agent", "evidence"):
                     findings.add("archive-owner")
+                if member.gname not in ("", "root", "runner", "local-user", "agent", "evidence", "wheel", "staff", "users"):
+                    findings.add("archive-group")
                 if member.isfile():
                     source = t.extractfile(member)
                     if source is None:
@@ -117,24 +151,75 @@ def inspect(data: bytes, denied: tuple[bytes, ...], budget: Budget, depth: int =
                     with source:
                         findings |= inspect(budget.read(source, member.size), denied, budget, depth + 1)
         return findings
-    # UTF-16 is used by some Windows logs; scan decoded text as well as raw bytes.
+    # Reject invalid text and opaque binary regardless of where a NUL occurs.
+    # BOM-marked UTF-16 is accepted as Windows text, not as arbitrary binary.
     findings = scan_bytes(data, denied)
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-        findings |= scan_bytes(data.decode("utf-16").encode("utf-8"), denied)
-    if b"\0" in data[:8192]:
+    try:
+        decoded = data.decode("utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8")
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            findings |= scan_bytes(decoded.encode("utf-8"), denied)
+        if re.search(r"[\x00-\x07\x0b\x0e-\x1a\x1c-\x1f]", decoded):
+            findings.add("opaque-binary-needs-manual-review")
+    except UnicodeError:
         findings.add("opaque-binary-needs-manual-review")
     return findings
 
 
+
+def git(root: Path, *args: str) -> bytes:
+    return subprocess.check_output(["git", "-C", str(root), *args])
+
+
+def path_list(data: bytes) -> list[str]:
+    return [os.fsdecode(p) for p in data.split(b"\0") if p]
+
+
+def evidence_paths(paths: list[str]) -> list[str]:
+    return sorted({p for p in paths if p.startswith(EVIDENCE_PREFIXES)})
+
+
 def git_paths(root: Path, base: str | None) -> list[str]:
-    def run(*args: str) -> list[str]:
-        out = subprocess.check_output(["git", "-C", str(root), *args])
-        return [os.fsdecode(p) for p in out.split(b"\0") if p]
     if base is None:
-        return sorted(set(run("ls-files", "-z")))
-    return sorted(set(run("diff", "--name-only", "-z", f"{base}...HEAD") +
-                      run("diff", "--name-only", "-z") + run("diff", "--cached", "--name-only", "-z") +
-                      run("ls-files", "--others", "--exclude-standard", "-z")))
+        return sorted(set(path_list(git(root, "ls-files", "-z"))))
+    return sorted(set(path_list(git(root, "diff", "--name-only", "-z", f"{base}...HEAD")) +
+                      path_list(git(root, "diff", "--name-only", "-z")) +
+                      path_list(git(root, "diff", "--cached", "--name-only", "-z")) +
+                      path_list(git(root, "ls-files", "--others", "--exclude-standard", "-z"))))
+
+
+def inspect_blob(root: Path, oid: str, denied: tuple[bytes, ...], cache: dict[str, set[str]]) -> set[str]:
+    if oid not in cache:
+        if int(git(root, "cat-file", "-s", oid)) > MAX_EXPANDED_BYTES:
+            cache[oid] = {"file-size-limit"}
+        else:
+            cache[oid] = inspect(git(root, "cat-file", "blob", oid), denied, Budget())
+    return cache[oid]
+
+
+def inspect_git_entry(root: Path, path: str, revision: str | None, denied: tuple[bytes, ...],
+                      cache: dict[str, set[str]]) -> set[str] | None:
+    literal = ":(literal)" + path
+    if revision is None:
+        records = path_list(git(root, "ls-files", "--stage", "-z", "--", literal))
+        if not records:
+            return None
+        if len(records) != 1:
+            raise EvidenceError("unmerged-index")
+        mode, oid, stage = records[0].split("\t", 1)[0].split()
+        if stage != "0":
+            raise EvidenceError("unmerged-index")
+    else:
+        records = path_list(git(root, "ls-tree", "-z", revision, "--", literal))
+        if not records:
+            return None
+        if len(records) != 1:
+            raise EvidenceError("ambiguous-tree-entry")
+        mode, kind, oid = records[0].split("\t", 1)[0].split()
+        if kind != "blob":
+            return {"unsafe-git-entry"}
+    if mode not in ("100644", "100755"):
+        return {"unsafe-git-entry"}
+    return inspect_blob(root, oid, denied, cache)
 
 
 def public_commit_email(value: str) -> bool:
@@ -169,27 +254,64 @@ def main() -> int:
     paths = args.paths or [p for p in git_paths(root, args.base) if p.startswith(EVIDENCE_PREFIXES)]
     if args.check_commits and not args.base:
         parser.error("--check-commits requires --base")
+    denied = tuple(denied)
     result = commit_identity_violations(root, args.base) if args.check_commits else []
+    errors = (OSError, ValueError, EOFError, RuntimeError, subprocess.CalledProcessError,
+              tarfile.TarError, zipfile.BadZipFile, zlib.error)
+    cache: dict[str, set[str]] = {}
+    checked_git = 0
+
+    def record(path: str, source: str, findings: set[str]) -> None:
+        path_findings = scan_bytes(os.fsencode(path), denied)
+        if path_findings:
+            findings = findings | {"private-path-name"} | path_findings
+        if findings:
+            result.append({"path": "<redacted-path>" if path_findings else path,
+                           "source": source, "findings": sorted(findings)})
+
+    # A safe worktree cannot mask a private index blob or an earlier published
+    # commit. Scan every changed evidence entry in every introduced commit.
+    # Deleted entries are already absent at that revision and are not published anew.
+    if args.base:
+        commits = git(root, "rev-list", "--reverse", f"{args.base}..HEAD").decode().splitlines()
+        for sha in commits:
+            changed = evidence_paths(path_list(git(root, "diff-tree", "--root", "-r", "-m",
+                                                   "--no-commit-id", "--name-only", "-z", sha)))
+            for path in changed:
+                try:
+                    findings = inspect_git_entry(root, path, sha, denied, cache)
+                except errors:
+                    findings = {"unreadable-or-oversize-evidence"}
+                if findings is not None:
+                    checked_git += 1
+                    record(path, f"commit:{sha[:12]}", findings)
+        for path in evidence_paths(path_list(git(root, "diff", "--cached", "--name-only", "-z"))):
+            try:
+                findings = inspect_git_entry(root, path, None, denied, cache)
+            except errors:
+                findings = {"unreadable-or-oversize-evidence"}
+            if findings is not None:
+                checked_git += 1
+                record(path, "index", findings)
+
     for path in paths:
         f = root / path
         if f.is_symlink() or not f.resolve().is_relative_to(root):
-            result.append({"path": path, "findings": ["unsafe-path"]})
+            record(path, "worktree", {"unsafe-path"})
             continue
         if not f.is_file():
             if args.paths:
-                result.append({"path": path, "findings": ["missing-evidence"]})
+                record(path, "worktree", {"missing-evidence"})
             continue
         try:
             if f.stat().st_size > MAX_EXPANDED_BYTES:
                 raise EvidenceError("file-size-limit")
-            findings = inspect(f.read_bytes(), tuple(denied), Budget())
-        except (OSError, ValueError, EOFError, RuntimeError, tarfile.TarError, zipfile.BadZipFile):
+            findings = inspect(f.read_bytes(), denied, Budget())
+        except errors:
             findings = {"unreadable-or-oversize-evidence"}
-        if findings:
-            # Avoid echoing identifiers from unexpected path names. The ordinal
-            # can be matched to the locally verified path list, not CI log data.
-            result.append({"path": path if not scan_bytes(path.encode(), tuple(denied)) else "<redacted-path>", "findings": sorted(findings)})
-    print(json.dumps({"checked": len(paths), "violations": result}, indent=2))
+        record(path, "worktree", findings)
+
+    print(json.dumps({"checked": len(paths), "checked_git_entries": checked_git, "violations": result}, indent=2))
     return int(bool(result))
 
 
