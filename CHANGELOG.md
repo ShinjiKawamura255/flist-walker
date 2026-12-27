@@ -24,6 +24,32 @@
 ### Known issues
 - なし。
 
+## [0.41.0] - 2026-12-28
+### Added
+- なし。
+
+### Changed
+- Adaptive Walker で大量のファイルを探索するとき、一覧の読み込みから検索結果の確定までの時間を短縮した。Windows では、パスの組み立てや照合で重複する処理を減らした。
+- フォルダーの読み取りやファイルの種別判定を待つ間、不要な画面の再描画や進捗確認を減らした。
+- 一致件数が多いときの名前順の並べ替えを高速化した。名前順やパス順に並べ替える途中で検索語を変更すると、前の検索をより早く中断する。
+- 検索結果の強調表示にかかる処理を減らした。テキストのプレビューでは、文字コードの判定に使ったデータを先頭ページの表示にも使い、同じ範囲の再読み込みを省いた。
+
+### Fixed
+- Walker で一覧の更新を途中で止めると、直前の結果に表示されていた `FILE` や `DIR` が `....` に変わることがある問題を修正した。
+- 索引作成を停止したときに、`Refresh Index` での再開案内が重複したり、ほかの通知が消えたりする問題を修正した。
+
+### Breaking
+- なし。
+
+### Deprecated
+- なし。
+
+### Security
+- なし。
+
+### Known issues
+- macOS 版は未公証。
+
 ## [0.40.0] - 2026-12-27
 ### Added
 - タブ名をダブルクリックして名前を変更できる。Enter で確定し、空欄で確定するとフォルダー名に戻る。タブを復元すると指定した名前も戻る。
@@ -2628,7 +2654,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.40.0...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.37.0...v0.38.0
