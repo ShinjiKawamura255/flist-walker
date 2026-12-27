@@ -384,7 +384,14 @@ fn adjust_limit(shared: &Shared) {
         shared.limit.store(next, Ordering::Relaxed);
         shared.metrics.record_limit(next);
         control.change_count = control.change_count.saturating_add(1);
-        shared.cv.notify_all();
+        // A step up admits at most one more worker. Synchronize with waiters.
+        if next > current {
+            if let Ok(state) = shared.state.lock() {
+                if !state.queue.is_empty() && state.active < next {
+                    shared.cv.notify_one();
+                }
+            }
+        }
     }
 }
 
@@ -496,47 +503,48 @@ fn worker_loop<const FILTER_ENTRIES: bool>(
     shared: Arc<Shared>,
     tx: SyncSender<AdaptiveWalkerEntry>,
 ) {
+    let mut frames = Vec::new();
+    let mut state = match shared.state.lock() {
+        Ok(state) => state,
+        Err(_) => return,
+    };
     loop {
-        let dir = {
-            let mut state = match shared.state.lock() {
-                Ok(state) => state,
-                Err(_) => return,
-            };
-            loop {
-                if shared.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let limit = shared.limit.load(Ordering::Relaxed).max(1);
-                if state.active < limit {
-                    if let Some(dir) = state.queue.pop_front() {
-                        state.active = state.active.saturating_add(1);
-                        fetch_max(&shared.metrics.max_inflight_read_dirs, state.active);
-                        break dir;
-                    }
-                } else if !state.queue.is_empty() {
-                    shared
-                        .metrics
-                        .throttle_events
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                if state.queue.is_empty() && state.active == 0 {
-                    shared.cv.notify_all();
-                    return;
-                }
-                let Ok((next_state, _)) = shared.cv.wait_timeout(state, CONTROL_POLL_INTERVAL)
-                else {
-                    return;
-                };
-                state = next_state;
+        let dir = loop {
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
             }
+            let limit = shared.limit.load(Ordering::Relaxed).max(1);
+            if state.active < limit {
+                if let Some(dir) = state.queue.pop_front() {
+                    state.active = state.active.saturating_add(1);
+                    fetch_max(&shared.metrics.max_inflight_read_dirs, state.active);
+                    break dir;
+                }
+            } else if !state.queue.is_empty() {
+                shared
+                    .metrics
+                    .throttle_events
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if state.queue.is_empty() && state.active == 0 {
+                return;
+            }
+            let Ok((next_state, _)) = shared.cv.wait_timeout(state, CONTROL_POLL_INTERVAL) else {
+                return;
+            };
+            state = next_state;
         };
-
-        process_directory_task::<FILTER_ENTRIES>(&shared, &tx, dir);
-
-        if let Ok(mut state) = shared.state.lock() {
-            state.active = state.active.saturating_sub(1);
+        drop(state);
+        process_directory_task::<FILTER_ENTRIES>(&shared, &tx, dir, &mut frames);
+        state = match shared.state.lock() {
+            Ok(state) => state,
+            Err(_) => return,
+        };
+        state.active = state.active.saturating_sub(1);
+        // This worker can immediately take the next job. Wake every sleeper
+        // only at quiescence so they drop their senders and let the reader exit.
+        if state.active == 0 && state.queue.is_empty() {
             shared.cv.notify_all();
-        } else {
             return;
         }
     }
@@ -546,15 +554,16 @@ fn process_directory_task<const FILTER_ENTRIES: bool>(
     shared: &Shared,
     tx: &SyncSender<AdaptiveWalkerEntry>,
     dir: QueuedDirectory,
+    frames: &mut Vec<DirectoryFrame>,
 ) {
-    let mut frames = Vec::new();
+    debug_assert!(frames.is_empty());
     if let Some(frame) = open_directory_frame(shared, dir) {
         frames.push(frame);
     }
 
     while !frames.is_empty() {
         if shared.stop.load(Ordering::Relaxed) {
-            record_partial_frames(shared, &mut frames);
+            record_partial_frames(shared, frames);
             return;
         }
 
@@ -563,6 +572,9 @@ fn process_directory_task<const FILTER_ENTRIES: bool>(
             let frame = frames.last_mut().expect("directory frame");
             let segment_started = Instant::now();
             let action = loop {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break FrameAction::Stop;
+                }
                 let Some(child) = frame.read_dir.next() else {
                     if frame.pending_child_dirs.is_empty() {
                         break FrameAction::Complete;
@@ -630,6 +642,11 @@ fn process_directory_task<const FILTER_ENTRIES: bool>(
                 }
                 let path = child.path();
                 if should_recurse {
+                    if frame.pending_child_dirs.capacity() == 0 {
+                        frame
+                            .pending_child_dirs
+                            .reserve(CHILD_DIR_PUBLISH_BATCH_SIZE);
+                    }
                     frame.pending_child_dirs.push(QueuedDirectory {
                         path: path.clone(),
                         depth,
@@ -691,7 +708,7 @@ fn process_directory_task<const FILTER_ENTRIES: bool>(
                 adjust_limit(shared);
             }
             FrameAction::Stop => {
-                record_partial_frames(shared, &mut frames);
+                record_partial_frames(shared, frames);
                 return;
             }
         }
@@ -724,7 +741,7 @@ fn open_directory_frame(shared: &Shared, dir: QueuedDirectory) -> Option<Directo
                 read_dir,
                 ancestors,
                 depth: dir.depth,
-                pending_child_dirs: Vec::with_capacity(CHILD_DIR_PUBLISH_BATCH_SIZE),
+                pending_child_dirs: Vec::new(),
                 read_elapsed: started.elapsed(),
             })
         }
@@ -746,6 +763,17 @@ fn record_partial_frames(shared: &Shared, frames: &mut Vec<DirectoryFrame>) {
             .open_directory_frames
             .fetch_sub(1, Ordering::Relaxed);
         shared.metrics.record_read_dir(read_elapsed);
+    }
+}
+
+// Each newly visible job can admit at most one worker.
+fn wake_ready_workers(shared: &Shared, state: &SharedState, added: usize) {
+    let free = shared
+        .limit
+        .load(Ordering::Relaxed)
+        .saturating_sub(state.active);
+    for _ in 0..free.min(added) {
+        shared.cv.notify_one();
     }
 }
 
@@ -786,7 +814,7 @@ fn publish_child_dir_batch(
                 .child_dir_publish_batches
                 .fetch_add(1, Ordering::Relaxed);
         }
-        shared.cv.notify_all();
+        wake_ready_workers(shared, &state, publish_count);
     }
     if child_dirs.is_empty() {
         PublishResult::Published
@@ -815,6 +843,7 @@ fn publish_child_dirs_beyond_soft_limit(
         child_dirs.clear();
         return PublishResult::Stopped;
     }
+    let added = child_dirs.len();
     state.queue.extend(child_dirs.drain(..));
     fetch_max(&shared.metrics.max_queued_dirs, state.queue.len());
     shared
@@ -827,7 +856,7 @@ fn publish_child_dirs_beyond_soft_limit(
             .child_dir_publish_batches
             .fetch_add(1, Ordering::Relaxed);
     }
-    shared.cv.notify_all();
+    wake_ready_workers(shared, &state, added);
     PublishResult::Published
 }
 
@@ -1093,7 +1122,32 @@ pub(crate) fn walk_adaptive_with_options(
     include_files: bool,
     include_dirs: bool,
     options: WalkOptions,
-    on_entry: impl FnMut(AdaptiveWalkerEntry) -> bool,
+    mut on_entry: impl FnMut(AdaptiveWalkerEntry) -> bool,
+    should_stop: impl Fn() -> bool,
+) -> AdaptiveWalkerMetrics {
+    walk_adaptive_with_options_and_idle(
+        root,
+        max_workers,
+        initial_limit,
+        include_files,
+        include_dirs,
+        options,
+        |entry| entry.is_none_or(&mut on_entry),
+        should_stop,
+    )
+}
+
+/// Parallel consumers can flush buffered entries when a receive poll times out.
+/// A serial walk has no reader thread and only calls back for actual entries.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_adaptive_with_options_and_idle(
+    root: &Path,
+    max_workers: usize,
+    initial_limit: usize,
+    include_files: bool,
+    include_dirs: bool,
+    options: WalkOptions,
+    on_entry: impl FnMut(Option<AdaptiveWalkerEntry>) -> bool,
     should_stop: impl Fn() -> bool,
 ) -> AdaptiveWalkerMetrics {
     walk_adaptive_with_options_mode(
@@ -1123,7 +1177,7 @@ fn walk_adaptive_with_max_depth_mode(
     publish_child_dirs_incrementally: bool,
     frontier_soft_limit: Option<usize>,
     local_frame_limit: usize,
-    on_entry: impl FnMut(AdaptiveWalkerEntry) -> bool,
+    mut on_entry: impl FnMut(AdaptiveWalkerEntry) -> bool,
     should_stop: impl Fn() -> bool,
 ) -> AdaptiveWalkerMetrics {
     walk_adaptive_with_options_mode(
@@ -1136,7 +1190,7 @@ fn walk_adaptive_with_max_depth_mode(
         publish_child_dirs_incrementally,
         frontier_soft_limit,
         local_frame_limit,
-        on_entry,
+        |entry| entry.is_none_or(&mut on_entry),
         should_stop,
     )
 }
@@ -1152,7 +1206,7 @@ fn walk_adaptive_with_options_mode(
     publish_child_dirs_incrementally: bool,
     frontier_soft_limit: Option<usize>,
     local_frame_limit: usize,
-    mut on_entry: impl FnMut(AdaptiveWalkerEntry) -> bool,
+    mut on_entry: impl FnMut(Option<AdaptiveWalkerEntry>) -> bool,
     should_stop: impl Fn() -> bool,
 ) -> AdaptiveWalkerMetrics {
     if should_stop() {
@@ -1166,7 +1220,7 @@ fn walk_adaptive_with_options_mode(
                 options,
                 include_files,
                 include_dirs,
-                on_entry,
+                |entry| on_entry(Some(entry)),
                 should_stop,
             )
         } else {
@@ -1175,7 +1229,7 @@ fn walk_adaptive_with_options_mode(
                 options,
                 include_files,
                 include_dirs,
-                on_entry,
+                |entry| on_entry(Some(entry)),
                 should_stop,
             )
         };
@@ -1237,28 +1291,12 @@ fn walk_adaptive_with_options_mode(
     }
     drop(tx);
 
-    loop {
-        match rx.recv_timeout(CONTROL_POLL_INTERVAL) {
-            Ok(entry) => {
-                if should_stop() || !on_entry(entry) {
-                    shared.stop.store(true, Ordering::Relaxed);
-                    shared.cv.notify_all();
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if should_stop() {
-                    shared.stop.store(true, Ordering::Relaxed);
-                    shared.cv.notify_all();
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
+    receive_entries(&rx, on_entry, should_stop);
     shared.stop.store(true, Ordering::Relaxed);
-    shared.cv.notify_all();
+    {
+        let _state = shared.state.lock();
+        shared.cv.notify_all();
+    }
     drop(rx);
     for handle in handles {
         let _ = handle.join();
@@ -1272,6 +1310,23 @@ fn walk_adaptive_with_options_mode(
         },
     };
     shared.metrics.snapshot(final_limit, control_snapshot)
+}
+
+fn receive_entries(
+    rx: &mpsc::Receiver<AdaptiveWalkerEntry>,
+    mut on_entry: impl FnMut(Option<AdaptiveWalkerEntry>) -> bool,
+    should_stop: impl Fn() -> bool,
+) {
+    loop {
+        let entry = match rx.recv_timeout(CONTROL_POLL_INTERVAL) {
+            Ok(entry) => Some(entry),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        if should_stop() || !on_entry(entry) {
+            break;
+        }
+    }
 }
 
 fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
@@ -1416,6 +1471,30 @@ mod tests {
             .expect("clock")
             .as_nanos();
         std::env::temp_dir().join(format!("flistwalker-adaptive-walker-{name}-{nonce}"))
+    }
+
+    #[test]
+    fn adaptive_walker_idle_poll_preserves_cancel_and_disconnect_boundaries() {
+        // Keep the sender alive without sending: an in-flight read_dir may stall.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let polls = std::cell::Cell::new(0);
+        let mut idle = 0;
+        receive_entries(
+            &rx,
+            |entry| {
+                assert!(entry.is_none());
+                idle += 1;
+                assert_eq!(idle, 1);
+                false
+            },
+            || polls.replace(polls.get() + 1) > 0,
+        );
+        assert_eq!(idle, 1);
+        assert_eq!(polls.get(), 1, "callback cancellation must stop polling");
+
+        receive_entries(&rx, |_| panic!("callback after cancellation"), || true);
+        drop(tx);
+        receive_entries(&rx, |_| panic!("disconnect is not idle"), || false);
     }
 
     #[test]

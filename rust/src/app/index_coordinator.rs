@@ -9,7 +9,7 @@ use super::{
 };
 use crate::entry::EntryKind;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -17,6 +17,17 @@ use std::time::Instant;
 pub(super) const VISIBLE_KIND_BACKLOG: usize = 512;
 
 impl TabBuildPayload {
+    fn queue_kind_path(&mut self, path: impl AsRef<Path> + Into<PathBuf>) {
+        if self.pending_kind_paths_set.contains(path.as_ref())
+            || self.in_flight_kind_paths.contains(path.as_ref())
+        {
+            return;
+        }
+        let path = path.into();
+        self.pending_kind_paths_set.insert(path.clone());
+        self.pending_kind_paths.push_back(path);
+    }
+
     // A mixed list with resolved entries can still require live kind checks
     // for filtering. Never evict those or apply a viewport limit to them.
     pub(super) fn filelist_display_checks_only(&self, files: bool, dirs: bool) -> bool {
@@ -1064,30 +1075,21 @@ impl FlistWalkerApp {
     pub(super) fn queue_unknown_kind_paths_for_visible_results(&mut self) {
         // Inherited FileList results can be much larger than the viewport.
         // Subsequent paints request any additional rows as they come into view.
-        let limit = if self.filelist_display_checks_only() {
+        let display_only = self.filelist_display_checks_only();
+        let limit = if display_only {
             VISIBLE_KIND_BACKLOG
         } else {
             self.shell.runtime.results.len()
         };
-        let visible_paths = self
-            .shell
-            .runtime
-            .results
-            .iter()
-            .take(limit)
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        self.queue_unknown_kind_paths(&visible_paths);
-    }
-
-    /// 指定 path 群から kind 未解決のものだけを queue へ積む。
-    pub(super) fn queue_unknown_kind_paths(&mut self, source: &[PathBuf]) {
-        for path in source {
+        for (path, _) in self.shell.runtime.results.iter().take(limit) {
+            if display_only && self.shell.indexing.build.pending_kind_paths.len() >= limit {
+                break;
+            }
             if self
                 .find_entry_kind(path)
                 .is_none_or(|kind| kind.needs_resolution())
             {
-                self.queue_kind_resolution(path.clone());
+                self.shell.indexing.build.queue_kind_path(path);
             }
         }
     }
@@ -1099,14 +1101,7 @@ impl FlistWalkerApp {
         {
             return;
         }
-        let build = &mut self.shell.indexing.build;
-        if build.pending_kind_paths_set.contains(&path)
-            || build.in_flight_kind_paths.contains(&path)
-        {
-            return;
-        }
-        build.pending_kind_paths_set.insert(path.clone());
-        build.pending_kind_paths.push_back(path);
+        self.shell.indexing.build.queue_kind_path(path);
     }
 
     /// kind resolver worker へ frame 予算内で request を流す。
@@ -1339,4 +1334,36 @@ impl FlistWalkerApp {
             self.refresh_preview_for_current();
         }
     }
+}
+
+#[test]
+fn tc_151_walker_visible_kinds_queue_only_missing_rows_in_order() {
+    use super::tests::{test_root, test_settings_scope};
+
+    let scope = test_settings_scope("walker-visible-kinds");
+    let mut app = scope.app(test_root("walker-visible-kinds"), 2048, String::new());
+    app.shell.indexing.build.index.source = IndexSource::Walker;
+    let link = PathBuf::from("link");
+    let missing = PathBuf::from("missing");
+    let mut rows = Vec::new();
+    for i in 0..2 * VISIBLE_KIND_BACKLOG {
+        let path = PathBuf::from(format!("file-{i}"));
+        app.set_entry_kind(&path, EntryKind::file());
+        rows.push((path, 0.0));
+    }
+    app.set_entry_kind(&link, EntryKind::link_unknown());
+    rows.insert(3, (link.clone(), 0.0));
+    rows.insert(VISIBLE_KIND_BACKLOG + 3, (missing.clone(), 0.0));
+    rows.push((link.clone(), 0.0));
+    let in_flight = PathBuf::from("in-flight");
+    rows.push((in_flight.clone(), 0.0));
+    app.shell
+        .indexing
+        .build
+        .in_flight_kind_paths
+        .insert(in_flight);
+    app.shell.runtime.replace_results(rows);
+    app.queue_unknown_kind_paths_for_visible_results();
+    app.queue_unknown_kind_paths_for_visible_results();
+    assert_eq!(app.shell.indexing.build.pending_kind_paths, [link, missing]);
 }

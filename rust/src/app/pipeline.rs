@@ -1744,14 +1744,27 @@ impl FlistWalkerApp {
         }
         if let Some(kind) = entry.kind {
             let build = &mut self.shell.indexing.build;
-            if matches!(build.index.source, IndexSource::FileList(_)) {
+            if matches!(build.index.source, IndexSource::Walker) {
+                // A retained selection can resolve before this new row is
+                // enumerated. Only responses after admission can override it.
+                if !build.entry_kind_cache.entries.is_empty() {
+                    build.entry_kind_cache.entries.remove(entry.path());
+                }
                 build
                     .entry_kind_cache
                     .hints
-                    .observe(entry.path(), build.live_len(), kind);
-            }
-            if !kind.needs_resolution() || !matches!(build.index.source, IndexSource::FileList(_)) {
-                build.entry_kind_cache.set(entry.path.to_path_buf(), kind);
+                    .observe_walker(entry.path(), build.live_len());
+            } else {
+                let filelist = matches!(build.index.source, IndexSource::FileList(_));
+                if filelist {
+                    build
+                        .entry_kind_cache
+                        .hints
+                        .observe(entry.path(), build.live_len(), kind);
+                }
+                if !filelist || !kind.needs_resolution() {
+                    build.entry_kind_cache.set(entry.path.to_path_buf(), kind);
+                }
             }
         }
         if entry.kind.is_none_or(|kind| kind.needs_resolution())
@@ -2041,7 +2054,7 @@ impl FlistWalkerApp {
                     && pending.tab_id == tab_id
                     && path_key(&pending.root) == path_key(&self.shell.runtime.root)
             });
-        let finalization = super::PendingBackgroundIndexFinalize::new(
+        let mut finalization = super::PendingBackgroundIndexFinalize::new(
             super::BackgroundIndexFinalizeIdentity {
                 tab_id,
                 request_id,
@@ -2065,6 +2078,8 @@ impl FlistWalkerApp {
                 capture_filelist_paths: capture_filelist_paths && !self.collecting_filelist_only(),
             },
         );
+        finalization
+            .take_walker_prefix(&mut self.shell.indexing.build, &self.shell.runtime.results);
         self.shell
             .indexing
             .background_finalizations
@@ -2390,6 +2405,8 @@ impl FlistWalkerApp {
                 capture_filelist_paths: !self.collecting_filelist_only(),
             },
         );
+        finalization
+            .take_walker_prefix(&mut self.shell.indexing.build, &self.shell.runtime.results);
         finalization.active_filelist_only = true;
         self.shell
             .indexing

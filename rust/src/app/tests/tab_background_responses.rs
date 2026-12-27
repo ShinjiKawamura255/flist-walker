@@ -1,5 +1,163 @@
 use super::*;
 
+fn walker_handoff(
+    name: &str,
+) -> (
+    super::support::TestSettingsScope,
+    PathBuf,
+    FlistWalkerApp,
+    u64,
+) {
+    let settings = test_settings_scope(name);
+    let root = test_root(name);
+    let mut app = settings.app(root.clone(), 50, String::new());
+    app.shell.ui.show_preview = false;
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    for tab in &mut app.shell.tabs {
+        tab.index_state
+            .set_lifecycle_for_test(TabResourceLifecycle::Ready);
+    }
+    app.shell
+        .indexing
+        .apply_resource_transition(crate::app::tab_state::TabResourceTransition::Success);
+    app.switch_to_tab_index(0);
+    let tab_id = app.current_tab_id().unwrap();
+    let id = app.shell.indexing.allocate_request_id(Some(tab_id));
+    app.shell.indexing.pending_request_id = Some(id);
+    app.shell.indexing.in_progress = true;
+    app.shell.indexing.inflight_requests.insert(id);
+    app.shell.indexing.build.index.source = IndexSource::Walker;
+    (settings, root, app, id)
+}
+
+#[test]
+fn tc_207_walker_warm_rows_replace_earlier_resolutions_only_for_new_rows() {
+    let (_settings, root, mut app, id) = walker_handoff("walker-warm-kind-order");
+    let link = root.join("link");
+    let changed = root.join("changed");
+    app.shell.runtime.include_files = false;
+    app.shell.runtime.include_dirs = true;
+    app.queue_index_batch(
+        id,
+        vec![IndexEntry {
+            path: link.clone(),
+            kind: EntryKind::link_unknown(),
+            kind_known: true,
+        }],
+    );
+    assert!(app.drain_queued_index_entries(id, 1));
+    app.apply_entry_kind_updates(&[
+        (link.clone(), EntryKind::link(true)),
+        (changed.clone(), EntryKind::file()),
+    ]);
+    app.switch_to_tab_index(1);
+    app.shell.indexing.background_states.insert(
+        id,
+        BackgroundIndexState {
+            source: Some(IndexSource::Walker),
+            entries: [dir_entry(changed.clone())].into(),
+            replaced: false,
+        },
+    );
+    app.handle_background_index_response(
+        0,
+        IndexResponse::Finished {
+            request_id: id,
+            source: IndexSource::Walker,
+        },
+    );
+    poll_background_index_until(&mut app, "Walker warm commit", |app| {
+        app.shell
+            .tabs
+            .get(0)
+            .unwrap()
+            .index_state
+            .pending_index_finish
+            .is_none()
+    });
+    app.switch_to_tab_index(0);
+    assert_eq!(app.find_entry_kind(&changed), Some(EntryKind::dir()));
+    assert_eq!(app.find_entry_kind(&link), Some(EntryKind::link(true)));
+    assert_eq!(app.shell.runtime.entries.len(), 2);
+    for row in app.shell.runtime.all_entries.iter() {
+        assert!(app.is_entry_visible_for_current_filter(row, None));
+    }
+    app.apply_entry_kind_updates(&[(changed.clone(), EntryKind::file())]);
+    assert_eq!(app.find_entry_kind(&changed), Some(EntryKind::file()));
+    assert!(!app.is_entry_visible_for_current_filter(&dir_entry(changed), None));
+}
+
+#[test]
+fn tc_207_walker_prefix_keeps_display_kinds_until_warm_finalization_commits() {
+    let (_settings, root, mut app, id) = walker_handoff("walker-prefix-handoff");
+    let path = root.join("shown");
+    let link = root.join("shown-link");
+    let continuation = root.join("later");
+    app.queue_index_batch(
+        id,
+        vec![
+            IndexEntry {
+                path: path.clone(),
+                kind: EntryKind::dir(),
+                kind_known: true,
+            },
+            IndexEntry {
+                path: link.clone(),
+                kind: EntryKind::link_unknown(),
+                kind_known: true,
+            },
+        ],
+    );
+    assert!(app.drain_queued_index_entries(id, 1));
+    assert!(app.drain_queued_index_entries(id, 1));
+    app.apply_entry_kind_updates(&[
+        (link.clone(), EntryKind::link(true)),
+        (continuation.clone(), EntryKind::file()),
+    ]);
+    assert!(app.try_publish_live_empty_query_results(false));
+    assert_eq!(app.find_entry_kind(&path), Some(EntryKind::dir()));
+    app.switch_to_tab_index(1);
+    app.shell.indexing.background_states.insert(
+        id,
+        BackgroundIndexState {
+            source: Some(IndexSource::Walker),
+            entries: std::iter::once(dir_entry(continuation.clone()))
+                .chain((0..4_096).map(|i| file_entry(root.join(format!("file-{i}")))))
+                .collect(),
+            replaced: false,
+        },
+    );
+    app.handle_background_index_response(
+        0,
+        IndexResponse::Finished {
+            request_id: id,
+            source: IndexSource::Walker,
+        },
+    );
+    app.switch_to_tab_index(0);
+    assert!(app.shell.indexing.pending_finish.is_some());
+    assert_eq!(app.shell.runtime.results[0].0, path);
+    assert_eq!(app.find_entry_kind(&path), Some(EntryKind::dir()));
+    assert_eq!(app.find_entry_kind(&link), Some(EntryKind::link(true)));
+    app.apply_entry_kind_updates(&[
+        (path.clone(), EntryKind::file()),
+        (continuation.clone(), EntryKind::link(false)),
+    ]);
+    for _ in 0..100 {
+        if app.try_finish_active_index_after_pending_drain() {
+            break;
+        }
+    }
+    assert!(app.shell.indexing.pending_finish.is_none());
+    assert_eq!(app.find_entry_kind(&path), Some(EntryKind::file()));
+    assert_eq!(app.find_entry_kind(&link), Some(EntryKind::link(true)));
+    assert_eq!(
+        app.find_entry_kind(&continuation),
+        Some(EntryKind::link(false))
+    );
+}
+
 #[test]
 fn tc_207_promoted_handoff_preserves_active_warm_active_mailbox_order() {
     use crate::app::index_response_effects::{IndexResponseApplicationOwner, RoutedIndexResponse};
@@ -4058,6 +4216,14 @@ fn tc_207_background_finalization_survives_promotion_to_active() {
     assert!(settled, "promoted finalization did not settle");
     assert_eq!(app.shell.runtime.all_entries.len(), 100_000);
     assert_eq!(app.shell.runtime.entries.len(), 25_000);
+    assert_eq!(
+        app.find_entry_kind(&root.join("ignored-0")),
+        Some(EntryKind::file())
+    );
+    assert_eq!(
+        app.find_entry_kind(&root.join("kept-1")),
+        Some(EntryKind::dir())
+    );
     assert!(app.shell.runtime.entries.iter().all(|entry| {
         entry.kind == Some(EntryKind::dir()) && !entry.path.to_string_lossy().contains("ignored")
     }));

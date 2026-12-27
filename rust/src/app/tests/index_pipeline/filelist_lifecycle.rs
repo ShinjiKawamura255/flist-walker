@@ -602,6 +602,111 @@ fn tc_207_terminal_reclaimer_debt_preserves_create_filelist_mode_for_latest_root
 }
 
 #[test]
+fn tc_207_deferred_root_retires_background_finalization_with_previous_hints() {
+    let scope = test_settings_scope("deferred-root-hints");
+    let root = test_root("old-root");
+    let next = test_root("new-root");
+    for source in [
+        IndexSource::Walker,
+        IndexSource::FileList(root.join("FileList.txt")),
+    ] {
+        let mut app = scope.app(root.clone(), 50, String::new());
+        app.create_new_tab();
+        let tab = app.shell.tabs.get_mut(0).unwrap();
+        tab.index_state.pending_index_request_id = Some(507);
+        tab.index_state.root_after_pending_finish = Some(next.clone());
+        tab.index_state.build.index.source = source.clone();
+        // The tab and its finalization each own this policy until retirement.
+        tab.ignore_rules = Arc::new(Default::default());
+        let policy = Arc::downgrade(&tab.ignore_rules);
+        let kind = if matches!(source, IndexSource::Walker) {
+            EntryKind::file()
+        } else {
+            let hint = EntryKind::filelist_hint(1).unwrap();
+            tab.index_state.build.filelist_reload = true;
+            tab.index_state
+                .build
+                .entry_kind_cache
+                .hints
+                .observe(&root.join("old"), 0, hint);
+            hint
+        };
+        let entries = (0..16)
+            .map(|i| Entry::new(root.join(format!("entry-{i}")), Some(kind)))
+            .collect();
+        app.shell.indexing.background_states.insert(
+            507,
+            BackgroundIndexState {
+                source: Some(source.clone()),
+                entries,
+                replaced: false,
+            },
+        );
+        app.shell.tabs.pause_resource_reclaimer();
+        // Leave exactly one slot for the finalizer's input scratch.
+        for i in 1..TAB_RESOURCE_RECLAIMER_CAPACITY {
+            let mut held = app.capture_active_tab_state(1000 + i as u64);
+            held.result_state.committed.all_entries = Arc::new(vec![file_entry(root.join("held"))]);
+            app.shell
+                .tabs
+                .retire_tab_resources_for_test(held.take_heavy_resources())
+                .unwrap();
+        }
+        let finish = || IndexResponse::Finished {
+            request_id: 507,
+            source: source.clone(),
+        };
+        for _ in 0..32 {
+            assert!(app
+                .apply_background_index_response(0, finish())
+                .cleanup_request_id
+                .is_none());
+            if app.shell.tabs.reclaimer_pending() == TAB_RESOURCE_RECLAIMER_CAPACITY {
+                break;
+            }
+        }
+        let waiting = app.shell.tabs.get(0).unwrap();
+        assert!(waiting.notice.contains("resource reclamation"));
+        assert_eq!(waiting.root, root);
+        assert_eq!(
+            waiting.index_state.build.entry_kind_cache.hints.len(),
+            usize::from(matches!(source, IndexSource::FileList(_)))
+        );
+        let staged = app
+            .shell
+            .indexing
+            .background_finalizations
+            .get(&507)
+            .unwrap();
+        assert_eq!(staged.hints.len(), 16);
+        assert_eq!(staged.completed_entries.len(), 16);
+        assert_eq!(policy.strong_count(), 2);
+
+        // Retry with an empty paused queue so the accepted owner is observable.
+        app.shell.tabs.pause_resource_reclaimer();
+        assert_eq!(
+            app.apply_background_index_response(0, finish())
+                .cleanup_request_id,
+            Some(507)
+        );
+        assert_eq!(app.shell.tabs.get(0).unwrap().root, next);
+        assert!(!app
+            .shell
+            .indexing
+            .background_finalizations
+            .contains_key(&507));
+        assert_eq!(app.shell.tabs.reclaimer_pending(), 1);
+        assert_eq!(
+            policy.strong_count(),
+            2,
+            "finalization must move into the retirement slot"
+        );
+        app.shell.tabs.resume_resource_reclaimer();
+        assert_eq!(policy.strong_count(), 1);
+    }
+}
+
+#[test]
 fn tc_207_create_filelist_terminal_root_survives_switch_and_replays_on_original_tab() {
     let root_a = test_root("tc-207-switched-terminal-root-a");
     let root_b = test_root("tc-207-switched-terminal-root-b");

@@ -323,8 +323,8 @@ impl std::hash::Hash for HintKey {
 // The identity hasher requires exactly one integer write per key.
 impl nohash_hasher::IsEnabled for HintKey {}
 
-// Index into the owned snapshot instead of cloning every FileList path.
-// Check the original path after lookup so a collision can only omit a hint.
+// Index into the owned snapshot instead of cloning every path.
+// FileList hints can be omitted on collision. Walker kinds are authoritative.
 #[derive(Debug, Default)]
 #[cfg_attr(test, derive(Clone))]
 pub(super) struct KindHints {
@@ -336,6 +336,11 @@ pub(super) struct KindHints {
     // Route by the existing randomized path digest, without storing paths twice.
     // Allocate the directory only for tabs that actually receive hints.
     rows: Vec<nohash_hasher::IntMap<HintKey, u32>>,
+    walker_overflow: HashMap<PathBuf, usize>,
+    // Resolutions received before a Walker handoff travel with its rows.
+    // The GUI keeps a separate map for anything arriving after the handoff.
+    walker_resolutions: HashMap<PathBuf, EntryKind>,
+    walker_prefix: usize,
     // Strictly increasing runs can index themselves. A small fixed cap
     // bounds the number of binary searches per result on the GUI.
     ordered: Vec<std::ops::Range<usize>>,
@@ -389,7 +394,10 @@ impl KindHints {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.count + self.ordered.iter().map(|run| run.len()).sum::<usize>()
+        self.count
+            + self.walker_overflow.len()
+            + self.walker_resolutions.capacity()
+            + self.ordered.iter().map(|run| run.len()).sum::<usize>()
     }
 
     pub(super) fn extend_ordered(
@@ -429,19 +437,85 @@ impl KindHints {
     pub(super) fn key(path: &Path) -> u64 {
         HintKeys::default().key(path)
     }
+    fn row_shard(&mut self, key: u64) -> &mut nohash_hasher::IntMap<HintKey, u32> {
+        if self.rows.is_empty() {
+            self.rows.resize_with(Self::BASE_SHARDS, Default::default);
+        }
+        let shard = self.shard(key);
+        &mut self.rows[shard]
+    }
     pub(super) fn insert_key(&mut self, key: u64, row: usize) {
         if let Ok(i) = u32::try_from(row) {
-            if self.rows.is_empty() {
-                self.rows.resize_with(Self::BASE_SHARDS, Default::default);
-            }
-            let shard = self.shard(key);
-            if self.rows[shard]
+            if self
+                .row_shard(key)
                 .insert(HintKey(key.to_ne_bytes()), i)
                 .is_none()
             {
                 self.count += 1;
             }
         }
+    }
+    // The walker streams individual paths, with no borrowed batch in which
+    // to reuse the two parent hash states prepared for FileList frames.
+    fn walker_key(path: &Path) -> u64 {
+        use std::hash::{BuildHasher, RandomState};
+        static HASH: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(Default::default);
+        HASH.hash_one(path)
+    }
+    pub(super) fn observe_walker(&mut self, path: &Path, row: usize) {
+        // A finalizer can inherit a partial build. Its initial rows already
+        // have stable indices and need no second hash pass.
+        if row < self.walker_prefix {
+            return;
+        }
+        if !self.walker_resolutions.is_empty() {
+            self.walker_resolutions.remove(path);
+        }
+        self.walker_prefix = row + 1;
+        self.insert_walker(Self::walker_key(path), path, row);
+    }
+    fn insert_walker(&mut self, key: u64, path: &Path, row: usize) {
+        if let Ok(i) = u32::try_from(row) {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                self.row_shard(key).entry(HintKey(key.to_ne_bytes()))
+            {
+                slot.insert(i);
+                self.count += 1;
+                return;
+            }
+        }
+        // Preserve the exact path on a digest collision or a row beyond u32.
+        self.walker_overflow.insert(path.to_owned(), row);
+    }
+    pub(super) fn hold_display_kind(&mut self, path: &Path, kind: EntryKind) {
+        self.walker_resolutions.insert(path.to_owned(), kind);
+    }
+    pub(super) fn walker_resolution(&self, path: &Path) -> Option<EntryKind> {
+        self.walker_resolutions.get(path).copied()
+    }
+    fn hashed_row(&self, key: u64) -> Option<usize> {
+        self.rows
+            .get(self.shard(key))?
+            .get(&HintKey(key.to_ne_bytes()))
+            .map(|&row| row as usize)
+    }
+    pub(super) fn walker_kind(
+        &self,
+        path: &Path,
+        prefix: &[crate::app::Entry],
+        entries: &[crate::app::Entry],
+    ) -> Option<EntryKind> {
+        let row = match self.walker_overflow.get(path) {
+            Some(&row) => row,
+            None if self.walker_prefix == 0 => return None,
+            None => self.hashed_row(Self::walker_key(path))?,
+        };
+        let entry = if row < prefix.len() {
+            &prefix[row]
+        } else {
+            entries.get(row - prefix.len())?
+        };
+        (entry.path() == path).then_some(entry.kind).flatten()
     }
     pub(super) fn get(&self, path: &Path, entries: &[crate::app::Entry]) -> Option<EntryKind> {
         self.get_split(path, &[], entries)
@@ -462,12 +536,7 @@ impl KindHints {
                 entries.get(i - prefix.len())
             }
         };
-        let key = Self::key(path);
-        let hashed = self
-            .rows
-            .get(self.shard(key))
-            .and_then(|shard| shard.get(&HintKey(key.to_ne_bytes())))
-            .map(|&row| row as usize);
+        let hashed = self.hashed_row(Self::key(path));
         // Later duplicates win, whether hashed or in another run. Most
         // runs are disjoint, so reject out-of-range paths at the endpoints.
         for run in self.ordered.iter().rev() {
@@ -505,7 +574,23 @@ impl EntryKindCacheState {
     }
 
     pub(super) fn get(&self, path: &Path) -> Option<EntryKind> {
-        self.entries.get(path).copied()
+        self.entries
+            .get(path)
+            .copied()
+            .or_else(|| self.hints.walker_resolution(path))
+    }
+
+    pub(super) fn has_overrides(&self) -> bool {
+        !self.entries.is_empty() || !self.hints.walker_resolutions.is_empty()
+    }
+
+    pub(super) fn take_walker_hints(&mut self) -> KindHints {
+        // Each build hands off its prefix once. Keep subsequent resolutions
+        // in entries so they win even after the completed hints return.
+        let mut hints = std::mem::take(&mut self.hints);
+        debug_assert!(hints.walker_resolutions.is_empty());
+        hints.walker_resolutions = std::mem::take(&mut self.entries);
+        hints
     }
 
     pub(super) fn set(&mut self, path: PathBuf, kind: EntryKind) {
@@ -520,6 +605,28 @@ impl KindHints {
     }
     fn largest_hint_table(&self) -> usize {
         self.rows.iter().map(HashMap::len).max().unwrap_or_default()
+    }
+}
+
+#[test]
+fn tc_151_walker_kind_digest_collisions_keep_both_paths_and_reject_old_rows() {
+    use crate::app::Entry;
+    let first = Entry::file("root/file".into());
+    let second = Entry::dir("root/dir".into());
+    let mut hints = KindHints::default();
+    hints.observe_walker(first.path(), 0);
+    hints.insert_walker(KindHints::walker_key(first.path()), second.path(), 1);
+    let rows = [first, second];
+    for row in &rows {
+        assert_eq!(hints.walker_kind(row.path(), &[], &rows), row.kind);
+        assert_eq!(hints.walker_kind(row.path(), &[], &[]), None);
+    }
+    let other = [
+        Entry::dir("other/dir".into()),
+        Entry::file("other/file".into()),
+    ];
+    for row in &rows {
+        assert_eq!(hints.walker_kind(row.path(), &[], &other), None);
     }
 }
 

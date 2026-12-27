@@ -10,11 +10,10 @@ use crate::indexer::{
 };
 use crate::runtime_config::current_runtime_config;
 use crate::walker_runtime::{
-    classify_walker_entry, walk_adaptive_with_options, walker_runtime_settings,
+    classify_walker_entry, walk_adaptive_with_options_and_idle, walker_runtime_settings,
     AdaptiveWalkerEntry, AdaptiveWalkerMetrics, WalkerBackend,
 };
 use std::collections::HashMap;
-use std::fs::FileType;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,7 +25,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 pub(super) const FILELIST_BATCH_SIZE: usize = 1024;
-const WALKER_BATCH_SIZE: usize = 256;
+const WALKER_SMALL_BATCH_SIZE: usize = 256;
 const INDEX_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
 fn walker_entry_limit(complete_walker_snapshot: bool, configured_limit: usize) -> usize {
@@ -588,18 +587,74 @@ fn write_walker_metrics_summary(summary: &str, path: &str) {
     }
 }
 
-fn flush_walker_batch(
-    tx_res: &impl IndexResponseSink,
-    request_id: u64,
-    buffer: &mut Vec<IndexEntry>,
-    metrics: &mut WalkerMetrics,
-) -> bool {
-    let had_entries = !buffer.is_empty();
-    let ok = flush_batch(tx_res, request_id, buffer);
-    if ok && had_entries {
-        metrics.record_batch();
+struct WalkerBatch {
+    entries: Vec<IndexEntry>,
+    last_flush: Instant,
+    parallel: bool,
+}
+
+impl WalkerBatch {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(WALKER_SMALL_BATCH_SIZE),
+            last_flush: Instant::now(),
+            parallel: max_workers > 1,
+        }
     }
-    ok
+
+    fn publish(
+        &mut self,
+        sink: &impl IndexResponseSink,
+        request_id: u64,
+        metrics: &mut WalkerMetrics,
+        entry: Option<IndexEntry>,
+    ) -> bool {
+        // Serial traversal cannot signal an idle interval while blocked in
+        // read_dir. Only coalesce when the parallel receiver can flush us.
+        let small = !self.parallel || metrics.batches_sent == 0 || entry.is_none();
+        if let Some(entry) = entry {
+            self.entries.push(entry);
+        } else if self.entries.is_empty() {
+            return true;
+        }
+        if walker_batch_ready(small, self.entries.len(), self.last_flush.elapsed()) {
+            let sent = self.entries.len();
+            if !self.flush(sink, request_id, metrics) {
+                return false;
+            }
+            // Match the preceding batch without repeated Vec growth. Round up
+            // so a partial flush (e.g. 900 rows) won't double past 1024.
+            self.entries.reserve(sent.next_power_of_two());
+            self.last_flush = Instant::now();
+        }
+        true
+    }
+
+    fn flush(
+        &mut self,
+        sink: &impl IndexResponseSink,
+        request_id: u64,
+        metrics: &mut WalkerMetrics,
+    ) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        if !flush_batch(sink, request_id, &mut self.entries) {
+            return false;
+        }
+        metrics.record_batch();
+        true
+    }
+}
+
+fn walker_batch_ready(small: bool, rows: usize, elapsed: Duration) -> bool {
+    // Keep the first update small. Only coalesce while arrivals stay fast
+    // within this batch, up to the same IPC row limit as FileList.
+    // No timer or extra wakeup while read_dir is idle.
+    const BURST_WINDOW: Duration = Duration::from_millis(4);
+    elapsed >= INDEX_BATCH_FLUSH_INTERVAL
+        || rows >= FILELIST_BATCH_SIZE
+        || (rows >= WALKER_SMALL_BATCH_SIZE && (small || elapsed >= BURST_WINDOW))
 }
 
 fn index_source_kind(source: &IndexSource) -> &'static str {
@@ -915,11 +970,10 @@ fn stream_walker_index(
         return Err("index receiver closed".to_string());
     }
 
-    let mut buffer: Vec<IndexEntry> = Vec::new();
-    let mut last_flush = Instant::now();
     let mut cancel_check_budget = 0usize;
     let mut emitted_entries = 0usize;
     let settings = walker_runtime_settings(&current_runtime_config());
+    let mut batch = WalkerBatch::new(settings.adaptive_max_limit);
     let max_entries = walker_entry_limit(req.complete_walker_snapshot, settings.max_entries);
     let mut truncated = false;
     let mut metrics = WalkerMetrics::new(settings.backend);
@@ -935,42 +989,44 @@ fn stream_walker_index(
         None
     };
     let projection = root_projection::WalkerProjection::new(root, &req.root);
-    let mut handle_entry = |path: PathBuf, file_type: FileType| -> bool {
-        cancel_check_budget = cancel_check_budget.saturating_add(1);
-        if cancel_check_budget >= 64 {
-            cancel_check_budget = 0;
-            if should_cancel() {
-                stream_err = Some("superseded".to_string());
-                return false;
+    let handle_entry = |event: Option<AdaptiveWalkerEntry>| -> bool {
+        if event.is_some() {
+            cancel_check_budget = cancel_check_budget.saturating_add(1);
+            if cancel_check_budget >= 64 {
+                cancel_check_budget = 0;
+                if should_cancel() {
+                    stream_err = Some("superseded".to_string());
+                    return false;
+                }
             }
         }
-        let Some((kind, kind_known)) =
-            classify_walker_entry(&path, file_type, req.include_files, req.include_dirs)
-        else {
-            return true;
-        };
-        if emitted_entries >= max_entries {
-            truncated = true;
-            return false;
-        }
-        buffer.push(IndexEntry {
-            path: projection.project(&path).unwrap_or(path),
-            kind,
-            kind_known,
+        // Idle notifications and excluded rows can both end a burst without
+        // adding an entry. Neither consumes the request's entry limit.
+        let entry = event.and_then(|AdaptiveWalkerEntry { path, file_type }| {
+            let (kind, kind_known) =
+                classify_walker_entry(&path, file_type, req.include_files, req.include_dirs)?;
+            Some(IndexEntry {
+                path: projection.project(&path).unwrap_or(path),
+                kind,
+                kind_known,
+            })
         });
-        emitted_entries = emitted_entries.saturating_add(1);
-        metrics.entries_emitted = emitted_entries;
-        if buffer.len() >= WALKER_BATCH_SIZE || last_flush.elapsed() >= INDEX_BATCH_FLUSH_INTERVAL {
-            if !flush_walker_batch(tx_res, req.request_id, &mut buffer, &mut metrics) {
-                stream_err = Some("index receiver closed".to_string());
+        if entry.is_some() {
+            if emitted_entries >= max_entries {
+                truncated = true;
                 return false;
             }
-            last_flush = Instant::now();
+            emitted_entries = emitted_entries.saturating_add(1);
+            metrics.entries_emitted = emitted_entries;
+        }
+        if !batch.publish(tx_res, req.request_id, &mut metrics, entry) {
+            stream_err = Some("index receiver closed".to_string());
+            return false;
         }
         true
     };
 
-    let mut adaptive_metrics = walk_adaptive_with_options(
+    let mut adaptive_metrics = walk_adaptive_with_options_and_idle(
         root,
         settings.adaptive_max_limit,
         settings.adaptive_initial_limit,
@@ -980,7 +1036,7 @@ fn stream_walker_index(
             max_depth: req.max_depth,
             follow_links: req.follow_links,
         },
-        |entry: AdaptiveWalkerEntry| handle_entry(entry.path, entry.file_type),
+        handle_entry,
         should_cancel,
     );
     let failures = std::mem::take(&mut adaptive_metrics.failures);
@@ -1029,7 +1085,7 @@ fn stream_walker_index(
             .record_walked_root(walked, reusable.then_some(req.follow_links))
             .map_err(|_| "Cannot record Walker root")?;
     }
-    if !flush_walker_batch(tx_res, req.request_id, &mut buffer, &mut metrics) {
+    if !batch.flush(tx_res, req.request_id, &mut metrics) {
         if settings.metrics_enabled {
             log_walker_metrics(req, &metrics, "receiver_closed", &settings.metrics_log_path);
         }

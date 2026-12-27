@@ -34,7 +34,7 @@ impl Snapshot {
         if !(use_ignore || cached_kind_only)
             || (!filelist
                 && (app.kind_resolution_needed_for_filters()
-                    || !app.shell.indexing.build.entry_kind_cache.entries.is_empty()))
+                    || app.shell.indexing.build.entry_kind_cache.has_overrides()))
         {
             return None;
         }
@@ -60,7 +60,7 @@ impl Snapshot {
             && self.root == runtime.root
             && self.relative == app.prefer_relative_display()
             && self.filelist == app.uses_filelist_snapshot()
-            && (self.filelist || app.shell.indexing.build.entry_kind_cache.entries.is_empty())
+            && (self.filelist || !app.shell.indexing.build.entry_kind_cache.has_overrides())
             && self.files == runtime.include_files
             && self.dirs == runtime.include_dirs
             && self.ignore_case == runtime.ignore_case
