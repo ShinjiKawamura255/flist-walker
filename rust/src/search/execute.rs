@@ -1,6 +1,5 @@
 use super::{
     config::{search_parallel_chunk_size, with_search_thread_pool},
-    filelist::Layout,
     match_eval::{evaluate_candidate, evaluate_entry_candidate, SearchContext},
     SearchCandidateScore, SearchPrefixCache, SearchScoredMatches,
 };
@@ -61,93 +60,31 @@ pub(super) fn collect_entries_sequential(
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Option<SearchScoredMatches> {
     let mut matches = SearchScoredMatches::default();
-    if let Some(indices) = candidate_indices {
-        return append_indices(
-            matches,
-            indices,
-            entries,
-            compiled,
-            ctx,
-            score_limit,
-            cancellation,
-        );
-    }
     let mut ranker = compiled.ranker();
-    for (index, entry) in entries.iter().enumerate() {
-        if should_cancel(cancellation, index) {
-            return None;
-        }
+    let mut score = |entry, index| {
         if let Some(item) = evaluate_entry_candidate(entry, index, index, ctx, &mut ranker) {
             matches.scored.push(item);
             matches.trim(score_limit);
         }
-    }
-    Some(matches)
-}
-
-fn append_indices(
-    mut matches: SearchScoredMatches,
-    indices: &[usize],
-    entries: &[impl EntryView + Sync],
-    compiled: &CompiledQuery,
-    ctx: SearchContext<'_>,
-    score_limit: Option<usize>,
-    cancellation: &(dyn Fn() -> bool + Sync),
-) -> Option<SearchScoredMatches> {
-    let mut ranker = compiled.ranker();
-    for (ordinal, index) in indices.iter().copied().enumerate() {
-        if should_cancel(cancellation, ordinal) {
-            return None;
-        }
-        if let Some(item) = entries
-            .get(index)
-            .and_then(|entry| evaluate_entry_candidate(entry, index, index, ctx, &mut ranker))
-        {
-            matches.scored.push(item);
-            matches.trim(score_limit);
-        }
-    }
-    Some(matches)
-}
-
-// Bitmap and prefix membership are in source order. Filtered-out misses
-// never reach Skim, so group by source chunk, not by contiguous positions.
-pub(super) fn collect_cached_runs(
-    entries: &[impl EntryView + Sync],
-    compiled: &CompiledQuery,
-    ctx: SearchContext<'_>,
-    indices: &[usize],
-    parallel: bool,
-    score_limit: Option<usize>,
-    cancellation: &(dyn Fn() -> bool + Sync),
-) -> Option<SearchScoredMatches> {
-    debug_assert!(indices.is_sorted());
-    let width = search_parallel_chunk_size(entries.len());
-    let same_run = |a: &usize, b: &usize| a / width == b / width;
-    let append = |matches, run: &[usize]| {
-        append_indices(
-            matches,
-            run,
-            entries,
-            compiled,
-            ctx,
-            score_limit,
-            cancellation,
-        )
     };
-    if !parallel {
-        return indices
-            .chunk_by(same_run)
-            .try_fold(SearchScoredMatches::default(), append);
+    if let Some(indices) = candidate_indices {
+        for (ordinal, index) in indices.iter().copied().enumerate() {
+            if should_cancel(cancellation, ordinal) {
+                return None;
+            }
+            if let Some(entry) = entries.get(index) {
+                score(entry, index);
+            }
+        }
+    } else {
+        for (index, entry) in entries.iter().enumerate() {
+            if should_cancel(cancellation, index) {
+                return None;
+            }
+            score(entry, index);
+        }
     }
-    with_search_thread_pool(|| {
-        indices
-            .par_chunk_by(same_run)
-            .try_fold(SearchScoredMatches::default, append)
-            .try_reduce(SearchScoredMatches::default, |left, right| {
-                merge_chunks(left, right, score_limit, cancellation)
-            })
-    })
+    Some(matches)
 }
 
 // Keep the matcher and the output vector local to a chunk. Moving this
@@ -161,47 +98,24 @@ fn collect_chunks<T: Sync>(
     cancellation: &(dyn Fn() -> bool + Sync),
     evaluate: impl Fn(&T, usize, &mut Ranker<'_>) -> Option<SearchCandidateScore> + Sync,
 ) -> Option<SearchScoredMatches> {
-    collect_runs(rows, None, compiled, score_limit, cancellation, evaluate)
-}
-
-fn collect_runs<T: Sync>(
-    rows: &[T],
-    layout: Option<&Layout>,
-    compiled: &CompiledQuery,
-    score_limit: Option<usize>,
-    cancellation: &(dyn Fn() -> bool + Sync),
-    evaluate: impl Fn(&T, usize, &mut Ranker<'_>) -> Option<SearchCandidateScore> + Sync,
-) -> Option<SearchScoredMatches> {
-    let width = layout.map_or_else(|| Some(search_parallel_chunk_size(rows.len())), |l| l.width);
-    let collect = |base: usize, chunk: &[T]| {
-        let mut ranker = compiled.ranker_with_runs(layout.map(|l| &l.runs));
-        let skip = if base == 0 {
-            layout.map_or(0, |l| l.skip)
-        } else {
-            0
-        };
-        let mut matches = SearchScoredMatches::default();
-        for (offset, row) in chunk[skip..].iter().enumerate() {
-            if should_cancel(cancellation, offset) {
-                return None;
-            }
-            if let Some(item) = evaluate(row, base + skip + offset, &mut ranker) {
-                matches.scored.push(item);
-                // Parallel chunks already have a bounded size.
-                if width.is_none() {
-                    matches.trim(score_limit);
-                }
-            }
-        }
-        Some(matches)
-    };
-    let Some(width) = width else {
-        return collect(0, rows);
-    };
+    let width = search_parallel_chunk_size(rows.len());
     with_search_thread_pool(|| {
         rows.par_chunks(width)
             .enumerate()
-            .map(|(i, chunk)| collect(i * width, chunk))
+            .map(|(i, chunk)| {
+                let mut ranker = compiled.ranker();
+                let mut matches = SearchScoredMatches::default();
+                let base = i * width;
+                for (offset, row) in chunk.iter().enumerate() {
+                    if should_cancel(cancellation, offset) {
+                        return None;
+                    }
+                    if let Some(item) = evaluate(row, base + offset, &mut ranker) {
+                        matches.scored.push(item);
+                    }
+                }
+                Some(matches)
+            })
             .try_reduce(SearchScoredMatches::default, |left, right| {
                 merge_chunks(left, right, score_limit, cancellation)
             })
@@ -231,35 +145,6 @@ fn merge_chunks(
     }
     left.append(right, score_limit);
     Some(left)
-}
-
-// Use the complete snapshot's chunk boundaries, even when the new tail
-// alone would be serial. Replay the start of a split chunk only to prime
-// the matcher. Exclude those rows before counting or retaining top scores.
-pub(super) fn collect_filelist_runs(
-    entries: &[impl EntryView + Sync],
-    compiled: &CompiledQuery,
-    ctx: SearchContext<'_>,
-    layout: &Layout,
-    score_limit: Option<usize>,
-    cancellation: &(dyn Fn() -> bool + Sync),
-) -> Option<SearchScoredMatches> {
-    collect_runs(
-        entries,
-        Some(layout),
-        compiled,
-        score_limit,
-        cancellation,
-        |entry, i, ranker| {
-            let index = i.saturating_sub(layout.leading);
-            let hit = evaluate_entry_candidate(entry, index, index, ctx, ranker);
-            if i < layout.leading {
-                None
-            } else {
-                hit
-            }
-        },
-    )
 }
 
 // Release the pool between batches so a background snapshot cannot
