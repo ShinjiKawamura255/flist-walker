@@ -185,10 +185,20 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
     let mut extra = vec![row("miss"); 2048];
     extra[0] = row("1000111");
     let completed = check_query("000", fixed, extra, 65_537, 2048 + 64);
-    assert!(completed
-        .results
-        .iter()
-        .any(|r| r.0 == root.join("1000111")));
+    // The tail ties the earlier rows when scored in isolation, so it loses the cutoff.
+    let query = compile_query("000", false, true).unwrap();
+    let single_score = |name: &str| {
+        let path = root.join(name);
+        let candidate = query.prepare_candidate_with_kind(&path, Some(root), true, Some(false));
+        query
+            .evaluate(&candidate, crate::query::EvidenceLevel::WithSpans)
+            .unwrap()
+            .score
+    };
+    let score = single_score("11-1000");
+    assert_eq!(single_score("1000111"), score);
+    assert!(single_score("00-0111") < score);
+    assert_eq!(completed.results, vec![(root.join("11-1000"), score); 4]);
 
     let check = |rows, extra, count, evaluated| check_query("aaa", rows, extra, count, evaluated);
     for (through, expected) in [

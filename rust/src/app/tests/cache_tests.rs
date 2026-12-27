@@ -662,6 +662,32 @@ fn gui_metadata_sort_explicit_shown_scope_lasts_until_new_metadata_choice() {
 }
 
 #[test]
+fn tc_155_gui_keeps_the_first_filelist_score_tie_at_limit_one() {
+    let root = test_root("gui-score-tie");
+    let settings = test_settings_scope("gui-score-tie");
+    let mut app = settings.app(root.clone(), 1, "aaa".into());
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.shell.runtime.committed_for_test_mut().entries = Arc::new(
+        ["caaa", "aa-a", "baaa"]
+            .map(|name| file_entry(root.join(name)))
+            .to_vec(),
+    );
+
+    app.update_results();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.search.in_progress() {
+        assert!(Instant::now() < deadline);
+        app.poll_search_response();
+        thread::yield_now();
+    }
+    assert_eq!(app.shell.runtime.total_match_count, 3);
+    assert_eq!(app.shell.runtime.results, [(root.join("caaa"), 205.0)]);
+    assert_eq!(app.shell.runtime.current_row, Some(0));
+}
+
+#[test]
 fn gui_metadata_sort_finds_largest_match_outside_the_display_limit() {
     let root = test_root("gui-metadata-before-limit");
     fs::create_dir_all(&root).unwrap();
