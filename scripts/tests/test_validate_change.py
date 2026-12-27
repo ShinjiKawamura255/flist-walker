@@ -41,6 +41,7 @@ class ValidateChangeTests(unittest.TestCase):
             "rust/Cargo.toml": {"VM-005", "VM-009"},
             "rust/Cargo.lock": {"VM-005", "VM-009"},
             ".github/workflows/ci-cross-platform.yml": {"VM-006", "VM-009"},
+            ".githooks/pre-push": {"VM-009"},
             "THIRD_PARTY_NOTICES.txt": {"VM-001", "VM-005"},
             "skills/flistwalker-release-preflight/SKILL.md": {"VM-005"},
             "rust/src/process_entry.rs": {"VM-005"},

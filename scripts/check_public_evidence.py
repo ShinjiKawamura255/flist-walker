@@ -258,6 +258,36 @@ def commit_identity_violations(root: Path, base: str, head: str = "HEAD", denied
     return result
 
 
+def peel_publication_ref(root: Path, value: str, denied: tuple[bytes, ...]) -> tuple[str, list[dict[str, object]]]:
+    """Examine every annotated tag before peeling it to its commit."""
+    oid = git(root, "rev-parse", "--verify", value).decode().strip()
+    result: list[dict[str, object]] = []
+    for _ in range(MAX_DEPTH + 1):
+        kind = git(root, "cat-file", "-t", oid).decode().strip()
+        if kind == "commit":
+            return oid, result
+        if kind != "tag" or int(git(root, "cat-file", "-s", oid)) > MAX_EXPANDED_BYTES:
+            raise EvidenceError("unsupported-ref-object")
+        data = git(root, "cat-file", "tag", oid)
+        header, separator, _ = data.partition(b"\n\n")
+        if not separator:
+            raise EvidenceError("invalid-tag-object")
+        tagger = re.findall(rb"(?m)^tagger [^\n]*<([^<>\n]+)> [0-9]+ [+-][0-9]{4}$", header)
+        target = re.findall(rb"(?m)^object ([0-9a-f]{40})$", header)
+        kinds = re.findall(rb"(?m)^type (commit|tag)$", header)
+        findings = scan_bytes(data, denied)
+        if len(tagger) != 1 or not public_commit_email(tagger[0].decode("utf-8", "replace")):
+            findings.add("non-noreply-tag-identity")
+        if findings:
+            result.append({"path": f"tag:{oid[:12]}", "findings": sorted(findings | {"tag-metadata"})})
+        if len(target) != 1 or len(kinds) != 1:
+            raise EvidenceError("invalid-tag-target")
+        oid = target[0].decode("ascii")
+        if git(root, "cat-file", "-t", oid).strip() != kinds[0]:
+            raise EvidenceError("tag-target-type-mismatch")
+    raise EvidenceError("tag-nesting-limit")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("."))
@@ -267,6 +297,7 @@ def main() -> int:
     target.add_argument("--paths", nargs="+", help="Explicit paths to review before publication")
     parser.add_argument("--head", default="HEAD", help="Exact Git head to check (requires --commits-only)")
     parser.add_argument("--commits-only", action="store_true", help="Check only Git objects, not index/worktree (CI and pre-push)")
+    parser.add_argument("--ref-name", action="append", default=[], help="Local/remote ref names to inspect (commits-only)")
     parser.add_argument("--redact-paths", action="store_true", help="Do not emit any path names (CI)")
     parser.add_argument("--check-commits", action="store_true", help="Check author/committer email of only commits introduced since --base")
     parser.add_argument("--deny-file", type=Path, help="Private newline-delimited literal identifiers; never commit this file")
@@ -277,20 +308,25 @@ def main() -> int:
         denied.extend(row.strip() for row in args.deny_file.read_bytes().splitlines() if row.strip())
     if args.commits_only and not (args.base and args.check_commits):
         parser.error("--commits-only requires --base and --check-commits")
-    if args.head != "HEAD" and not args.commits_only:
+    if (args.head != "HEAD" or args.ref_name) and not args.commits_only:
         parser.error("--head requires --commits-only")
+    tag_violations: list[dict[str, object]] = []
+    denied = tuple(denied)
     if args.commits_only:
         # Require real connected commits, never treat an unknown/zero base as
         # an empty range. In CI the checkout is full, not shallow.
         base = git(root, "rev-parse", "--verify", args.base + "^{commit}").decode().strip()
-        head = git(root, "rev-parse", "--verify", args.head + "^{commit}").decode().strip()
+        head, tag_violations = peel_publication_ref(root, args.head, denied)
         git(root, "merge-base", base, head)
         args.base, args.head = base, head
     paths = [] if args.commits_only else (args.paths or publication_paths(git_paths(root, args.base)))
     if args.check_commits and not args.base:
         parser.error("--check-commits requires --base")
-    denied = tuple(denied)
-    result = commit_identity_violations(root, args.base, args.head, denied) if args.check_commits else []
+    result = tag_violations + (commit_identity_violations(root, args.base, args.head, denied) if args.check_commits else [])
+    for name in args.ref_name:
+        findings = scan_bytes(os.fsencode(name), denied)
+        if findings:
+            result.append({"path": "<redacted-ref>", "findings": sorted(findings | {"private-ref-name"})})
     errors = (OSError, ValueError, EOFError, RuntimeError, subprocess.CalledProcessError,
               tarfile.TarError, zipfile.BadZipFile, zlib.error)
     cache: dict[str, tuple[str, set[str]]] = {}
