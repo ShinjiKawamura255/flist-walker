@@ -596,7 +596,15 @@ impl FlistWalkerApp {
                 self.shell.runtime.include_dirs,
             );
         }
-        let kind = self.find_entry_kind(entry.path()).or(entry.kind);
+        // This is already the indexed row. Only a later live resolution
+        // can override its own kind, so avoid looking it up a second time.
+        let kind = self
+            .shell
+            .indexing
+            .build
+            .entry_kind_cache
+            .get(entry.path())
+            .or(entry.kind);
         match kind {
             Some(kind) => kind.is_visible_for_flags(
                 self.shell.runtime.include_files,
@@ -625,7 +633,22 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn find_entry_kind(&self, path: &Path) -> Option<EntryKind> {
-        self.shell.indexing.build.entry_kind_cache.get(path)
+        let build = &self.shell.indexing.build;
+        let cache = &build.entry_kind_cache;
+        cache.get(path).or_else(|| {
+            if !matches!(build.index.source, IndexSource::Walker) {
+                return None;
+            }
+            if build.live_len() != 0 && !build.creation_only {
+                cache
+                    .hints
+                    .walker_kind(path, build.prefix(), &build.index.entries)
+            } else {
+                cache
+                    .hints
+                    .walker_kind(path, &[], &self.shell.runtime.all_entries)
+            }
+        })
     }
 
     #[cfg(test)]

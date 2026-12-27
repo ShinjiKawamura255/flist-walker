@@ -96,6 +96,9 @@ pub(super) struct RetiredTabResources {
     control: TabHeavyControlPayload,
     build: TabBuildPayload,
     committed: TabCommittedPayload,
+    // A deferred root change discards both the old tab and a new result.
+    // Either can own a full kind index. Retire them in one slot.
+    pub(super) finalization: Option<Box<PendingBackgroundIndexFinalize>>,
 }
 
 #[derive(Debug)]
@@ -111,7 +114,7 @@ struct TabHeavyControlPayload {
 
 impl RetiredTabResources {
     pub(super) fn is_empty(&self) -> bool {
-        self.build.is_empty() && self.committed.is_empty()
+        self.finalization.is_none() && self.build.is_empty() && self.committed.is_empty()
     }
 }
 
@@ -911,6 +914,7 @@ impl AppTabState {
             },
             build: self.index_state.build.take_reclaimable(),
             committed: std::mem::take(&mut self.result_state.committed),
+            finalization: None,
         };
         self.index_state
             .apply_resource_transition(TabResourceTransition::Evict);
@@ -924,6 +928,7 @@ impl AppTabState {
     }
 
     pub(super) fn restore_heavy_resources(&mut self, resources: RetiredTabResources) {
+        debug_assert!(resources.finalization.is_none());
         let RetiredTabResources {
             control,
             build,

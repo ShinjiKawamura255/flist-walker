@@ -688,6 +688,15 @@ fn restored_tab_activation_prioritizes_active_batch_over_background_backlog_regr
 
 #[test]
 fn background_tab_activation_consumes_dormant_lifecycle_once() {
+    assert_background_tab_activation(true);
+}
+
+#[test]
+fn background_tab_activation_resolves_untyped_walker_row_before_preview() {
+    assert_background_tab_activation(false);
+}
+
+fn assert_background_tab_activation(kind_known: bool) {
     let root_a = test_root("background-activation-consumes-pending-a");
     let root_b = test_root("background-activation-consumes-pending-b");
     fs::create_dir_all(&root_a).expect("create root a");
@@ -807,7 +816,7 @@ fn background_tab_activation_consumes_dormant_lifecycle_once() {
             entries: vec![IndexEntry {
                 path: indexed_file.clone(),
                 kind: EntryKind::file(),
-                kind_known: true,
+                kind_known,
             }],
         })
         .expect("send background batch");
@@ -862,20 +871,34 @@ fn background_tab_activation_consumes_dormant_lifecycle_once() {
     assert_eq!(app.shell.runtime.results.len(), 1);
     assert_eq!(app.shell.runtime.results[0].0, indexed_file);
 
-    let kind_request = kind_rx_req
-        .try_recv()
-        .expect("Ready Walker activation resolves retained unknown kind");
-    assert_eq!(kind_request.path, indexed_file);
-    assert_eq!(app.shell.runtime.preview, "Resolving entry type...");
-    kind_tx_res
-        .send(KindResolveResponse {
-            tab_id: app.current_tab_id().expect("active tab id"),
-            epoch: kind_request.epoch,
-            path: indexed_file.clone(),
-            kind: Some(EntryKind::file()),
-        })
-        .expect("send restored kind response");
-    app.poll_kind_response();
+    if kind_known {
+        assert_eq!(app.find_entry_kind(&indexed_file), Some(EntryKind::file()));
+        assert!(
+            matches!(kind_rx_req.try_recv(), Err(mpsc::TryRecvError::Empty)),
+            "Ready Walker activation should reuse the indexed file kind"
+        );
+    } else {
+        // An untyped row uses FILE as a placeholder. A LINK can preview its own metadata.
+        assert_eq!(app.find_entry_kind(&indexed_file), None);
+        assert!(matches!(
+            preview_rx_req.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        let kind_request = kind_rx_req
+            .try_recv()
+            .expect("Ready Walker activation resolves retained unknown kind");
+        assert_eq!(kind_request.path, indexed_file);
+        assert_eq!(app.shell.runtime.preview, "Resolving entry type...");
+        kind_tx_res
+            .send(KindResolveResponse {
+                tab_id: app.current_tab_id().expect("active tab id"),
+                epoch: kind_request.epoch,
+                path: indexed_file.clone(),
+                kind: Some(EntryKind::file()),
+            })
+            .expect("send restored kind response");
+        app.poll_kind_response();
+    }
     let reload_request = preview_rx_req
         .try_recv()
         .expect("Ready activation dispatches preview reload");

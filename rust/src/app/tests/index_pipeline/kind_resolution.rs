@@ -6,6 +6,98 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Mutex;
 
 #[test]
+fn tc_151_walker_row_supersedes_earlier_preview_but_not_later_resolution() {
+    let scope = test_settings_scope("walker-replaces-preview");
+    let root = test_root("walker-replaces-preview");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let id = app.shell.indexing.pending_request_id.unwrap();
+    let path = root.join("changed");
+    app.shell.indexing.build.index.source = IndexSource::Walker;
+    app.shell.runtime.include_files = false;
+    app.shell.runtime.include_dirs = true;
+    // A preview of the retained selection may have resolved it already in
+    // this epoch, before the replacement walk reaches the same path.
+    app.apply_entry_kind_updates(&[(path.clone(), EntryKind::file())]);
+    app.queue_index_batch(
+        id,
+        vec![IndexEntry {
+            path: path.clone(),
+            kind: EntryKind::dir(),
+            kind_known: true,
+        }],
+    );
+    assert!(app.drain_queued_index_entries(id, 1));
+    assert_eq!(app.find_entry_kind(&path), Some(EntryKind::dir()));
+    assert_eq!(app.shell.indexing.build.filtered_len(), 1);
+    app.apply_entry_kind_updates(&[(path.clone(), EntryKind::file())]);
+    assert_eq!(app.find_entry_kind(&path), Some(EntryKind::file()));
+    assert!(!app.is_entry_visible_for_current_filter(app.shell.indexing.build.live_entry(0), None));
+}
+
+#[test]
+fn tc_151_walker_kinds_follow_live_rows_through_loan_and_commit() {
+    let root = test_root("walker-indexed-kinds");
+    let scope = test_settings_scope("walker-indexed-kinds");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let request_id = app.shell.indexing.pending_request_id.unwrap();
+    let (tx, rx) = mpsc::channel();
+    app.shell.indexing.rx = rx;
+    app.shell.indexing.build.index.source = IndexSource::Walker;
+    let file = root.join("a");
+    let dir = root.join("b");
+    let link = root.join("c");
+    let row = |path: &PathBuf, kind| IndexEntry {
+        path: path.clone(),
+        kind,
+        kind_known: true,
+    };
+    app.queue_index_batch(request_id, vec![row(&file, EntryKind::file())]);
+    assert!(app.drain_queued_index_entries(request_id, 1));
+    let prefix = app.shell.indexing.build.lend_search_entries().unwrap();
+    app.queue_index_batch(
+        request_id,
+        vec![
+            row(&dir, EntryKind::dir()),
+            row(&link, EntryKind::link_unknown()),
+        ],
+    );
+    assert!(app.drain_queued_index_entries(request_id, 2));
+    assert_eq!(app.find_entry_kind(&file), Some(EntryKind::file()));
+    assert_eq!(app.find_entry_kind(&dir), Some(EntryKind::dir()));
+    assert_eq!(app.find_entry_kind(&link), Some(EntryKind::link_unknown()));
+    let cache = &app.shell.indexing.build.entry_kind_cache;
+    assert!(
+        !cache.entries.contains_key(&file) && !cache.entries.contains_key(&dir),
+        "do not retain another owned path per ordinary Walker row"
+    );
+
+    drop(prefix);
+    tx.send(IndexResponse::Finished {
+        request_id,
+        source: IndexSource::Walker,
+    })
+    .unwrap();
+    app.poll_index_response();
+    assert_eq!(app.shell.runtime.all_entries.len(), 3);
+    assert_eq!(app.find_entry_kind(&file), Some(EntryKind::file()));
+    assert_eq!(app.find_entry_kind(&dir), Some(EntryKind::dir()));
+    app.apply_entry_kind_updates(&[(link.clone(), EntryKind::link(true))]);
+    assert_eq!(app.find_entry_kind(&link), Some(EntryKind::link(true)));
+    assert!(!app
+        .shell
+        .indexing
+        .build
+        .pending_kind_paths_set
+        .contains(&file));
+    assert!(!app
+        .shell
+        .indexing
+        .build
+        .pending_kind_paths_set
+        .contains(&dir));
+}
+
+#[test]
 fn tc_151_kind_full_requeues_without_loss_or_duplication() {
     let root = test_root("tc-151-kind-full-requeue");
     fs::create_dir_all(&root).expect("create root");

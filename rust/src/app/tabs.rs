@@ -760,6 +760,10 @@ impl FlistWalkerApp {
                     capture_filelist_paths: pending_after_index_matches,
                 },
             );
+            finalization.take_walker_prefix(
+                &mut tab.index_state.build,
+                &tab.result_state.committed.results,
+            );
             if let Some((raw, visible, hints)) = assembled {
                 finalization.filter_cursor = raw.len();
                 finalization.completed_entries = raw;
@@ -810,48 +814,29 @@ impl FlistWalkerApp {
                 .get(tab_index)
                 .and_then(|tab| tab.index_state.refresh_after_pending_finish)
                 .unwrap_or(super::PendingIndexRefreshMode::Normal);
-            let mut finalization = self
+            let finalization = self
                 .shell
                 .indexing
                 .background_finalizations
                 .remove(&request_id)
                 .expect("completed background finalization");
             debug_assert!(finalization.filelist_paths.is_none());
-            let had_filtered_entries = finalization.filtered_entries.is_some();
-            {
-                let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
-                tab.index_state.build.index.entries =
-                    std::mem::take(&mut finalization.completed_entries);
-                tab.index_state.build.incremental_filtered_entries =
-                    finalization.filtered_entries.take().unwrap_or_default();
-                tab.index_state.build.pending_kind_paths =
-                    std::mem::take(&mut finalization.unresolved_kind_paths);
-                tab.index_state.build.pending_kind_paths_set =
-                    std::mem::take(&mut finalization.unresolved_kind_paths_set);
-            }
-            let resources = self
+            let mut resources = self
                 .shell
                 .tabs
                 .get_mut(tab_index)
                 .expect("validated tab")
                 .take_heavy_resources();
-            if let Err(resources) = self.shell.tabs.try_retire_tab_resources(resources) {
+            resources.finalization = Some(Box::new(finalization));
+            if let Err(mut resources) = self.shell.tabs.try_retire_tab_resources(resources) {
+                let finalization = resources.finalization.take().expect("staged root change");
                 let tab = self.shell.tabs.get_mut(tab_index).expect("validated tab");
                 tab.restore_heavy_resources(*resources);
-                finalization.completed_entries =
-                    std::mem::take(&mut tab.index_state.build.index.entries);
-                let filtered_entries =
-                    std::mem::take(&mut tab.index_state.build.incremental_filtered_entries);
-                finalization.filtered_entries = had_filtered_entries.then_some(filtered_entries);
-                finalization.unresolved_kind_paths =
-                    std::mem::take(&mut tab.index_state.build.pending_kind_paths);
-                finalization.unresolved_kind_paths_set =
-                    std::mem::take(&mut tab.index_state.build.pending_kind_paths_set);
                 tab.notice = "Waiting for background tab resource reclamation".to_string();
                 self.shell
                     .indexing
                     .background_finalizations
-                    .insert(request_id, finalization);
+                    .insert(request_id, *finalization);
                 return effect;
             }
             let pending_action_request_id = self

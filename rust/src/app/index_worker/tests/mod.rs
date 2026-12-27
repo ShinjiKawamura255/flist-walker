@@ -8,6 +8,7 @@ use crate::walker_runtime::{
     walk_adaptive_filtered_with_frontier_limits_and_max_depth, walker_runtime_settings,
     LimitDirection, WalkerBackend,
 };
+use std::fs::FileType;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Condvar;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -484,6 +485,60 @@ fn adaptive_walker_can_stop_from_consumer_callback() {
     assert!(count <= 4);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tc_152_walker_batches_grow_only_during_continuous_delivery() {
+    let fast = Duration::from_millis(1);
+    assert!(!walker_batch_ready(true, 255, fast));
+    assert!(walker_batch_ready(true, 256, fast));
+    assert!(!walker_batch_ready(false, 256, fast));
+    assert!(!walker_batch_ready(false, 1023, fast));
+    assert!(walker_batch_ready(false, 1024, fast));
+
+    // A single slow batch must revert to small updates, even mid-burst.
+    let slow = Duration::from_millis(4);
+    assert!(walker_batch_ready(false, 256, slow));
+    assert!(walker_batch_ready(false, 257, slow));
+    for first in [true, false] {
+        assert!(!walker_batch_ready(first, 1, Duration::from_millis(99)));
+        assert!(walker_batch_ready(first, 1, Duration::from_millis(100)));
+    }
+}
+
+#[test]
+fn tc_152_walker_batches_publish_on_idle_and_keep_serial_updates_small() {
+    let (tx, rx) = mpsc::channel();
+    let mut metrics = WalkerMetrics::new(WalkerBackend::Adaptive);
+    metrics.record_batch(); // The first small update has already reached the UI.
+    let file = IndexEntry {
+        path: PathBuf::from("x"),
+        kind: EntryKind::file(),
+        kind_known: true,
+    };
+    let mut batch = WalkerBatch::new(2);
+    batch.entries = vec![file.clone(); 256];
+    assert!(batch.publish(&tx, 7, &mut metrics, None));
+    assert!(
+        matches!(rx.try_recv(), Ok(IndexResponse::Batch { request_id: 7, entries }) if entries.len() == 256)
+    );
+    batch.entries.push(file.clone());
+    batch.last_flush = Instant::now() - INDEX_BATCH_FLUSH_INTERVAL;
+    assert!(batch.publish(&tx, 7, &mut metrics, None));
+    assert!(
+        matches!(rx.try_recv(), Ok(IndexResponse::Batch { entries, .. }) if entries.len() == 1)
+    );
+    batch.last_flush = Instant::now() - INDEX_BATCH_FLUSH_INTERVAL;
+    assert!(batch.publish(&tx, 7, &mut metrics, None));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(metrics.batches_sent, 3);
+
+    let mut serial = WalkerBatch::new(1);
+    serial.entries = vec![file.clone(); 255];
+    assert!(serial.publish(&tx, 7, &mut metrics, Some(file)));
+    assert!(
+        matches!(rx.try_recv(), Ok(IndexResponse::Batch { entries, .. }) if entries.len() == 256)
+    );
 }
 
 #[test]

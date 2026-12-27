@@ -109,6 +109,35 @@ impl BackgroundIndexFilterScratch {
 }
 
 impl PendingBackgroundIndexFinalize {
+    // The first rows are moved intact from the active build. Their Walker
+    // index follows them through the handoff and back to the committed tab.
+    pub(super) fn take_walker_prefix(
+        &mut self,
+        build: &mut super::tab_state::TabBuildPayload,
+        results: &[(PathBuf, f64)],
+    ) {
+        if matches!(self.source, IndexSource::Walker)
+            && matches!(build.index.source, IndexSource::Walker)
+            && !build.creation_only
+            && self.discarded_entries.is_empty()
+        {
+            self.hints = build.entry_kind_cache.take_walker_hints();
+            // The finalizer may take exclusive ownership of all rows. Keep
+            // only the displayed page (GUI limit) readable without a lock.
+            // On commit the existing hints swap replaces this temporary page.
+            let (prefix, tail) = self.initial_entries.as_slices();
+            for (path, _) in results.iter().take(1000) {
+                if let Some(kind) = self
+                    .hints
+                    .walker_resolution(path)
+                    .or_else(|| self.hints.walker_kind(path, prefix, tail))
+                {
+                    build.entry_kind_cache.hints.hold_display_kind(path, kind);
+                }
+            }
+        }
+    }
+
     pub(super) fn new(
         identity: BackgroundIndexFinalizeIdentity,
         policy: BackgroundIndexFinalizePolicy,
@@ -354,10 +383,16 @@ impl PendingBackgroundIndexFinalize {
                         paths.push(entry.path.to_path_buf(), entry.kind);
                     }
                 }
-                if matches!(self.source, IndexSource::FileList(_)) {
-                    if let Some(kind) = entry.kind {
-                        self.hints
-                            .observe(entry.path(), self.completed_entries.len(), kind);
+                if let Some(kind) = entry.kind {
+                    let row = self.completed_entries.len();
+                    match self.source {
+                        IndexSource::FileList(_) => self.hints.observe(entry.path(), row, kind),
+                        IndexSource::Walker
+                            if !self.active_filelist_only || self.capture_filelist_paths =>
+                        {
+                            self.hints.observe_walker(entry.path(), row)
+                        }
+                        _ => {}
                     }
                 }
                 self.completed_entries.push(entry);
@@ -376,7 +411,7 @@ impl PendingBackgroundIndexFinalize {
             && self.kind_cursor < self.completed_entries.len()
         {
             let entry = &self.completed_entries[self.kind_cursor];
-            if entry.kind.is_none() {
+            if entry.kind.is_none() && self.hints.walker_resolution(entry.path()).is_none() {
                 self.unresolved_kind_paths_set
                     .insert(entry.path.to_path_buf());
                 self.unresolved_kind_paths
@@ -407,6 +442,8 @@ impl PendingBackgroundIndexFinalize {
             });
             let visible = if matches!(self.source, IndexSource::FileList(_)) {
                 entry.matches_filelist_filter(self.include_files, self.include_dirs)
+            } else if let Some(kind) = self.hints.walker_resolution(entry.path()) {
+                kind.is_visible_for_flags(self.include_files, self.include_dirs)
             } else {
                 entry.is_visible_for_flags(self.include_files, self.include_dirs)
             };

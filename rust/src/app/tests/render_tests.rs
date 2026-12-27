@@ -3423,6 +3423,31 @@ fn result_repaint_canceled_preview_wakes_to_release_next_slot() {
 }
 
 #[test]
+fn tc_151_background_walker_waits_between_polls_at_60_and_120_hz() {
+    let (mut app, ctx, wake) = result_repaint_fixture("walker-background-wait");
+    app.create_new_tab();
+    reset_index_request_state_for_test(&mut app);
+    let background = &mut app.shell.tabs.get_mut(0).unwrap().index_state;
+    background.build.index.source = IndexSource::Walker;
+    background.index_in_progress = true;
+    for hz in [60., 120.] {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                predicted_dt: 1.0 / hz,
+                ..Default::default()
+            },
+            |ui| app.schedule_frame_repaint(ui.ctx()),
+        );
+        assert_eq!(
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::from_millis(8),
+            "{hz} Hz"
+        );
+        assert!(wake.try_recv().is_err());
+    }
+}
+
+#[test]
 fn result_repaint_background_preview_alone_preserves_fallback() {
     let (mut app, ctx, wake) = result_repaint_fixture("background-preview-fallback");
     app.create_new_tab();
@@ -3543,6 +3568,89 @@ fn tc_151_filelist_progress_waits_for_source_without_spinning_or_losing_started(
         app.poll_index_response();
         assert_eq!(app.shell.indexing.build.index.source, source);
     }
+}
+
+#[test]
+fn tc_151_walker_idle_wakes_for_each_refill_and_terminal_without_polling_at_frame_rate() {
+    let (mut app, ctx, wake) = result_repaint_fixture("walker-idle-wake");
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    app.shell.runtime.use_filelist = false;
+    app.request_index_refresh();
+    let request_id = rx.try_recv().unwrap().request_id;
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&request_id].clone();
+    mailbox
+        .try_publish(IndexResponse::Started {
+            request_id,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+    app.poll_index_response();
+    let frame = |app: &mut FlistWalkerApp, hz: f32| {
+        ctx.run_ui(
+            egui::RawInput {
+                predicted_dt: 1.0 / hz,
+                ..Default::default()
+            },
+            |ui| app.schedule_frame_repaint(ui.ctx()),
+        )
+        .viewport_output[&egui::ViewportId::ROOT]
+            .repaint_delay
+    };
+    let root = app.shell.runtime.root.clone();
+    let publish = |name: &str| {
+        mailbox
+            .try_publish(IndexResponse::Batch {
+                request_id,
+                entries: vec![IndexEntry {
+                    path: root.join(name),
+                    kind: EntryKind::file(),
+                    kind_known: true,
+                }],
+            })
+            .unwrap()
+    };
+    for (i, name) in ["first", "after-pause"].into_iter().enumerate() {
+        // Consume egui's follow-up pass before simulating a stalled reader.
+        for _ in 0..3 {
+            frame(&mut app, 60.);
+        }
+        while wake.try_recv().is_ok() {}
+        for hz in [60., 120., 240.] {
+            assert_eq!(frame(&mut app, hz), Duration::from_millis(100));
+        }
+        assert!(wake.try_recv().is_err());
+        publish(name);
+        assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
+        assert!(wake.try_recv().is_err());
+        app.poll_index_response();
+        assert_eq!(app.shell.indexing.build.live_len(), i + 1);
+    }
+    for _ in 0..3 {
+        frame(&mut app, 60.);
+    }
+    app.shell.indexing.kind_resolution_in_progress = true;
+    let concurrent = frame(&mut app, 60.);
+    assert!(!concurrent.is_zero() && concurrent <= Duration::from_millis(16));
+    app.shell.indexing.kind_resolution_in_progress = false;
+    let loan = app.shell.indexing.build.lend_search_entries().unwrap();
+    assert_eq!(frame(&mut app, 60.), Duration::from_millis(8));
+    while wake.try_recv().is_ok() {}
+    publish("held");
+    assert!(wake.try_recv().is_err());
+    drop(loan);
+    // A row published before arming must wake the newly available consumer.
+    assert!(frame(&mut app, 60.).is_zero());
+    app.poll_index_response();
+    assert_eq!(app.shell.indexing.build.live_len(), 3);
+    for _ in 0..3 {
+        frame(&mut app, 60.);
+    }
+    while wake.try_recv().is_ok() {}
+    mailbox
+        .try_publish(IndexResponse::Canceled { request_id })
+        .unwrap();
+    assert_eq!(wake.try_recv().ok(), Some(egui::ViewportId::ROOT));
 }
 
 #[test]
