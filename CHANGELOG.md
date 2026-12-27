@@ -24,6 +24,33 @@
 ### Known issues
 - なし。
 
+## [0.40.0] - 2026-12-27
+### Added
+- タブ名をダブルクリックして名前を変更できる。Enter で確定し、空欄で確定するとフォルダー名に戻る。タブを復元すると指定した名前も戻る。
+- テキスト一覧がないフォルダーで `File List...` → `Create File List` → `Cache only` を選ぶと、`FileList.txt` を作らずに一覧を保存できる。自動更新や親一覧からの参照には `Include FileList.txt` を選ぶ。
+
+### Changed
+- 大きな `FileList.cache` の読み込みと途中検索を高速化した。読み込み中も `Entries` を滑らかに更新し、同じ検索条件で全件の順位を確定するまで、途中の検索結果と一致件数を表示する。
+- キャッシュから一覧を読み込んだとき、画面に `Source: FileList (FileList.cache)` と表示する。
+
+### Fixed
+- 同じ候補を同じ順序で検索しても、スレッド数や絞り込みの過程によって検索順位が変わる問題を修正した。同点の場合は元の一覧で先にある候補を優先する。
+- 一覧の読み込み中にタブを切り替えて戻ると、検索結果の順序や選択位置が失われることがある問題を修正した。
+- FileList の読み込み中に検索語を消すと、結果の件数が正しく表示されないことがある問題を修正した。
+- 一覧の再読み込み中に、末尾に区切り文字があるフォルダーの検索語の強調位置がずれる問題を修正した。
+
+### Breaking
+- なし。
+
+### Deprecated
+- なし。
+
+### Security
+- なし。
+
+### Known issues
+- macOS 版は未公証。
+
 ## [0.39.0] - 2026-12-21
 ### Added
 - 検索ルート直下の `.flistwalkerignore` で、そのルートだけの除外ルールを設定できる。フォルダーは `build/`、拡張子は `*.tmp` のように指定する。既存の `flistwalker.ignore.txt` も引き続き使える。
@@ -2601,7 +2628,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.39.0...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.40.0...HEAD
+[0.40.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.36.1...v0.37.0
