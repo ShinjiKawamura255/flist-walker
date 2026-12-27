@@ -992,11 +992,11 @@ impl FlistWalkerApp {
             &mut tab.index_state.build.entry_kind_cache.hints,
             &mut finalization.hints,
         );
-        tab.result_state.committed.cached_filelist_filters =
-            matches!(tab.index_state.build.index.source, IndexSource::FileList(_))
-                && tab.index_state.build.entry_kind_cache.hints.can_filter();
         tab.result_state.committed.all_entries =
             Arc::new(std::mem::take(&mut finalization.completed_entries));
+        tab.result_state
+            .committed
+            .take_index_kinds(&mut tab.index_state.build);
         tab.index_state
             .apply_resource_transition(TabResourceTransition::Success);
         tab.result_state.committed.provisional_entries = false;

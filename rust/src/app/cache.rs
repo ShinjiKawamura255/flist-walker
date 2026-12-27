@@ -539,6 +539,16 @@ impl KindHints {
     pub(super) fn walker_resolution(&self, path: &Path) -> Option<EntryKind> {
         self.walker_resolutions.get(path).copied()
     }
+    pub(super) fn take_walker_rows(&mut self) -> Option<Arc<Self>> {
+        if self.walker_prefix == 0 {
+            return None;
+        }
+        // Only the path-to-row index inherits the lifetime of all_entries.
+        // Resolutions from a Warm handoff still belong to this tab and epoch.
+        let mut rows = std::mem::take(self);
+        self.walker_resolutions = std::mem::take(&mut rows.walker_resolutions);
+        Some(Arc::new(rows))
+    }
     fn hashed_row(&self, key: u64) -> Option<usize> {
         self.rows
             .get(self.shard(key))?

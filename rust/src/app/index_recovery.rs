@@ -19,7 +19,11 @@ impl IndexCoordinator {
     }
 
     pub(super) fn index_start_admitted(&self, tab: u64) -> bool {
-        self.index_admitted(tab) && !self.recovery.retiring.contains(&tab)
+        self.index_admitted(tab) && !self.retiring_canceled_index(tab)
+    }
+
+    pub(super) fn retiring_canceled_index(&self, tab: u64) -> bool {
+        self.recovery.retiring.contains(&tab)
     }
 
     pub(super) fn suspend_index_retry(&mut self, tab: u64) {
@@ -39,9 +43,7 @@ impl FlistWalkerApp {
         if let Some(tab) = self.current_tab_id() {
             self.shell.indexing.suspend_index_retry(tab);
             self.cancel_index_generation(tab);
-            self.set_notice(
-                "Indexing stopped; previous completed results retained. Refresh Index to resume",
-            );
+            self.refresh_status_line();
         }
     }
 
@@ -53,7 +55,7 @@ impl FlistWalkerApp {
             self.shell.indexing.suspend_index_retry(tab);
             self.cancel_index_generation(tab);
         }
-        self.set_notice("All indexing stopped; previous completed results retained. Refresh Index resumes this tab only");
+        self.refresh_status_line();
     }
 
     pub(super) fn mark_ignore_rules_for_reload(&mut self) {
@@ -75,8 +77,9 @@ impl FlistWalkerApp {
         self.cancel_index_generation(tab);
         self.shell.indexing.recovery.stopped.remove(&tab);
         self.shell.indexing.recovery.resumed.insert(tab);
-        if self.shell.indexing.recovery.retiring.contains(&tab) {
+        if self.shell.indexing.retiring_canceled_index(tab) {
             self.shell.indexing.refresh_after_pending_finish = Some(mode);
+            self.refresh_status_line();
         } else {
             self.resume_index_refresh(mode);
         }
@@ -113,8 +116,8 @@ impl FlistWalkerApp {
             self.guard_interrupted_tab_results(index);
         }
         self.shell.search.clear_for_tab(tab_id);
-        let active = self.current_tab_id() == Some(tab_id);
-        if active {
+        let kind_epoch = if self.current_tab_id() == Some(tab_id) {
+            self.shell.worker_bus.preview.finish_offer(false);
             self.shell.search.clear_active_request_state();
             self.shell.indexing.build_reclaim_request_id = self
                 .shell
@@ -127,6 +130,8 @@ impl FlistWalkerApp {
             self.shell
                 .indexing
                 .apply_resource_transition(TabResourceTransition::Cancel);
+            self.shell.indexing.kind_resolution_in_progress = false;
+            Some(&mut self.shell.indexing.kind_resolution_epoch)
         } else if let Some(index) = self.find_tab_index_by_id(tab_id) {
             let tab = self.shell.tabs.get_mut(index).expect("validated tab");
             tab.index_state.build_reclaim_request_id = tab
@@ -139,9 +144,18 @@ impl FlistWalkerApp {
             tab.index_state.root_after_pending_finish = None;
             tab.index_state
                 .apply_resource_transition(TabResourceTransition::Cancel);
-            tab.notice =
-                "Indexing stopped; previous completed results retained. Refresh Index to resume"
-                    .into();
+            tab.index_state.kind_resolution_in_progress = false;
+            Some(&mut tab.index_state.kind_resolution_epoch)
+        } else {
+            None
+        };
+        // Invalidate replies before restoring committed rows. Keep the queues
+        // in the retiring build so a large cancellation stays off the UI thread.
+        if let Some(epoch) = kind_epoch {
+            *epoch = epoch.saturating_add(1);
+            if let Ok(mut latest) = self.shell.indexing.latest_kind_epochs.lock() {
+                latest.insert(tab_id, *epoch);
+            }
         }
         self.shell.indexing.recovery.retiring.insert(tab_id);
         self.retire_canceled_index_generation(tab_id);
@@ -191,10 +205,24 @@ impl FlistWalkerApp {
     pub(super) fn index_recovery_status(&self) -> Option<String> {
         let tab = self.current_tab_id()?;
         if !self.shell.indexing.index_admitted(tab) {
-            return Some(
-                "Indexing paused; previous completed results retained — Refresh Index to resume"
-                    .into(),
-            );
+            // A global stop still covers new tabs once another tab has resumed.
+            let recovery = &self.shell.indexing.recovery;
+            let state = if recovery.all_stopped && recovery.resumed.is_empty() {
+                "All indexing stopped"
+            } else {
+                "Indexing paused"
+            };
+            let retained = if self.shell.indexing.committed_snapshot_present() {
+                "; previous completed results retained"
+            } else {
+                ""
+            };
+            let resume = if recovery.all_stopped {
+                "Refresh Index resumes this tab only"
+            } else {
+                "Refresh Index to resume"
+            };
+            return Some(format!("{state}{retained} — {resume}"));
         }
         let request = self.shell.indexing.pending_request_id?;
         let mailbox = self

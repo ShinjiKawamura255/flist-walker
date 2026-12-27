@@ -98,6 +98,303 @@ fn tc_151_walker_kinds_follow_live_rows_through_loan_and_commit() {
 }
 
 #[test]
+fn tc_151_stopping_a_walker_refresh_restores_committed_empty_query_kinds() {
+    check_walker_refresh_stop(true);
+}
+
+#[test]
+fn tc_151_stopping_before_walker_started_keeps_committed_empty_query_kinds() {
+    check_walker_refresh_stop(false);
+}
+
+fn check_walker_refresh_stop(received_batch: bool) {
+    let scope = test_settings_scope("walker-stop-kinds");
+    let root = test_root("walker-stop-kinds");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let (requests, next) = bounded_request_channel::<IndexRequest>(2);
+    let (responses, rx) = mpsc::channel();
+    app.shell.indexing.tx = requests;
+    app.shell.indexing.rx = rx;
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    app.shell.ui.ignore_list_enabled = false;
+    app.shell.runtime.use_filelist = false;
+    app.shell.runtime.include_files = true;
+    app.shell.runtime.include_dirs = true;
+
+    let file = root.join("file");
+    let dir = root.join("dir");
+    let partial = root.join("partial");
+    let row = |path: &Path, kind| IndexEntry {
+        path: path.to_owned(),
+        kind,
+        kind_known: true,
+    };
+    let batch = |request_id, entries| {
+        responses
+            .send(IndexResponse::Started {
+                request_id,
+                source: IndexSource::Walker,
+            })
+            .unwrap();
+        responses
+            .send(IndexResponse::Batch {
+                request_id,
+                entries,
+            })
+            .unwrap();
+    };
+    let finish = |app: &mut FlistWalkerApp, request_id| {
+        responses
+            .send(IndexResponse::Finished {
+                request_id,
+                source: IndexSource::Walker,
+            })
+            .unwrap();
+        app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    };
+    app.request_index_refresh();
+    let request_id = next.try_recv().unwrap().request_id;
+    batch(
+        request_id,
+        vec![row(&file, EntryKind::file()), row(&dir, EntryKind::dir())],
+    );
+    finish(&mut app, request_id);
+    let committed = Arc::clone(&app.shell.runtime.all_entries);
+    let kinds = Arc::clone(app.shell.runtime.walker_kinds.as_ref().unwrap());
+    assert_eq!(app.find_entry_kind(&file), Some(EntryKind::file()));
+    assert_eq!(app.find_entry_kind(&dir), Some(EntryKind::dir()));
+
+    app.restart_current_index();
+    let refresh = next.try_recv().unwrap();
+    assert_eq!(refresh.root, root);
+    assert_ne!(refresh.request_id, request_id);
+    if received_batch {
+        // Different row order and kind at the same path must not leak into the old snapshot.
+        batch(
+            refresh.request_id,
+            vec![
+                row(&partial, EntryKind::file()),
+                row(&file, EntryKind::dir()),
+                IndexEntry {
+                    kind_known: false,
+                    ..row(&dir, EntryKind::file())
+                },
+            ],
+        );
+        app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+        assert_eq!(app.find_entry_kind(&file), Some(EntryKind::dir()));
+        assert_eq!(app.find_entry_kind(&dir), None);
+    }
+    app.stop_current_indexing();
+    assert!(Arc::ptr_eq(&committed, &app.shell.runtime.all_entries));
+    assert_eq!(app.shell.runtime.results.len(), 2);
+    assert_eq!(app.shell.runtime.results[0].0, file);
+    assert_eq!(app.shell.runtime.results[1].0, dir);
+    assert_eq!(app.find_entry_kind(&partial), None);
+    assert_eq!(app.find_entry_kind(&file), Some(EntryKind::file()));
+    assert_eq!(app.find_entry_kind(&dir), Some(EntryKind::dir()));
+
+    if received_batch {
+        app.restart_current_index();
+        let retry = next.try_recv().unwrap();
+        batch(retry.request_id, vec![row(&file, EntryKind::dir())]);
+        finish(&mut app, retry.request_id);
+        assert_eq!(app.shell.runtime.all_entries.len(), 1);
+        assert_eq!(app.find_entry_kind(&file), Some(EntryKind::dir()));
+        assert_eq!(app.find_entry_kind(&dir), None);
+        assert!(!Arc::ptr_eq(
+            &kinds,
+            app.shell.runtime.walker_kinds.as_ref().unwrap()
+        ));
+    } else {
+        app.create_new_tab();
+        assert_eq!(app.shell.tabs.active_tab_index(), 1);
+        assert!(Arc::ptr_eq(&committed, &app.shell.runtime.all_entries));
+        assert!(Arc::ptr_eq(
+            &kinds,
+            app.shell.runtime.walker_kinds.as_ref().unwrap()
+        ));
+        app.apply_entry_kind_updates(&[(file.clone(), EntryKind::dir())]);
+        assert_eq!(app.find_entry_kind(&file), Some(EntryKind::dir()));
+        app.switch_to_tab_index(0);
+        assert_eq!(app.shell.tabs.active_tab_index(), 0);
+        assert_eq!(app.find_entry_kind(&file), Some(EntryKind::file()));
+        assert_eq!(app.find_entry_kind(&dir), Some(EntryKind::dir()));
+    }
+}
+
+#[test]
+fn tc_151_stopping_walker_rejects_a_late_kind_on_the_active_tab() {
+    check_late_walker_kind(false, false);
+}
+
+#[test]
+fn tc_151_stopping_walker_rejects_a_late_kind_on_an_inactive_tab() {
+    check_late_walker_kind(true, false);
+}
+
+#[test]
+fn tc_151_stopping_walker_never_redispatches_retiring_kinds_when_full() {
+    check_late_walker_kind(false, true);
+}
+
+fn check_late_walker_kind(inactive: bool, full: bool) {
+    let scope = test_settings_scope("walker-late-kind");
+    let root = test_root("walker-late-kind");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let (tx, requests) = bounded_request_channel::<IndexRequest>(2);
+    let (responses, rx) = mpsc::channel();
+    app.shell.indexing.tx = tx;
+    app.shell.indexing.rx = rx;
+    reset_index_request_state_for_test(&mut app);
+    app.shell.ui.show_preview = false;
+    app.shell.ui.ignore_list_enabled = false;
+    app.shell.runtime.use_filelist = false;
+    app.shell.runtime.include_files = true;
+    app.shell.runtime.include_dirs = true;
+    let file = root.join("item");
+    let other = root.join("item-2");
+    let send = |request_id, paths: &[&Path], kind: EntryKind| {
+        responses
+            .send(IndexResponse::Started {
+                request_id,
+                source: IndexSource::Walker,
+            })
+            .unwrap();
+        let entries = paths
+            .iter()
+            .map(|path| IndexEntry {
+                path: path.to_path_buf(),
+                kind,
+                kind_known: !kind.needs_resolution(),
+            })
+            .collect();
+        responses
+            .send(IndexResponse::Batch {
+                request_id,
+                entries,
+            })
+            .unwrap();
+    };
+    app.request_index_refresh();
+    let request_id = requests.try_recv().unwrap().request_id;
+    send(request_id, &[&file], EntryKind::file());
+    responses
+        .send(IndexResponse::Finished {
+            request_id,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+    assert_eq!(app.find_entry_kind(&file), Some(EntryKind::file()));
+    if inactive {
+        app.create_new_tab();
+        app.switch_to_tab_index(0);
+    }
+    app.restart_current_index();
+    let refresh = requests.try_recv().unwrap();
+    send(
+        refresh.request_id,
+        &[&file, &other],
+        EntryKind::link_unknown(),
+    );
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(1));
+
+    // A query on the live prefix queues both unresolved links. Leave one
+    // request in flight and the other pending behind a full resolver channel.
+    let (kind_tx, kinds) = bounded_request_channel(1);
+    app.shell.worker_bus.kind.tx = kind_tx;
+    let (reply, kind_rx) = mpsc::channel();
+    app.shell.worker_bus.kind.rx = kind_rx;
+    let (search_tx, searches) = mpsc::channel();
+    app.shell.search.tx = search_tx;
+    let (result_tx, search_rx) = mpsc::channel();
+    app.shell.search.rx = search_rx;
+    app.shell.runtime.query_state.query = "item".into();
+    app.update_results();
+    let search = searches.try_recv().unwrap();
+    assert_eq!(search.entries[0].kind, Some(EntryKind::link_unknown()));
+    result_tx
+        .send(SearchResponse {
+            request_id: search.request_id,
+            results: vec![(file.clone(), 2.0), (other.clone(), 1.0)],
+            total_match_count: 2,
+            sort_mode: ResultSortMode::Score,
+            sort_scope: ResultSortScope::ShownResults,
+            error: None,
+        })
+        .unwrap();
+    drop(search);
+    app.poll_search_response();
+    app.pump_kind_resolution_requests();
+    let request = kinds.try_recv().expect("live link kind request");
+    assert_eq!(request.path, file);
+    assert_eq!(
+        app.shell.indexing.build.pending_kind_paths.front(),
+        Some(&other)
+    );
+    app.clear_query_and_selection();
+    if full {
+        app.shell.tabs.pause_resource_reclaimer();
+        for _ in 0..TAB_RESOURCE_RECLAIMER_CAPACITY {
+            let mut retired = RetiredIndexBuildResources::empty();
+            retired.set_stale_index_entries(vec![IndexEntry {
+                path: other.clone(),
+                kind: EntryKind::file(),
+                kind_known: true,
+            }]);
+            assert!(app
+                .shell
+                .tabs
+                .try_retire_index_build_resources(retired)
+                .is_ok());
+        }
+    }
+    if inactive {
+        app.switch_to_tab_index(1);
+        assert_ne!(app.current_tab_id(), Some(request.tab_id));
+        app.stop_all_indexing();
+    } else {
+        app.stop_current_indexing();
+    }
+    assert_ne!(
+        app.shell.indexing.latest_kind_epochs.lock().unwrap()[&request.tab_id],
+        request.epoch
+    );
+    if full {
+        assert!(app.shell.indexing.build_reclaim_pending);
+        app.pump_kind_resolution_requests();
+        assert!(matches!(kinds.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        // The fixture swaps in an empty reclaimer, so one retry must suffice.
+        app.shell.tabs.resume_resource_reclaimer();
+        app.retry_index_recovery_reclamation();
+        assert!(!app.shell.indexing.build_reclaim_pending);
+        assert!(app.shell.indexing.build.pending_kind_paths.is_empty());
+    }
+    reply
+        .send(KindResolveResponse {
+            tab_id: request.tab_id,
+            epoch: request.epoch,
+            path: request.path,
+            kind: Some(EntryKind::link(true)),
+        })
+        .unwrap();
+    app.poll_kind_response();
+    if inactive {
+        app.switch_to_tab_index(0);
+    }
+    assert_eq!(app.current_tab_id(), Some(request.tab_id));
+    assert_eq!(app.find_entry_kind(&file), Some(EntryKind::file()));
+    assert!(!app.shell.indexing.kind_resolution_in_progress);
+    assert_ne!(app.shell.indexing.kind_resolution_epoch, request.epoch);
+    assert_eq!(
+        app.shell.indexing.latest_kind_epochs.lock().unwrap()[&request.tab_id],
+        app.shell.indexing.kind_resolution_epoch
+    );
+}
+
+#[test]
 fn tc_151_kind_full_requeues_without_loss_or_duplication() {
     let root = test_root("tc-151-kind-full-requeue");
     fs::create_dir_all(&root).expect("create root");

@@ -1164,22 +1164,22 @@ fn build_index_request(
             Ok(Some(filelist)) => {
                 // Keep all rows available for subsequent in-memory toggles.
                 let both;
-                let selected=if snapshot_filter && (!req.include_files || !req.include_dirs){
-                    both=IndexRequest{include_files:true,include_dirs:true,..req.clone()};
+                let selected = if snapshot_filter && (!req.include_files || !req.include_dirs) {
+                    both = IndexRequest {
+                        include_files: true,
+                        include_dirs: true,
+                        ..req.clone()
+                    };
                     &both
-                }else{req};
-                stream_filelist_index(
-                    sink,
-                    selected,
-                    &root,
-                    filelist,
-                    shutdown,
-                    generation,
-                )
+                } else {
+                    req
+                };
+                stream_filelist_index(sink, selected, &root, filelist, shutdown, generation)
             }
             Ok(None) if !request_is_current() => Err("superseded".into()),
             Ok(None) if require_filelist => Err(
-                "FileList was required but none was found in the root. Restore it and use Refresh Index.".into()
+                "FileList was required but none was found in the root. Restore it before retrying."
+                    .into(),
             ),
             Ok(None) => stream_walker_index(sink, req, &root, shutdown, generation),
         }

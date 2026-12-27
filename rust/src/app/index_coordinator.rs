@@ -1108,6 +1108,11 @@ impl FlistWalkerApp {
     pub(super) fn pump_kind_resolution_requests(&mut self) {
         const MAX_DISPATCH_PER_FRAME: usize = 128;
         let tab_id = self.current_tab_id().unwrap_or_default();
+        // A full reclaimer temporarily leaves the canceled queue in place.
+        // Never stamp those old paths with the next epoch.
+        if self.shell.indexing.retiring_canceled_index(tab_id) {
+            return;
+        }
         let epoch = self.shell.indexing.kind_resolution_epoch;
         if let Ok(mut latest) = self.shell.indexing.latest_kind_epochs.lock() {
             latest.insert(tab_id, epoch);

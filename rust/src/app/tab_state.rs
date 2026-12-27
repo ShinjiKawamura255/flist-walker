@@ -387,6 +387,8 @@ pub(super) struct TabCommittedPayload {
     pub(super) ignore_probes: Option<Arc<crate::ignore_list::DirectoryProbes>>,
     pub(super) snapshot_rules: Option<Arc<crate::ignore_list::IgnoreRules>>,
     pub(super) all_entries: Arc<Vec<Entry>>,
+    // Share the immutable row index only with tabs inheriting these exact rows.
+    pub(super) walker_kinds: Option<Arc<super::cache::KindHints>>,
     pub(super) entries: Arc<Vec<Entry>>,
     // A search during ingestion can replace entries without replacing all_entries.
     // Only the tab owning that build can finish this candidate set.
@@ -413,6 +415,7 @@ impl Default for TabCommittedPayload {
             ignore_probes: None,
             snapshot_rules: None,
             all_entries: Arc::new(Vec::new()),
+            walker_kinds: None,
             entries: Arc::new(Vec::new()),
             provisional_entries: false,
             base_results: Vec::new(),
@@ -430,8 +433,20 @@ impl Default for TabCommittedPayload {
 }
 
 impl TabCommittedPayload {
+    pub(super) fn take_index_kinds(&mut self, build: &mut TabBuildPayload) {
+        // The previous committed payload has already been admitted for reclamation.
+        debug_assert!(self.walker_kinds.is_none());
+        let hints = &mut build.entry_kind_cache.hints;
+        self.cached_filelist_filters =
+            matches!(build.index.source, IndexSource::FileList(_)) && hints.can_filter();
+        if matches!(build.index.source, IndexSource::Walker) {
+            self.walker_kinds = hints.take_walker_rows();
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.ignore_probes.is_none()
+            && self.walker_kinds.is_none()
             && self.all_entries.capacity() == 0
             && self.entries.capacity() == 0
             && self.base_results.capacity() == 0
@@ -449,6 +464,7 @@ impl TabCommittedPayload {
                 .saturating_add(self.entries.capacity())
         };
         committed_entries
+            .saturating_add(self.walker_kinds.as_ref().map_or(0, |kinds| kinds.len()))
             .saturating_add(self.ignore_probes.as_ref().map_or(0, |dirs| {
                 dirs.try_lock().map_or(self.all_entries.len(), |d| d.len())
             }))
@@ -1035,6 +1051,7 @@ impl AppTabState {
                     ignore_probes: shell.shell.runtime.ignore_probes.clone(),
                     snapshot_rules: shell.shell.runtime.snapshot_rules.clone(),
                     all_entries: Arc::clone(&shell.shell.runtime.all_entries),
+                    walker_kinds: runtime.walker_kinds.clone(),
                     provisional_entries,
                     results: base_results.clone(),
                     base_results,

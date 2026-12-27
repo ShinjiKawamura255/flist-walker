@@ -207,6 +207,7 @@ fn tab_state_contract_round_trip_pins_field_layout() {
             snapshot_rules: None,
             freshness: None,
             all_entries: Arc::new(vec![file_entry(root.join("all.txt"))]),
+            walker_kinds: None,
             entries: Arc::new(vec![file_entry(root.join("visible.txt"))]),
             base_results: vec![(root.join("base.txt"), 0.5)],
             base_results_are_score_ranked: false,
