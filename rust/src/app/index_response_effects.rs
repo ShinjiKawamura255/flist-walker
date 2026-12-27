@@ -363,6 +363,27 @@ impl<'a> IndexResponseApplicationOwner<'a> {
         Ok(response)
     }
 
+    // Started may still be in the mailbox when there is no carryover.
+    // Older Walker rows keep the post-finish quota if a terminal is ready.
+    pub(super) fn single_stream_request(&self) -> Option<u64> {
+        let index = &self.app.shell.indexing;
+        let id = index.pending_request_id?;
+        (index.in_progress
+            && index.request_tabs.len() == 1
+            && index.request_tabs.contains_key(&id)
+            && !index.is_superseded_request(id)
+            && index.pending_finish.is_none()
+            && !index.build.filelist_reload
+            && !index.build.creation_only
+            && !index.background_states.contains_key(&id)
+            && !index.background_finalizations.contains_key(&id)
+            && (index.build.pending_entries.is_empty()
+                || (index.pending_entries_request_id == Some(id)
+                    && matches!(index.build.index.source, super::IndexSource::Walker)
+                    && !index.mailbox_has_terminal(id))))
+        .then_some(id)
+    }
+
     pub(super) fn drain_before_refill(
         &mut self,
         frame_start: Instant,
@@ -396,6 +417,7 @@ impl<'a> IndexResponseApplicationOwner<'a> {
         mut has_index_progress: bool,
         max_index_entries: usize,
         max_post_finish_entries: usize,
+        drained_walker: bool,
     ) -> IndexFrameCompletionEffect {
         if let Some(request_id) = self.app.shell.indexing.pending_request_id {
             let remaining_budget = frame_budget.saturating_sub(frame_start.elapsed());
@@ -404,8 +426,10 @@ impl<'a> IndexResponseApplicationOwner<'a> {
                     // Even after tab promotion the replacement stays private until Finished.
                     false
                 } else if remaining_budget.is_zero() {
-                    self.app
-                        .drain_queued_index_entries(request_id, max_index_entries.min(32))
+                    !drained_walker
+                        && self
+                            .app
+                            .drain_queued_index_entries(request_id, max_index_entries.min(32))
                 } else {
                     let max_entries = if self.app.shell.indexing.pending_finish.is_some() {
                         max_post_finish_entries.min(max_index_entries)

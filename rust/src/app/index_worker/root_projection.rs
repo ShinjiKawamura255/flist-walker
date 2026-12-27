@@ -8,14 +8,23 @@ pub(super) struct WalkerProjection<'a> {
     resolved: &'a Path,
     requested: &'a Path,
     unchanged: bool,
+    #[cfg(windows)]
+    prefixes: Option<(String, String)>,
 }
 
 impl<'a> WalkerProjection<'a> {
     pub(super) fn new(resolved: &'a Path, requested: &'a Path) -> Self {
+        let unchanged = resolved.as_os_str() == requested.as_os_str();
         Self {
             resolved,
             requested,
-            unchanged: resolved.as_os_str() == requested.as_os_str(),
+            unchanged,
+            #[cfg(windows)]
+            prefixes: if unchanged || !resolved.is_absolute() {
+                None
+            } else {
+                Self::joined_prefix(resolved).zip(Self::joined_prefix(requested))
+            },
         }
     }
 
@@ -23,12 +32,55 @@ impl<'a> WalkerProjection<'a> {
         if self.unchanged {
             return None;
         }
+        #[cfg(windows)]
+        if let Some(projected) = self.project_exact(path) {
+            return Some(projected);
+        }
         let suffix = path.strip_prefix(self.resolved).ok()?;
         let mut result =
             PathBuf::with_capacity(self.requested.as_os_str().len() + 1 + suffix.as_os_str().len());
         result.push(self.requested);
         result.push(suffix);
         Some(result)
+    }
+
+    #[cfg(windows)]
+    fn joined_prefix(root: &Path) -> Option<String> {
+        if root
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
+            return None;
+        }
+        // Ask Path::join for the spelling once. Reject normalization of
+        // either root and include its separator in the exact prefix match.
+        let joined = root.join("x");
+        let prefix = joined.to_str()?.strip_suffix('x')?;
+        if !prefix.ends_with(['\\', '/'])
+            || !matches!(prefix.strip_prefix(root.to_str()?), Some("" | "\\"))
+        {
+            return None;
+        }
+        Some(prefix.to_owned())
+    }
+
+    #[cfg(windows)]
+    fn project_exact(&self, path: &Path) -> Option<PathBuf> {
+        let (resolved, requested) = self.prefixes.as_ref()?;
+        let suffix = path.to_str()?.strip_prefix(resolved.as_str())?;
+        // Only native descendant names can be concatenated without another
+        // join. Preserve normal component handling for every other spelling.
+        if suffix.bytes().any(|b| matches!(b, b'/' | b':' | 0))
+            || suffix
+                .split('\\')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        let mut result = String::with_capacity(requested.len() + suffix.len());
+        result.push_str(requested);
+        result.push_str(suffix);
+        Some(result.into())
     }
 }
 
@@ -658,5 +710,69 @@ mod tests {
     #[cfg(any(unix, windows))]
     fn linked_root_filelist_results_use_relative_display() {
         linked_root_results(true);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod walker_projection_tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    fn check(resolved: &Path, requested: &Path, path: &Path, fast: bool) {
+        let projection = WalkerProjection::new(resolved, requested);
+        let expected = path.strip_prefix(resolved).ok().map(|s| requested.join(s));
+        let projected = projection.project_exact(path);
+        assert_eq!(projected.is_some(), fast, "{path:?} -> {requested:?}");
+        // Path equality can hide changes to separators and namespace spelling.
+        let spelling = |p: PathBuf| p.into_os_string();
+        if fast {
+            assert_eq!(projected.map(spelling), expected.clone().map(spelling));
+        }
+        assert_eq!(
+            projection.project(path).map(spelling),
+            expected.map(spelling)
+        );
+    }
+
+    #[test]
+    fn walker_projection_reuses_exact_windows_prefixes() {
+        for (resolved, requested) in [
+            (r"\\?\C:\Physical", r"C:\Linked"),
+            (r"\\?\UNC\server\share\資料", r"\\server\share\Linked"),
+            (r"\\?\C:\", r"C:\"),
+            (r"C:\Physical\", r"C:/Linked/"),
+            (r"C:\Physical", r"\\?\C:\Chosen"),
+            (r"\\?\C:\Physical", "chosen/link"),
+        ] {
+            let root = Path::new(resolved);
+            for name in [r"資料\#100% [A+B].tXt", ".hidden", "🙂.txt"] {
+                check(root, Path::new(requested), &root.join(name), true);
+            }
+        }
+    }
+
+    #[test]
+    fn walker_projection_keeps_native_fallback_outside_exact_windows_prefixes() {
+        let root = Path::new(r"\\?\C:\Physical");
+        let alias = Path::new(r"C:\Linked");
+        for path in [
+            r"\\?\C:\Physical",
+            r"\\?\C:\PhysicalOther\x",
+            r"\\?\C:\PHYSICAL\x",
+            r"\\?\C:\Physical\\x",
+            r"\\?\C:\Physical\x\..\y",
+            r"\\?\C:\Physical\.\x",
+            r"\\?\C:\Physical\C:\outside",
+            r"\\?\C:\Physical\x/y",
+        ] {
+            check(root, alias, Path::new(path), false);
+        }
+        check(root, Path::new(r"C:\a\..\b"), &root.join("x"), false);
+        let wide = OsString::from_wide(&[0xd800]);
+        check(root, alias, &root.join(&wide), false);
+        check(root, &alias.join(&wide), &root.join("x"), false);
+        let wide_root = root.join(&wide);
+        check(&wide_root, alias, &wide_root.join("x"), false);
     }
 }

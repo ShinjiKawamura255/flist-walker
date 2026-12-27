@@ -1764,6 +1764,135 @@ fn active_indexing_empty_query_without_filters_does_not_clone_full_entries_snaps
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(windows)]
+fn poll_walker_finish_frame(app: &mut FlistWalkerApp, root: &Path, queued_batches: usize) {
+    let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
+    app.shell.indexing.tx = tx;
+    reset_index_request_state_for_test(app);
+    app.shell.runtime.use_filelist = false;
+    app.shell.runtime.include_files = true;
+    app.shell.runtime.include_dirs = true;
+    app.shell.ui.ignore_list_enabled = false;
+    app.request_index_refresh();
+    let request_id = rx.try_recv().unwrap().request_id;
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&request_id].clone();
+    mailbox
+        .try_publish(IndexResponse::Started {
+            request_id,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+    if queued_batches > 0 {
+        // Started was received in an earlier frame, before these rows queued.
+        app.poll_index_response_with_budget_for_test(Duration::from_secs(5));
+    }
+    for batch in 0..6 {
+        let entries = (0..1024)
+            .map(|offset| IndexEntry {
+                path: root.join(format!("entry-{}.txt", batch * 1024 + offset)),
+                kind: EntryKind::file(),
+                kind_known: true,
+            })
+            .collect();
+        if batch < queued_batches {
+            app.queue_index_batch(request_id, entries);
+            continue;
+        }
+        mailbox
+            .try_publish(IndexResponse::Batch {
+                request_id,
+                entries,
+            })
+            .unwrap();
+    }
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+
+    app.poll_index_response_with_budget_for_test(Duration::from_secs(5));
+}
+
+#[cfg(windows)]
+#[test]
+fn tc_129_walker_finishes_batches_received_together_in_one_frame() {
+    let scope = test_settings_scope("walker-finish-frame");
+    let root = test_root("walker-finish-frame");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    // All rows arrived in this poll. No older backlog needs a post-finish slice.
+    poll_walker_finish_frame(&mut app, &root, 0);
+    assert!(app.shell.indexing.build.pending_entries.is_empty());
+    assert!(app.shell.indexing.pending_finish.is_none());
+    assert!(app.shell.indexing.pending_request_id.is_none());
+    assert_eq!(app.shell.runtime.all_entries.len(), 6 * 1024);
+    for (i, row) in app.shell.runtime.all_entries.iter().enumerate() {
+        assert_eq!(row.path(), root.join(format!("entry-{i}.txt")));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn tc_129_walker_carryover_can_stream_only_before_terminal_without_competing_requests() {
+    use crate::app::index_response_effects::IndexResponseApplicationOwner;
+
+    let scope = test_settings_scope("walker-carryover");
+    let root = test_root("walker-carryover");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    reset_index_request_state_for_test(&mut app);
+    let tab_id = app.current_tab_id().unwrap();
+    let id = app.shell.indexing.allocate_request_id(Some(tab_id));
+    app.shell.indexing.pending_request_id = Some(id);
+    app.shell.indexing.in_progress = true;
+    app.shell.indexing.build.index.source = IndexSource::Walker;
+    app.queue_index_batch(
+        id,
+        (0..1024)
+            .map(|i| IndexEntry {
+                path: root.join(format!("entry-{i}.txt")),
+                kind: EntryKind::file(),
+                kind_known: true,
+            })
+            .collect(),
+    );
+    let stream =
+        |app: &mut FlistWalkerApp| IndexResponseApplicationOwner::new(app).single_stream_request();
+    assert_eq!(stream(&mut app), Some(id));
+    let other = app.shell.indexing.allocate_request_id(Some(tab_id + 1));
+    assert_eq!(stream(&mut app), None);
+    app.shell.indexing.cleanup_request(other);
+    assert_eq!(stream(&mut app), Some(id));
+
+    let mailbox = app.shell.indexing.response_mailboxes.lock().unwrap()[&id].clone();
+    mailbox
+        .try_publish(IndexResponse::Finished {
+            request_id: id,
+            source: IndexSource::Walker,
+        })
+        .unwrap();
+    assert_eq!(stream(&mut app), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn tc_129_walker_finish_keeps_the_post_finish_limit_with_older_backlog() {
+    let scope = test_settings_scope("walker-finish-backlog");
+    let root = test_root("walker-finish-backlog");
+    let mut app = scope.app(root.clone(), 50, String::new());
+    // Four queued batches precede two new batches and Finished in this poll.
+    poll_walker_finish_frame(&mut app, &root, 4);
+    assert!(app.shell.indexing.pending_finish.is_some());
+    let build = &app.shell.indexing.build;
+    let consumed = build.live_len();
+    assert!((1..=2_048).contains(&consumed));
+    assert_eq!(build.pending_entries.len(), 6 * 1024 - consumed);
+    assert_eq!(
+        build.pending_entries.front().unwrap().path,
+        root.join(format!("entry-{consumed}.txt"))
+    );
+}
+
 #[test]
 fn finished_index_response_drains_pending_entries_over_multiple_frames() {
     let root = test_root("finished-drain-budget");

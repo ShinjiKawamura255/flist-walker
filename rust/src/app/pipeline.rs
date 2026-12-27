@@ -1538,6 +1538,11 @@ impl FlistWalkerApp {
         let mut mailbox_arbitrator = FrameMailboxArbitrator::default();
         let mut entries_left = MAX_INDEX_ENTRIES_PER_FRAME;
         let mut has_index_progress = false;
+        let stream_request = if cfg!(windows) {
+            IndexResponseApplicationOwner::new(self).single_stream_request()
+        } else {
+            None
+        };
         loop {
             let active_mailbox_blocked = self
                 .shell
@@ -1643,6 +1648,26 @@ impl FlistWalkerApp {
                 continue;
             }
 
+            // On Windows a burst can already include Finished. Consume its
+            // rows while the normal frame budget still applies, before the
+            // smaller post-finish quota would stretch them over many frames.
+            if effect.index_progress
+                && stream_request == Some(request_id)
+                && route == IndexResponseRoute::Active
+                && matches!(self.shell.indexing.build.index.source, IndexSource::Walker)
+                && self
+                    .shell
+                    .indexing
+                    .active_mailbox_blocked(MAX_POST_FINISH_INDEX_ENTRIES_PER_FRAME)
+                && frame_start.elapsed() < frame_budget
+            {
+                entries_left -= IndexResponseApplicationOwner::new(self).drain_before_refill(
+                    frame_start,
+                    frame_budget,
+                    entries_left,
+                );
+            }
+
             if effect.control == IndexResponseLoopControl::Break
                 || entries_left == 0
                 || processed >= MAX_MESSAGES_PER_FRAME
@@ -1652,12 +1677,18 @@ impl FlistWalkerApp {
             }
         }
 
+        // Either drain site can already have made progress. The 32-row
+        // fallback is only needed when the frame ran out of time first.
+        let drained_walker = stream_request.is_some()
+            && entries_left < MAX_INDEX_ENTRIES_PER_FRAME
+            && matches!(self.shell.indexing.build.index.source, IndexSource::Walker);
         let completion = IndexResponseApplicationOwner::new(self).complete_frame(
             frame_start,
             frame_budget,
             has_index_progress,
             entries_left,
             MAX_POST_FINISH_INDEX_ENTRIES_PER_FRAME,
+            drained_walker,
         );
         self.poll_filelist_assembly();
         self.poll_warm_filelist_assembly();
