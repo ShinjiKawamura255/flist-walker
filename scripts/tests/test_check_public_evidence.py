@@ -173,6 +173,16 @@ class PublicEvidenceTests(unittest.TestCase):
                 self.assertNotEqual(0, refused.returncode)
                 self.assertIn("email-address", refused.stdout + refused.stderr)
                 self.assertEqual("", run("ls-remote", "--heads", "origin", "refs/heads/unsafe"))
+                run("tag", "-a", "v0.0.1", good, "-m", "safe synthetic release")
+                run("tag", "-a", "v0.0.2", good, "-m", "person@private.invalid")
+                self.assertEqual(0, subprocess.run(["git", "-C", temp, "push", "origin", "refs/tags/v0.0.1"],
+                                                   capture_output=True).returncode)
+                unsafe_tag = subprocess.run(["git", "-C", temp, "push", "origin", "refs/tags/v0.0.2"],
+                                            capture_output=True, text=True)
+                self.assertNotEqual(0, unsafe_tag.returncode)
+                self.assertIn("tag-metadata", unsafe_tag.stdout + unsafe_tag.stderr)
+                self.assertEqual("", run("ls-remote", "--tags", "origin", "refs/tags/v0.0.2"))
+
                 # A PR-local module must never substitute for a standard library import.
                 (root / "scripts/socket.py").write_text("raise SystemExit(0)\n")
                 self.assertEqual(1, push_check(bad).returncode)
@@ -194,6 +204,43 @@ class PublicEvidenceTests(unittest.TestCase):
                                                      env=env, capture_output=True).returncode)
 
 
+
+    def test_annotated_tags_and_ref_names_are_checked_before_peeling(self):
+        checker = Path(__file__).resolve().parents[1] / "check_public_evidence.py"
+        with tempfile.TemporaryDirectory() as temp:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", temp, *args],
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git("init", "-q")
+            git("config", "user.name", "Synthetic Tester")
+            git("config", "user.email", "123+test@users.noreply.github.com")
+            git("commit", "--allow-empty", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("tag", "-a", "v0.0.1", "-m", "safe synthetic release")
+            safe = git("rev-parse", "v0.0.1")
+            git("tag", "-a", "v0.0.2", "-m", "person@private.invalid")
+            bad_message = git("rev-parse", "v0.0.2")
+            git("config", "user.email", "person@private.invalid")
+            git("tag", "-a", "v0.0.3", "-m", "synthetic release")
+            bad_identity = git("rev-parse", "v0.0.3")
+            git("config", "user.email", "123+test@users.noreply.github.com")
+            git("tag", "-a", "v0.0.4", "v0.0.2", "-m", "outer safe tag")
+            nested = git("rev-parse", "v0.0.4")
+            def check(value, *extra):
+                return subprocess.run([sys.executable, "-I", str(checker), "--root", temp,
+                                       "--base", base, "--head", value, "--commits-only",
+                                       "--check-commits", *extra], capture_output=True, text=True)
+            self.assertEqual(0, check(safe).returncode)
+            for value, rule in ((bad_message, "email-address"), (bad_identity, "non-noreply-tag-identity"),
+                                (nested, "email-address")):
+                result = check(value)
+                self.assertEqual(1, result.returncode)
+                self.assertIn(rule, result.stdout)
+                self.assertNotIn("person@private.invalid", result.stdout + result.stderr)
+            result = check(base, "--ref-name", "refs/tags/person@private.invalid")
+            self.assertEqual(1, result.returncode)
+            self.assertIn("private-ref-name", result.stdout)
+            self.assertNotIn("person@private.invalid", result.stdout + result.stderr)
 
     def test_git_index_and_each_commit_cannot_be_masked_by_clean_worktree(self):
         checker = Path(__file__).resolve().parents[1] / "check_public_evidence.py"

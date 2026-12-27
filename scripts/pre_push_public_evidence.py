@@ -34,6 +34,9 @@ def main() -> int:
             command = [sys.executable, "-I", str(checker), "--base", base, "--head", head,
                        "--commits-only", "--check-commits"]
             # The optional private denylist never leaves the local machine.
+            for row in rows:
+                if row[1] == head:
+                    command.extend(("--ref-name", row[0], "--ref-name", row[2]))
             deny = os.environ.get("FLISTWALKER_PUBLIC_EVIDENCE_DENY_FILE")
             if deny:
                 command.extend(("--deny-file", deny))

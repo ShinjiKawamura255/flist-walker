@@ -162,6 +162,7 @@
       "checklists": ["docs/testplan/validation-matrix.md#ci-reliability-version-pins-security-audit-or-merge-policy-changes"],
       "patterns": [
         ".github/workflows/**",
+        ".githooks/pre-push",
         ".github/dependabot.yml",
         ".github/pull_request_template.md",
         "rust/Cargo.toml",

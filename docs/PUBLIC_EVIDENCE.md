@@ -26,7 +26,7 @@ Inspect staged changes and the intended commit identity before committing (for e
 
 ## Install the local pre-push hook
 
-The checked-in hook checks each ref object supplied by Git, including intermediate commits and commit author/committer addresses, against the local tracking ref for origin/master. It does not scan unrelated dirty worktree changes; the earlier manual check still covers staged and unstaged content. Install in each owned checkout after confirming both the existing hooks directory and the configured hooks path are not in use. Do not overwrite a hook or a custom hook configuration.
+The checked-in hook checks each ref object supplied by Git, including intermediate commits, commit author/committer addresses, annotated tag metadata and recognizable private ref names, against the local tracking ref for origin/master. It does not scan unrelated dirty worktree changes; the earlier manual check still covers staged and unstaged content. Install in each owned checkout after confirming both the existing hooks directory and the configured hooks path are not in use. Do not overwrite a hook or a custom hook configuration.
 
 ```sh
 git config --local --get core.hooksPath
