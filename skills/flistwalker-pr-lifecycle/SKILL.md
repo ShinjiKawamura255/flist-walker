@@ -20,7 +20,7 @@ Continue edits within the same owned task without repeating a clean-start check.
 
 Stop at the requested local deliverable unless the user requested the PR workflow. Check [authority](../../docs/AI_DEVELOPMENT.md#authority-matrix), identities, validation and required independent review before pushing.
 
-1. For verification evidence, use [public evidence hygiene](../../docs/PUBLIC_EVIDENCE.md). Inspect the exact staged contents, nested archive members and commit metadata; run the check before committing/pushing. Never include private raw diagnostics in PR text or attachments.
+1. For verification evidence, use [public evidence hygiene](../../docs/PUBLIC_EVIDENCE.md). Inspect the exact staged contents, nested archive members and commit metadata; run the check before committing/pushing. Use the [versioned pre-push hook](../../docs/PUBLIC_EVIDENCE.md#install-the-local-pre-push-hook) when no conflicting hook is configured. A successful CI check does not make an earlier unsafe push private. Never include private raw diagnostics in PR text or attachments.
 2. Use the [PR template](../../.github/pull_request_template.md) to record objective, non-goals, acceptance, exact range, selected VM IDs, evidence, review, risks, and external mutations.
 3. Commit and push only task-owned changes. Confirm the PR base is `master` and the head name is the recorded branch.
 4. Follow [macOS PR validation](../../docs/CI_OPERATIONS.md#macos-pr-validation) before registration. For a heavy same-repository owner PR, require a clean local Mac PASS for the current full PR head. Record the result in the PR. Stop on missing, failed or stale evidence. Disable existing auto-merge before updating a registered head.

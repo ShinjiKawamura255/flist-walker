@@ -106,7 +106,7 @@ class CiPolicyTests(unittest.TestCase):
     def test_coverage_helpers_cannot_replace_or_remove_the_protected_gate(self) -> None:
         helpers = {"scripts/linux_coverage_diagnostics.py", "scripts/linux_coverage_runner.py",
                    "scripts/linux_coverage_gdb.py", "scripts/verify_macos.py",
-                   "scripts/tests/test_verify_macos.py"}
+                   "scripts/tests/test_verify_macos.py"} | POLICY.PUBLIC_EVIDENCE_POLICY_FILES
         with tempfile.TemporaryDirectory() as tmp:
             proposed = Path(tmp)
             for relative in POLICY.trusted_policy_paths(ROOT) | helpers:
@@ -148,6 +148,32 @@ class CiPolicyTests(unittest.TestCase):
                 candidate = text.replace(token, "")
                 self.assertNotEqual(text, candidate)
                 self.assertTrue(any("coverage helper" in issue for issue in POLICY.validate_guardian_contract(candidate)))
+
+    def test_public_evidence_cannot_be_skipped_or_materialized_as_executable(self):
+        text = (ROOT / ".github/workflows/ci-cross-platform.yml").read_text()
+        self.assertEqual([], POLICY.validate_ci_contract(text))
+        mutations = (
+            ('      - name: Check public evidence', '      - name: Skip public evidence'),
+            ('      - name: Check public evidence\n', '      - name: Check public evidence\n        continue-on-error: true\n'),
+            ('      - name: Check public evidence\n', '      - name: Check public evidence\n        if: false\n'),
+            ('--commits-only --check-commits --redact-paths', '--check-commits'),
+            ('python3 -I scripts/check_public_evidence.py', 'python3 scripts/check_public_evidence.py'),
+            ('head="$PR_HEAD_SHA"', 'head="$PR_BASE_SHA"'),
+            ('        with:\n          fetch-depth: 0\n          persist-credentials: false', ''),
+            ('[[ "$POLICY_RESULT" == "success" ]]', 'true'),
+        )
+        for old, new in mutations:
+            with self.subTest(old=old):
+                mutated = text.replace(old, new)
+                self.assertNotEqual(text, mutated)
+                self.assertTrue(any("public evidence" in item for item in POLICY.validate_ci_contract(mutated)))
+        guardian = (ROOT / ".github/workflows/ci-policy-guardian.yml").read_text()
+        self.assertTrue(any("public evidence hook executable" in item for item in
+                            POLICY.validate_guardian_contract(guardian.replace('.mode == "100755"', '.mode == "100644"'))))
+        for relative in POLICY.PUBLIC_EVIDENCE_POLICY_FILES:
+            self.assertIn(relative, POLICY.trusted_policy_paths(ROOT))
+            self.assertTrue(any(relative in item for item in POLICY.validate_guardian_contract(
+                guardian.replace(f'or .path == "{relative}"', ""))))
 
     def test_guardian_requires_mac_verification_and_tests_as_data(self):
         text = (ROOT / ".github/workflows/ci-policy-guardian.yml").read_text()
