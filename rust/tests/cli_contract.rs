@@ -790,6 +790,23 @@ fn cli_outputs_at_most_limit_lines_for_empty_query() {
 }
 
 #[test]
+fn tc_155_cli_keeps_the_first_filelist_score_tie_at_limit_one() {
+    let root = test_root("cli-score-tie");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("FileList.txt"), "caaa\naa-a\nbaaa\n").unwrap();
+    let output = cli_command_in_settings(&root)
+        .args([
+            "--cli", "aaa", "--source", "filelist", "--limit", "1", "--root",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    fs::remove_dir_all(root).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "caaa\n");
+}
+
+#[test]
 fn tc_163_batch_sort_uses_shared_full_match_sort_before_limit() {
     let root = test_root("sort-before-limit");
     fs::create_dir_all(&root).expect("create root");

@@ -1,4 +1,5 @@
 mod filelist;
+mod independent;
 
 use super::*;
 use crate::ui_model::has_visible_match;
