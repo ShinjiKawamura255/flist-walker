@@ -827,12 +827,21 @@ impl FlistWalkerApp {
                 predicted.saturating_add(std::time::Duration::from_millis(ms)),
             );
         };
+        // A pending path can advance this frame only if the resolver has room.
+        // A full channel or outstanding I/O alone can use the slower poll.
+        let resolving = self.shell.indexing.kind_resolution_in_progress;
+        let can_dispatch_kind =
+            resolving && !self.shell.indexing.build.pending_kind_paths.is_empty() && {
+                let load = self.shell.worker_bus.kind.tx.load();
+                load.queued < load.capacity
+            };
         if background_poll || matches!(index_wake, Some(IndexWake::Paced)) {
             poll_after(8);
         } else if (index_wake.is_none() && self.shell.indexing.in_progress)
             || self.shell.indexing.pending_finish.is_some()
             || self.shell.worker_bus.action.in_progress
-            || self.shell.indexing.kind_resolution_in_progress
+            || can_dispatch_kind
+            || (resolving && index_wake.is_some())
             || self.shell.features.filelist.workflow.in_progress
             || self.shell.features.update.state.in_progress
             || self.shell.worker_bus.catalog.in_progress
@@ -856,7 +865,8 @@ impl FlistWalkerApp {
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
-        } else if self.shell.search.in_progress()
+        } else if resolving
+            || self.shell.search.in_progress()
             || background_preview
             || self.shell.worker_bus.preview.in_progress
             || self.shell.worker_bus.sort.in_progress

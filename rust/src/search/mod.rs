@@ -362,30 +362,19 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
             );
         }
     }
-    let ranked = match sort_mode {
-        SearchSortMode::NameAsc | SearchSortMode::NameDesc
-            if sort_scope.sorts_all_matches_before_limit(sort_mode) =>
-        {
-            top_name_sorted_scores(entries, scored_matches.scored, limit, sort_mode)
-        }
-        SearchSortMode::PathAsc | SearchSortMode::PathDesc
-            if sort_scope.sorts_all_matches_before_limit(sort_mode) =>
-        {
-            top_path_sorted_scores(entries, scored_matches.scored, limit, sort_mode)
-        }
-        _ if sort_scope.sorts_all_matches_before_limit(sort_mode) => {
-            let Some(ranked) = top_metadata_sorted_scores(
-                entries,
-                scored_matches.scored,
-                limit,
-                sort_mode,
-                cancellation,
-            ) else {
-                return SearchRunOutcome::Canceled;
-            };
-            ranked
-        }
-        _ => top_ranked_scores(scored_matches.scored, limit),
+    let ranked = if sort_scope.sorts_all_matches_before_limit(sort_mode) {
+        let Some(ranked) = top_all_match_scores(
+            entries,
+            scored_matches.scored,
+            limit,
+            sort_mode,
+            cancellation,
+        ) else {
+            return SearchRunOutcome::Canceled;
+        };
+        ranked
+    } else {
+        top_ranked_scores(scored_matches.scored, limit)
     };
     let results = scored_indices_to_paths(
         entries,
@@ -430,59 +419,55 @@ fn entry_path_key(entry: &impl EntryView) -> String {
     crate::path_utils::path_key(entry.path()).replace('\\', "/")
 }
 
-fn top_name_sorted_scores(
+fn top_all_match_scores(
     entries: &[impl EntryView + Sync],
     scored: Vec<SearchCandidateScore>,
     limit: usize,
     mode: SearchSortMode,
-) -> Vec<IndexedScore> {
-    let desc = mode == SearchSortMode::NameDesc;
-    let mut items = scored
-        .into_iter()
-        .filter_map(|item| {
-            let entry = entries.get(item.index)?;
-            Some((item, entry_name_key(entry), entry_path_key(entry)))
-        })
-        .collect::<Vec<_>>();
-    items.sort_unstable_by(|a, b| {
-        let cmp =
-            a.1.cmp(&b.1)
-                .then_with(|| a.2.cmp(&b.2))
-                .then_with(|| a.0.ordinal.cmp(&b.0.ordinal));
-        if desc {
-            cmp.reverse()
-        } else {
-            cmp
-        }
-    });
-    items
-        .into_iter()
-        .take(limit)
-        .map(|(item, _, _)| IndexedScore {
-            index: item.index,
-            score: item.score,
-        })
-        .collect()
+    cancellation: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<IndexedScore>> {
+    match mode {
+        SearchSortMode::NameAsc | SearchSortMode::NameDesc => top_key_sorted_scores(
+            entries,
+            scored,
+            limit,
+            mode == SearchSortMode::NameDesc,
+            |entry| (entry_name_key(entry), entry_path_key(entry)),
+            cancellation,
+        ),
+        SearchSortMode::PathAsc | SearchSortMode::PathDesc => top_key_sorted_scores(
+            entries,
+            scored,
+            limit,
+            mode == SearchSortMode::PathDesc,
+            entry_path_key,
+            cancellation,
+        ),
+        _ => top_metadata_sorted_scores(entries, scored, limit, mode, cancellation),
+    }
 }
 
-fn top_path_sorted_scores(
-    entries: &[impl EntryView + Sync],
+fn top_key_sorted_scores<E: EntryView, K: Ord>(
+    entries: &[E],
     scored: Vec<SearchCandidateScore>,
     limit: usize,
-    mode: SearchSortMode,
-) -> Vec<IndexedScore> {
+    desc: bool,
+    key: impl Fn(&E) -> K,
+    cancellation: &(dyn Fn() -> bool + Sync),
+) -> Option<Vec<IndexedScore>> {
     if limit == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let desc = mode == SearchSortMode::PathDesc;
-    let mut items = scored
-        .into_iter()
-        .filter_map(|item| {
-            let entry = entries.get(item.index)?;
-            Some((item, entry_path_key(entry)))
-        })
-        .collect::<Vec<_>>();
-    let compare = |a: &(SearchCandidateScore, String), b: &(SearchCandidateScore, String)| {
+    let mut items = Vec::with_capacity(scored.len());
+    for (ordinal, item) in scored.into_iter().enumerate() {
+        if ordinal.is_multiple_of(CANCELLATION_CHECK_INTERVAL) && cancellation() {
+            return None;
+        }
+        if let Some(entry) = entries.get(item.index) {
+            items.push((item, key(entry)));
+        }
+    }
+    let compare = |a: &(SearchCandidateScore, K), b: &(SearchCandidateScore, K)| {
         let cmp = a.1.cmp(&b.1).then_with(|| a.0.ordinal.cmp(&b.0.ordinal));
         if desc {
             cmp.reverse()
@@ -490,23 +475,33 @@ fn top_path_sorted_scores(
             cmp
         }
     };
-    if items.len() > limit {
-        // A FileList can already be in the requested path order.
-        if !items.is_sorted_by(|a, b| compare(a, b).is_le()) {
-            items.select_nth_unstable_by(limit - 1, compare);
-            items[..limit].sort_unstable_by(compare);
+    if cancellation() {
+        return None;
+    }
+    // A FileList can already be in the requested order.
+    let sorted = items.len() > limit && items.is_sorted_by(|a, b| compare(a, b).is_le());
+    if items.len() > limit && !sorted {
+        if cancellation() {
+            return None;
         }
-        items.truncate(limit);
-    } else {
+        items.select_nth_unstable_by(limit - 1, compare);
+    }
+    items.truncate(limit);
+    if cancellation() {
+        return None;
+    }
+    if !sorted {
         items.sort_unstable_by(compare);
     }
-    items
-        .into_iter()
-        .map(|(item, _)| IndexedScore {
-            index: item.index,
-            score: item.score,
-        })
-        .collect()
+    Some(
+        items
+            .into_iter()
+            .map(|(item, _)| IndexedScore {
+                index: item.index,
+                score: item.score,
+            })
+            .collect(),
+    )
 }
 
 fn top_metadata_sorted_scores(
