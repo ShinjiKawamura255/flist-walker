@@ -48,7 +48,7 @@ Use these preferences for relevant choices within the requested change. The runt
 - For changes affecting how people use the product, select the [affected user journeys](docs/testplan/validation-matrix.md#product-use-cases) before implementation and reconcile them against the final diff. Keep their outcomes in the existing PR evidence.
 - Use TDD for behavior changes: focused failing test, implementation, green, refactor, then required regressions. Document why TDD is inapplicable for docs-only or mechanical changes.
 - Before completion, run `python3 scripts/validate_change.py --base <base> --plan` and follow every selected intent checklist and VM detail. Rust implementation changes require at least `cargo test` unless the VM requires a stronger command.
-- Use [public evidence hygiene](docs/PUBLIC_EVIDENCE.md) before committing or sharing review, performance, GUI, or release evidence. Run the local public evidence checker for changed evidence and inspect any additional PR/release text, images, or attachments. Do not commit private identifier lists.
+- Use [public evidence hygiene](docs/PUBLIC_EVIDENCE.md) before committing or sharing review, performance, GUI, or release evidence. Run the local public evidence checker for changed documentation/evidence, install the versioned pre-push hook in the owned checkout without replacing other hooks, and inspect any additional PR/release text, images, or attachments. Do not commit private identifier lists.
 - Point-in-time evidence belongs in the PR, exact CI run, versioned release evidence, or retained history. Do not treat ignored `rust/target/`, `dist/`, temporary, or `.local.*` files as durable current truth.
 
 ## 4. Change Guardrails

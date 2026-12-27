@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -18,8 +19,15 @@ import zlib
 MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
 MAX_DEPTH = 5
 EVIDENCE_PREFIXES = ("docs/history/", "docs/releases/", "docs/gui-test-results/")
+# Scan documentation as well as evidence. Product code, third-party license
+# files and test fixtures remain subject to the separate publication review.
+DOCUMENT_NAMES = {"AGENTS.md", "README.md", "README-ja.md", "CHANGELOG.md", ".github/pull_request_template.md", ".github/release-template.md"}
+# Each reviewed exception is bound to exact bytes, exact path, and specific
+# non-credential rule(s). The trusted-policy rollout protects this table.
+EXACT_SAFE_EXCEPTIONS: dict[tuple[str, str], frozenset[str]] = {}
+EXCEPTION_RULES = frozenset({"user-home", "email-address", "private-ipv4", "machine-name"})
 SAFE_HOME_USERS = {"local-user", "runner", "runneradmin", "agent", "tester", "alice", "bob", "user", "<user>", "example", "synthetic", "*"}
-HOME = re.compile(rb'(?:(?:/Users/|/home/)|(?i:[a-z]:[\\/]+Users[\\/]+))([^\\/\s"\x27<>|:]+)')
+HOME = re.compile(rb'(?:(?:/Users/|/home/)|(?i:[a-z]:[\\/]+Users[\\/]+))([^\\/\s"\x27<>|:`]+)')
 EMAIL = re.compile(rb'(?i)\b[A-Z0-9._%+-]{1,64}@[A-Z0-9.-]{1,190}\.[A-Z]{2,24}\b')
 LAN = re.compile(rb'(?<![\d.])(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?![\d.])')
 SECRET = re.compile(rb'(?:-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----|\b(?:gh[pousr]_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{30,}|sk-(?:proj-|svcacct-)?[a-zA-Z0-9_-]{30,}|AKIA[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{20,}))')
@@ -67,8 +75,11 @@ def scan_bytes(data: bytes, denied: tuple[bytes, ...] = ()) -> set[str]:
             if domain not in (b"example.com", b"example.org", b"example.net", b"example.invalid", b"example.test", b"users.noreply.github.com", b"noreply.github.com"):
                 findings.add("email-address")
                 break
-    if any(s in data for s in (b"192.168.", b"10.", b"172.")) and LAN.search(data):
-        findings.add("private-ipv4")
+    if any(s in data for s in (b"192.168.", b"10.", b"172.")):
+        for match in LAN.finditer(data):
+            if all(int(octet) <= 255 for octet in match.group().split(b".")):
+                findings.add("private-ipv4")
+                break
     if any(s in lower for s in (b"private key-----", b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_", b"sk-", b"akia", b"aiza", b"xox")) and SECRET.search(data):
         findings.add("credential-pattern")
     if any(s in lower for s in (b"key", b"token", b"secret", b"password")) and CREDENTIAL_ASSIGNMENT.search(data):
@@ -167,15 +178,20 @@ def inspect(data: bytes, denied: tuple[bytes, ...], budget: Budget, depth: int =
 
 
 def git(root: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", "-C", str(root), *args])
+    return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.DEVNULL)
 
 
 def path_list(data: bytes) -> list[str]:
     return [os.fsdecode(p) for p in data.split(b"\0") if p]
 
 
-def evidence_paths(paths: list[str]) -> list[str]:
-    return sorted({p for p in paths if p.startswith(EVIDENCE_PREFIXES)})
+def publication_paths(paths: list[str]) -> list[str]:
+    return sorted({p for p in paths if p.startswith(("docs/", ".github/ISSUE_TEMPLATE/")) or p in DOCUMENT_NAMES})
+
+
+def permitted_findings(path: str, data: bytes, findings: set[str]) -> set[str]:
+    allowed = EXACT_SAFE_EXCEPTIONS.get((path, hashlib.sha256(data).hexdigest()), frozenset())
+    return findings - (allowed & EXCEPTION_RULES)
 
 
 def git_paths(root: Path, base: str | None) -> list[str]:
@@ -187,17 +203,18 @@ def git_paths(root: Path, base: str | None) -> list[str]:
                       path_list(git(root, "ls-files", "--others", "--exclude-standard", "-z"))))
 
 
-def inspect_blob(root: Path, oid: str, denied: tuple[bytes, ...], cache: dict[str, set[str]]) -> set[str]:
+def inspect_blob(root: Path, oid: str, denied: tuple[bytes, ...], cache: dict[str, tuple[str, set[str]]]) -> tuple[str, set[str]]:
     if oid not in cache:
         if int(git(root, "cat-file", "-s", oid)) > MAX_EXPANDED_BYTES:
-            cache[oid] = {"file-size-limit"}
+            cache[oid] = ("", {"file-size-limit"})
         else:
-            cache[oid] = inspect(git(root, "cat-file", "blob", oid), denied, Budget())
+            data = git(root, "cat-file", "blob", oid)
+            cache[oid] = (hashlib.sha256(data).hexdigest(), inspect(data, denied, Budget()))
     return cache[oid]
 
 
 def inspect_git_entry(root: Path, path: str, revision: str | None, denied: tuple[bytes, ...],
-                      cache: dict[str, set[str]]) -> set[str] | None:
+                      cache: dict[str, tuple[str, set[str]]]) -> set[str] | None:
     literal = ":(literal)" + path
     if revision is None:
         records = path_list(git(root, "ls-files", "--stage", "-z", "--", literal))
@@ -219,7 +236,8 @@ def inspect_git_entry(root: Path, path: str, revision: str | None, denied: tuple
             return {"unsafe-git-entry"}
     if mode not in ("100644", "100755"):
         return {"unsafe-git-entry"}
-    return inspect_blob(root, oid, denied, cache)
+    digest, findings = inspect_blob(root, oid, denied, cache)
+    return findings - (EXACT_SAFE_EXCEPTIONS.get((path, digest), frozenset()) & EXCEPTION_RULES)
 
 
 def public_commit_email(value: str) -> bool:
@@ -227,11 +245,14 @@ def public_commit_email(value: str) -> bool:
     return address == "noreply@github.com" or address.endswith("@users.noreply.github.com")
 
 
-def commit_identity_violations(root: Path, base: str) -> list[dict[str, object]]:
-    output = subprocess.check_output(["git", "-C", str(root), "log", "--format=%H%x09%ae%x09%ce", f"{base}..HEAD"], text=True)
+def commit_identity_violations(root: Path, base: str, head: str = "HEAD", denied: tuple[bytes, ...] = ()) -> list[dict[str, object]]:
+    output = subprocess.check_output(["git", "-C", str(root), "log", "--format=%H%x09%ae%x09%ce", f"{base}..{head}"], text=True, stderr=subprocess.DEVNULL)
     result = []
     for line in output.splitlines():
         sha, author, committer = line.split("\t")
+        msg_findings = scan_bytes(git(root, "show", "-s", "--format=%B", sha), denied)
+        if msg_findings:
+            result.append({"path": f"commit:{sha[:12]}", "findings": sorted(msg_findings | {"commit-message"})})
         if not (public_commit_email(author) and public_commit_email(committer)):
             result.append({"path": f"commit:{sha[:12]}", "findings": ["non-noreply-commit-identity"]})
     return result
@@ -244,6 +265,9 @@ def main() -> int:
     target.add_argument("--base", help="Compare with a Git base, including staged and worktree changes")
     target.add_argument("--all-evidence", action="store_true")
     target.add_argument("--paths", nargs="+", help="Explicit paths to review before publication")
+    parser.add_argument("--head", default="HEAD", help="Exact Git head to check (requires --commits-only)")
+    parser.add_argument("--commits-only", action="store_true", help="Check only Git objects, not index/worktree (CI and pre-push)")
+    parser.add_argument("--redact-paths", action="store_true", help="Do not emit any path names (CI)")
     parser.add_argument("--check-commits", action="store_true", help="Check author/committer email of only commits introduced since --base")
     parser.add_argument("--deny-file", type=Path, help="Private newline-delimited literal identifiers; never commit this file")
     args = parser.parse_args()
@@ -251,14 +275,25 @@ def main() -> int:
     denied = [socket.gethostname().encode()]
     if args.deny_file:
         denied.extend(row.strip() for row in args.deny_file.read_bytes().splitlines() if row.strip())
-    paths = args.paths or [p for p in git_paths(root, args.base) if p.startswith(EVIDENCE_PREFIXES)]
+    if args.commits_only and not (args.base and args.check_commits):
+        parser.error("--commits-only requires --base and --check-commits")
+    if args.head != "HEAD" and not args.commits_only:
+        parser.error("--head requires --commits-only")
+    if args.commits_only:
+        # Require real connected commits, never treat an unknown/zero base as
+        # an empty range. In CI the checkout is full, not shallow.
+        base = git(root, "rev-parse", "--verify", args.base + "^{commit}").decode().strip()
+        head = git(root, "rev-parse", "--verify", args.head + "^{commit}").decode().strip()
+        git(root, "merge-base", base, head)
+        args.base, args.head = base, head
+    paths = [] if args.commits_only else (args.paths or publication_paths(git_paths(root, args.base)))
     if args.check_commits and not args.base:
         parser.error("--check-commits requires --base")
     denied = tuple(denied)
-    result = commit_identity_violations(root, args.base) if args.check_commits else []
+    result = commit_identity_violations(root, args.base, args.head, denied) if args.check_commits else []
     errors = (OSError, ValueError, EOFError, RuntimeError, subprocess.CalledProcessError,
               tarfile.TarError, zipfile.BadZipFile, zlib.error)
-    cache: dict[str, set[str]] = {}
+    cache: dict[str, tuple[str, set[str]]] = {}
     checked_git = 0
 
     def record(path: str, source: str, findings: set[str]) -> None:
@@ -266,16 +301,22 @@ def main() -> int:
         if path_findings:
             findings = findings | {"private-path-name"} | path_findings
         if findings:
-            result.append({"path": "<redacted-path>" if path_findings else path,
+            result.append({"path": "<redacted-path>" if path_findings or args.redact_paths else path,
                            "source": source, "findings": sorted(findings)})
 
     # A safe worktree cannot mask a private index blob or an earlier published
     # commit. Scan every changed evidence entry in every introduced commit.
     # Deleted entries are already absent at that revision and are not published anew.
     if args.base:
-        commits = git(root, "rev-list", "--reverse", f"{args.base}..HEAD").decode().splitlines()
+        commits = git(root, "rev-list", "--reverse", f"{args.base}..{args.head}").decode().splitlines()
+        if args.commits_only:
+            shallow_file = Path(os.fsdecode(git(root, "rev-parse", "--git-path", "shallow")).strip())
+            if not shallow_file.is_absolute():
+                shallow_file = root / shallow_file
+            if shallow_file.is_file() and set(shallow_file.read_text().splitlines()) & set(commits):
+                raise EvidenceError("incomplete-commit-history")
         for sha in commits:
-            changed = evidence_paths(path_list(git(root, "diff-tree", "--root", "-r", "-m",
+            changed = publication_paths(path_list(git(root, "diff-tree", "--root", "-r", "-m",
                                                    "--no-commit-id", "--name-only", "-z", sha)))
             for path in changed:
                 try:
@@ -285,7 +326,7 @@ def main() -> int:
                 if findings is not None:
                     checked_git += 1
                     record(path, f"commit:{sha[:12]}", findings)
-        for path in evidence_paths(path_list(git(root, "diff", "--cached", "--name-only", "-z"))):
+        for path in ([] if args.commits_only else publication_paths(path_list(git(root, "diff", "--cached", "--name-only", "-z")))):
             try:
                 findings = inspect_git_entry(root, path, None, denied, cache)
             except errors:
@@ -306,7 +347,8 @@ def main() -> int:
         try:
             if f.stat().st_size > MAX_EXPANDED_BYTES:
                 raise EvidenceError("file-size-limit")
-            findings = inspect(f.read_bytes(), denied, Budget())
+            data = f.read_bytes()
+            findings = permitted_findings(path, data, inspect(data, denied, Budget()))
         except errors:
             findings = {"unreadable-or-oversize-evidence"}
         record(path, "worktree", findings)
@@ -316,4 +358,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError):
+        # Git failures can contain private values in their diagnostic context.
+        print(json.dumps({"error": "publication-check-unavailable"}))
+        sys.exit(1)

@@ -48,6 +48,7 @@ jobs:
           mkdir -p "$PROPOSED_ROOT"
           gh api "repos/$GITHUB_REPOSITORY/git/trees/$HEAD_SHA?recursive=1" > "$TREE_JSON"
           jq -e '.truncated == false' "$TREE_JSON" > /dev/null
+          jq -e '[.tree[] | select(.path == ".githooks/pre-push" and .type == "blob" and .mode == "100755")] | length == 1' "$TREE_JSON" > /dev/null
           jq -r '
             .tree[]
             | select(.type == "blob")
@@ -63,6 +64,10 @@ jobs:
                 or .path == "scripts/linux_coverage_diagnostics.py"
                 or .path == "scripts/linux_coverage_runner.py"
                 or .path == "scripts/linux_coverage_gdb.py"
+                or .path == "scripts/check_public_evidence.py"
+                or .path == "scripts/pre_push_public_evidence.py"
+                or .path == "scripts/tests/test_check_public_evidence.py"
+                or .path == ".githooks/pre-push"
               )
             | [.path, .sha]
             | @tsv

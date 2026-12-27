@@ -36,6 +36,12 @@ COVERAGE_POLICY_FILES = {
     "scripts/linux_coverage_runner.py",
     "scripts/linux_coverage_gdb.py",
 }
+PUBLIC_EVIDENCE_POLICY_FILES = {
+    "scripts/check_public_evidence.py",
+    "scripts/pre_push_public_evidence.py",
+    "scripts/tests/test_check_public_evidence.py",
+    ".githooks/pre-push",
+}
 ALLOWED_WRITE_PERMISSIONS = {
     "ci-canary.yml": {"issues"},
     "dependabot-auto-merge.yml": {"contents", "pull-requests"},
@@ -282,7 +288,7 @@ def trusted_policy_paths(root: Path) -> set[str]:
         }
     )
     # Keep both hosted coverage and local macOS checks byte-for-byte immutable.
-    paths.update(COVERAGE_POLICY_FILES, MACOS_POLICY_FILES)
+    paths.update(COVERAGE_POLICY_FILES, MACOS_POLICY_FILES, PUBLIC_EVIDENCE_POLICY_FILES)
     return paths
 
 
@@ -315,7 +321,7 @@ def validate_trusted_policy_update(trusted_root: Path, proposed_root: Path) -> l
         if not trusted.is_file() or not proposed.is_file():
             violations.append(f"{relative}: immutable trusted policy file is missing")
             continue
-        if relative in COVERAGE_POLICY_FILES or relative in MACOS_POLICY_FILES:
+        if relative in COVERAGE_POLICY_FILES or relative in MACOS_POLICY_FILES or relative in PUBLIC_EVIDENCE_POLICY_FILES:
             changed = trusted.read_bytes() != proposed.read_bytes()
         else:
             trusted_text = normalize_trusted_policy(relative, trusted.read_text(encoding="utf-8"))
@@ -470,11 +476,14 @@ def validate_guardian_contract(text: str) -> list[str]:
         "recursive PR tree as data": "git/trees/$HEAD_SHA?recursive=1",
         "trusted checker execution": 'python scripts/check_ci_policy.py --guardian "$PROPOSED_ROOT"',
         "immutable trusted policy": "--guardian",
+        "public evidence hook executable": '.path == ".githooks/pre-push" and .type == "blob" and .mode == "100755"',
     }
     required_tokens.update({f"coverage helper data path {relative}": f'or .path == "{relative}"'
                             for relative in sorted(COVERAGE_POLICY_FILES)})
     required_tokens.update({f"macOS verification data path {relative}": f'or .path == "{relative}"'
                             for relative in sorted(MACOS_POLICY_FILES)})
+    required_tokens.update({f"public evidence data path {relative}": f'or .path == "{relative}"'
+                            for relative in sorted(PUBLIC_EVIDENCE_POLICY_FILES)})
     for label, token in required_tokens.items():
         if token not in text:
             violations.append(f"ci-policy-guardian.yml: missing {label}")
@@ -627,6 +636,35 @@ def validate_ci_contract(text: str) -> list[str]:
         if re.search(rf"\b{family}-[0-9][A-Za-z0-9.-]*\b", text) is None:
             violations.append(f"ci-cross-platform.yml: missing {family} runner generation")
     blocks = dict(_job_blocks(text))
+    policy_block = blocks.get("ci-policy", "")
+    evidence_steps = _named_step_blocks(policy_block, "Check public evidence")
+    checkout_steps = _named_step_blocks(policy_block, "Checkout")
+    expected_evidence = """        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            base="$PR_BASE_SHA"
+            head="$PR_HEAD_SHA"
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            base="$PUSH_BEFORE_SHA"
+            head="$GITHUB_SHA"
+          else
+            exit 1
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]
+          python3 -I scripts/check_public_evidence.py --base "$base" --head "$head" --commits-only --check-commits --redact-paths"""
+    if (len(evidence_steps) != 1
+            or evidence_steps[0].rstrip() != ("      - name: Check public evidence\n" + expected_evidence)
+            or len(checkout_steps) != 1
+            or "          fetch-depth: 0" not in checkout_steps[0]
+            or "          persist-credentials: false" not in checkout_steps[0]
+            or re.search(r"(?m)^    (?:if|continue-on-error)\s*:", policy_block)
+            or '[[ "$POLICY_RESULT" == "success" ]]' not in blocks.get("ci-gate", "")):
+        violations.append("ci-cross-platform.yml: missing blocking exact-range public evidence check")
     violations.extend(_validate_coverage_diagnostic_steps(blocks.get("lint-and-coverage", "")))
     violations.extend(
         _validate_blocking_clippy_step(
