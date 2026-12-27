@@ -29,11 +29,25 @@ Inspect staged changes and the intended commit identity before committing (for e
 The checked-in hook checks each ref object supplied by Git, including intermediate commits, commit author/committer addresses, annotated tag metadata and recognizable private ref names, against the local tracking ref for origin/master. It does not scan unrelated dirty worktree changes; the earlier manual check still covers staged and unstaged content. Install in each owned checkout after confirming both the existing hooks directory and the configured hooks path are not in use. Do not overwrite a hook or a custom hook configuration.
 
 ```sh
-git config --local --get core.hooksPath
+git config --get core.hooksPath
+git rev-parse --git-path hooks/pre-push
+git ls-files --stage .githooks/pre-push
+# Only when the effective hooks path and existing hook are not in use:
 git config --local core.hooksPath .githooks
+git config --get core.hooksPath
 ```
 
-The first command returning no value is normal in an unconfigured checkout. Inspect the existing hooks before the second command; if another hook is configured, preserve it and integrate the scanner explicitly instead. Git must find Python 3.10 or newer. Fetch origin/master first; missing or incomplete ancestry blocks the push. A private denylist may be supplied with the local FLISTWALKER_PUBLIC_EVIDENCE_DENY_FILE environment variable (absolute path outside Git). The hook does not make a network request or upload that list. Git can bypass hooks with an explicit option; an older checkout might lack the versioned hook and new clones do not automatically activate it, so the CI gate and human/AI review remain necessary.
+The first command returning no value is normal in an unconfigured checkout; it checks the effective configuration, including inherited values. Inspect the path reported by the second command for an existing pre-push hook, and confirm the versioned hook is present with Git index mode 100755. If any custom hook or path is configured, preserve it and integrate the scanner explicitly instead. After activation the final command should report .githooks. These checks are per checkout, not global configuration changes. Keep the existing local configuration when the checkout cannot be safely changed. Git must find Python 3.10 or newer. Fetch origin/master first; missing or incomplete ancestry blocks the push. A private denylist may be supplied with the local FLISTWALKER_PUBLIC_EVIDENCE_DENY_FILE environment variable (absolute path outside Git). The hook does not make a network request or upload that list. Git can bypass hooks with an explicit option; an older checkout might lack the versioned hook and new clones do not automatically activate it, so the CI gate and human/AI review remain necessary.
+
+## Investigate a CI finding locally
+
+The hosted check reports a rule category and commit identity, not a matched path or value. Fetch the intended base and inspect the exact local commit range without CI path redaction:
+
+```sh
+python3 scripts/check_public_evidence.py --base origin/master --head HEAD --commits-only --check-commits
+```
+
+For a known PR event base, use the exact base commit rather than a moved tracking ref. Review the reported location privately, including the earlier commit if the final version is clean. Keep local diagnostic output out of GitHub and use only a sanitized result in the PR. A safe example or narrowly approved exception is preferable to bypassing the hook; an actual disclosure needs separate history and exposure assessment.
 
 ## Scope and false positives
 
