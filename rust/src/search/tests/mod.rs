@@ -466,6 +466,47 @@ fn cancellable_empty_query_checks_during_materialization_and_metadata_sort() {
 }
 
 #[test]
+fn all_match_text_sort_stops_building_keys_after_an_edit() {
+    #[derive(Default)]
+    struct Probe(AtomicBool);
+    impl EntryView for Probe {
+        fn path(&self) -> &Path {
+            self.0.store(true, Ordering::Relaxed);
+            Path::new("item.rs")
+        }
+        fn kind(&self) -> Option<crate::entry::EntryKind> {
+            None
+        }
+    }
+    for mode in [SearchSortMode::NameAsc, SearchSortMode::PathDesc] {
+        let entries = Arc::new(Vec::from_iter(
+            (0..=CANCELLATION_CHECK_INTERVAL).map(|_| Probe::default()),
+        ));
+        let outcome = rank_search_results_cancellable_with_cache(
+            &entries,
+            "",
+            Path::new("."),
+            1,
+            false,
+            true,
+            false,
+            SearchWork::Uncached,
+            mode,
+            SearchSortScope::AllMatches,
+            &|| entries[0].0.load(Ordering::Relaxed),
+            None,
+        );
+        assert_eq!(outcome, SearchRunOutcome::Canceled);
+        assert!(
+            !entries[CANCELLATION_CHECK_INTERVAL]
+                .0
+                .load(Ordering::Relaxed),
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
 fn all_matches_name_sort_can_surface_items_outside_score_limited_snapshot() {
     let entries = Arc::new(vec![
         Entry::new(
@@ -644,6 +685,63 @@ fn shared_all_match_path_sort_uses_the_complete_normalized_path() {
 }
 
 #[test]
+fn all_match_name_top_k_preserves_path_and_ordinal_ties() {
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xd800])
+    };
+    let entries = [
+        Entry::unknown("a/z.rs".into()),
+        Entry::unknown("b/A.rs".into()),
+        Entry::unknown("a/a.rs".into()),
+        Entry::unknown("b/A.rs".into()),
+        #[cfg(any(unix, windows))]
+        Entry::unknown(invalid.into()),
+    ];
+    let input = [3, 0, 2, 1, 2, 4]
+        .into_iter()
+        .take(entries.len() + 1)
+        .enumerate()
+        .map(|(ordinal, index)| SearchCandidateScore {
+            index,
+            score: ordinal as f64,
+            ordinal,
+        })
+        .collect::<Vec<_>>();
+    // The non-Unicode name has an empty name key. The duplicate at index
+    // 3 precedes index 1 because its source ordinal is smaller.
+    let mut ordered = [5, 2, 4, 0, 3, 1]
+        .into_iter()
+        .filter_map(|i| input.get(i).cloned())
+        .collect::<Vec<_>>();
+    for mode in [SearchSortMode::NameAsc, SearchSortMode::NameDesc] {
+        let expected = ordered
+            .iter()
+            .map(|s| IndexedScore {
+                index: s.index,
+                score: s.score,
+            })
+            .collect::<Vec<_>>();
+        for candidates in [&input, &ordered] {
+            for limit in 0..=ordered.len() + 1 {
+                assert_eq!(
+                    top_all_match_scores(&entries, candidates.clone(), limit, mode, &|| false)
+                        .unwrap(),
+                    expected[..limit.min(ordered.len())],
+                );
+            }
+        }
+        ordered.reverse();
+    }
+}
+
+#[test]
 fn all_match_path_top_k_matches_full_order_across_normalized_ties() {
     // Each numbered path appears with both separators. Use the number as the
     // reference key so the oracle is independent of the production path sorter.
@@ -681,7 +779,7 @@ fn all_match_path_top_k_matches_full_order_across_normalized_ties() {
         for input in [&candidates, &reference] {
             for limit in [0, 1, 3, 100, count - 1, count, count + 1] {
                 assert_eq!(
-                    top_path_sorted_scores(&entries, input.clone(), limit, mode),
+                    top_all_match_scores(&entries, input.clone(), limit, mode, &|| false).unwrap(),
                     expected[..limit.min(count)],
                     "mode={mode:?} limit={limit}"
                 );

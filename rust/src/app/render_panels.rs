@@ -1327,20 +1327,35 @@ fn build_result_row_job(
     );
     job.append(" ", 0.0, egui::TextFormat::default());
 
-    for (idx, ch) in display.chars().enumerate() {
-        let color = if FlistWalkerApp::is_highlighted_position(positions, idx) {
-            render_theme::highlight_text_color(dark_mode)
-        } else {
-            ui.visuals().text_color()
-        };
-        job.append(
-            &ch.to_string(),
-            0.0,
-            egui::TextFormat {
-                color,
-                ..Default::default()
-            },
-        );
+    let normal = ui.visuals().text_color();
+    let mut style = egui::TextFormat {
+        color: normal,
+        ..Default::default()
+    };
+    let mut start = 0;
+    if let Some(&last) = positions.last() {
+        let highlight = render_theme::highlight_text_color(dark_mode);
+        // Hits are character indices. Only split the UTF-8 text at color changes.
+        for (idx, (byte, _)) in display.char_indices().enumerate() {
+            let color = if FlistWalkerApp::is_highlighted_position(positions, idx) {
+                highlight
+            } else {
+                normal
+            };
+            if color != style.color {
+                if start < byte {
+                    job.append(&display[start..byte], 0.0, style.clone());
+                }
+                style.color = color;
+                start = byte;
+            }
+            if idx > usize::from(last) {
+                break;
+            }
+        }
+    }
+    if start < display.len() {
+        job.append(&display[start..], 0.0, style);
     }
     job
 }
@@ -1471,6 +1486,49 @@ mod preview_render_tests {
             );
             assert_eq!(text.pos.x, row.left() + FlistWalkerApp::RESULT_ROW_H_MARGIN);
         }
+    }
+
+    #[test]
+    fn result_row_preserves_unicode_highlight_ranges_and_markers() {
+        let long_path = format!("{}日📁", "a".repeat(u16::MAX as usize));
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let dark = ui.visuals().dark_mode;
+            let row = |text: &str, hits: &[u16]| {
+                build_result_row_job(ui, text, hits, true, true, Some(EntryKind::file()))
+            };
+            let prefix = row("", &[]);
+            assert_eq!(prefix.text, "▶ ◆ FILE ");
+            assert_eq!(
+                prefix.sections[0].format.color,
+                render_theme::current_row_marker_color(dark)
+            );
+            for (text, hits) in [
+                ("", &[0][..]),
+                ("日本語.txt", &[]),
+                ("日本📁e\u{301}.txt", &[0, 1, 3, 4, 8]),
+                ("a📁b", &[1, 9]),
+                (long_path.as_str(), &[0, u16::MAX]),
+            ] {
+                let mut expected = prefix.clone();
+                for (i, ch) in text.chars().enumerate() {
+                    let color = if hits.iter().any(|&hit| usize::from(hit) == i) {
+                        render_theme::highlight_text_color(dark)
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    expected.append(
+                        &ch.to_string(),
+                        0.0,
+                        egui::TextFormat {
+                            color,
+                            ..Default::default()
+                        },
+                    );
+                }
+                assert_eq!(row(text, hits), expected);
+            }
+        });
     }
 
     #[test]

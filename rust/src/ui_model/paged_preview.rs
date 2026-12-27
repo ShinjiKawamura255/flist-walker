@@ -338,8 +338,6 @@ impl PagedTextPreview {
                 }
             }
         }
-        file.seek(SeekFrom::Start(bom_len as u64))
-            .map_err(classify_io_error)?;
         let mut document = Self {
             header,
             body: String::new(),
@@ -360,7 +358,10 @@ impl PagedTextPreview {
                 .flatten()
                 .map(SyntaxHighlight::new),
         };
-        document.read_page(&mut file, max_lines, INITIAL_BYTE_LIMIT - bom_len, canceled)?;
+        // Decode the same bytes we sampled and hashed. Lookahead belongs to
+        // encoding detection only; the next page verifies it before continuing.
+        let mut body = &sample_window[bom_len..];
+        document.read_page(&mut body, max_lines, INITIAL_BYTE_LIMIT - bom_len, canceled)?;
         document.verify_identity(path, &file)?;
         document.update_syntax(canceled);
         Ok(document)
@@ -538,7 +539,7 @@ impl PagedTextPreview {
 
     fn read_page(
         &mut self,
-        file: &mut File,
+        reader: &mut impl Read,
         max_new_lines: usize,
         max_new_bytes: usize,
         canceled: &dyn Fn() -> bool,
@@ -561,7 +562,7 @@ impl PagedTextPreview {
                 };
                 break;
             }
-            let scalar = self.next_scalar(file, &mut page_read, max_new_bytes)?;
+            let scalar = self.next_scalar(reader, &mut page_read, max_new_bytes)?;
             let ch = match scalar {
                 NextScalar::Char(ch) => ch,
                 NextScalar::Eof => {
@@ -644,18 +645,18 @@ impl PagedTextPreview {
 
     fn next_scalar(
         &mut self,
-        file: &mut File,
+        reader: &mut impl Read,
         page_read: &mut usize,
         page_limit: usize,
     ) -> Result<NextScalar, PreviewPageError> {
-        let first = match self.ensure_raw(file, 1, page_read, page_limit)? {
+        let first = match self.ensure_raw(reader, 1, page_read, page_limit)? {
             RawAvailability::Available => self.cursor.pending_raw[self.cursor.pending_index],
             RawAvailability::Eof => return Ok(NextScalar::Eof),
             RawAvailability::PageBudget => return Ok(NextScalar::PageBudget),
             RawAvailability::TotalBudget => return Ok(NextScalar::TotalBudget),
         };
         let mut width = scalar_width(self.cursor.encoding, first)?;
-        match self.ensure_raw(file, width, page_read, page_limit)? {
+        match self.ensure_raw(reader, width, page_read, page_limit)? {
             RawAvailability::Available => {}
             RawAvailability::Eof => return Err(PreviewPageError::DecodeFailed),
             RawAvailability::PageBudget => return Ok(NextScalar::PageBudget),
@@ -677,7 +678,7 @@ impl PagedTextPreview {
             };
             if (0xD800..=0xDBFF).contains(&unit) {
                 width = 4;
-                match self.ensure_raw(file, width, page_read, page_limit)? {
+                match self.ensure_raw(reader, width, page_read, page_limit)? {
                     RawAvailability::Available => {}
                     RawAvailability::Eof => return Err(PreviewPageError::DecodeFailed),
                     RawAvailability::PageBudget => return Ok(NextScalar::PageBudget),
@@ -694,7 +695,7 @@ impl PagedTextPreview {
 
     fn ensure_raw(
         &mut self,
-        file: &mut File,
+        reader: &mut impl Read,
         needed: usize,
         page_read: &mut usize,
         page_limit: usize,
@@ -720,7 +721,7 @@ impl PagedTextPreview {
                 .min((self.cursor.identity.size - self.cursor.read_offset) as usize);
             let old_len = self.cursor.pending_raw.len();
             self.cursor.pending_raw.resize(old_len + amount, 0);
-            let read = file
+            let read = reader
                 .read(&mut self.cursor.pending_raw[old_len..])
                 .map_err(classify_io_error)?;
             self.cursor.pending_raw.truncate(old_len + read);
@@ -1507,6 +1508,33 @@ mod tests {
             PreviewPageError::Changed
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn tc_219_first_page_uses_the_same_bytes_as_encoding_detection() {
+        use std::cell::Cell;
+        use std::io::Write;
+
+        let original = "a".repeat(2 * READ_BLOCK);
+        let path = fixture("sample-reuse", original.as_bytes());
+        let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+        let checks = Cell::new(0);
+        let page = PagedTextPreview::initial(&path, &|| {
+            // While decoding the first block, replace the second block in place.
+            checks.set(checks.get() + 1);
+            if checks.get() == 100 {
+                let mut writer = File::options().write(true).open(&path).unwrap();
+                writer.seek(SeekFrom::Start(READ_BLOCK as u64)).unwrap();
+                writer.write_all(&[b'b'; READ_BLOCK]).unwrap();
+                writer.set_modified(stamp).unwrap();
+            }
+            false
+        })
+        .unwrap();
+        assert!(!page.unchanged(&path, &|| false));
+        fs::remove_file(path).unwrap();
+        assert_eq!(page.body().bytes().position(|byte| byte != b'a'), None);
+        assert_eq!(page.body().len(), original.len());
     }
 
     #[test]

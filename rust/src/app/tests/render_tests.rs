@@ -3571,6 +3571,50 @@ fn tc_151_filelist_progress_waits_for_source_without_spinning_or_losing_started(
 }
 
 #[test]
+fn tc_151_kind_io_wait_paces_repaints_without_delaying_ready_work() {
+    let (mut app, ctx, wake) = result_repaint_fixture("kind-io-wait");
+    let (tx, requests) = bounded_request_channel(1);
+    app.shell.worker_bus.kind.tx = tx;
+    let delays = |app: &mut FlistWalkerApp| {
+        [60., 120., 240.].map(|hz| {
+            ctx.run_ui(
+                egui::RawInput {
+                    predicted_dt: 1.0 / hz,
+                    ..Default::default()
+                },
+                |ui| app.schedule_frame_repaint(ui.ctx()),
+            )
+            .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        })
+    };
+    app.queue_kind_resolution(app.shell.runtime.root.join("first"));
+    app.pump_kind_resolution_requests();
+    let _held = requests.try_recv().unwrap();
+    let waiting = delays(&mut app);
+    app.shell.worker_bus.action.in_progress = true;
+    let concurrent = delays(&mut app);
+    app.shell.worker_bus.action.in_progress = false;
+    app.queue_kind_resolution(app.shell.runtime.root.join("second"));
+    app.queue_kind_resolution(app.shell.runtime.root.join("third"));
+    app.pump_kind_resolution_requests();
+    assert_eq!(app.shell.indexing.build.pending_kind_paths.len(), 1);
+    let full = delays(&mut app);
+    let _second = requests.try_recv().unwrap();
+    let ready = delays(&mut app);
+    eprintln!("60/120/240 Hz: waiting={waiting:?} full={full:?} ready={ready:?} concurrent={concurrent:?}");
+    assert_eq!(waiting, [Duration::from_millis(16); 3]);
+    assert_eq!(full, waiting);
+    assert_eq!(concurrent, ready);
+    assert!(ready[0].is_zero());
+    app.pump_kind_resolution_requests();
+    assert_eq!(delays(&mut app), waiting);
+    while wake.try_recv().is_ok() {}
+    ctx.request_repaint();
+    assert_eq!(wake.try_recv().unwrap(), egui::ViewportId::ROOT);
+}
+
+#[test]
 fn tc_151_walker_idle_wakes_for_each_refill_and_terminal_without_polling_at_frame_rate() {
     let (mut app, ctx, wake) = result_repaint_fixture("walker-idle-wake");
     let (tx, rx) = bounded_request_channel::<IndexRequest>(2);
