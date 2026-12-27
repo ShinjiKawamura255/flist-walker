@@ -11,7 +11,7 @@
   "log_sha256": "daa078d3de2a1074f054060cb47a1b1d70f4df6b33027765f108467321f494d9",
   "exit_note": "Actual subprocess returncode observed",
   "command": [
-    "/Users/shinji/.local/bin/python3",
+    "/Users/local-user/.local/bin/python3",
     "-m",
     "unittest",
     "discover",

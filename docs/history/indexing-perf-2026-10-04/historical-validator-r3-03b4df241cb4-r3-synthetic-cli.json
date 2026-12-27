@@ -1,6 +1,6 @@
 {
   "command": [
-    "/Users/shinji/.local/bin/python3",
+    "/Users/local-user/.local/bin/python3",
     "/private/tmp/flistwalker-indexing-perf-20261003/rust/target/indexing-perf-study/historical-validator-r3/collect_historical.py",
     "/private/tmp/flistwalker-indexing-perf-20261003/rust/target/indexing-perf-study/historical-validator-r3/r3-synthetic-mixed.events.log",
     "--sidecar",

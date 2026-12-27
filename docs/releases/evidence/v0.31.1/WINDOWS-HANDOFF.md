@@ -2,7 +2,7 @@
 
 ## Objective and ownership
 
-Windows native verification of Stop Indexing / Stop All Indexing availability. The release owner works on macOS and retains release/PR/tag/publication responsibility. Read [the release packet](../../v0.31.1.md), repository AGENTS.md, docs/AI_DEVELOPMENT.md, GUI-TESTPLAN.md and testplan/release-validation.md first. Report in the dedicated Windows verification chat; the release owner will collect the result with the connected app tools. The user registered LOSGATOS / D:/work/flistwalker and authorized this chat during preparation.
+Windows native verification of Stop Indexing / Stop All Indexing availability. The release owner works on macOS and retains release/PR/tag/publication responsibility. Read [the release packet](../../v0.31.1.md), repository AGENTS.md, docs/AI_DEVELOPMENT.md, GUI-TESTPLAN.md and testplan/release-validation.md first. Report in the dedicated Windows verification chat; the release owner will collect the result with the connected app tools. The user registered windows-lab / D:/work/flistwalker and authorized this chat during preparation.
 
 Product baseline is `93890b5521abcbfa98fbf192f42974b488ec25f1` (PR210). **It is not the version-bumped candidate.** Obtain the exact preparation PR/head SHA from the owner; preparation branch is `codex/release-v0-31-1`. Version must be 0.31.1. Never test an existing Windows v0.31.0 binary or a binary from another checkout.
 

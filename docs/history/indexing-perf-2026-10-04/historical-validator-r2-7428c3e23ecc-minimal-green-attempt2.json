@@ -1,7 +1,7 @@
 {
   "exit_code": 0,
   "command": [
-    "/Users/shinji/.local/bin/python3",
+    "/Users/local-user/.local/bin/python3",
     "-m",
     "unittest",
     "discover",

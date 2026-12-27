@@ -102,11 +102,11 @@
     "timestamp": "2026-10-28T11:39:55Z",
     "author": {
       "name": "ShinjiKawamura",
-      "email": "southerncross456@gmail.com"
+      "email": "redacted@example.invalid"
     },
     "committer": {
       "name": "ShinjiKawamura",
-      "email": "southerncross456@gmail.com"
+      "email": "redacted@example.invalid"
     }
   },
   "repository": {

@@ -1,5 +1,7 @@
 # Release Records Index
 
+Release evidence may have redacted public projections. See [Public Evidence Hygiene](../PUBLIC_EVIDENCE.md) before treating retained copies as original bytes.
+
 This directory contains records and evidence from specific release or candidate runs. It does not define the release procedure.
 
 GitHub Releases is authoritative for published releases. At this repository revision, the latest published release is [v0.40.0 (2026-12-27 UTC)](https://github.com/ShinjiKawamura255/flist-walker/releases/tag/v0.40.0).

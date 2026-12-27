@@ -69,6 +69,7 @@ Prefer eligible local results as the primary technical evidence for locally repr
 
 - `docs/CURRENT_STATUS.md` does not claim that the current HEAD passed a historical run.
 - Do not cite ignored `rust/target/`, `dist/`, temporary, or `.local.*` files as durable evidence.
+- Follow [public evidence hygiene](PUBLIC_EVIDENCE.md) before any Git or GitHub upload. Do not copy entire raw run JSON, arbitrary environment dumps, or original archives just to prove a result.
 - Store sanitized release evidence under `docs/releases/evidence/<version>/`; use the PR body or an exact Actions run URL for ordinary change evidence.
 - Verify recorded commit SHAs resolve. Prefer PR, tag, and run identities across rebase boundaries.
 - Include `PASS`, `FAIL`, or `NOT RUN` with the reason and approval/environment condition needed to run a missing check.

@@ -1,7 +1,7 @@
 {
   "scope": "Original current collector on genuine retained FAILED current runner log; no synthetic events/trailer, no new Rust measurement",
   "command": [
-    "/Users/shinji/.local/bin/python3",
+    "/Users/local-user/.local/bin/python3",
     "rust/target/indexing-perf-study/summarize_extensions.py",
     "rust/target/indexing-perf-study/warm-final-extra-full.log",
     "--rows",

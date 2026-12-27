@@ -1,5 +1,5 @@
 # v0.30.0 Preparation Local Validation
-Date: 2026-10-01 UTC. Environment: Tsukuyomi macOS arm64, Rust 1.97.1.
+Date: 2026-10-01 UTC. Environment: macos-lab macOS arm64, Rust 1.97.1.
 Source: completed GUI fix `2138076` plus the staged v0.30.0 preparation changes. Final source snapshot identity is recorded in the independent review and preparation PR. Only Cargo root version/lock metadata changed after the imported Rust implementation; no production Rust logic was subsequently edited.
 
 ## Results

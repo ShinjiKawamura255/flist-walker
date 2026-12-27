@@ -64,6 +64,7 @@ Use [SDD and validation](#sdd-and-validation) for product contracts and [operati
 | CI, machine PR, canary, and pin update operation | [CI_OPERATIONS.md](CI_OPERATIONS.md) |
 | Support and issue-report guidance | [SUPPORT.md](SUPPORT.md) |
 | Active-task boundary and task routing | [TASKS.md](TASKS.md) |
+| Public verification evidence and privacy | [PUBLIC_EVIDENCE.md](PUBLIC_EVIDENCE.md) |
 | Completed maintenance history | [history/INDEX.md](history/INDEX.md) |
 | Release records, rejected candidates, and evidence | [releases/INDEX.md](releases/INDEX.md) |
 | Sanitized native GUI residual results | [gui-test-results/2026-08-20-native-residuals.md](gui-test-results/2026-08-20-native-residuals.md) |

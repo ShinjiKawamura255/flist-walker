@@ -8,7 +8,7 @@
     "cpu": {
       "label": "control-cpu",
       "argv": [
-        "/Users/shinji/work/flist-walker/rust/target/debug/deps/flist_walker-9dc4375f621eeb3c",
+        "/Users/local-user/work/flist-walker/rust/target/debug/deps/flist_walker-9dc4375f621eeb3c",
         "--exact",
         "app::tests::tab_background_responses::tc_207_background_finished_walker_kind_queue_settles_incrementally",
         "--nocapture",
@@ -86,7 +86,7 @@
     "sleep": {
       "label": "control-sleep",
       "argv": [
-        "/Users/shinji/work/flist-walker/rust/target/debug/deps/flist_walker-9dc4375f621eeb3c",
+        "/Users/local-user/work/flist-walker/rust/target/debug/deps/flist_walker-9dc4375f621eeb3c",
         "--exact",
         "app::tests::tab_background_responses::tc_207_background_finished_walker_kind_queue_settles_incrementally",
         "--nocapture",
@@ -164,7 +164,7 @@
     "stop": {
       "label": "control-stop",
       "argv": [
-        "/Users/shinji/work/flist-walker/rust/target/debug/deps/flist_walker-9dc4375f621eeb3c",
+        "/Users/local-user/work/flist-walker/rust/target/debug/deps/flist_walker-9dc4375f621eeb3c",
         "--exact",
         "app::tests::tab_background_responses::tc_207_background_finished_walker_kind_queue_settles_incrementally",
         "--nocapture",
