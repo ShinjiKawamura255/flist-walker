@@ -49,8 +49,7 @@ fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
             // With eight threads aa-a and baaa straddle a chunk boundary.
             rows.resize(20 * 1024 - 1, Entry::file(root.join("miss")));
         }
-        // The last row of the prefix leaves a word-break bonus in Skim's
-        // compressed score matrix. The first row of the tail can observe it.
+        // A word break in the last prefix row must not influence the tail.
         rows.push(Entry::file(root.join("aa-a")));
         let entries = Arc::new(rows);
         let mut page = FileListScorePage::default();
@@ -89,30 +88,21 @@ fn tc_155_filelist_completion_matches_one_pass_across_repeated_letters() {
             assert_eq!(cached.total_match_count, one_pass.total_match_count);
             assert_eq!(cached.results, one_pass.results);
         }
-        let width = config::search_parallel_chunk_size(entries.len());
-        let unchanged_chunks = config::search_threads() > 1
-            && prefix.through >= config::search_parallel_threshold()
-            && config::search_parallel_chunk_size(prefix.through) == width;
-        let reusable = if unchanged_chunks {
-            prefix.through / width * width
-        } else {
-            0
-        };
         assert_eq!(
             completed.evaluated_candidate_count,
-            entries.len() - reusable
+            entries.len() - prefix.through
         );
         assert_eq!(completed.total_match_count, warm_bitmap.unwrap_or(cap + 2));
     }
 }
 
 #[test]
-fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
+fn tc_155_filelist_resume_scores_only_appended_rows_across_chunk_boundaries() {
     // Use a child so the fixed pool and its threshold cannot race other tests.
     const CHILD: &str = "FLISTWALKER_TEST_RANK_BOUNDARY";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("tc_155_filelist_resume_replays_only_the_crossing_chunk")
+            .arg("tc_155_filelist_resume_scores_only_appended_rows_across_chunk_boundaries")
             .env(CHILD, "1")
             .env("FLISTWALKER_SEARCH_THREADS", "8")
             .env("FLISTWALKER_SEARCH_PARALLEL_THRESHOLD", "25000")
@@ -127,8 +117,9 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
     }
     let root = Path::new("root");
     let row = |name: &str| Entry::file(root.join(name));
-    let check_query = |query: &str, rows: Vec<Entry>, extra: Vec<Entry>, count, evaluated| {
+    let check_query = |query: &str, rows: Vec<Entry>, extra: Vec<Entry>, count| {
         let through = rows.len();
+        let added = extra.len();
         let entries = Arc::new(rows);
         let mut cache = SearchPrefixCache::default();
         let mut page = FileListScorePage::default();
@@ -148,7 +139,7 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
         let all = Arc::new(rows);
         // Cancellation during a parallel resume must leave the same
         // prefix usable for a retry, without publishing a partial result.
-        if through == 33_791 {
+        if added >= config::search_parallel_threshold() {
             let calls = AtomicUsize::new(0);
             let canceled = rank_search_results_cancellable_with_cache(
                 &all,
@@ -161,7 +152,10 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
                 SearchWork::Resume(&mut cache, prefix),
                 SearchSortMode::Score,
                 SearchSortScope::ShownResults,
-                &|| calls.fetch_add(1, Ordering::Relaxed) >= 2,
+                &|| {
+                    rayon::current_thread_index().is_some()
+                        && calls.fetch_add(1, Ordering::Relaxed) >= 1
+                },
                 None,
             );
             assert_eq!(canceled, SearchRunOutcome::Canceled);
@@ -172,19 +166,25 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
         assert_eq!(completed.total_match_count, count);
         assert_eq!(completed.total_match_count, expected.total_match_count);
         assert_eq!(
-            completed.evaluated_candidate_count, evaluated,
+            completed.evaluated_candidate_count, added,
             "through={through}"
         );
         completed
     };
-    // These keys have identical word boundaries but different matches.
-    // Across the width change, all 64 rows in the partial chunk are needed:
-    // the penultimate row leaves a bonus untouched by the last one.
+    // The tail itself must reach the parallel threshold to exercise cancellation
+    // on a pool worker. The same prefix must still complete on retry.
+    let mut parallel = vec![row("a-a-a"); 25_000];
+    parallel[24_999] = row("aaa");
+    let retried = check_query("aaa", vec![row("a-a-a"); 33_791], parallel, 58_791);
+    assert_eq!(retried.results[0].0, root.join("aaa"));
+
+    // Keep the fixed-column case where an earlier row used to influence
+    // a different tail even after a change in chunk width.
     let mut fixed = vec![row("11-1000"); 65_536];
     fixed[65_534] = row("00-0111");
     let mut extra = vec![row("miss"); 2048];
     extra[0] = row("1000111");
-    let completed = check_query("000", fixed, extra, 65_537, 2048 + 64);
+    let completed = check_query("000", fixed, extra, 65_537);
     // The tail ties the earlier rows when scored in isolation, so it loses the cutoff.
     let query = compile_query("000", false, true).unwrap();
     let single_score = |name: &str| {
@@ -200,13 +200,9 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
     assert!(single_score("00-0111") < score);
     assert_eq!(completed.results, vec![(root.join("11-1000"), score); 4]);
 
-    let check = |rows, extra, count, evaluated| check_query("aaa", rows, extra, count, evaluated);
-    for (through, expected) in [
-        (32_768, 2048),   // aligned, but the tail alone would be serial
-        (32_769, 2049),   // one preceding row primes the matcher
-        (33_791, 3071),   // all but one row in the crossing chunk
-        (65_536, 67_584), // width changes from 1024 to 1056
-    ] {
+    let check = |rows, extra, count| check_query("aaa", rows, extra, count);
+    // Aligned, just before/after a boundary, and a change of chunk width.
+    for through in [32_768, 32_769, 33_791, 65_536] {
         let mut rows = vec![row("a-a-a"); through];
         rows[0] = row("caaa");
         rows[through - 1] = row("aa-a");
@@ -217,10 +213,9 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
         let boundary = ((through + 1) / width + 1) * width - through;
         extra[boundary - 1] = row("aa-a");
         extra[boundary] = row("baaa");
-        check(rows, extra, through + 2048, expected);
+        check(rows, extra, through + 2048);
     }
-    // A uniform prefix may cross widths. One different chunk, even if it
-    // looks uniform locally, invalidates that proof for the whole prefix.
+    // Uniform and mixed chunks both keep their scores when the width changes.
     for mixed in [false, true] {
         let mut rows = (0..65_536)
             .map(|i| row(&format!("dir/{i:05}-aaa")))
@@ -231,35 +226,29 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
         }
         let mut extra = vec![row("a-a-a"); 2048];
         extra[0] = row("baaa");
-        check(rows, extra, 67_584, if mixed { 67_584 } else { 2049 });
+        check(rows, extra, 67_584);
     }
 
-    // Keys can differ without any candidate containing adjacent "aa".
-    // The prefix scores are independent but the tail still needs history.
+    // Cover separated repeats, a final miss, and a single matching tail row.
     let separated = (0..65_536).map(|i| row(&format!("a-{i}-a-a"))).collect();
     let mut extra = vec![row("miss"); 2048];
     extra[0] = row("baaa");
-    check(separated, extra, 65_537, 2048 + 64);
+    check(separated, extra, 65_537);
 
-    // Misses do not touch Skim. The last matching row may be anywhere
-    // in the partial chunk, so the 64 prior positions must still be visited.
     let mut sparse = vec![row("aa-a"); 65_536];
     sparse[65_535] = row("miss");
     let mut extra = vec![row("miss"); 2048];
     extra[0] = row("baaa");
-    check(sparse, extra, 65_536, 2048 + 64);
+    check(sparse, extra, 65_536);
 
-    // Omitting the last aa-a changes the score of baaa. Cover both a
-    // serial run and a change of width with an otherwise nonmatching tail.
     for through in [20_001, 65_536] {
         let mut extra = vec![row("miss"); 2048];
         extra[0] = row("baaa");
-        check(vec![row("aa-a"); through], extra, through + 1, 2049);
+        check(vec![row("aa-a"); through], extra, through + 1);
     }
 
-    // Extending a cached prefix must reset at the original boundary but
-    // carry across misses inside a run. Only the composed ガガガ needs
-    // the boundary in the first case; the raw input would allow a split.
+    // Prefix filtering removes misses and changes chunk boundaries. Include
+    // a decomposed kana prefix that normalizes to a repeated character.
     for (prefix, query, bonus, fresh, carried) in [
         (
             "カ\u{3099}",
@@ -292,28 +281,21 @@ fn tc_155_filelist_resume_replays_only_the_crossing_chunk() {
 #[test]
 fn tc_155_filelist_dense_merge_avoids_allocating_the_combined_scores() {
     let root = Path::new("root");
-    let width = 16_384;
     let limit = 1_024;
     let compiled = compile_query("aaa", false, true).unwrap();
     let ctx = SearchContext {
         root: Some(root),
         prefer_relative: true,
     };
-    for count in [SearchPrefixCache::MAX_MATCHED_INDICES, 2 * width] {
+    for count in [SearchPrefixCache::MAX_MATCHED_INDICES, 32_768] {
         let mut rows = vec![Entry::file(root.join("a-a-a")); count];
         // The right chunk wins, then the left chunk wins all remaining ties.
         rows[count - 1] = Entry::file(root.join("aaa"));
-        let layout = super::super::filelist::Layout {
-            width: Some(width),
-            leading: 0,
-            skip: 0,
-            runs: Default::default(),
-        };
-        let matches = execute::collect_filelist_runs(
+        let matches = execute::collect_entries_parallel(
             &rows,
             &compiled,
             ctx,
-            &layout,
+            None,
             Some(limit),
             &never_cancel,
         )
@@ -364,6 +346,8 @@ fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
         page.prefix
     };
     let score = SearchSortMode::Score;
+    assert!(capture("txt", false, 0, score).is_none());
+    assert!(capture("txt", false, 1, score).is_some());
     assert!(capture("txt", false, 1024, score).is_some());
     assert!(capture("txt", false, 1025, score).is_none());
     assert!(capture("txt", false, 17, SearchSortMode::NameAsc).is_none());
@@ -374,6 +358,40 @@ fn tc_155_filelist_continuation_keeps_only_dense_plain_score_pages() {
     assert_eq!(prefix.through, cap + 1);
     assert_eq!(prefix.total, cap + 1);
     assert_eq!(prefix.best.len(), 17);
+
+    // At the cap an extension can reuse the full membership, not just the page.
+    let capped = Arc::new(entries[..cap].to_vec());
+    let mut cache = SearchPrefixCache::default();
+    let mut page = FileListScorePage::default();
+    let complete = repeated_query(
+        &capped,
+        SearchWork::Capture(&mut cache, &mut page),
+        17,
+        "txt",
+    );
+    assert_eq!(complete.total_match_count, cap);
+    assert!(page.prefix.is_none());
+    assert_eq!(
+        cache
+            .lookup_candidates(&capped, root, true, true, "txtX")
+            .unwrap()
+            .len(),
+        cap
+    );
+    // A shorter snapshot or changed limit must fall back to a full search.
+    for (snapshot, limit) in [(&capped, 17), (&entries, 1)] {
+        let retry = repeated_query(
+            snapshot,
+            SearchWork::Resume(&mut cache, &prefix),
+            limit,
+            "txt",
+        );
+        assert_eq!(
+            retry,
+            repeated_query(snapshot, SearchWork::Uncached, limit, "txt")
+        );
+    }
+
     let mut rows = Arc::try_unwrap(entries).unwrap();
     rows.push(Entry::file(root.join("txt")));
     rows.push(Entry::file(root.join("old.txt")));

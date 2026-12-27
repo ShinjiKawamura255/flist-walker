@@ -1,4 +1,4 @@
-use super::score_run::{ScoreMatcher, ScoreRun, SkimRuns};
+use super::score_run::{ScoreMatcher, ScoreRun};
 use super::{
     include_alternatives, parse_include_alternative, parse_terms, split_anchor,
     token_uses_regex_syntax, QueryField, QueryTerm,
@@ -717,21 +717,10 @@ impl CompiledQuery {
     }
 
     pub(crate) fn ranker(&self) -> Ranker<'_> {
-        self.ranker_with_runs(None)
-    }
-
-    pub(crate) fn can_split_skim_run(&self) -> bool {
-        super::score_run::can_split_skim_run(&self.score_query)
-    }
-
-    pub(crate) fn ranker_with_runs<'a>(&'a self, runs: Option<&'a SkimRuns>) -> Ranker<'a> {
         Ranker {
             query: self,
             matcher: ScoreMatcher::new(&self.score_query),
-            run: match runs {
-                Some(prefix) => ScoreRun::for_prefix(&self.score_query, prefix),
-                None => ScoreRun::new(&self.score_query),
-            },
+            run: ScoreRun::new(&self.score_query),
             hit_run: 0,
         }
     }
@@ -799,7 +788,7 @@ impl CompiledQuery {
 pub(crate) struct Ranker<'q> {
     query: &'q CompiledQuery,
     matcher: ScoreMatcher,
-    run: Option<ScoreRun<'q>>,
+    run: Option<ScoreRun>,
     hit_run: u8,
 }
 
@@ -1660,9 +1649,8 @@ fn tc_155_filelist_score_run_pair_keeps_matches_and_misses_in_order() {
             },
         )
         .unwrap();
-        let runs = SkimRuns::default();
-        let mut rankers = [compiled.ranker(), compiled.ranker_with_runs(Some(&runs))];
-        let mut calls = [0; 2];
+        let mut ranker = compiled.ranker();
+        let mut calls = 0;
         let expected = |path: &Path| {
             let candidate = compiled.prepare_candidate_with_kind(path, None, false, Some(false));
             compiled
@@ -1680,32 +1668,24 @@ fn tc_155_filelist_score_run_pair_keeps_matches_and_misses_in_order() {
                 (_, true) => "000.txt".to_owned(),
                 (_, false) => "x0-0-t".to_owned(),
             };
-            let expected = expected(Path::new(&path));
-            for (ranker, count) in rankers.iter_mut().zip(&mut calls) {
-                let before = SKIM_CALLS.get();
-                let score = ranker.rank_path(
-                    Path::new(&path),
-                    None,
-                    false,
-                    Some(false),
-                    || unreachable!(),
-                );
-                *count += SKIM_CALLS.get() - before;
-                assert_eq!(score, expected, "{query} {path}");
-            }
+            let before = SKIM_CALLS.get();
+            let score = ranker.rank_path(
+                Path::new(&path),
+                None,
+                false,
+                Some(false),
+                || unreachable!(),
+            );
+            calls += SKIM_CALLS.get() - before;
+            assert_eq!(score, expected(Path::new(&path)), "{query} {path}");
         }
-        assert!(!runs.uniform());
-        assert_eq!(runs.independent(), query == "00t");
-        assert_eq!(calls, [2, 2], "{query}");
+        assert_eq!(calls, 2, "{query}");
         if query == "00t" {
             let path = Path::new("b00Tt");
-            for ranker in &mut rankers {
-                assert_eq!(
-                    ranker.rank_path(path, None, false, Some(false), || unreachable!()),
-                    expected(path)
-                );
-            }
-            assert!(!runs.independent());
+            assert_eq!(
+                ranker.rank_path(path, None, false, Some(false), || unreachable!()),
+                expected(path)
+            );
         }
     }
 }

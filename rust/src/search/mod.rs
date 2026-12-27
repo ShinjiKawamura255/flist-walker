@@ -272,15 +272,14 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
         SearchWork::Uncached | SearchWork::Background => (None, None, None),
     };
     let resuming = prefix.is_some();
-    let resumable = (page.is_some() || resuming)
-        && filelist::Scoring::supports(query, use_regex, sort_mode, limit);
-    let scoring = if resumable {
-        filelist::Scoring::new(query, entries.len(), limit, prefix)
-    } else {
-        filelist::Scoring::default()
-    };
-    // Even a correct membership bitmap can shift matcher boundaries.
-    let cached_candidates = if use_regex || resuming || scoring.layout.is_some() {
+    let resumable =
+        (page.is_some() || resuming) && RankedPrefix::supports(query, use_regex, sort_mode, limit);
+    let prefix =
+        prefix.filter(|p| resumable && p.best.len() == limit && p.through <= entries.len());
+    let remaining = &entries[prefix.map_or(0, |p| p.through)..];
+    // Cached indices address the full snapshot. A resume scores the appended
+    // slice directly, or the full snapshot if the saved page no longer fits.
+    let cached_candidates = if use_regex || resuming {
         None
     } else {
         prefix_cache.as_deref_mut().and_then(|cache| {
@@ -294,9 +293,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     } else {
         cached_candidates
             .as_ref()
-            .map_or(scoring.evaluated(entries.len()), |candidates| {
-                candidates.len()
-            })
+            .map_or(remaining.len(), |candidates| candidates.len())
     };
     let (mut scored_matches, extension_matches_empty) = if query.is_empty() {
         let mut scored = Vec::with_capacity(entries.len());
@@ -314,7 +311,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     } else {
         match try_collect_entry_matches_cancellable(
             query,
-            &entries[scoring.start()..],
+            remaining,
             SearchCollectOptions {
                 use_regex,
                 ignore_case,
@@ -324,7 +321,6 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
                 mode: SearchExecutionMode::Auto,
             },
             background,
-            scoring.layout.as_ref(),
             (!sort_scope.sorts_all_matches_before_limit(sort_mode)).then_some(limit),
             cancellation,
         ) {
@@ -338,7 +334,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
     if cancellation() {
         return SearchRunOutcome::Canceled;
     }
-    if let Some(prefix) = scoring.prefix {
+    if let Some(prefix) = prefix {
         prefix.merge(&mut scored_matches);
     }
     let total_match_count = scored_matches.total();
@@ -405,7 +401,7 @@ pub(crate) fn rank_search_results_cancellable_with_cache(
                 .filter_map(|score| entries.get(score.index).map(EntryView::kind)),
         );
         if resumable {
-            page.prefix = scoring.capture(entries.len(), total_match_count, ranked);
+            page.prefix = RankedPrefix::capture(entries.len(), total_match_count, ranked);
         }
     }
     if cancellation() {
@@ -626,7 +622,6 @@ fn try_collect_entry_matches_cancellable(
     entries: &[impl EntryView + Sync],
     options: SearchCollectOptions<'_>,
     background: bool,
-    layout: Option<&filelist::Layout>,
     score_limit: Option<usize>,
     cancellation: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<(SearchScoredMatches, bool)>, String> {
@@ -636,55 +631,33 @@ fn try_collect_entry_matches_cancellable(
         root: options.root,
         prefer_relative: options.prefer_relative,
     };
-    let scores = if let Some(layout) = layout {
-        debug_assert!(options.candidate_indices.is_none() && !background && !options.use_regex);
-        execute::collect_filelist_runs(entries, &compiled, ctx, layout, score_limit, cancellation)
-    } else if let Some(indices) = options.candidate_indices.filter(|_| {
-        !compiled.can_split_skim_run()
-            && resolve_execution_mode(options.mode, entries.len()) == SearchExecutionMode::Parallel
-    }) {
-        // Preserve the full scan's matcher boundaries even when the reduced
-        // set is small enough to score on the calling worker.
-        let parallel =
-            resolve_execution_mode(options.mode, indices.len()) == SearchExecutionMode::Parallel;
-        execute::collect_cached_runs(
+    let candidate_count = options
+        .candidate_indices
+        .map_or(entries.len(), |items| items.len());
+    let scores = match resolve_execution_mode(options.mode, candidate_count) {
+        SearchExecutionMode::Parallel
+            if background && entries.len() > execute::BACKGROUND_BATCH =>
+        {
+            debug_assert!(options.candidate_indices.is_none());
+            execute::collect_background(entries, &compiled, ctx, score_limit, cancellation)
+        }
+        SearchExecutionMode::Parallel => collect_entries_parallel(
             entries,
             &compiled,
             ctx,
-            indices,
-            parallel,
+            options.candidate_indices,
             score_limit,
             cancellation,
-        )
-    } else {
-        let candidate_count = options
-            .candidate_indices
-            .map_or(entries.len(), |items| items.len());
-        match resolve_execution_mode(options.mode, candidate_count) {
-            SearchExecutionMode::Parallel
-                if background && entries.len() > execute::BACKGROUND_BATCH =>
-            {
-                debug_assert!(options.candidate_indices.is_none());
-                execute::collect_background(entries, &compiled, ctx, score_limit, cancellation)
-            }
-            SearchExecutionMode::Parallel => collect_entries_parallel(
-                entries,
-                &compiled,
-                ctx,
-                options.candidate_indices,
-                score_limit,
-                cancellation,
-            ),
-            SearchExecutionMode::Sequential => collect_entries_sequential(
-                entries,
-                &compiled,
-                ctx,
-                options.candidate_indices,
-                score_limit,
-                cancellation,
-            ),
-            SearchExecutionMode::Auto => unreachable!(),
-        }
+        ),
+        SearchExecutionMode::Sequential => collect_entries_sequential(
+            entries,
+            &compiled,
+            ctx,
+            options.candidate_indices,
+            score_limit,
+            cancellation,
+        ),
+        SearchExecutionMode::Auto => unreachable!(),
     };
     Ok(scores.map(|scores| {
         (

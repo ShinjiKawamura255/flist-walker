@@ -343,7 +343,6 @@ fn tc_155_warm_prefix_ties_keep_original_order_across_limit() {
             },
             false,
             None,
-            None,
             &never_cancel,
         )
         .unwrap()
@@ -1911,7 +1910,6 @@ fn tc_155_dense_score_merge_bounds_retention_and_preserves_index_ties() {
                 mode,
             },
             false,
-            None,
             Some(17),
             &never_cancel,
         )
