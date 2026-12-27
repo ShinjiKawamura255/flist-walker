@@ -9,7 +9,7 @@ const MAX_INPUT: usize = 128;
 const MISS_LIMIT: u8 = 32;
 const RETRY_PERIOD: u8 = 4 * MISS_LIMIT;
 
-/// Can an earlier candidate affect a score in a reused Skim matcher?
+/// Which patterns can inherit a bonus even on short candidates?
 ///
 /// Skim 0.3.7 clears row 0 of its two-row matrix between calls. An old
 /// bonus in row 1 can affect pattern character 3, 5, ... only if the
@@ -35,8 +35,8 @@ fn shape(byte: u8) -> u8 {
     }
 }
 
-// Single-candidate evaluation uses a fresh Skim. During a scan only
-// patterns sensitive to stale bonuses need an isolated scoring buffer.
+// Single-candidate evaluation uses a fresh Skim. During a scan, patterns
+// sensitive to stale bonuses use an isolated scoring buffer.
 #[derive(Default)]
 pub(super) struct ScoreMatcher {
     matcher: SkimMatcherV2,
@@ -54,9 +54,20 @@ impl ScoreMatcher {
     pub(super) fn fuzzy_match(&mut self, text: &str, pattern: &str) -> Option<i64> {
         match &mut self.isolated {
             Some(buffer) => buffer.score(text, pattern),
+            // On row 3 or later a real gap after k >= 2 hits in n characters
+            // scores at least -1 + (14 - 3) * k - n. Up to i16::MAX this
+            // beats Skim's unreachable score plus any bonus (i16::MIN + 16).
+            // Beyond that, even a miss can carry a bonus. Bytes bound n.
+            None if text.len() > i16::MAX as usize => score_long_text(text, pattern),
             None => self.matcher.fuzzy_match(text, pattern),
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn score_long_text(text: &str, pattern: &str) -> Option<i64> {
+    SkimMatcherV2::default().fuzzy_match(text, pattern)
 }
 
 fn cacheable(text: &str) -> bool {
@@ -183,6 +194,24 @@ mod tests {
         for query in ["a", "aa", "foo", "keep", "txt", "azbb", "東京", "日本語"] {
             assert!(!needs_isolated_scores(query), "{query}");
         }
+    }
+
+    #[test]
+    fn tc_155_skim_reuse_limits_long_gaps_even_without_repeated_pairs() {
+        let mut matcher = ScoreMatcher::new("aba");
+        // Cross both the conservative byte limit and the point where
+        // this pair of inputs exposes Skim 0.3.7's finite sentinel.
+        for len in [32_767, 32_768, 32_812, 32_813] {
+            let prefix = format!("ab{}", "x".repeat(len - 4));
+            for text in [format!("{prefix}/a"), format!("{prefix}aa")] {
+                let expected = SkimMatcherV2::default().fuzzy_match(&text, "aba");
+                assert_eq!(matcher.fuzzy_match(&text, "aba"), expected, "{len} bytes");
+            }
+        }
+        assert_eq!(
+            matcher.fuzzy_match("aba", "aba"),
+            SkimMatcherV2::default().fuzzy_match("aba", "aba")
+        );
     }
 
     #[test]
