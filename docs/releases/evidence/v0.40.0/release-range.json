@@ -1,0 +1,477 @@
+{
+  "previous": "2d4b035700e8d95b77bf7542c3fc2eae724879a6",
+  "source": "082b132dfc1b8d950fa929842e51e91fe2dab8f5",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/v0.39.0...v0.40.0",
+  "commits": [
+    {
+      "sha": "b4c2578899af0c1a423ba29e3d39dd82113f6e32",
+      "subject": "Record v0.39.0 publication, indexing retests and verified downloads",
+      "classification": "Internal publication evidence for v0.39.0"
+    },
+    {
+      "sha": "17af12060ba21937956faddee57b4f5f01721490",
+      "subject": "Prepare FileList index hints and filtered entries on the index worker",
+      "classification": "Index preparation and filtering"
+    },
+    {
+      "sha": "9b0b1b75eb8dc6c87211c7c8ce85e4bccdeb90cb",
+      "subject": "Prepare the session writer before the first GUI autosave and idle until needed",
+      "classification": "Session writer startup"
+    },
+    {
+      "sha": "ead4b316a06541a679e72294bb476e7617676357",
+      "subject": "Pace FileList progress and batch verified cache paths for GUI ingestion",
+      "classification": "FileList progress and repaint scheduling"
+    },
+    {
+      "sha": "be051331f1ade05d3491aef85c2852a899b95a64",
+      "subject": "Reuse relative paths and filter FileList rows before copying candidates",
+      "classification": "Index preparation and filtering"
+    },
+    {
+      "sha": "be7ebd2d12e27a73515ca7a1fd7feec7ea2e6955",
+      "subject": "Batch compact cache frames when the GUI mailbox is under pressure",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "d9f29cafbebfd939ff48a46e21a86b1b214271d6",
+      "subject": "Avoid late GUI reallocations for dense FileList candidates",
+      "classification": "Index buffers and path reuse"
+    },
+    {
+      "sha": "857a762096a903060717e6b848df146fa988301b",
+      "subject": "Skip redundant UTF-16 conversions for Windows index batches",
+      "classification": "Index buffers and path reuse"
+    },
+    {
+      "sha": "1538c71004beedb2f2b9522d0e8874ed5804224e",
+      "subject": "Pack short cache rows across GUI drains after mailbox saturation",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "26e8acb03382ab706f1b234b3711585fba686df2",
+      "subject": "Skip per-row component walks for exact Ignore List roots",
+      "classification": "Ignore List evaluation"
+    },
+    {
+      "sha": "b832f6c3e15d26365ae0f89294cd4b962a3c66c9",
+      "subject": "Read larger Windows index pipe blocks with bounded decoding",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "ec4dfa345ce8c0b9bd2214074ba38457001f8cc7",
+      "subject": "Spread dense FileList hint growth and batch short hinted cache rows",
+      "classification": "Kind hints and cache lookup"
+    },
+    {
+      "sha": "94818cedbb0b409d0a1fd7fc68f5aa9b7bbc0a29",
+      "subject": "Keep prepared FileList batches queued while search holds the index",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "f47942e1dfbd0485749ac273de33c958cbc65dee",
+      "subject": "Keep prepared FileList results across partial frame budgets",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "1cce6dddad7b61bd8d9100dfc6c1ceb907aa2488",
+      "subject": "Pace borrowed FileList progress and wake once on terminal publication",
+      "classification": "FileList progress and repaint scheduling"
+    },
+    {
+      "sha": "e9a5568e3fb718dc15181dc1af56d94193bbedf3",
+      "subject": "Update the FileList count without rebuilding unchanged visible rows",
+      "classification": "FileList progress and repaint scheduling"
+    },
+    {
+      "sha": "c3e97b6ac4b862d6ef75c71e2755f55249a2c9d3",
+      "subject": "Borrow FileList display paths when ranking live search results",
+      "classification": "Search path processing"
+    },
+    {
+      "sha": "a5056f16e4c1f18b2a755a9e6026195943e99f07",
+      "subject": "Keep confirmed FileList results visible during terminal search",
+      "classification": "Visible results during indexing"
+    },
+    {
+      "sha": "07aace8c61041cf92dd1a0fbeabb3dc372dfc806",
+      "subject": "Resume FileList queries from the first prepared index prefix",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "7aaadc0d13ea916df99faa735c7107e35fbb9a91",
+      "subject": "Isolate parallel index protocol test directories",
+      "classification": "Protocol and assembly tests"
+    },
+    {
+      "sha": "33045711f8d3a05e974126a91255f2cb3fadaf20",
+      "subject": "Account for uneven path lengths when packing cached index frames",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "14b38c4815fbe60869a659a0944b74e4bb4b6766",
+      "subject": "Reuse directory hash state for adjacent FileList kind hints",
+      "classification": "Kind hints and cache lookup"
+    },
+    {
+      "sha": "cb4b73447a98cfdc0e39224844d18468157d19fc",
+      "subject": "Send one root prefix per verified FileList cache frame",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "9cf3c095f56b5b87028a9f6b3dca0e6c0e454ac1",
+      "subject": "Initialize the shared Windows GUI search pool before OpenGL startup",
+      "classification": "Application and helper startup or exit"
+    },
+    {
+      "sha": "5a4817f6166b735be7d52101271e4d1d3660da59",
+      "subject": "Assemble cached FileList indexes independently of GUI frames",
+      "classification": "Index preparation and filtering"
+    },
+    {
+      "sha": "a65c723c57dfae1397473bbc516dc7d68aff802e",
+      "subject": "Overlap bounded FileList preparation with cache decoding",
+      "classification": "Index preparation and filtering"
+    },
+    {
+      "sha": "5f5084ce940afda1bd925df25120e1926e4669c5",
+      "subject": "Keep direct cache frames intact across slow reads and short roots",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "484fd9ac54f7cc6d448ccbf8449717c1ccd9f3f3",
+      "subject": "Fill a filtered FileList page without tying the whole build to GUI frames",
+      "classification": "Index preparation and filtering"
+    },
+    {
+      "sha": "e5069f132d785a65efa6913cd5b5ba4397e43016",
+      "subject": "Keep FileList assembly active until a positive directory probe",
+      "classification": "Index preparation and filtering"
+    },
+    {
+      "sha": "5c6c2c8b59b85a2b2bddf74867d0d59f9d956c0d",
+      "subject": "Pack FileList hint keys without discarding any digest bits",
+      "classification": "Kind hints and cache lookup"
+    },
+    {
+      "sha": "af4128af6e56804d4e97ce10f972187a16225834",
+      "subject": "Start a ready FileList search before the input frame ends",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "da5772bcd5e217e9a975854afbf7d6910e900316",
+      "subject": "Preserve completed ordering and selection when rebuilding an evicted tab",
+      "classification": "Tab ordering, selection and indexing ownership"
+    },
+    {
+      "sha": "c4a3515d4d5ff0fff960b482adce2cd0fc46be6e",
+      "subject": "Share dense FileList path buffers across GUI candidate snapshots",
+      "classification": "Index buffers and path reuse"
+    },
+    {
+      "sha": "98c11dfd24c9cd7c797bd087bd87434661fce8bf",
+      "subject": "Skip path projection for clear misses on literal ignore names",
+      "classification": "Ignore List evaluation"
+    },
+    {
+      "sha": "9ba52a4ff778093016eec175446218ec2583154a",
+      "subject": "Avoid continuous results scrollbar repaints during FileList indexing",
+      "classification": "FileList progress and repaint scheduling"
+    },
+    {
+      "sha": "ce45b6c4d2941aa37f19940404b5f725a0d41668",
+      "subject": "Prepare the Windows FileList helper before graphics startup",
+      "classification": "Application and helper startup or exit"
+    },
+    {
+      "sha": "05741edd7dbcc806e448a32fe825c94e00da7c45",
+      "subject": "Lend a prepared FileList prefix without stopping index assembly",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "e2165c8d40964634546056d06e2a17eda9b4fc41",
+      "subject": "Look up ordered FileList hints in the existing row array",
+      "classification": "Kind hints and cache lookup"
+    },
+    {
+      "sha": "808f313b9167a29eec8634e97f668a6ed100a758",
+      "subject": "Encode complete flat cache frames from the validated relative paths",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "028ae523d2cf2489add680d75a7fef50a84ccc1a",
+      "subject": "Store short cached GUI paths in immutable frame buffers",
+      "classification": "Index buffers and path reuse"
+    },
+    {
+      "sha": "858ef4cea3e4e44b9ab9988185f00b5c1f8c8e43",
+      "subject": "Resume ordered FileList hint lookup across isolated inversions",
+      "classification": "Kind hints and cache lookup"
+    },
+    {
+      "sha": "e3f193ea7a2f258ce5f0895b7855c2f5015415f1",
+      "subject": "Wake the GUI from the index mailbox while awaiting the source",
+      "classification": "FileList progress and repaint scheduling"
+    },
+    {
+      "sha": "79c30706b429f3ef120ff4c2ef3b7906374df04d",
+      "subject": "Coalesce repeated GUI count wakes during FileList assembly",
+      "classification": "FileList progress and repaint scheduling"
+    },
+    {
+      "sha": "bf3795f7e6fea8e8a73536c145858643c627d82c",
+      "subject": "Pack complete FileList frames on the serial assembly path",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "cad6eafbc7190d0517afa3203ae503c6672fa227",
+      "subject": "Start GUI indexing while the native window initializes",
+      "classification": "Application and helper startup or exit"
+    },
+    {
+      "sha": "bbd4feb4721c210be272418338ea7c6e99f63def",
+      "subject": "Decode row headers in one read and scan packed paths once per frame",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "1344668e443704dd146a5f44a12a01732b00c5e3",
+      "subject": "Keep packed FileList assembly with the warm tab across a switch",
+      "classification": "Tab ordering, selection and indexing ownership"
+    },
+    {
+      "sha": "7d8affde198759000239fe67173d7b32963a2c23",
+      "subject": "Observe index process exit promptly after stdout closes",
+      "classification": "Application and helper startup or exit"
+    },
+    {
+      "sha": "fe63bc3e5d522e3813d243aaa81d49e76e06e1e0",
+      "subject": "Skip path preparation when a required query byte is absent",
+      "classification": "Search path processing"
+    },
+    {
+      "sha": "cfcee5d0fe07c5b521c23fc8754ebf836478e4cc",
+      "subject": "Retain decoded FileList path blocks without a second full copy",
+      "classification": "Index buffers and path reuse"
+    },
+    {
+      "sha": "87fc158d9e52cf583194e3cf7ba93af3ed12f32d",
+      "subject": "Reuse matcher and score buffers within parallel search chunks",
+      "classification": "Parallel search memory and cancellation"
+    },
+    {
+      "sha": "2474472c626e60630caf22357a2d7c83364d3fef",
+      "subject": "Bound score retention for densely matching search pages",
+      "classification": "Parallel search memory and cancellation"
+    },
+    {
+      "sha": "b0c0b1a227adb9f6bde5dddf6af37f577a6169f0",
+      "subject": "Keep indexing contiguous packed rows while a search holds the prefix",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "c8fecab169ca0687220eef8e3da5f2c58fa6d1f8",
+      "subject": "Reuse confirmed FileList score pages when ranking the final tail",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "5f3694ad82b1c7a44082ed7944e69a1b71bb57d9",
+      "subject": "Finish packed FileList tails without a second full search",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "47b25d0a2caf2d3fee9358037d79877851294407",
+      "subject": "Check ordered FileList hints by name within a sibling run",
+      "classification": "Kind hints and cache lookup"
+    },
+    {
+      "sha": "3c55f234e150724d6a7cc8994ed77a807d4102fa",
+      "subject": "Validate packed FileList suffixes before expanding the common root",
+      "classification": "FileList transfer and decoding"
+    },
+    {
+      "sha": "b4c55c2c1a9c11e103e812760374ae6b8d700f31",
+      "subject": "Preserve FileList results and selection across late tab replies",
+      "classification": "Tab ordering, selection and indexing ownership"
+    },
+    {
+      "sha": "cd1aaac250cf8f4bfdcfb7b5bf454a5e9b1bfc00",
+      "subject": "Reject impossible long literal ignore names by their final ASCII bytes",
+      "classification": "Ignore List evaluation"
+    },
+    {
+      "sha": "b2561c89dd6222bc87c47e49db08baab56addc5b",
+      "subject": "Keep packed FileList assembly running across query edits",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "a5c30a66241db4b6997698555bf8d4f72f7f7a79",
+      "subject": "Keep unfiltered FileList assembly running during score searches",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "b419b7f163fd6a86a8b5bbade9b361aa83855cc8",
+      "subject": "Keep assembling cached FileLists when the first page is sparse",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "cbe680cf8d2cd5080ee17a7c868f8f093d68b101",
+      "subject": "Match simple FileList globs on the unchanged final component",
+      "classification": "Ignore List evaluation"
+    },
+    {
+      "sha": "0eae1bf716e3416a54667fe3fed132538951f49c",
+      "subject": "Reuse equivalent Skim scores within each FileList search chunk",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "eff2470e13812d2e75a7f5ca3b0c30a83c869ee8",
+      "subject": "Skip impossible FileList matches and bypass checks on dense runs",
+      "classification": "Search path processing"
+    },
+    {
+      "sha": "cd1d9d798dbb9ab3625eba1e17e05a06f2b3b6e8",
+      "subject": "Defer packed FileList row ownership until frame admission",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "418d7e3da6d30e9344a70f0a8376537009911650",
+      "subject": "Lend all prepared FileList rows to an edited query across input gaps",
+      "classification": "Search during FileList assembly"
+    },
+    {
+      "sha": "2b7d74a6da6a42b655c105aa5cd2bcf41d096c2e",
+      "subject": "Arm repaint for an index started while handling GUI input",
+      "classification": "FileList progress and repaint scheduling"
+    },
+    {
+      "sha": "53ef646784035791ba96d3c054823e790161d2d5",
+      "subject": "Preserve the FileList results total when clearing an in-flight query",
+      "classification": "Result count after clearing query"
+    },
+    {
+      "sha": "c53679d108303d6c29c66efbcbe4c98ad28a7d6c",
+      "subject": "Reconstruct cached FileList rows directly in their retained block",
+      "classification": "Index buffers and path reuse"
+    },
+    {
+      "sha": "94c1292acb62aa6a2f3c00dab7ac06479239e33b",
+      "subject": "Stop combining scored chunks after a parallel search is canceled",
+      "classification": "Parallel search memory and cancellation"
+    },
+    {
+      "sha": "7e0c46231b449cff37668b0fe36e32f940096e3d",
+      "subject": "Share common root expansion with available FileList preparation workers",
+      "classification": "Index preparation and filtering"
+    },
+    {
+      "sha": "c59f6b4aa8c35d065c49ead18b0b68df47fd0c31",
+      "subject": "Support custom tab titles, cache-only FileLists and accurate source labels",
+      "classification": "Tab names, cache-only lists and source labels"
+    },
+    {
+      "sha": "34fdb73950badba93871c113f702a41017fdf404",
+      "subject": "Preserve one-pass FileList rankings across repeated-character score boundaries",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "90af1381980479936a54bb03adf725e75fee5fe4",
+      "subject": "Distinguish replayed FileList frames and test startup budgets separately",
+      "classification": "Replay and startup regression coverage"
+    },
+    {
+      "sha": "34129224ac5fe6fdd12b297517823c30b74998a1",
+      "subject": "Group prepared FileList assembly tests by behavior",
+      "classification": "Protocol and assembly tests"
+    },
+    {
+      "sha": "be3404b8cfe069403df8ba1beaae3f615d2111e4",
+      "subject": "Centralize FileList loan transitions and progress publication in the mailbox offer",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "6d202dcfa72142700c9ea0698d079eb0197a2c83",
+      "subject": "Keep one-pass scoring boundaries on a rejected FileList resume with a warm bitmap",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "de51e1e5aed38dbb4f51e0cec08cbe7b2c6ea645",
+      "subject": "Share FileList input validation across prepared batches and active and warm handoffs",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "d309e352596dcfde02cc9d4c80107e596b9c3d21",
+      "subject": "Isolate FileList cache batch admission and account for each input frame once",
+      "classification": "FileList batch admission and ownership"
+    },
+    {
+      "sha": "5b2d880ee86a85ddd195424fb06a9982c4b87560",
+      "subject": "Reuse safe FileList score runs while preserving one-pass matcher boundaries",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "e5a7df1fb1faa7d366d9bc3ed9126d764d2a17f4",
+      "subject": "Reuse the joined FileList root for validated cache rows on all platforms",
+      "classification": "Index buffers and path reuse"
+    },
+    {
+      "sha": "86a049acfa78f732fcac640b0cca8e20d3f80bf5",
+      "subject": "Bound peak storage before merging dense FileList score pages",
+      "classification": "Parallel search memory and cancellation"
+    },
+    {
+      "sha": "329105f3813fe461ef1c50a2fc3df2dbae37f58d",
+      "subject": "Reuse observed Skim score transitions for two FileList keys within a chunk",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "cead0c6b4853f65a3e98722167ddca4eb5a97fb6",
+      "subject": "Reuse FileList rankings across chunk sizes for fixed Skim character columns",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "06202edffaab07cb70af4654d1c6cb0b5c423474",
+      "subject": "Limit dense parallel score merges before allocating the combined page",
+      "classification": "Parallel search memory and cancellation"
+    },
+    {
+      "sha": "734f37b0d4c90270dc64e8fd97c450cc3e696aa8",
+      "subject": "Share the Skim history check for consecutive scores and FileList resume",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "86b04cf8d7eb6f206c5199bb203381fa7e5c5e98",
+      "subject": "Avoid repeated field projection allocations and visible path scans",
+      "classification": "Search path processing"
+    },
+    {
+      "sha": "91d128c49abdbffda05d0bb9b23f8676be358e67",
+      "subject": "Keep FileList query spans aligned while refresh displays a retained directory row",
+      "classification": "Highlight alignment during refresh"
+    },
+    {
+      "sha": "7bf1b836b864c9dd65b6e37526d1563b2ba71ffa",
+      "subject": "Keep one-pass score boundaries when reusing cached search candidates",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "c7b408560eabdb18ff09b70699e5ab09afd6533b",
+      "subject": "Score repeated search patterns independently of thread and candidate order",
+      "classification": "Independent scores and thread-invariant ranking"
+    },
+    {
+      "sha": "6fc27a2688af6e7f5b4ea422df01b1aadc8d9aac",
+      "subject": "Resume ranked FileList searches from appended rows and drop matcher replay",
+      "classification": "FileList ranking and incremental search"
+    },
+    {
+      "sha": "69565c494f75fe78ccc813cbc66106b43bac182c",
+      "subject": "Isolate long Skim inputs when gap penalties can reach the unmatched score",
+      "classification": "Independent scores and thread-invariant ranking"
+    },
+    {
+      "sha": "082b132dfc1b8d950fa929842e51e91fe2dab8f5",
+      "subject": "Prepare v0.40.0 and verify the v0.39.0 updater inventory",
+      "classification": "Release metadata and updater compatibility"
+    }
+  ]
+}
