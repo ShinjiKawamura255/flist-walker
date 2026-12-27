@@ -34,6 +34,22 @@ fn tc_155_repeated_letters_score_each_candidate_independently() {
     assert_eq!(actual, expected);
 }
 
+#[test]
+fn tc_155_long_gap_does_not_inherit_the_previous_candidates_word_bonus() {
+    // The gap penalty can exceed Skim's unreachable score even for "aba".
+    // Keep the paths synthetic and unprefixed so the two suffixes line up.
+    let prefix = format!("ab{}", "x".repeat(33_000));
+    let query = compile_query("aba", false, true).unwrap();
+    let mut ranker = query.ranker();
+    for text in [format!("{prefix}x/a"), format!("{prefix}xaa")] {
+        let path = Path::new(&text);
+        let candidate = query.prepare_candidate_with_kind(path, None, false, Some(false));
+        let single = query.evaluate(&candidate, EvidenceLevel::RankOnly).unwrap();
+        let consecutive = ranker.rank_path(path, None, false, Some(false), || unreachable!());
+        assert_eq!(consecutive, Some(single.score));
+    }
+}
+
 fn search(entries: &Arc<Vec<Entry>>, work: SearchWork<'_>, limit: usize) -> SearchResultSet {
     let SearchRunOutcome::Completed(result, None) = rank_search_results_cancellable_with_cache(
         entries,
