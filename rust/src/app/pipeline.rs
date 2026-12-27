@@ -305,7 +305,7 @@ impl FlistWalkerApp {
             .is_some_and(|tab| !self.shell.indexing.index_start_admitted(tab))
         {
             self.shell.features.filelist.workflow.pending_after_index = None;
-            self.set_notice("Indexing paused; Refresh Index to resume before Create File List");
+            self.set_notice("Create File List did not start. Retry when indexing is available");
             return;
         }
         if self.shell.indexing.pending_finish.is_some() {
@@ -2505,20 +2505,9 @@ impl FlistWalkerApp {
         );
         self.shell.runtime.set_snapshot_freshness(snapshot);
         self.shell.indexing.build.index.source = pending_finish.source;
-        let all_entries = Arc::new(std::mem::take(&mut self.shell.indexing.build.index.entries));
-        self.shell.runtime.replace_all_entries(all_entries);
-        self.shell.runtime.set_cached_filelist_filters(
-            matches!(
-                self.shell.indexing.build.index.source,
-                IndexSource::FileList(_)
-            ) && self
-                .shell
-                .indexing
-                .build
-                .entry_kind_cache
-                .hints
-                .can_filter(),
-        );
+        self.shell
+            .runtime
+            .commit_index_rows(&mut self.shell.indexing.build);
         let preserve_empty_query_sort = self.shell.runtime.query_state.query.trim().is_empty()
             && self.shell.runtime.result_sort_mode != ResultSortMode::Score;
         let mut pending_empty_query_total_match_count = None;

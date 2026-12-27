@@ -392,8 +392,14 @@ impl AppRuntimeState {
         &self.ignore_list_terms
     }
 
+    #[cfg(test)]
     pub(super) fn set_cached_filelist_filters(&mut self, available: bool) {
         self.committed.cached_filelist_filters = available;
+    }
+
+    pub(super) fn commit_index_rows(&mut self, build: &mut super::tab_state::TabBuildPayload) {
+        self.replace_all_entries(Arc::new(std::mem::take(&mut build.index.entries)));
+        self.committed.take_index_kinds(build);
     }
 
     pub(super) fn replace_all_entries(&mut self, all_entries: Arc<Vec<Entry>>) {

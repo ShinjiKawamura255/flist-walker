@@ -633,21 +633,30 @@ impl FlistWalkerApp {
     }
 
     pub(super) fn find_entry_kind(&self, path: &Path) -> Option<EntryKind> {
-        let build = &self.shell.indexing.build;
+        let indexing = &self.shell.indexing;
+        let build = &indexing.build;
         let cache = &build.entry_kind_cache;
         cache.get(path).or_else(|| {
-            if !matches!(build.index.source, IndexSource::Walker) {
-                return None;
-            }
-            if build.live_len() != 0 && !build.creation_only {
-                cache
+            // A missing or untyped provisional row must never borrow the
+            // previous generation's kind, even at the same path.
+            if !build.creation_only
+                && (build.live_len() != 0
+                    || build.live_results_only
+                    || indexing.pending_finish.is_some()
+                    || self.shell.runtime.provisional_entries)
+            {
+                if !matches!(build.index.source, IndexSource::Walker) {
+                    return None;
+                }
+                return cache
                     .hints
-                    .walker_kind(path, build.prefix(), &build.index.entries)
-            } else {
-                cache
-                    .hints
-                    .walker_kind(path, &[], &self.shell.runtime.all_entries)
+                    .walker_kind(path, build.prefix(), &build.index.entries);
             }
+            self.shell.runtime.walker_kinds.as_ref()?.walker_kind(
+                path,
+                &[],
+                &self.shell.runtime.all_entries,
+            )
         })
     }
 

@@ -332,6 +332,95 @@ fn tc_236_superseded_work_does_not_enable_stop_actions() {
 }
 
 #[test]
+fn tc_236_stop_status_shows_resume_once_and_keeps_other_notices() {
+    use crate::app::render::{RenderCommand, RenderTopActionCommand};
+
+    for command in [
+        RenderTopActionCommand::StopIndexing,
+        RenderTopActionCommand::StopAllIndexing,
+    ] {
+        let all = matches!(command, RenderTopActionCommand::StopAllIndexing);
+        let root = test_root(&format!("tc236-stop-status-{all}"));
+        fs::create_dir_all(&root).unwrap();
+        let entries = Arc::new(vec![file_entry(root.join("committed"))]);
+        let mut app = FlistWalkerApp::new(root, 50, String::new());
+        reset_index_request_state_for_test(&mut app);
+        app.shell.runtime.use_filelist = false;
+        app.shell.runtime.committed_for_test_mut().entries = Arc::clone(&entries);
+        app.shell.runtime.committed_for_test_mut().all_entries = Arc::clone(&entries);
+        app.shell
+            .indexing
+            .set_committed_snapshot_present_for_test(true);
+        app.shell.indexing.in_progress = true;
+        app.set_notice("Copy failed: access denied");
+        let ctx = egui::Context::default();
+        app.queue_render_command(RenderCommand::TopAction(command));
+        app.dispatch_render_commands(&ctx);
+
+        let status = |app: &mut FlistWalkerApp| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(2400.0, 300.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| crate::app::render_panels::render_status_panel(app, ui),
+            );
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let stopped = status(&mut app);
+        assert_eq!(stopped.matches("Refresh Index").count(), 1, "{stopped}");
+        assert!(stopped.contains("Copy failed: access denied"), "{stopped}");
+        assert!(Arc::ptr_eq(&entries, &app.shell.runtime.all_entries));
+        let retained = "previous completed results retained";
+        assert_eq!(stopped.matches(retained).count(), 1, "{stopped}");
+        assert_eq!(stopped.contains("All indexing stopped"), all, "{stopped}");
+        if all {
+            assert!(stopped.contains("this tab only"), "{stopped}");
+        }
+
+        app.queue_render_command(RenderCommand::TopAction(
+            RenderTopActionCommand::CreateFileList,
+        ));
+        app.dispatch_render_commands(&ctx);
+        let updated = status(&mut app);
+        assert!(
+            updated.contains("Create File List did not start"),
+            "{updated}"
+        );
+        assert_eq!(updated.matches("Refresh Index").count(), 1, "{updated}");
+        assert!(app.shell.indexing.pending_request_id.is_none());
+        assert!(app
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_after_index
+            .is_none());
+
+        app.queue_render_command(RenderCommand::TopAction(
+            RenderTopActionCommand::RefreshIndex,
+        ));
+        app.dispatch_render_commands(&ctx);
+        let resumed = status(&mut app);
+        assert!(!resumed.contains("Refresh Index"), "{resumed}");
+        assert!(!resumed.contains(retained), "{resumed}");
+        assert!(!resumed.contains("indexing stopped"), "{resumed}");
+        assert!(!resumed.contains("Indexing paused"), "{resumed}");
+    }
+}
+
+#[test]
 fn tc_236_stop_current_invalidates_terminal_and_retains_committed_snapshot() {
     let root = test_root("tc236-stop-current");
     fs::create_dir_all(&root).unwrap();
@@ -373,6 +462,8 @@ fn tc_236_stop_all_blocks_future_tabs_and_refresh_resumes_only_target() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     let first = app.current_tab_id().unwrap();
     app.stop_all_indexing();
+    let status = app.status_line_text();
+    assert!(!status.contains("previous completed results retained"));
     app.create_new_tab();
     let second = app.current_tab_id().unwrap();
     assert_ne!(first, second);
@@ -382,6 +473,11 @@ fn tc_236_stop_all_blocks_future_tabs_and_refresh_resumes_only_target() {
     app.restart_current_index();
     assert!(app.shell.indexing.index_admitted(second));
     assert!(!app.shell.indexing.index_admitted(first));
+    app.switch_to_tab_index(0);
+    let status = app.status_line_text();
+    assert!(!status.contains("All indexing stopped"), "{status}");
+    assert!(status.contains("this tab only"), "{status}");
+    assert_eq!(status.matches("Refresh Index").count(), 1, "{status}");
 }
 
 #[test]
@@ -408,6 +504,39 @@ fn tc_236_paused_tab_activation_filter_root_and_deferred_finish_cannot_restart()
 }
 
 #[test]
+fn tc_236_missing_required_filelist_shows_restore_and_one_refresh_hint() {
+    let root = test_root("tc236-required-filelist");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    app.shell.tabs.get_mut(0).unwrap().require_filelist = true;
+    let refresh = |app: &mut FlistWalkerApp| {
+        app.restart_current_index();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.shell.indexing.pending_request_id.is_some()
+            || app.shell.indexing.pending_finish.is_some()
+        {
+            app.poll_index_response();
+            assert!(Instant::now() < deadline, "{}", app.status_line_text());
+            thread::sleep(Duration::from_millis(1));
+        }
+        app.status_line_text()
+    };
+    let failed = refresh(&mut app);
+    assert!(
+        failed.contains("Indexing failed: FileList was required"),
+        "{failed}"
+    );
+    assert!(failed.contains("Restore it"), "{failed}");
+    assert_eq!(failed.matches("Refresh Index").count(), 1, "{failed}");
+
+    fs::write(root.join("FileList.txt"), "restored.txt\n").unwrap();
+    let restored = refresh(&mut app);
+    assert_eq!(app.shell.runtime.all_entries.len(), 1, "{restored}");
+    assert!(!restored.contains("Refresh Index"), "{restored}");
+    assert!(!restored.contains("Restore it"), "{restored}");
+}
+
+#[test]
 fn tc_236_failed_request_suspends_auto_retry_until_explicit_refresh() {
     let root = test_root("tc236-failure");
     fs::create_dir_all(&root).unwrap();
@@ -428,6 +557,9 @@ fn tc_236_failed_request_suspends_auto_retry_until_explicit_refresh() {
         from_shared_response_queue: false,
     });
     assert!(!app.shell.indexing.index_admitted(tab));
+    let failed = app.status_line_text();
+    assert!(failed.contains("Indexing failed: unavailable"), "{failed}");
+    assert_eq!(failed.matches("Refresh Index").count(), 1, "{failed}");
     assert_eq!(
         app.gui_surface_snapshot().disabled_top_actions,
         ["Stop Indexing", "Stop All Indexing"]
