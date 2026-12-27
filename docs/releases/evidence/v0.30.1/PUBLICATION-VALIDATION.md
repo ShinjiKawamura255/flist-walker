@@ -10,7 +10,7 @@ Tagged [run37616202550](https://github.com/ShinjiKawamura255/flist-walker/action
 
 Both use exact released source `7f9a7a3a6d191cf2bd876453f1beec33838b394d`. Actual native Linux/macOS/Windows locked tests and all-target clippy -D warnings and fresh cargo audit completed successfully. All28assets/26manifest entries/hash/64-byte Ed25519 signature/all8binary embedded keys/predecessor key/N-1/archive exact members and notice/version/architecture/executable modes passed independently. Key fingerprint `37148bac1533e1a08ed52c81e350ac4d614deff2374713e370c2bb7ea96b6757`. Windows universal PE GUI subsystem2, fw console3, AMD64 resources/asInvoker/import contract PASS. Mac app metadata differs from actual v0.30.0 only in the two version fields. Owned ARM universal/fw --version returned0.30.1; no GUI/config/network initialization was reached.
 
-The actual12 Windows GCC/binutils packages and Rust compiler equal public v0.30.0 tagged run37116511150. Unchanged CLI/shared-engine/dependencies/profile/build contracts do not trigger fresh TC-193 timing. Historical LOSGATOS ratio0.46796 retains its original identity; new version probes/static inspections are not timing or headful certification.
+The actual12 Windows GCC/binutils packages and Rust compiler equal public v0.30.0 tagged run37116511150. Unchanged CLI/shared-engine/dependencies/profile/build contracts do not trigger fresh TC-193 timing. Historical windows-lab ratio0.46796 retains its original identity; new version probes/static inspections are not timing or headful certification.
 
 ## Draft and public route
 

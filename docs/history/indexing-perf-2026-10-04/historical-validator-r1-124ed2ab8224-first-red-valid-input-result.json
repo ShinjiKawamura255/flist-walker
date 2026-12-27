@@ -3,7 +3,7 @@
   "exit_code": 1,
   "assertion": "42 accepted !=28; FAIL14 raw must be excluded",
   "command": [
-    "/Users/shinji/.local/bin/python3",
+    "/Users/local-user/.local/bin/python3",
     "rust/target/indexing-perf-study/historical-validator-r1/first-red-valid-input.py"
   ],
   "original_stub_sha256": "7237b7870f107fe456260177f37ab87dd23ee6694cde8496bee92f874b0ce829",

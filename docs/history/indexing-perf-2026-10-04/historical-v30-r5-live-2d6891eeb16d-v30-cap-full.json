@@ -524,7 +524,7 @@
         "update_feed_url": "https://api.github.com/repos/ShinjiKawamura255/flist-walker/releases/latest",
         "walker_max_entries": 500000,
         "window_trace_enabled": false,
-        "window_trace_path": "/Users/shinji/.flistwalker/.flistwalker_window_trace.log",
+        "window_trace_path": "/Users/local-user/.flistwalker/.flistwalker_window_trace.log",
         "window_trace_verbose": false
       },
       "actual_config_before": {
@@ -543,7 +543,7 @@
         "update_feed_url": "https://api.github.com/repos/ShinjiKawamura255/flist-walker/releases/latest",
         "walker_max_entries": 500000,
         "window_trace_enabled": false,
-        "window_trace_path": "/Users/shinji/.flistwalker/.flistwalker_window_trace.log",
+        "window_trace_path": "/Users/local-user/.flistwalker/.flistwalker_window_trace.log",
         "window_trace_verbose": false
       },
       "actual_partial_rows": 14,

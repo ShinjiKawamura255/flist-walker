@@ -1,5 +1,7 @@
 # TC-207: WSL2 task-scoped OS events
 
+**Public projection:** The retained capture archive omits opaque binary perf captures containing machine identifiers. The in-archive omission manifest and the [repository projection manifest](../../../public-evidence-projections.json) distinguish the historical original digest from the public projection. Existing analysis and historical observations are not changed.
+
 Original TC-207 cause remains **UNKNOWN**, and the strict wall `<100ms` assertion is unchanged. This WSL run collected real `PERF_RECORD_SWITCH` events without root or system-wide tracing. It did not reproduce a natural100ms failure and does not establish the cause of the earlier macOS failures.
 
 ## Environment and identity

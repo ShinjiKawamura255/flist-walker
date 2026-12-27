@@ -2,7 +2,7 @@
   "evidence_kind": "synthetic-control",
   "mode": "PYTHONOPTIMIZE1_valid_input",
   "command": [
-    "/Users/shinji/.local/bin/python3",
+    "/Users/local-user/.local/bin/python3",
     "/private/tmp/flistwalker-indexing-perf-20261003/rust/target/indexing-perf-study/historical-validator-r3/collect_historical.py",
     "/private/tmp/flistwalker-indexing-perf-20261003/rust/target/indexing-perf-study/historical-validator-r3/optimized-control-a114n3kx/events.log",
     "--sidecar",

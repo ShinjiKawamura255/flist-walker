@@ -29,7 +29,7 @@
     "required-check bypass",
     "security/crypto/checksum/N-1 omission",
     "unbounded diagnosis or blindreruns",
-    "LOSGATOS reconnect"
+    "windows-lab reconnect"
   ],
   "release_state": "RESUMED_PREPARATION / tag+publication still gated",
   "decision_scope_source": "Product/test/build/workflow inputs5650; docs-only protected descendants, subject to exact candidate gates",

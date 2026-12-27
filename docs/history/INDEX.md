@@ -1,5 +1,7 @@
 # Maintenance History Index
 
+Historical records may have redacted public projections. See [Public Evidence Hygiene](../PUBLIC_EVIDENCE.md) and the [projection manifest](public-evidence-projections.json) before comparing byte digests.
+
 This directory contains completed maintenance and closure records. These documents explain prior work and decisions; they are not current instructions or an active task queue.
 
 | Record | Contents |

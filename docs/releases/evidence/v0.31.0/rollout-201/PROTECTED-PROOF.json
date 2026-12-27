@@ -10,7 +10,7 @@
       "tree": "a0dff8d5d306cc6b1cfb9fd6ae05362dcae8c85f",
       "parents": "13360a79526d7e9c7dcdbcaef0080cd6ea7ae1d4",
       "author_name": "ShinjiKawamura",
-      "author_email": "southerncross456@gmail.com",
+      "author_email": "redacted@example.invalid",
       "author_date": "2026-10-24T15:02:24+09:00",
       "message": "docs(ci): retain PR201 controlled activation and full restoration",
       "stable_patch_id": "ff9140a8ef9d4531b260b38c983d0505141d8fe7"
@@ -20,7 +20,7 @@
       "tree": "0e0d3abc385cd458911131b674a560012f99670a",
       "parents": "c2cdf6e9792d279d39904ef2faea8009f00297d5",
       "author_name": "ShinjiKawamura",
-      "author_email": "southerncross456@gmail.com",
+      "author_email": "redacted@example.invalid",
       "author_date": "2026-10-24T15:02:26+09:00",
       "message": "docs(release): disclose accepted v0.31.0 validation gaps",
       "stable_patch_id": "73b8e2aea147605acb3480867b81d354b9a228f7"
@@ -32,7 +32,7 @@
       "tree": "a0dff8d5d306cc6b1cfb9fd6ae05362dcae8c85f",
       "parents": "13360a79526d7e9c7dcdbcaef0080cd6ea7ae1d4",
       "author_name": "ShinjiKawamura",
-      "author_email": "southerncross456@gmail.com",
+      "author_email": "redacted@example.invalid",
       "author_date": "2026-10-24T15:02:24+09:00",
       "message": "docs(ci): retain PR201 controlled activation and full restoration",
       "stable_patch_id": "ff9140a8ef9d4531b260b38c983d0505141d8fe7"
@@ -42,7 +42,7 @@
       "tree": "0e0d3abc385cd458911131b674a560012f99670a",
       "parents": "efb62d2b4993c5c66ad421a214dc22863cd8318c",
       "author_name": "ShinjiKawamura",
-      "author_email": "southerncross456@gmail.com",
+      "author_email": "redacted@example.invalid",
       "author_date": "2026-10-24T15:02:26+09:00",
       "message": "docs(release): disclose accepted v0.31.0 validation gaps",
       "stable_patch_id": "73b8e2aea147605acb3480867b81d354b9a228f7"

@@ -79,7 +79,7 @@
     "windows_compiler_equal": true
   },
   "broad_warning_hits_manual_review": "PASS: checkout advice and trace instruction are non-emissions; every actual emission separately counted without suppression",
-  "owner": "release operator on Tsukuyomi",
+  "owner": "release operator on macos-lab",
   "follow_up_owner": "repository maintainer / release operator",
   "reassessment": "Every candidate/tagged run: refresh official stable/full SHA/runtime/all logs/actual artifacts. New source/callsite/message/input or unexplained count increase reopens diagnosis; major/unknown/unverified stops. No inherited waiver.",
   "operator_decision_at_utc": "2026-10-07T11:44:54.109777+00:00",

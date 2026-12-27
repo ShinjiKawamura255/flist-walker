@@ -2,7 +2,7 @@ import importlib.util,json,pathlib,re,stat,struct,tempfile
 root=pathlib.Path(__file__).parent
 spec=importlib.util.spec_from_file_location('verifier',root/'verify_bundle.py')
 v=importlib.util.module_from_spec(spec);spec.loader.exec_module(v)
-repo=pathlib.Path('/Users/shinji/work/flist-walker')
+repo=pathlib.Path('/Users/local-user/work/flist-walker')
 source=(repo/'rust/build.rs').read_text()
 manifest=re.search(r'const WINDOWS_AS_INVOKER_MANIFEST:.*?r#"(.*?)"#;',source,re.S)[1].encode()
 data=(root/'rejected-40069314271/windows/FlistWalker-0.31.0-windows-x86_64.exe').read_bytes()
