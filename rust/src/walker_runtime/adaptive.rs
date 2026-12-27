@@ -14,6 +14,9 @@ use super::is_windows_shortcut;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
+#[cfg(windows)]
+mod windows_path;
+
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CONTROL_SAMPLE_SIZE: usize = 64;
 const CONTROL_SAMPLE_STABILITY_PCT: u64 = 5;
@@ -480,6 +483,8 @@ pub(crate) fn next_limit_from_throughput(
 
 struct DirectoryFrame {
     path: PathBuf,
+    #[cfg(windows)]
+    child_paths: Option<windows_path::ChildPaths>,
     read_dir: fs::ReadDir,
     ancestors: Ancestors,
     depth: usize,
@@ -640,6 +645,12 @@ fn process_directory_task<const FILTER_ENTRIES: bool>(
                 if !should_recurse && !should_emit {
                     continue;
                 }
+                #[cfg(windows)]
+                let path = frame
+                    .child_paths
+                    .get_or_insert_with(|| windows_path::ChildPaths::new(&frame.path))
+                    .join(&frame.path, &child.file_name());
+                #[cfg(not(windows))]
                 let path = child.path();
                 if should_recurse {
                     if frame.pending_child_dirs.capacity() == 0 {
@@ -738,6 +749,8 @@ fn open_directory_frame(shared: &Shared, dir: QueuedDirectory) -> Option<Directo
             fetch_max(&shared.metrics.max_open_directory_frames, open_frames);
             Some(DirectoryFrame {
                 path: dir.path,
+                #[cfg(windows)]
+                child_paths: None,
                 read_dir,
                 ancestors,
                 depth: dir.depth,
@@ -1381,6 +1394,8 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
         let mut stop = false;
         match fs::read_dir(&dir.path) {
             Ok(read_dir) => {
+                #[cfg(windows)]
+                let mut child_paths = None;
                 for child in read_dir {
                     if should_stop() {
                         stop = true;
@@ -1415,6 +1430,11 @@ fn walk_adaptive_serial<const FILTER_ENTRIES: bool>(
                     if !should_recurse && !should_emit {
                         continue;
                     }
+                    #[cfg(windows)]
+                    let path = child_paths
+                        .get_or_insert_with(|| windows_path::ChildPaths::new(&dir.path))
+                        .join(&dir.path, &child.file_name());
+                    #[cfg(not(windows))]
                     let path = child.path();
                     if should_recurse {
                         queue.push_back(QueuedDirectory {

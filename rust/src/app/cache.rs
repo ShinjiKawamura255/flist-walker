@@ -458,9 +458,55 @@ impl KindHints {
     // The walker streams individual paths, with no borrowed batch in which
     // to reuse the two parent hash states prepared for FileList frames.
     fn walker_key(path: &Path) -> u64 {
-        use std::hash::{BuildHasher, RandomState};
-        static HASH: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(Default::default);
-        HASH.hash_one(path)
+        static HASH: std::sync::LazyLock<std::hash::RandomState> =
+            std::sync::LazyLock::new(Default::default);
+        #[cfg(windows)]
+        {
+            Self::walker_key_with(path, &HASH)
+        }
+        #[cfg(not(windows))]
+        {
+            use std::hash::BuildHasher;
+            HASH.hash_one(path)
+        }
+    }
+    #[cfg(windows)]
+    fn walker_key_with(path: &Path, state: &std::hash::RandomState) -> u64 {
+        use std::hash::BuildHasher;
+        use std::path::{Component, Prefix};
+
+        let raw = path.as_os_str().as_encoded_bytes();
+        if !raw.starts_with(br"\\?\") {
+            return state.hash_one(path);
+        }
+        let mut parts = path.components();
+        let Some(Component::Prefix(prefix)) = parts.next() else {
+            return state.hash_one(path);
+        };
+        let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+            return state.hash_one(path);
+        };
+        if parts.next() != Some(Component::RootDir) {
+            return state.hash_one(path);
+        }
+
+        // Verbatim paths preserve dots and forward slashes. Collapse only
+        // repeated backslashes and ignore trailing separators.
+        let bytes = match raw.get(prefix.as_os_str().len() + 1..) {
+            Some(b) if !b.starts_with(b"\\") && !b.ends_with(b"\\") => b,
+            _ => parts.as_path().as_os_str().as_encoded_bytes(),
+        };
+        // Keep this fold branchless so the compiler can vectorize the scan.
+        let repeated = bytes
+            .iter()
+            .zip(bytes.iter().skip(1))
+            .fold(0u8, |v, (&a, &b)| v | u8::from((a == b'\\') & (b == b'\\')));
+        if repeated != 0 {
+            let mut v = bytes.to_vec();
+            v.dedup_by(|a, b| *a == b'\\' && *b == b'\\');
+            return state.hash_one((drive, v.as_slice()));
+        }
+        state.hash_one((drive, bytes))
     }
     pub(super) fn observe_walker(&mut self, path: &Path, row: usize) {
         // A finalizer can inherit a partial build. Its initial rows already
@@ -627,6 +673,88 @@ fn tc_151_walker_kind_digest_collisions_keep_both_paths_and_reject_old_rows() {
     ];
     for row in &rows {
         assert_eq!(hints.walker_kind(row.path(), &[], &other), None);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn tc_151_walker_verbatim_drive_hashes_the_normalized_native_suffix() {
+    use std::hash::{BuildHasher, RandomState};
+    use std::path::{Component, Prefix};
+
+    let state = RandomState::new();
+    for (path, suffix) in [
+        (r"\\?\C:\", ""),
+        (r"\\?\c:\a\b", r"a\b"),
+        (r"\\?\C:\\a\\\b\\", r"a\b"),
+        (r"\\?\C:\a\.\b/c\..\d", r"a\.\b/c\..\d"),
+    ] {
+        let path = Path::new(path);
+        let mut components = path.components();
+        let Some(Component::Prefix(prefix)) = components.next() else {
+            panic!("missing prefix: {path:?}");
+        };
+        let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+            panic!("not a verbatim drive: {path:?}");
+        };
+        assert_eq!(components.next(), Some(Component::RootDir));
+        assert_eq!(
+            KindHints::walker_key_with(path, &state),
+            state.hash_one((drive, suffix.as_bytes())),
+            "{path:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn tc_151_walker_verbatim_lookup_preserves_native_names_and_prefixes() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    // Appending to OsString keeps the exact separators, even on verbatim paths.
+    let path = |parent: &str, unit| {
+        let mut raw = OsString::from(parent);
+        raw.push(OsString::from_wide(&[unit]));
+        PathBuf::from(raw)
+    };
+    let rows = [crate::app::Entry::file(path(r"\\?\C:\a\b\", 0xd800))];
+    let mut hints = KindHints::default();
+    hints.observe_walker(rows[0].path(), 0);
+    let alias = path(r"\\?\c:\\a\\b\", 0xd800);
+    assert_eq!(rows[0].path(), alias);
+    assert_eq!(hints.walker_kind(&alias, &[], &rows), rows[0].kind);
+    for other in [
+        path(r"\\?\C:\a\b\", 0xd801),
+        path(r"\\?\X:\a\b\", 0xd800),
+        path(r"C:\a\b\", 0xd800),
+        path(r"\\?\C:\a\.\b\", 0xd800),
+        path(r"\\?\C:\a/b\", 0xd800),
+    ] {
+        assert_eq!(hints.walker_kind(&other, &[], &rows), None, "{other:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn tc_151_walker_other_windows_paths_keep_the_standard_path_hash() {
+    use std::hash::{BuildHasher, RandomState};
+
+    let state = RandomState::new();
+    for path in [
+        r"C:/a/./b",
+        r"C:a\b",
+        r"\\host\share\a\b",
+        r"\\?\UNC\host\share\a\b",
+        r"\\?\C:",
+        r"relative\name",
+    ] {
+        let path = Path::new(path);
+        assert_eq!(
+            KindHints::walker_key_with(path, &state),
+            state.hash_one(path),
+            "{path:?}"
+        );
     }
 }
 
