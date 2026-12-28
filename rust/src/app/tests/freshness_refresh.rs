@@ -188,7 +188,7 @@ fn freshness_initial_indexing_source_is_visible_at_compact_widths() {
             (IndexSource::Walker, "Source: Walker · Indexing..."),
             (
                 IndexSource::FileList(PathBuf::from("fixture/FileList.txt")),
-                "Source: FileList (FileList.txt) · Indexing...",
+                "Source: FileList.txt · Indexing...",
             ),
         ] {
             let scope = test_settings_scope("freshness-initial-source-visible");
@@ -303,7 +303,7 @@ fn freshness_source_is_visible_and_hoverable_at_compact_widths() {
                         if let egui::epaint::Shape::Text(text) = &shape.shape {
                             if text.galley.job.text.starts_with("Source:") {
                                 assert_eq!(
-                                    text.galley.job.text.contains("FileList.cache"),
+                                    text.galley.job.text.contains("FileList.txt (cached)"),
                                     from_cache
                                 );
                                 return Some((
@@ -607,7 +607,7 @@ fn tc_237_freshness_reports_the_cache_hit_and_then_text_fallback() {
     settle_freshness_indexes(&mut app);
     assert!(
         app.source_text()
-            .starts_with("Source: FileList (FileList.cache) · Loaded"),
+            .starts_with("Source: FileList.txt (cached) · Loaded"),
         "{}",
         app.source_text()
     );
@@ -618,11 +618,11 @@ fn tc_237_freshness_reports_the_cache_hit_and_then_text_fallback() {
 
     fs::write(list, "other.txt\n").unwrap();
     app.request_index_refresh();
-    assert!(app.source_text().contains("FileList.cache"));
+    assert!(app.source_text().contains("FileList.txt (cached)"));
     settle_freshness_indexes(&mut app);
     assert!(app
         .source_text()
-        .starts_with("Source: FileList (FileList.txt) · Loaded"));
+        .starts_with("Source: FileList.txt · Loaded"));
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

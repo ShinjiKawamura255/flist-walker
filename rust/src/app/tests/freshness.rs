@@ -88,7 +88,7 @@ fn freshness_initial_indexing_reports_pending_and_started_source_until_commit() 
         let expected = match &source {
             IndexSource::Walker => "Source: Walker · Indexing...".to_string(),
             IndexSource::FileList(path) => format!(
-                "Source: FileList ({}) · Indexing...",
+                "Source: {} · Indexing...",
                 path.file_name().unwrap().to_string_lossy()
             ),
             IndexSource::None => unreachable!(),

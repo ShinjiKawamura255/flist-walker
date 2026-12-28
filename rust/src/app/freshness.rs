@@ -61,10 +61,15 @@ pub(super) fn observe_file(path: &Path) -> FileObservation {
 pub(super) enum FileListChange {
     Unchanged,
     Changed,
+    SelectionChanged,
     Unavailable,
 }
 
 impl FileListChange {
+    fn latched(self) -> bool {
+        matches!(self, Self::Changed | Self::SelectionChanged)
+    }
+
     pub(super) fn compare(baseline: &FileObservation, current: &FileObservation) -> Self {
         match (baseline, current) {
             (FileObservation::Present(left), FileObservation::Present(right)) => {
@@ -152,7 +157,7 @@ impl FlistWalkerApp {
             && self.shell.indexing.pending_finish.is_none();
         if self.filelist_auto_check_enabled && can_observe {
             if let Some(snapshot) = self.shell.runtime.snapshot_freshness_mut() {
-                if snapshot.monitor_suspended && snapshot.change != FileListChange::Changed {
+                if snapshot.monitor_suspended && !snapshot.change.latched() {
                     snapshot.change = FileListChange::Unavailable;
                 }
             }
@@ -224,10 +229,11 @@ impl FlistWalkerApp {
                 || self.shell.indexing.pending_finish.is_some()
             {
                 let source = match &self.shell.indexing.build.index.source {
-                    IndexSource::FileList(path) => format!(
-                        "FileList ({})",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    ),
+                    IndexSource::FileList(path) => path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
                     IndexSource::Walker => "Walker".into(),
                     IndexSource::None => "Detecting...".into(),
                 };
@@ -237,13 +243,16 @@ impl FlistWalkerApp {
         };
         let age = age_label(snapshot.acquired_at.elapsed().unwrap_or_default());
         let text = match &snapshot.source {
-            IndexSource::FileList(_) if snapshot.filelist_from_cache => {
-                format!("Source: FileList (FileList.cache) · Loaded {age}")
+            IndexSource::FileList(path) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let cached = if snapshot.filelist_from_cache && !crate::indexer::is_cache_list(path)
+                {
+                    " (cached)"
+                } else {
+                    ""
+                };
+                format!("Source: {name}{cached} · Loaded {age}")
             }
-            IndexSource::FileList(path) => format!(
-                "Source: FileList ({}) · Loaded {age}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ),
             IndexSource::Walker => format!("Source: Walker · Indexed {age}"),
             IndexSource::None => format!("Source: None · Acquired {age}"),
         };

@@ -21,7 +21,7 @@ const UTF8_BOM: &[u8; 3] = b"\xEF\xBB\xBF";
 pub struct FileListDiscoveryCanceled;
 
 pub(crate) fn compare_filelist_path_precedence(left: &Path, right: &Path) -> Ordering {
-    fn key(path: &Path) -> (u8, String) {
+    fn key(path: &Path) -> (u8, &str) {
         let name = path
             .file_name()
             .and_then(|value| value.to_str())
@@ -31,7 +31,7 @@ pub(crate) fn compare_filelist_path_precedence(left: &Path, right: &Path) -> Ord
             "filelist.txt" => 1,
             _ => 2,
         };
-        (rank, name.to_string())
+        (rank, name)
     }
 
     key(left)
@@ -63,10 +63,218 @@ pub(super) fn filelist_candidate(entry: &fs::DirEntry) -> Option<PathBuf> {
     candidate_path(&entry.file_name(), || entry.path(), |_| true)
 }
 
+// Probe the actual directory, never a cached result for the drive or a
+// differently cased sibling. An unsupported query must fall back to scanning.
+#[cfg(target_os = "macos")]
+fn case_insensitive(root: &Path) -> bool {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let Ok(dir) = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(root)
+    else {
+        return false;
+    };
+    // SAFETY: the directory handle remains open throughout fpathconf.
+    unsafe { libc::fpathconf(dir.as_raw_fd(), libc::_PC_CASE_SENSITIVE) == 0 }
+}
+
+#[cfg(windows)]
+fn case_insensitive(root: &Path) -> bool {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_CASE_SENSITIVE_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    };
+    let Ok(dir) = File::options()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+    else {
+        return false;
+    };
+    let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
+    // SAFETY: the handle is live and the output matches FileCaseSensitiveInfo.
+    unsafe {
+        GetFileInformationByHandleEx(
+            dir.as_raw_handle(),
+            FileCaseSensitiveInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ) != 0
+            && info.Flags == 0
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn case_insensitive(_: &Path) -> bool {
+    false
+}
+
+// Use the same precedence regardless of the directory's iteration order.
+// Keep only the best match, and poll even when no names match.
+fn preferred_variant(
+    entries: fs::ReadDir,
+    should_cancel: &impl Fn() -> bool,
+) -> Result<Option<PathBuf>, FileListDiscoveryCanceled> {
+    let mut canceled = false;
+    let candidates = entries
+        .take_while(|_| {
+            canceled = should_cancel();
+            !canceled
+        })
+        .flatten()
+        .filter_map(|entry| candidate_path(&entry.file_name(), || entry.path(), Path::is_file));
+    let preferred = select_preferred_filelist_path(candidates);
+    if canceled || should_cancel() {
+        return Err(FileListDiscoveryCanceled);
+    }
+    Ok(preferred)
+}
+
+// Writers must reject even a dangling link, a directory or an unreadable
+// candidate. Do not reuse the reader's is_file() test here.
+pub(super) fn has_text_candidate(
+    root: &Path,
+    check: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    check()?;
+    if case_insensitive(root) {
+        check()?;
+        return match root.join("FileList.txt").symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        };
+    }
+    for entry in fs::read_dir(root)? {
+        check()?;
+        if filelist_candidate(&entry?).is_some() {
+            return Ok(true);
+        }
+    }
+    check()?;
+    Ok(false)
+}
+
 #[cfg(test)]
 mod discovery_regression_tests {
     use super::*;
+    use crate::indexer::{plan_filelist_write, tests::TempDir, FileListWriteOptions};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn tc_001_cache_only_discovery_avoids_scanning_case_insensitive_roots() {
+        let tmp = TempDir::new("cache-discovery");
+        let root = tmp.path().canonicalize().unwrap();
+        plan_filelist_write(
+            &root,
+            &[root.join("one")],
+            FileListWriteOptions {
+                allow_root_overwrite: false,
+                propagate_to_ancestors: false,
+            },
+        )
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+        for i in 0..64 {
+            fs::write(root.join(format!("neighbor-{i}")), []).unwrap();
+        }
+        let insensitive = root.join("NEIGHBOR-0").exists();
+        let checks = AtomicUsize::new(0);
+        let found = find_filelist_in_first_level_cancellable(&root, || {
+            checks.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(found, Ok(Some(root.join(CACHE_NAME))));
+        // Discovery polls once per enumerated entry. A direct lookup must not
+        // walk the neighbors on a case-insensitive macOS volume.
+        if cfg!(target_os = "macos") && insensitive {
+            assert!(checks.load(Ordering::Relaxed) < 16);
+        }
+        let stale = AtomicUsize::new(0);
+        let canceled = || stale.fetch_add(1, Ordering::Relaxed) == 2;
+        assert_eq!(
+            find_filelist_in_first_level_cancellable(&root, canceled),
+            Err(FileListDiscoveryCanceled)
+        );
+        let mixed = root.join("FiLeLiSt.TxT");
+        fs::write(&mixed, "new\n").unwrap();
+        assert_eq!(
+            find_filelist(&root),
+            Some(if insensitive {
+                root.join("FileList.txt")
+            } else {
+                mixed
+            })
+        );
+    }
+
+    #[test]
+    fn tc_001_higher_priority_text_checks_standard_names_even_without_enumeration() {
+        let tmp = TempDir::new("text-priority");
+        let root = tmp.path();
+        let cache = root.join(CACHE_NAME);
+        let lower = root.join("filelist.txt");
+        let upper = root.join("FileList.txt");
+        let mixed = root.join("FiLeLiSt.TxT");
+        let changed = |path: &Path, scan| higher_priority_text(path, scan, || false).unwrap();
+        assert!(!changed(&cache, true));
+        fs::write(&mixed, "mixed").unwrap();
+        assert!(changed(&cache, true));
+        assert_eq!(changed(&cache, false), upper.is_file());
+        assert!(!changed(&mixed, true));
+        assert!(!changed(&mixed, false));
+        if !upper.exists() {
+            fs::hard_link(&mixed, &upper).unwrap();
+            assert!(!changed(&mixed, true));
+            fs::remove_file(&upper).unwrap();
+            fs::write(&upper, "separate").unwrap();
+            assert!(changed(&mixed, false));
+            fs::remove_file(&upper).unwrap();
+        }
+        fs::remove_file(&mixed).unwrap();
+        fs::write(&lower, "lower").unwrap();
+        assert!(changed(&cache, false));
+        assert!(!changed(&lower, true));
+        if !upper.exists() {
+            fs::hard_link(&lower, &upper).unwrap();
+            assert!(!changed(&lower, false));
+            fs::remove_file(&upper).unwrap();
+            fs::write(&upper, "upper").unwrap();
+            assert!(changed(&lower, false));
+        }
+        assert!(!changed(&upper, true));
+        assert_eq!(
+            higher_priority_text(&cache, true, || true),
+            Err(FileListDiscoveryCanceled)
+        );
+    }
+
+    #[test]
+    fn tc_165_writer_rejects_non_file_text_candidates_and_failed_scans() {
+        let tmp = TempDir::new("unsafe-candidate");
+        let root = tmp.path();
+        assert!(!has_text_candidate(root, || Ok(())).unwrap());
+        assert!(has_text_candidate(&root.join("missing"), || Ok(())).is_err());
+        fs::create_dir(root.join("fIlelIst.TxT")).unwrap();
+        assert!(has_text_candidate(root, || Ok(())).unwrap());
+        assert_eq!(find_filelist(root), None);
+        assert!(has_text_candidate(root, || Err(std::io::Error::other("canceled"))).is_err());
+        // Exercise the enumeration fallback also on case-insensitive hosts.
+        let mixed = root.join("FiLeLiSt.TxT");
+        fs::remove_dir(root.join("fIlelIst.TxT")).unwrap();
+        fs::write(&mixed, []).unwrap();
+        assert_eq!(
+            preferred_variant(fs::read_dir(root).unwrap(), &|| false),
+            Ok(Some(mixed))
+        );
+        assert_eq!(
+            preferred_variant(fs::read_dir(root).unwrap(), &|| true),
+            Err(FileListDiscoveryCanceled)
+        );
+    }
 
     #[test]
     fn non_filelist_neighbors_skip_full_path_construction() {
@@ -158,6 +366,59 @@ pub fn find_filelist_in_first_level_cancellable<C>(
 where
     C: Fn() -> bool,
 {
+    discover(root, true, true, should_cancel)
+}
+
+// The GUI can throttle the directory scan independently of the two cheap
+// probes. A loaded text list can only be displaced by a higher-ranked name.
+pub(crate) fn higher_priority_text(
+    loaded: &Path,
+    scan_variants: bool,
+    cancel: impl Fn() -> bool,
+) -> Result<bool, FileListDiscoveryCanceled> {
+    if cancel() {
+        return Err(FileListDiscoveryCanceled);
+    }
+    let Some(root) = loaded.parent() else {
+        return Ok(false);
+    };
+    let candidate = match loaded.file_name().and_then(|n| n.to_str()) {
+        Some("FileList.txt") => return Ok(false),
+        Some("filelist.txt") => {
+            let upper = root.join("FileList.txt");
+            upper.is_file().then_some(upper)
+        }
+        _ => discover(root, scan_variants, false, &cancel)?,
+    };
+    let Some(candidate) = candidate else {
+        return Ok(false);
+    };
+    if super::is_cache_list(loaded) {
+        return Ok(true);
+    }
+    if !compare_filelist_path_precedence(&candidate, loaded).is_lt() {
+        return Ok(false);
+    }
+    // A direct probe can return a different spelling of the loaded file,
+    // including on volumes that cannot report their case sensitivity.
+    let identity = |path: &Path| {
+        super::filelist_writer::file_system_object_identity(path, &path.metadata().ok()?).ok()
+    };
+    let same_file = identity(loaded)
+        .zip(identity(&candidate))
+        .is_some_and(|(a, b)| a == b);
+    if cancel() {
+        return Err(FileListDiscoveryCanceled);
+    }
+    Ok(!same_file)
+}
+
+fn discover(
+    root: &Path,
+    scan_variants: bool,
+    include_cache: bool,
+    should_cancel: impl Fn() -> bool,
+) -> Result<Option<PathBuf>, FileListDiscoveryCanceled> {
     if should_cancel() {
         return Err(FileListDiscoveryCanceled);
     }
@@ -173,29 +434,22 @@ where
         return Ok(Some(lower));
     }
 
-    let Ok(entries) = fs::read_dir(root) else {
+    if !scan_variants {
         return Ok(None);
-    };
-    // Restored-tab prioritization can supersede this scan while it is reading a
-    // large root; check freshness per entry so obsolete discovery never holds
-    // an index worker until the entire directory has been inspected.
-    let mut matches = Vec::new();
-    for entry in entries {
-        if should_cancel() {
-            return Err(FileListDiscoveryCanceled);
-        }
-        let Ok(entry) = entry else {
-            continue;
+    }
+    if !case_insensitive(root) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return Ok(None);
         };
-        if let Some(path) = candidate_path(&entry.file_name(), || entry.path(), Path::is_file) {
-            matches.push(path);
+        if let Some(text) = preferred_variant(entries, &should_cancel)? {
+            return Ok(Some(text));
         }
     }
     if should_cancel() {
         return Err(FileListDiscoveryCanceled);
     }
-    if let Some(text) = select_preferred_filelist_path(matches) {
-        return Ok(Some(text));
+    if !include_cache {
+        return Ok(None);
     }
     let cache = root.join(CACHE_NAME);
     let found = super::filelist_cache::standalone(&cache);

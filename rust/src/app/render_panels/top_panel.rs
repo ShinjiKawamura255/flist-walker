@@ -448,7 +448,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                     }
                 }
                 ui.label("Acquisition time describes this snapshot; it does not guarantee the tree is current.");
-                ui.label("Change checks cover only the loaded root FileList, not child FileLists, new FileLists, or tree changes.");
+                ui.label("Change checks cover the loaded root FileList and higher-priority lists in the same folder. Child lists and other files are not monitored.");
             });
             app.shared_settings_problem(ui)
         }).inner;
@@ -458,6 +458,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
                 return None;
             }
             match snapshot.change {
+                crate::app::freshness::FileListChange::SelectionChanged => Some("FileList selection changed. Updates paused."),
                 crate::app::freshness::FileListChange::Changed if settings_paused => None,
                 crate::app::freshness::FileListChange::Changed => Some("FileList changed since loading"),
                 crate::app::freshness::FileListChange::Unavailable => Some("FileList change check unavailable"),
@@ -467,7 +468,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ui: &mut egui::Ui) {
         if let Some(message) = freshness_warning {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(message).color(ui.visuals().warn_fg_color))
-                    .on_hover_text("Only the loaded root FileList is checked. Verified updates reload automatically.");
+                    .on_hover_text("Refresh Index checks which FileList to load and preserves your search.");
                 if ui.add(action_button("Refresh Index")).clicked() {
                     app.refresh_changed_filelist();
                 }

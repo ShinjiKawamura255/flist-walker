@@ -1113,8 +1113,13 @@ fn tc_237_shared_pair_moves_between_roots_and_validates_once_per_pc() {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let open = |q| cache::load(&list, &peer, q, &|| false).unwrap();
+    let snapshot =
+        cache::standalone_inspection(&peer.join("FileList.cache"), &|| false, |_| false).unwrap();
     cache::with_test_dir(&root.join("pc2"), || {
         cache::SOURCE_READS.set(0);
+        assert!(!cache::verified_pair(&list, size, &snapshot)
+            .unwrap()
+            .verified());
         assert!(open(None)
             .unwrap()
             .paths(&peer)
@@ -1123,6 +1128,8 @@ fn tc_237_shared_pair_moves_between_roots_and_validates_once_per_pc() {
     });
     cache::with_test_dir(&root.join("pc2"), || {
         cache::SOURCE_READS.set(0);
+        let pair = cache::verified_pair(&list, size, &snapshot).unwrap();
+        assert!(pair.verified());
         assert_eq!(
             open(Some("資料")).unwrap().projected_total,
             Some(names.len())
@@ -1145,6 +1152,8 @@ fn tc_237_shared_pair_moves_between_roots_and_validates_once_per_pc() {
             .set_modified(mtime)
             .unwrap();
         assert!(open(None).is_none());
+        assert!(!pair.verified());
+        assert!(!cache::verified_pair(&list, size, &snapshot).is_some_and(|p| p.verified()));
     });
 }
 
@@ -2449,26 +2458,39 @@ fn tc_165_standalone_final_cancel_check_follows_root_enumeration() {
     for entry in &entries {
         fs::write(entry, "").unwrap();
     }
-    let plan = plan_filelist_write(&root, &entries, Default::default()).unwrap();
+    let plan = plan_filelist_write(&root, &entries, Default::default())
+        .unwrap()
+        .standalone_plan(&|| false)
+        .unwrap();
     let maps = root.join("FileList.heatmap");
     let cache = root.join("FileList.cache");
-    // The second temporary file is in the directory while checking names.
-    // Request cancellation after several entries, before the final rename.
-    let checks = std::cell::Cell::new(0);
-    let result = plan.write_standalone(&|| {
-        if maps.exists()
-            && fs::read_dir(&root).unwrap().any(|entry| {
-                entry
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .is_some_and(|s| s == "tmp")
-            })
-        {
-            checks.set(checks.get() + 1);
-        }
-        checks.get() >= 12
-    });
-    assert_eq!(result.unwrap_err().exit_code(), 130);
+    // Root selection may use direct name checks or enumerate the directory.
+    // Cancel after selection and preparation, immediately before the rename.
+    let canceled = std::cell::Cell::new(false);
+    let report = execute_filelist_write_plan_with(
+        &plan,
+        &|| canceled.get(),
+        &mut |target, bytes, phase, fp| {
+            filelist_writer::write_filelist_target_guarded(
+                target,
+                bytes,
+                phase,
+                fp,
+                None,
+                || filelist_writer::check_canceled(&|| canceled.get()),
+                || {
+                    if target.path == cache {
+                        assert!(maps.is_file() && !cache.exists());
+                        canceled.set(true);
+                    }
+                    Ok(())
+                },
+            )
+        },
+    );
+    assert!(canceled.get());
+    assert_eq!(report.exit_code(), 130);
+    assert_eq!(report.rolled_back, std::slice::from_ref(&maps));
+    assert!(report.rollback_failed.is_empty());
     assert!(!cache.exists() && !maps.exists());
 }
