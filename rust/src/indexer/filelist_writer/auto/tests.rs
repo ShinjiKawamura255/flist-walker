@@ -192,8 +192,29 @@ fn tc_238_disabled_pair_reuses_verified_text_until_either_side_changes() -> Resu
     filelist_cache::with_test_dir(&base.join("local"), || -> Result<()> {
         let pc = base.join("pc");
         let inspect = || run(&list, &pc, Action::Inspect, &|| false).map(|o| o.info);
+        // A fresh Linux write can still be in the current coarse clock tick.
+        // Without a reliable generation, even matching text must be reread.
+        filelist_cache::NO_VERSION.set(true);
         let info = inspect()?;
         assert!(!info.enabled && !info.paused);
+        filelist_cache::SOURCE_READS.set(0);
+        assert_eq!(inspect()?, info);
+        assert_eq!(filelist_cache::SOURCE_READS.get(), 1);
+        filelist_cache::NO_VERSION.set(false);
+
+        // Only a comparison made with an eligible generation can seed reuse.
+        let snapshot = filelist_cache::standalone_inspection(&cache, &|| false, |_| false)?;
+        let start = std::time::Instant::now();
+        while filelist_cache::verified_pair(&list, original.len(), &snapshot).is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "no stable FileList generation"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        filelist_cache::SOURCE_READS.set(0);
+        assert_eq!(inspect()?, info);
+        assert_eq!(filelist_cache::SOURCE_READS.get(), 1);
         filelist_cache::SOURCE_READS.set(0);
         assert_eq!(inspect()?, info);
         assert_eq!(filelist_cache::SOURCE_READS.get(), 0);
