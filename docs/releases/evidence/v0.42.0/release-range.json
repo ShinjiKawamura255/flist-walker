@@ -1,0 +1,82 @@
+{
+  "previous": "fc14b571f56ac8591e6b805a75f82b37cba767a1",
+  "source": "b4f025f206bddad13da764911eb10d3984285e82",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/v0.41.0...v0.42.0",
+  "commits": [
+    {
+      "sha": "f0a5a5c8f7cd424392d49c6691f3ff4b50c678c7",
+      "subject": "Record v0.41.0 publication and verified downloads",
+      "classification": "Previous release evidence"
+    },
+    {
+      "sha": "875e93550216eabb981f0329feba5d87a923e9f5",
+      "subject": "Document Windows posted-key character loss and when to revisit it",
+      "classification": "Windows input diagnosis"
+    },
+    {
+      "sha": "a4bdafdd05ec7c0c061eaa356ba66d24ba88fc87",
+      "subject": "Share FileList auto-update policy across PCs and standalone caches",
+      "classification": "Shared settings"
+    },
+    {
+      "sha": "f033dd9a22b3a087777a18903cedaee7b152c9d0",
+      "subject": "Synchronize text settings and updates with the standalone cache atomically",
+      "classification": "Settings and update synchronization"
+    },
+    {
+      "sha": "5c230ad49b7e1af4c7364141c5ed4c7b72ea63c3",
+      "subject": "Switch FileList formats safely and preserve creation filters across updates",
+      "classification": "Format changes and filters"
+    },
+    {
+      "sha": "c24a8b613d01d7e8b312e24d510d4ac90248fce5",
+      "subject": "Confirm cache replacement and preserve the selected FileList target in CLI and TUI",
+      "classification": "CLI and TUI overwrite safeguards"
+    },
+    {
+      "sha": "41a68d9454da4c15e9f14b43ef02816ffe666e5e",
+      "subject": "Reuse verified standalone FileList content across repeated reads",
+      "classification": "Standalone cache performance"
+    },
+    {
+      "sha": "f8e5f2a2d01bb02c0861c25266015c71e865d1e2",
+      "subject": "Reuse verified FileList blocks for filtered searches and update checks",
+      "classification": "Filtered loads and update checks"
+    },
+    {
+      "sha": "a0f8b674a2dc7c4e790533c53993cbc4de5f5544",
+      "subject": "Detect preferred FileList changes and pause updates on a stale cache",
+      "classification": "Source precedence and stale cache"
+    },
+    {
+      "sha": "8910d9121a0b4275eb6eb84a95999816166ca587",
+      "subject": "Resolve cache-only child lists and synchronize manual parent references atomically",
+      "classification": "Parent and child lists"
+    },
+    {
+      "sha": "4bdcd790edf9c90f4a3a60eb7d34bd2d2c0cc74f",
+      "subject": "Test FileList inspection reuse only after a stable filesystem generation",
+      "classification": "Inspection regression test"
+    },
+    {
+      "sha": "52bb49090f82b189318211cbd674cf169280c8f4",
+      "subject": "Preserve verified path separators when mirroring FileList text",
+      "classification": "Windows path preservation"
+    },
+    {
+      "sha": "592ea5134830d835c0e2816e3babd47ed2f694f5",
+      "subject": "Prepare v0.42.0 and verify the v0.41.0 updater inventory",
+      "classification": "Release preparation"
+    },
+    {
+      "sha": "9a671929692fdb7be88ad96d93e2538949c0f862",
+      "subject": "Keep the macOS test binary within compact unwind offset limits",
+      "classification": "Test binary unwind size"
+    },
+    {
+      "sha": "b4f025f206bddad13da764911eb10d3984285e82",
+      "subject": "Align the v0.42.0 changelog with the publication date in Japan",
+      "classification": "Release date"
+    }
+  ]
+}

@@ -4,12 +4,13 @@ Release evidence may have redacted public projections. See [Public Evidence Hygi
 
 This directory contains records and evidence from specific release or candidate runs. It does not define the release procedure.
 
-GitHub Releases is authoritative for published releases. At this repository revision, the latest published release is [v0.41.0 (2026-12-28 UTC)](https://github.com/ShinjiKawamura255/flist-walker/releases/tag/v0.41.0).
+GitHub Releases is authoritative for published releases. At this repository revision, the latest published release is [v0.42.0 (2026-12-28 UTC)](https://github.com/ShinjiKawamura255/flist-walker/releases/tag/v0.42.0).
 
 ## Release And Candidate Records
 
 | Record | Role |
 | --- | --- |
+| [v0.42.0 Execution Packet](v0.42.0.md) | Shared FileList updates, cache-only operation, macOS linker correction and verification of all 28 downloads |
 | [v0.41.0 Execution Packet](v0.41.0.md) | Adaptive Walker performance, cancellation feedback, Windows input testing and verified signed downloads |
 | [v0.40.0 Execution Packet](v0.40.0.md) | Cache-only lists, custom tab names, search ranking, two desktop input deviations and verified signed downloads |
 | [v0.39.0 Execution Packet](v0.39.0.md) | Index progress, tab and search retests, loopback update and verified signed downloads |
