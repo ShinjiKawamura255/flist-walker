@@ -68,6 +68,7 @@ Use [SDD and validation](#sdd-and-validation) for product contracts and [operati
 | Completed maintenance history | [history/INDEX.md](history/INDEX.md) |
 | Release records, rejected candidates, and evidence | [releases/INDEX.md](releases/INDEX.md) |
 | Sanitized native GUI residual results | [gui-test-results/2026-08-20-native-residuals.md](gui-test-results/2026-08-20-native-residuals.md) |
+| Windows query characters missing during rapid PostMessage input | [Diagnosis and when to investigate again](gui-test-results/2026-12-28-windows-posted-input.md) |
 
 ## Ownership Rules
 
