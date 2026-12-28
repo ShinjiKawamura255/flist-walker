@@ -612,6 +612,7 @@ impl Block {
         // the last frame. Portable caches can use either separator.
         path.strip_suffix("FileList.txt")
             .or_else(|| path.strip_suffix("filelist.txt"))
+            .or_else(|| path.strip_suffix(shared::CACHE))
             .is_some_and(|parent| parent.ends_with(['/', '\\']))
     }
 

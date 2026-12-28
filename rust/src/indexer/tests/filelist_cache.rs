@@ -1714,7 +1714,7 @@ fn tc_237_cached_stream_skips_discovery_only_without_child_candidates() {
         assert_eq!(emitted.get(), paths.len());
         assert!(result.is_err());
 
-        for name in ["FileList.txt", "filelist.txt"] {
+        for name in ["FileList.txt", "filelist.txt", "FileList.cache"] {
             let mut with_child = paths.clone();
             with_child.push(root.join("sub").join(name));
             write_filelist(&root, &with_child, "FileList.txt", false).unwrap();
@@ -1726,6 +1726,45 @@ fn tc_237_cached_stream_skips_discovery_only_without_child_candidates() {
             assert_eq!(total, Some(limited.len()));
         }
     });
+}
+
+#[test]
+fn tc_237_nested_cache_reference_survives_projection() {
+    use sha2::{Digest, Sha256};
+    for count in [0, 12000] {
+        let tmp = TempDir::new("cache-child-projection");
+        let root = tmp.path().canonicalize().unwrap();
+        let list = root.join("FileList.cache");
+        let mut rows = (0..count)
+            .map(|i| root.join(format!("inventory_record_{i:05}.txt")))
+            .collect::<Vec<_>>();
+        rows.push(root.join("sub").join("FileList.cache"));
+        plan_filelist_write(&root, &rows, Default::default())
+            .unwrap()
+            .write_standalone(&|| false)
+            .unwrap();
+        cache::with_test_dir(&root.join("private"), || {
+            let read = || {
+                let hit = cache::load(&list, &root, Some("zzzz"), &|| false)
+                    .unwrap()
+                    .unwrap();
+                assert!(hit.has_child_candidate);
+                assert_eq!(hit.projected_total, None);
+                assert!(hit.paths(&root).eq(rows.iter().cloned()));
+            };
+            read();
+            read();
+            // A forged flag cannot inherit the previous verification record.
+            let mut old = fs::read(&list).unwrap();
+            let end = u32::from_le_bytes(old[8..12].try_into().unwrap()) as usize;
+            let prefix = u32::from_le_bytes(old[156..160].try_into().unwrap()) as usize;
+            old[160 + prefix] &= !1;
+            let tag = Sha256::digest(&old[..end]);
+            old[end..end + 32].copy_from_slice(&tag);
+            fs::write(&list, old).unwrap();
+            assert!(cache::load(&list, &root, Some("zzzz"), &|| false).is_err());
+        });
+    }
 }
 
 #[test]
@@ -2042,7 +2081,6 @@ fn tc_237_standalone_projects_verified_rows_but_checks_every_frame() {
 
 #[test]
 fn tc_237_proof_collisions_preserve_two_lists_without_more_private_indexes() {
-    use sha2::{Digest, Sha256};
     let tmp = TempDir::new("proof-collision");
     let base = tmp.path().canonicalize().unwrap();
     let profile = base.join("private");
@@ -2058,7 +2096,7 @@ fn tc_237_proof_collisions_preserve_two_lists_without_more_private_indexes() {
     let (a, b) = (0..4096)
         .find_map(|n| {
             let path = base.join(format!("share{n}")).join("FileList.cache");
-            let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
+            let key = cache::slot_key(&path);
             let (prior, second) = seen.insert(key[0], (path.clone(), key[1]))?;
             (second != key[1]).then_some((prior, path))
         })
@@ -2257,8 +2295,7 @@ fn tc_237_standalone_proof_is_optional_and_never_published_on_cancel() {
         assert_eq!(fs::read(&unavailable).unwrap(), b"occupied");
     });
     cache::with_test_dir(&root.join("private"), || {
-        use sha2::{Digest, Sha256};
-        let key = Sha256::digest(list.canonicalize().unwrap().as_os_str().as_encoded_bytes());
+        let key = cache::slot_key(&list.canonicalize().unwrap());
         let proof = root
             .join("private")
             .join(format!("{:02x}.verified", key[0]));

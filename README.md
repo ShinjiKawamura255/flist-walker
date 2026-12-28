@@ -39,12 +39,12 @@ The current list remains searchable during creation. Canceling the overwrite kee
 
 In the GUI, choose `File List...` → `Create File List` and select a format.
 
-- Choose `Include FileList.txt` to save both the text list and the cache. Parent lists need the text file to reference this list.
+- Choose `Include FileList.txt` to save both the text list and the cache.
 - Choose `Cache only` to save just `FileList.cache` and the search bitmaps in `FileList.heatmap`. Keep `FileList.cache` as it holds the list itself. Search and updates still work without `FileList.heatmap`.
 
 The text list takes priority. `Source: FileList.txt (cached)` means FlistWalker loaded the text list through a verified cache. `Source: FileList.txt` means it read the text directly. When the text is absent and the cache serves as the list itself, the GUI shows `Source: FileList.cache`.
 
-**To remove the text list and keep only the cache**, choose `Cache only...` in the overwrite dialog. Check the path and select `Save cache and delete text`. FlistWalker deletes the text list only after saving the cache. Parent lists can no longer reference it. You cannot switch if the scan has warnings or the root contains multiple text lists.
+**To remove the text list and keep only the cache**, choose `Cache only...` in the overwrite dialog. Check the path and select `Save cache and delete text`. FlistWalker deletes the text list only after saving the cache. Existing references in parent lists still work. You cannot switch if the scan has warnings or the root contains multiple text lists.
 
 ### Automatic FileList updates
 
@@ -102,7 +102,9 @@ Changes made on another PC may take time to appear in an open tab. Select `Check
 
 During a scan the writer renews `.filelist-auto.lock` about once a minute. After **15 minutes** without renewal, another PC with write access can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A complete check without changes records `.filelist-auto.checked`.
 
-Parent and child lists can update independently. Scheduled updates and `Update Now` write only the selected folder’s list. When a referenced child `FileList.txt` or `filelist.txt` is newer than the parent’s baseline, search uses the child’s entries for that folder. Updating the parent preserves that baseline. Recreating it with `Create File List` resets the baseline to the new save time.
+Parent and child lists can each use either format. When `Create File List` asks `Update Ancestor FileLists?`, choose `Continue` to add the child reference to manually managed parent lists. This also updates their existing caches. Choose `Current Root Only` to leave the parents unchanged.
+
+Parent and child lists can update independently. Scheduled updates and `Update Now` write only the selected folder’s list. When a referenced child list is newer than the parent’s baseline, search uses the child’s entries for that folder. Updating the parent preserves that baseline. Recreating it with `Create File List` resets the baseline to the new save time.
 
 If a preferred child list cannot be read, scheduled and manual partial updates warn you and keep the parent’s previous rows for that folder. Other folders still update. The next scan checks the child again.
 
@@ -384,8 +386,7 @@ If no result row fits, enlarge the terminal to at least five columns and five li
 - If `FileList.txt` or `filelist.txt` exists at the repository root, it is loaded first.
 - Relative rows in a top-level list start at the search root even if the list is a symbolic link. To target a file beside the link destination, use its path from the search root or its absolute path.
 - If the writer detects a root directory change during confirmation or creation, it stops. Check the destination and refresh the index before trying again.
-- Nested `FileList.txt` / `filelist.txt` entries under the root FileList are expanded as needed.
-- Use exactly `FileList.txt` or `filelist.txt` for a child list. Other capitalization can work at the root but prevents expansion from a parent list.
+- Use `FileList.txt`, `filelist.txt` or `FileList.cache` for a child reference. If the format changes, the reference still resolves in the same child folder, with the text list taking priority. Other capitalization can work at the root but prevents expansion from a parent list.
 - If no list exists, the app falls back to recursive walker-based scanning.
 - Selecting a file opens or executes it via the default app; selecting a folder opens it in the file manager.
 - In the GUI, `Create File List` reuses the tab’s last complete Walker scan of both files and folders at unlimited depth. Use `Refresh Index` first to include changes made since the scan. If the scan was cut short by the entry cap or you changed `Follow links`, the tab runs a new scan.

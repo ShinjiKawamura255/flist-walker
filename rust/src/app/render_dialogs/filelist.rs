@@ -60,7 +60,7 @@ pub(in crate::app) fn creation_lines(
                 "Including FileList.txt also saves FileList.cache. The text list takes priority."
                     .into(),
             );
-            lines.push("Auto-update works with either option. Parent list references require FileList.txt.".into());
+            lines.push("Auto-update and parent list references work with either option.".into());
         }
         FileListDialogKind::Overwrite => {
             if let Some(path) = existing {
@@ -81,10 +81,7 @@ pub(in crate::app) fn creation_lines(
             if let Some(path) = existing {
                 lines.push(normalize_path_for_display(path));
             }
-            lines.push(
-                "Parent FileLists that reference this file will no longer be able to read it."
-                    .into(),
-            );
+            lines.push("Parent FileLists can still use their existing references.".into());
             return lines;
         }
         _ => return lines,
@@ -216,14 +213,15 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
     let mut confirm_ancestor = false;
     let mut current_root_only = false;
     let mut cancel_ancestor = false;
-    if app
+    if let Some(cache_only) = app
         .shell
         .features
         .filelist
         .workflow
         .pending_ancestor_confirmation
         .as_ref()
-        .is_some_and(|pending| pending.tab_id == current_tab_id)
+        .filter(|pending| pending.tab_id == current_tab_id)
+        .map(|pending| pending.cache_only)
     {
         app.sync_filelist_dialog_selection(FileListDialogKind::Ancestor);
         egui::Window::new("Update Ancestor FileLists?")
@@ -231,9 +229,9 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                let [line1, line2] = FlistWalkerApp::filelist_ancestor_dialog_lines();
-                ui.label(line1);
-                ui.label(line2);
+                for line in FlistWalkerApp::filelist_ancestor_dialog_lines(cache_only) {
+                    ui.add(egui::Label::new(line).wrap());
+                }
                 super::right_actions(ui, |ui| {
                     if app
                         .dialog_button(

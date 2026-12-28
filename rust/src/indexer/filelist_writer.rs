@@ -171,6 +171,7 @@ pub struct FileListWriteTarget {
     // No portable copy existed at confirmation. Its creation is best effort
     // for text output, but required when explicitly removing the text.
     optional_pair: Option<Box<TextMirror>>,
+    ancestor: Option<Box<ancestors::Append>>,
     prior: PriorFileState,
     parent_identity: FileSystemObjectIdentity,
     requested_root: Option<PathBuf>,
@@ -515,8 +516,21 @@ impl FileListWritePlan {
             current == self.prior_cache && cache.prior.fingerprint == self.prior_cache,
             "FileList.cache changed after confirmation"
         );
+        let child = root
+            .requested_root
+            .as_ref()
+            .unwrap_or(&self.root)
+            .join(super::filelist_cache::CACHE_NAME);
+        for parent in self
+            .targets
+            .iter()
+            .filter(|target| target.kind == FileListWriteTargetKind::Ancestor)
+        {
+            anyhow::ensure!(!cancel(), "Canceled");
+            plan.targets.push(parent.for_cache_child(&child)?);
+        }
         plan.root_target = path;
-        plan.targets = vec![heatmap, cache];
+        plan.targets.extend([heatmap, cache]);
         Ok(plan)
     }
 
@@ -642,7 +656,7 @@ impl FileListWritePlan {
         };
         check_source().map_err(|e| error(e.into()))?;
         let plan = self.pair_only(source, cancel).map_err(error)?;
-        let lease = auto::reserve_write(&plan, true).map_err(error)?;
+        let lease = auto::reserve_write(&plan).map_err(error)?;
         let check = || -> std::io::Result<()> {
             if cancel() {
                 return Err(std::io::Error::other(ReplacementCanceled));
@@ -779,7 +793,7 @@ impl FileListWritePlan {
         target.content = Vec::new();
         target.kinds = Vec::new();
         let (text, kinds, generated) = serialize_filelist(
-            entries.filter(|(p, _)| !super::filelist_cache::generated(p)),
+            entries,
             target.requested_root.as_deref().unwrap_or(&self.root),
             Some(&target.path),
             None,
@@ -945,6 +959,14 @@ fn serialize_filelist<'a, 'walk: 'a>(
                 root_canonical.as_deref(),
             )),
         };
+        // Only the cache of a nested directory without a text source
+        // represents a child list. Never include the root's own artifacts.
+        if stage.is_some()
+            && super::filelist_cache::generated(entry)
+            && !(line.contains(['/', '\\']) && super::standalone_child_cache(entry))
+        {
+            continue;
+        }
         // Only probe links observed by the Walker. Never open a retained
         // path from a previous list or reclassify ordinary files here.
         let kind = if kind == 3 && stage.is_some() {
@@ -1215,6 +1237,12 @@ fn discover_ancestor_filelists_in_directory(dir: &Path) -> AncestorFileListDisco
             scanned.push(path);
         }
     }
+    if directly_proven.is_empty() && scanned.is_empty() {
+        let cache = dir.join(super::filelist_cache::CACHE_NAME);
+        if super::filelist_cache::standalone(&cache) {
+            scanned.push(cache);
+        }
+    }
     finalize_ancestor_filelist_discovery(directly_proven, Ok(scanned))
 }
 
@@ -1271,8 +1299,13 @@ fn parent_filelist_contains_child_reference(
     parent_filelist: &Path,
     child_filelist: &Path,
 ) -> std::io::Result<bool> {
-    let content =
-        read_filelist_snapshot(parent_filelist, fs::File::open(parent_filelist)?, &|| false)?;
+    let content = if super::is_cache_list(parent_filelist) {
+        let (text, _) = super::filelist_cache::standalone_snapshot(parent_filelist, &|| false)
+            .map_err(std::io::Error::other)?;
+        String::from_utf8(text).map_err(std::io::Error::other)?
+    } else {
+        read_filelist_snapshot(parent_filelist, fs::File::open(parent_filelist)?, &|| false)?
+    };
     Ok(parent_filelist_content_contains_child_reference(
         parent_filelist,
         child_filelist,
@@ -1288,7 +1321,43 @@ fn parent_filelist_content_contains_child_reference(
     let Some(parent_dir) = parent_filelist.parent() else {
         return false;
     };
-    let child_keys = child_filelist_reference_keys(parent_dir, child_filelist);
+    let mut child_keys = child_filelist_reference_keys(parent_dir, child_filelist);
+    if super::hierarchy_name_supported(child_filelist) {
+        let cache = child_filelist.with_file_name(super::filelist_cache::CACHE_NAME);
+        // A missing cache reference can resolve to the text being created.
+        // An existing file must pass the same checks as a nested read.
+        let missing = cache
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let portable = !missing
+            && super::filelist_hierarchy::resolve_child(&cache, parent_dir, parent_dir, &|| false)
+                .is_some();
+        if missing || portable {
+            child_keys.extend(child_filelist_reference_keys(parent_dir, &cache));
+        }
+        // A former lowercase text reference still resolves after converting
+        // to Cache only. Distinct, existing text lists remain independent.
+        if portable {
+            let other = child_filelist.with_file_name(
+                if child_filelist
+                    .file_name()
+                    .is_some_and(|n| n == "FileList.txt")
+                {
+                    "filelist.txt"
+                } else {
+                    "FileList.txt"
+                },
+            );
+            if other
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                || filelist_candidate_identity(&other)
+                    == filelist_candidate_identity(child_filelist)
+            {
+                child_keys.extend(child_filelist_reference_keys(parent_dir, &other));
+            }
+        }
+    }
     content
         .lines()
         .filter_map(normalize_filelist_entry_for_text_compare)
@@ -1339,35 +1408,6 @@ pub fn plan_filelist_write(
     options: FileListWriteOptions,
 ) -> std::result::Result<FileListWritePlan, Box<FileListWriteReport>> {
     plan_filelist_write_cancellable(root, entries, options, &|| false)
-}
-
-// Derive the append and the rollback image from the same bytes. A
-// second read here could authorize replacing an edit with older content.
-fn plan_ancestor_append(
-    path: &Path,
-    child: &Path,
-    should_cancel: &impl Fn() -> bool,
-) -> Result<Option<FileListWriteTarget>> {
-    let mut target = prepare_filelist_target(path.to_owned(), TargetRead::Ancestor, should_cancel)?;
-    let prior = target
-        .prior
-        .bytes
-        .as_deref()
-        .context("Ancestor FileList disappeared")?;
-    let prior = std::str::from_utf8(prior)?;
-    let text = prior.strip_prefix('\u{feff}').unwrap_or(prior);
-    if parent_filelist_content_contains_child_reference(path, child, text) {
-        return Ok(None);
-    }
-    let mut text = text.to_owned();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    let relative = filelist_line_for_entry(child, path.parent().context("Missing ancestor")?, None);
-    append_checked_line(&mut text, &relative, child)?;
-    text.push('\n');
-    target.content = text.into_bytes();
-    Ok(Some(target))
 }
 
 /// Build a write plan without mutating the filesystem. Cancellation during
@@ -1772,8 +1812,7 @@ where
     };
     let (root_text, kinds, generated) = serialize_filelist(
         entries.into_iter().filter(|(entry, kind)| {
-            !super::filelist_cache::generated(entry)
-                && (ignore.is_none() || should_cancel() || include(entry, *kind, &mut scratch))
+            ignore.is_none() || should_cancel() || include(entry, *kind, &mut scratch)
         }),
         root,
         Some(&root_target),
@@ -1834,12 +1873,12 @@ where
                 return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
             }
             let discovery = discover_ancestor_filelists_in_directory(directory);
-            for parent_filelist in &discovery.candidates {
+            for (index, parent_filelist) in discovery.candidates.iter().enumerate() {
                 if should_cancel() {
                     return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
                 }
                 let planned =
-                    plan_ancestor_append(parent_filelist, &child_reference, should_cancel);
+                    ancestors::append(parent_filelist, &child_reference, index == 0, should_cancel);
                 if should_cancel() {
                     return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
                 }
@@ -1936,7 +1975,7 @@ fn commit_filelist_write_plan(
             );
         }
     }
-    let claim = match auto::reserve_write(logical, super::is_cache_list(&plan.root_target)) {
+    let claim = match auto::reserve_write(logical) {
         Ok(claim) => claim,
         Err(error) => {
             return (
@@ -1950,30 +1989,46 @@ fn commit_filelist_write_plan(
         }
     };
     let mut root_fingerprint = None;
+    let mut parent_versions: Vec<(PathBuf, FileMetadataFingerprint)> = Vec::new();
     let report =
         execute_filelist_write_plan_with(plan, should_cancel, &mut |target, bytes, phase, fp| {
-            write_filelist_target_guarded(
+            let committing_child = target.path == plan.root_target && !parent_versions.is_empty();
+            write_filelist_target_checked(
                 target,
                 bytes,
                 phase,
                 fp,
-                plan.mirror_source(),
+                || check_canceled(should_cancel),
                 || {
-                    if should_cancel() {
-                        return Err(std::io::Error::other(ReplacementCanceled));
+                    if committing_child {
+                        // A parent directory scan may take time. Finish it
+                        // before the final validation of the child itself.
+                        for parent in &plan.targets {
+                            parent.check_parent_selection(should_cancel)?;
+                        }
                     }
-                    Ok(())
+                    check_companion_selection(target, plan.companion_source(target), should_cancel)
                 },
                 || {
+                    if committing_child {
+                        for (path, expected) in &parent_versions {
+                            check_fingerprint(path, Some(expected))?;
+                        }
+                    }
                     if claim.as_ref().is_some_and(|lease| !lease.current()) {
                         return Err(std::io::Error::other("FileList update lock lost"));
                     }
                     Ok(())
                 },
             )?;
-            if matches!(phase, FileListReplacementPhase::Commit) && target.path == plan.root_target
-            {
-                root_fingerprint.clone_from(fp);
+            if matches!(phase, FileListReplacementPhase::Commit) {
+                if target.path == plan.root_target {
+                    root_fingerprint.clone_from(fp);
+                } else if target.kind == FileListWriteTargetKind::Ancestor {
+                    if let Some(version) = fp {
+                        parent_versions.push((target.path.clone(), version.clone()));
+                    }
+                }
             }
             Ok(())
         });
@@ -2029,6 +2084,19 @@ fn execute_and_finalize(
             }
         }
     }
+    let pairs = match plan.stage_ancestors(should_cancel) {
+        Ok(pairs) => pairs,
+        Err(_) if should_cancel() => {
+            return FileListWriteReport::canceled(plan.root_target.clone())
+        }
+        Err(error) => {
+            return FileListWriteReport::preflight_failed(
+                plan.root_target.clone(),
+                plan.root_target.clone(),
+                error,
+            )
+        }
+    };
     // Write the two companions before the authoritative text. They participate
     // in the same reverse-order rollback if a later replacement fails.
     let mirror = plan.mirror.iter().flat_map(|pair| pair.targets());
@@ -2039,8 +2107,19 @@ fn execute_and_finalize(
             "Missing prepared cache data",
         );
     }
+    let mut remaining = pairs.iter().peekable();
+    let mut ordered = Vec::with_capacity(plan.targets.len() + pairs.len() * 2);
+    for (index, target) in plan.targets.iter().enumerate() {
+        if let Some((_, pair)) = remaining.next_if(|(i, _)| *i == index) {
+            ordered.extend(pair.targets());
+            if super::is_cache_list(&target.path) {
+                continue;
+            }
+        }
+        ordered.push(target);
+    }
     let mut committed_targets = Vec::new();
-    for target in mirror.chain(&plan.targets) {
+    for target in mirror.chain(ordered) {
         if should_cancel() {
             report.status = FileListWriteStatus::Canceled;
             rollback_committed_targets(&committed_targets, &mut report, replace);
@@ -2157,6 +2236,24 @@ pub(super) fn write_filelist_target_atomically(
     )
 }
 
+fn check_companion_selection(
+    target: &FileListWriteTarget,
+    mirror_source: Option<&FileListWriteTarget>,
+    cancel: &impl Fn() -> bool,
+) -> std::io::Result<()> {
+    if target.cache_part.is_some() {
+        if let Some(text) = mirror_source {
+            if text.kind == FileListWriteTargetKind::Root {
+                check_root_selection(text)?;
+            }
+            revalidate_filelist_target(text)?;
+        } else {
+            check_cache_root_selection(&target.path, cancel)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn write_filelist_target_guarded(
     target: &FileListWriteTarget,
     bytes: &[u8],
@@ -2172,17 +2269,7 @@ pub(super) fn write_filelist_target_guarded(
         phase,
         fingerprint,
         &check_commit,
-        || {
-            if target.cache_part.is_some() {
-                if let Some(text) = mirror_source {
-                    check_root_selection(text)?;
-                    revalidate_filelist_target(text)?;
-                } else {
-                    check_cache_root_selection(&target.path, &|| check_commit().is_err())?;
-                }
-            }
-            Ok(())
-        },
+        || check_companion_selection(target, mirror_source, &|| check_commit().is_err()),
         before_commit,
     )
 }
@@ -2608,6 +2695,7 @@ fn check_fingerprint(
 
 fn revalidate_filelist_target(target: &FileListWriteTarget) -> std::io::Result<()> {
     validate_requested_root(target)?;
+    target.check_parent_selection(&|| false)?;
     // An existing portable copy is checked and replaced by the mirror
     // transaction itself, before the authoritative text is committed.
     if target.prior_standalone.is_none()
@@ -2830,6 +2918,7 @@ fn prepare_filelist_target(
         prior_standalone: None,
         creation_ignore: None,
         optional_pair: None,
+        ancestor: None,
         prior,
         parent_identity,
         requested_root: None,
@@ -2958,4 +3047,8 @@ where
         Err(anyhow::anyhow!(report.summary()))
     }
 }
+mod ancestors;
 pub(crate) mod auto;
+
+#[cfg(test)]
+mod ancestor_tests;

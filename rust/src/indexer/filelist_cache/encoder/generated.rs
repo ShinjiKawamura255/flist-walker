@@ -72,7 +72,7 @@ impl Generator {
                     self.image.requires_source |= paths::drive_path(path);
                     if matches!(
                         path.rsplit(['/', '\\']).next(),
-                        Some("FileList.txt" | "filelist.txt")
+                        Some("FileList.txt" | "filelist.txt" | shared::CACHE)
                     ) && list.file_name().is_some_and(|n| n != path)
                     {
                         self.image.bytes[FLAGS] |= NESTED;

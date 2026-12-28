@@ -55,6 +55,7 @@ fn close_tab_clears_filelist_and_request_routing_for_removed_tab() {
         .filelist
         .workflow
         .pending_ancestor_confirmation = Some(PendingFileListAncestorConfirmation {
+        cache_only: false,
         tab_id: removed_tab_id,
         root: root.clone(),
         prepared_request_id: 102,

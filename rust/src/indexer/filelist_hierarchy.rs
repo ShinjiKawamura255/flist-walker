@@ -290,7 +290,7 @@ where
         return Ok(false);
     }
 
-    let root_times = ActiveList::read(root_filelist, root_modified, selection);
+    let root_times = ActiveList::read(root_filelist, root_modified, selection, should_cancel)?;
     let mut active_lists = ActiveLists::new();
     active_lists.insert(
         folded_components(root),
@@ -345,8 +345,12 @@ where
                 }
                 return Err(error);
             }
-            let mut child_times =
-                ActiveList::read(&child_filelist, child_modified, &child_selection);
+            let mut child_times = ActiveList::read(
+                &child_filelist,
+                child_modified,
+                &child_selection,
+                should_cancel,
+            )?;
             child_times.managed |= managed;
             enqueue_nested_filelists_from_entries(
                 child_selection.discovery_paths(&child_entries),
@@ -424,37 +428,77 @@ fn enqueue_nested_filelists_from_entries<'a>(
     pending_seq: &mut u64,
     should_cancel: &impl Fn() -> bool,
 ) -> Result<()> {
+    let parent = referring_filelist.parent().unwrap_or(root);
     for path in entries {
         if should_cancel() {
             anyhow::bail!("superseded");
         }
-        if !super::hierarchy_name_supported(path) {
-            continue;
-        }
-        // A sibling spelling remains searchable, but cannot replace the
-        // referring list's subtree, including at deeper levels.
-        let parent = referring_filelist.parent().unwrap_or(root);
-        let Ok(relative) = path.strip_prefix(parent) else {
+        let Some(path) = resolve_child(path, parent, root, should_cancel) else {
             continue;
         };
-        if path.parent() == Some(parent)
-            || !path.starts_with(root)
-            || relative
-                .components()
-                .any(|part| part == std::path::Component::ParentDir)
-        {
-            continue;
-        }
-        if !path.is_file() {
-            continue;
-        }
-        if discovered.insert(path.to_owned()) {
-            let depth = path_depth_from_root(path, root).unwrap_or(usize::MAX);
-            pending.push((Reverse(depth), *pending_seq, path.to_owned()));
+        if discovered.insert(path.clone()) {
+            let depth = path_depth_from_root(&path, root).unwrap_or(usize::MAX);
+            pending.push((Reverse(depth), *pending_seq, path));
             *pending_seq = pending_seq.saturating_add(1);
         }
     }
     Ok(())
+}
+
+// Only the explicit reference grants discovery in this child directory.
+// A format switch may leave the old name in the parent. Never delegate to
+// an unrelated same-name file or follow a link to an implicit replacement.
+pub(super) fn resolve_child(
+    reference: &Path,
+    parent: &Path,
+    root: &Path,
+    cancel: &impl Fn() -> bool,
+) -> Option<PathBuf> {
+    use super::filelist_cache::{standalone, CACHE_NAME};
+    // A sibling spelling remains searchable, but cannot replace the
+    // referring list's subtree, including at deeper levels.
+    if !super::hierarchy_name_supported(reference)
+        || reference.parent() == Some(parent)
+        || !reference.starts_with(root)
+        || reference
+            .strip_prefix(parent)
+            .ok()?
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let binary = super::is_cache_list(reference);
+    if !binary && reference.is_file() {
+        return Some(reference.to_owned());
+    }
+    let cache = reference.with_file_name(CACHE_NAME);
+    let exists = |path: &Path| match path.symlink_metadata() {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    };
+    if !binary && exists(reference)? {
+        return None;
+    }
+    let has_cache = exists(&cache)?;
+    if has_cache {
+        if !regular_descendant(root, &cache, cancel) || !standalone(&cache) {
+            return None;
+        }
+    } else if !binary {
+        return None;
+    }
+    for name in ["FileList.txt", "filelist.txt"] {
+        if cancel() {
+            return None;
+        }
+        let text = reference.with_file_name(name);
+        if exists(&text)? {
+            return regular_descendant(root, &text, cancel).then_some(text);
+        }
+    }
+    has_cache.then_some(cache)
 }
 
 fn path_depth_from_root(path: &Path, root: &Path) -> Option<usize> {
@@ -512,19 +556,28 @@ struct ActiveList {
 }
 
 impl ActiveList {
-    fn read(path: &Path, saved: Option<SystemTime>, selection: &FileListSelection) -> Self {
+    fn read(
+        path: &Path,
+        saved: Option<SystemTime>,
+        selection: &FileListSelection,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Self> {
         let (children, managed) = match &selection.header {
             Some(header) => super::auto::hierarchy_policy(header.as_slice(), saved),
             // Public apply-only callers supply paths instead of a reader.
+            None if super::is_cache_list(path) => {
+                let header = super::filelist_cache::standalone_header(path, cancel)?;
+                super::auto::hierarchy_policy(header.as_slice(), saved)
+            }
             None => std::fs::File::open(path)
                 .and_then(|file| super::auto::hierarchy_policy(file, saved)),
         }
         .unwrap_or((saved, false));
-        Self {
+        Ok(Self {
             saved,
             children,
             managed,
-        }
+        })
     }
 }
 

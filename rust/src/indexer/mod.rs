@@ -18,15 +18,27 @@ pub(crate) fn is_cache_list(path: &Path) -> bool {
         .is_some_and(|name| name == filelist_cache::CACHE_NAME)
 }
 
+// Keep one explicit reference to a child list. Never promote an auxiliary
+// cache to a reference while either hierarchy text spelling is present.
+fn standalone_child_cache(path: &Path) -> bool {
+    is_cache_list(path)
+        && ["FileList.txt", "filelist.txt"].iter().all(|name| {
+            path.with_file_name(name)
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        && filelist_cache::standalone(path)
+}
+
 pub(crate) fn hierarchy_name_supported(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|n| n.to_str()),
-        Some("FileList.txt" | "filelist.txt")
+        Some("FileList.txt" | "filelist.txt" | filelist_cache::CACHE_NAME)
     )
 }
 
 pub(crate) fn hierarchy_name_warning(path: &Path) -> Option<&'static str> {
-    (!hierarchy_name_supported(path)).then_some("Parent lists only expand FileList.txt or filelist.txt. Open this folder directly or use one of those names.")
+    (!hierarchy_name_supported(path)).then_some("Parent lists only expand FileList.txt, filelist.txt or FileList.cache. Open this folder directly or use one of those names.")
 }
 mod filelist_reader;
 mod filelist_writer;

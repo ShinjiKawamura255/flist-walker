@@ -237,7 +237,7 @@ pub(super) fn build_with_kinds(
             }
             if matches!(
                 line.rsplit(['/', '\\']).next(),
-                Some("FileList.txt" | "filelist.txt")
+                Some("FileList.txt" | "filelist.txt" | shared::CACHE)
             ) && list.file_name().ok_or(UnsupportedRows)? != line
             {
                 image.bytes[flags] |= NESTED;

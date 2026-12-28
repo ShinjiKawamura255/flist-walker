@@ -16,17 +16,14 @@ impl FlistWalkerApp {
 
     pub(in crate::app) fn start_filelist_creation(
         &mut self,
-        tab_id: u64,
-        root: PathBuf,
-        prepared_request_id: u64,
+        pending: PendingFileListAncestorConfirmation,
         propagate_to_ancestors: bool,
     ) {
-        let commands = self.shell.features.filelist.start_request_commands(
-            tab_id,
-            root,
-            prepared_request_id,
-            propagate_to_ancestors,
-        );
+        let commands = self
+            .shell
+            .features
+            .filelist
+            .start_request_commands(pending, propagate_to_ancestors);
         self.dispatch_filelist_commands(commands);
     }
 
@@ -101,29 +98,33 @@ impl FlistWalkerApp {
         self.set_notice(notice);
     }
 
-    pub(in crate::app) fn request_filelist_creation_after_overwrite_check(
-        &mut self,
-        tab_id: u64,
-        root: PathBuf,
-        prepared_request_id: u64,
-        ancestor_confirmation_needed: bool,
-    ) {
-        if ancestor_confirmation_needed {
+    pub(super) fn choose_filelist_output(&mut self, cache_only: bool) {
+        let Some(pending) = self
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_confirmation
+            .take()
+        else {
+            return;
+        };
+        let output = PendingFileListAncestorConfirmation {
+            tab_id: pending.tab_id,
+            root: pending.root,
+            prepared_request_id: pending.prepared_request_id,
+            cache_only,
+        };
+        if pending.ancestor_confirmation_needed {
             self.shell
                 .features
                 .filelist
                 .workflow
-                .pending_ancestor_confirmation = Some(PendingFileListAncestorConfirmation {
-                tab_id,
-                root,
-                prepared_request_id,
-            });
-            self.set_notice(
-                "Create File List will also update parent FileList entries. Continue or choose current root only.",
-            );
+                .pending_ancestor_confirmation = Some(output);
+            self.set_notice("Choose whether to add this list to parent FileLists.");
             return;
         }
-        self.start_filelist_creation(tab_id, root, prepared_request_id, false);
+        self.start_filelist_creation(output, false);
     }
 
     fn reuse_walker_for_filelist(&mut self, tab_id: u64) -> bool {

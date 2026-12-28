@@ -874,6 +874,20 @@ impl FileListInput {
     }
 }
 
+fn confirmed_filelist_plan(
+    plan: FileListWritePlan,
+    request: &FileListRequest,
+) -> FileListWritePlan {
+    // Switching formats retains existing references. It never grants permission
+    // to append new ones, even if a propagation flag is supplied by mistake.
+    if request.propagate_to_ancestors && request.phase != FileListRequestPhase::ReplaceTextWithCache
+    {
+        plan
+    } else {
+        plan.into_root_only()
+    }
+}
+
 pub(in crate::app) fn spawn_filelist_worker(
     shutdown: Arc<AtomicBool>,
 ) -> (
@@ -1114,11 +1128,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                     };
                     let replace_text = req.phase == FileListRequestPhase::ReplaceTextWithCache;
                     let cache_only = req.phase == FileListRequestPhase::WriteCache || replace_text;
-                    let plan = if req.propagate_to_ancestors && !cache_only {
-                        prepared.plan
-                    } else {
-                        prepared.plan.into_root_only()
-                    };
+                    let plan = confirmed_filelist_plan(prepared.plan, &req);
                     let full = req.phase == FileListRequestPhase::WriteFull;
                     let plan = {
                         let prepare = || -> anyhow::Result<_> {
@@ -2020,6 +2030,71 @@ mod filelist_worker_tests {
         assert!(
             matches!(response, FileListResponse::Failed { error, .. } if error.contains("Walker root changed") && error.contains("Refresh Index"))
         );
+    }
+
+    #[test]
+    fn tc_165_worker_cache_only_honors_parent_choice_when_enabling_auto_update() {
+        use FileListRequestPhase::{ReplaceTextWithCache, WriteCache};
+        let top = test_root("cache-parent-choice");
+        let parent = top.join("parent");
+        let child = parent.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let top = top.canonicalize().unwrap();
+        let child = child.canonicalize().unwrap();
+        let text = parent.join("FileList.txt");
+        std::fs::write(&text, "original\n").unwrap();
+        let entry = child.join("one");
+        std::fs::write(&entry, []).unwrap();
+        for (phase, propagate, append) in [
+            (WriteCache, false, false),
+            (ReplaceTextWithCache, true, false),
+            (WriteCache, true, true),
+        ] {
+            let plan = crate::indexer::plan_filelist_write_cancellable_with_ancestor_boundary(
+                &child,
+                std::slice::from_ref(&entry),
+                FileListWriteOptions {
+                    allow_root_overwrite: true,
+                    propagate_to_ancestors: true,
+                },
+                &top,
+                &|| false,
+            )
+            .unwrap();
+            let mut write = request(2, 9, child.clone(), phase, None, Some(1), false);
+            write.propagate_to_ancestors = propagate;
+            write.auto_update_change = Some(true);
+            let plan = confirmed_filelist_plan(plan, &write);
+            assert_eq!(
+                plan.targets()
+                    .iter()
+                    .any(|target| target.kind == FileListWriteTargetKind::Ancestor),
+                append
+            );
+            if append {
+                let plan = crate::indexer::auto::creation_plan_cancellable(
+                    plan,
+                    write.auto_update_change,
+                    &|| false,
+                )
+                .unwrap();
+                plan.write_standalone(&|| false).unwrap();
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(text).unwrap().replace('\\', "/"),
+            "original\nchild/FileList.cache\n"
+        );
+        assert!(!child.join("FileList.txt").exists());
+        let saved = crate::indexer::auto::run(
+            &child.join("FileList.cache"),
+            &top.join("profile"),
+            crate::indexer::auto::Action::Inspect,
+            &|| false,
+        )
+        .unwrap();
+        assert!(saved.info.enabled && !saved.info.paused);
+        std::fs::remove_dir_all(top).unwrap();
     }
 
     #[test]

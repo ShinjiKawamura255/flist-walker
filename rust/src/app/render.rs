@@ -611,10 +611,15 @@ impl FlistWalkerApp {
         ]
     }
 
-    pub(super) fn filelist_ancestor_dialog_lines() -> [&'static str; 2] {
+    pub(super) fn filelist_ancestor_dialog_lines(cache_only: bool) -> [&'static str; 3] {
         [
-            "Also append references to existing FileLists directly under ancestor directories.",
-            "Continue updates ancestors too; Current Root Only creates a FileList only for the current root.",
+            if cache_only {
+                "Add a reference to FileList.cache in existing parent FileLists?"
+            } else {
+                "Add a reference to the text list in existing parent FileLists?"
+            },
+            "Text and cache-only parents must have auto-update off to accept new references.",
+            "Choose Current Root Only to save without changing parent lists.",
         ]
     }
 

@@ -241,18 +241,18 @@ pub(super) fn gui_surface_snapshot(app: &FlistWalkerApp) -> GuiSurfaceSnapshot {
             });
         }
     }
-    if app
+    if let Some(pending) = app
         .shell
         .features
         .filelist
         .workflow
         .pending_ancestor_confirmation
-        .is_some()
+        .as_ref()
     {
-        let [line1, line2] = FlistWalkerApp::filelist_ancestor_dialog_lines();
+        let lines = FlistWalkerApp::filelist_ancestor_dialog_lines(pending.cache_only);
         filelist_dialogs.push(DialogSnapshot {
             title: "Update Ancestor FileLists?".to_string(),
-            lines: vec![line1.to_string(), line2.to_string()],
+            lines: lines.into_iter().map(str::to_owned).collect(),
             buttons: vec![
                 "Continue".to_string(),
                 "Current Root Only".to_string(),

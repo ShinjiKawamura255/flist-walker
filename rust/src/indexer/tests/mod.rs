@@ -2690,6 +2690,124 @@ fn build_index_overrides_subtree_with_newer_nested_filelist_regression() {
 }
 
 #[test]
+fn tc_161_nested_cache_switch_preserves_child_scope_and_text_priority() {
+    let temp = TempDir::new("nested-cache-switch");
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("Team");
+    let sub = child.join("new");
+    let file = child.join("new.txt");
+    let old = child.join("old.txt");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(&file, "").unwrap();
+    fs::write(&old, "").unwrap();
+    let parent = root.join("FileList.txt");
+    let cache = child.join("FileList.cache");
+    let text = child.join("filelist.txt");
+    let stamp = |path: &Path, seconds: u64| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds))
+            .unwrap();
+    };
+    plan_filelist_write(
+        &child,
+        &[sub.clone(), file.clone()],
+        FileListWriteOptions::default(),
+    )
+    .unwrap()
+    .write_standalone(&|| false)
+    .unwrap();
+    stamp(&cache, 40);
+    let read = |files, dirs| {
+        build_entries_from_filelist_hierarchy(&parent, &root, files, dirs, || false).unwrap()
+    };
+    fs::write(&parent, "Team/old.txt\n").unwrap();
+    stamp(&parent, 10);
+    assert_eq!(read(true, true), std::slice::from_ref(&old));
+    for reference in ["FileList.txt", "filelist.txt", "FileList.cache"] {
+        fs::write(&parent, format!("Team/old.txt\nTeam/{reference}\n")).unwrap();
+        stamp(&parent, 10);
+        assert_eq!(read(true, true), [sub.clone(), file.clone()]);
+        assert_eq!(read(true, false), std::slice::from_ref(&file));
+        assert_eq!(read(false, true), std::slice::from_ref(&sub));
+    }
+    // An equal timestamp still selects the parent's physical inventory.
+    stamp(&parent, 40);
+    assert_eq!(read(true, true), [old.clone(), cache.clone()]);
+    stamp(&parent, 10);
+    let mut damaged = fs::read(&cache).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&cache, &damaged).unwrap();
+    let mut rows = vec![old.clone(), cache.clone()];
+    let before = rows.clone();
+    assert!(
+        apply_filelist_hierarchy_overrides(&parent, &root, &mut rows, true, true, || false)
+            .is_err()
+    );
+    assert_eq!(rows, before);
+    fs::write(
+        &parent,
+        "#@FlistWalker AutoUpdate=true\nTeam/old.txt\nTeam/FileList.cache\n",
+    )
+    .unwrap();
+    stamp(&parent, 10);
+    assert_eq!(
+        read(true, true),
+        before,
+        "managed parent must keep its physical inventory"
+    );
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&cache, damaged).unwrap();
+    stamp(&cache, 40);
+    fs::write(&text, "old.txt\n").unwrap();
+    stamp(&text, 30);
+    assert_eq!(read(true, true), std::slice::from_ref(&old));
+    fs::remove_file(&cache).unwrap();
+    assert_eq!(read(true, false), [old]);
+}
+
+#[test]
+fn tc_161_nested_cache_apply_keeps_managed_parent_on_corrupt_child() {
+    let temp = TempDir::new("managed-parent-cache");
+    let root = temp.path().canonicalize().unwrap();
+    let child = root.join("Team");
+    fs::create_dir(&child).unwrap();
+    let cache = child.join("FileList.cache");
+    let parent = root.join("FileList.cache");
+    let fallback = [child.join("old.txt"), cache.clone()];
+    auto::managed_plan(plan_filelist_write(&root, &fallback, Default::default()).unwrap())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&parent)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    plan_filelist_write(&child, &[child.join("new.txt")], Default::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    let mut rows = parse_filelist(&parent, &root, true, true).unwrap();
+    assert_eq!(rows, fallback);
+    assert_eq!(
+        build_entries_from_filelist_hierarchy(&parent, &root, true, true, || false).unwrap(),
+        [child.join("new.txt")]
+    );
+    let mut damaged = fs::read(&cache).unwrap();
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&cache, damaged).unwrap();
+    assert!(
+        !apply_filelist_hierarchy_overrides(&parent, &root, &mut rows, true, true, || false)
+            .unwrap()
+    );
+    assert_eq!(rows, fallback);
+}
+
+#[test]
 fn tc_161_nested_filelists_replace_folders_before_kind_filtering() {
     let temp = TempDir::new("nested-kind");
     let root = temp.path().canonicalize().unwrap();

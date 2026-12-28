@@ -1704,7 +1704,7 @@ fn tc_052_filelist_output_cache_only_reloads_saved_rows() {
 }
 
 #[test]
-fn tc_052_filelist_output_cache_only_supports_auto_update_without_parent_references() {
+fn tc_052_filelist_output_cache_only_preserves_auto_update_through_parent_choice() {
     check_cache_only_toggle(None);
     check_cache_only_toggle(Some(false));
     check_cache_only_toggle(Some(true));
@@ -1769,7 +1769,7 @@ fn check_cache_only_toggle(existing: Option<bool>) {
         };
         assert_eq!(count("Enable auto-update on creation"), 1);
         assert_eq!(
-            count("Auto-update works with either option. Parent list references require FileList.txt."),
+            count("Auto-update and parent list references work with either option."),
             1
         );
         assert_eq!(count("Cache only skips auto-update."), 0);
@@ -1801,10 +1801,35 @@ fn check_cache_only_toggle(existing: Option<bool>) {
     let output = frame(vec![]);
     check_update_help(&output, !initial);
     frame(click(label(&output, "Cache only")));
+    assert!(rx.try_recv().is_err());
+    frame(vec![]);
+    let parent = frame(vec![]);
+    label(
+        &parent,
+        "Add a reference to FileList.cache in existing parent FileLists?",
+    );
+    label(
+        &parent,
+        "Text and cache-only parents must have auto-update off to accept new references.",
+    );
+    assert!(!parent
+        .shapes
+        .iter()
+        .any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+        if t.galley.text().starts_with("Enable auto-update"))));
+    let propagate = !initial;
+    frame(click(label(
+        &parent,
+        if propagate {
+            "Continue"
+        } else {
+            "Current Root Only"
+        },
+    )));
     let request = rx.try_recv().expect("cache-only request");
     assert_eq!(request.phase, FileListRequestPhase::WriteCache);
     assert_eq!(request.prepared_request_id, Some(31));
-    assert!(!request.propagate_to_ancestors);
+    assert_eq!(request.propagate_to_ancestors, propagate);
     assert_eq!(request.auto_update_change, Some(!initial));
     assert!(app
         .shell
@@ -1813,6 +1838,66 @@ fn check_cache_only_toggle(existing: Option<bool>) {
         .shared
         .take_creation(31)
         .is_none());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_052_cancel_parent_choice_discards_pending_cache_and_auto_update() {
+    let root = test_root("cache-parent-cancel");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let (tx, rx) = mpsc::channel();
+    app.shell.worker_bus.filelist.tx = tx;
+    app.complete_filelist_preflight(
+        app.current_tab_id().unwrap(),
+        root.clone(),
+        37,
+        None,
+        Some(false),
+        true,
+    );
+    for key in [
+        egui::Key::ArrowLeft,
+        egui::Key::Space,
+        egui::Key::Tab,
+        egui::Key::Tab,
+        egui::Key::Enter,
+    ] {
+        run_shortcuts_frame(
+            &mut app,
+            false,
+            vec![crate::app::tests::support::key_event(
+                key,
+                egui::Modifiers::NONE,
+            )],
+        );
+    }
+    assert_eq!(
+        app.current_filelist_dialog_kind(),
+        Some(FileListDialogKind::Ancestor)
+    );
+    assert!(rx.try_recv().is_err());
+    run_shortcuts_frame(
+        &mut app,
+        false,
+        vec![crate::app::tests::support::key_event(
+            egui::Key::Escape,
+            egui::Modifiers::NONE,
+        )],
+    );
+    let discard = rx.try_recv().unwrap();
+    assert_eq!(discard.phase, FileListRequestPhase::Discard);
+    assert_eq!(discard.prepared_request_id, Some(37));
+    assert!(app
+        .shell
+        .features
+        .filelist
+        .shared
+        .take_creation(37)
+        .is_none());
+    assert!(app.current_filelist_dialog_kind().is_none());
+    assert!(rx.try_recv().is_err());
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
@@ -1883,7 +1968,7 @@ fn tc_052_switch_to_cache_only_requires_explicit_delete_confirmation() {
         let warning = dialogs[0].lines.join("\n");
         assert!(warning.contains(&crate::ui_model::normalize_path_for_display(&list)));
         assert!(warning.contains("only after saving FileList.cache"));
-        assert!(warning.contains("Parent FileLists"));
+        assert!(warning.contains("Parent FileLists can still use their existing references."));
         // Neither a repeated Cache only action nor another request's
         // confirmation can authorize this text deletion.
         app.confirm_pending_filelist_cache_only();

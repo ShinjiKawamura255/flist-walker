@@ -112,6 +112,7 @@ fn root_change_cancels_pending_filelist_ancestor_confirmation() {
         .filelist
         .workflow
         .pending_ancestor_confirmation = Some(PendingFileListAncestorConfirmation {
+        cache_only: false,
         tab_id,
         root: root_old.clone(),
         prepared_request_id: 82,
@@ -259,6 +260,7 @@ fn denying_ancestor_propagation_still_creates_root_filelist() {
         .filelist
         .workflow
         .pending_ancestor_confirmation = Some(PendingFileListAncestorConfirmation {
+        cache_only: false,
         tab_id,
         root: root.clone(),
         prepared_request_id: 201,

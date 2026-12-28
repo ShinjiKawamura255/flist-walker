@@ -107,6 +107,7 @@ pub(super) struct PendingFileListAncestorConfirmation {
     pub(super) tab_id: u64,
     pub(super) root: PathBuf,
     pub(super) prepared_request_id: u64,
+    pub(super) cache_only: bool,
 }
 
 pub(super) struct PendingFileListAfterIndex {
