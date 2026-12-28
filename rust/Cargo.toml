@@ -88,6 +88,11 @@ winres = "0.1"
 [profile.test.package."*"]
 debug = "line-tables-only"
 
+# Keep the macOS lib test's __eh_frame within the compact unwind table's
+# 24-bit offset range. Retain test assertions, overflow checks and debug info.
+[profile.test.package.flist-walker]
+opt-level = 1
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
