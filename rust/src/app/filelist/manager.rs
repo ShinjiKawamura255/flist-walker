@@ -41,7 +41,6 @@ impl FileListManager {
         root: PathBuf,
         prepared_request_id: u64,
     ) -> Vec<FileListCommand> {
-        self.shared.clear_creation();
         self.workflow.partial_overwrite = None;
         self.start_request_commands_for_phase(
             tab_id,
@@ -100,10 +99,14 @@ impl FileListManager {
             walked_root,
             request_id,
             tab_id,
-            managed: matches!(
-                phase,
-                FileListRequestPhase::Write | FileListRequestPhase::WriteFull
-            ) && self.shared.take_creation(tab_id, &root),
+            auto_update_change: match phase {
+                FileListRequestPhase::Write
+                | FileListRequestPhase::WriteFull
+                | FileListRequestPhase::WriteCache => {
+                    prepared_request_id.and_then(|id| self.shared.take_creation(id))
+                }
+                _ => None,
+            },
             root,
             entries,
             prepared_request_id,
@@ -132,7 +135,7 @@ impl FileListManager {
                 walked_root: None,
                 prepared_request_id: Some(prepared_request_id),
                 phase: FileListRequestPhase::Discard,
-                managed: false,
+                auto_update_change: None,
                 propagate_to_ancestors: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             }),

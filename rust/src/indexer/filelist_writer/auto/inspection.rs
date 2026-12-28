@@ -1,12 +1,11 @@
-//! Observe the shared list and this PC's permission. A verified peer
-//! snapshot may seed a local cache, but only the writer can authorize a scan.
+//! Read the shared settings. A verified snapshot may seed a local cache,
+//! but the writer rechecks the authoritative text before scanning.
 use super::*;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Info {
     pub resolved_root: PathBuf,
     pub enabled: bool,
-    pub approved: bool,
     pub partial: bool,
     pub partial_at: Option<SystemTime>,
     pub(crate) saved_report: Option<Box<SavedReport>>,
@@ -30,23 +29,6 @@ pub(crate) struct SavedReport {
     at: Option<SystemTime>,
     warnings: Warnings,
     full: bool,
-}
-
-// Only a confirmed absence means "off". An unreadable or malformed record
-// must not be reported as a successful revocation.
-pub(super) fn permitted(path: &Path) -> Result<bool> {
-    let Some(meta) = regular(path)? else {
-        return Ok(false);
-    };
-    ensure!(meta.len() == 5, "Invalid local update permission");
-    let mut file = fs::File::open(path)?;
-    let mut bytes = [0; 5];
-    file.read_exact(&mut bytes)?;
-    ensure!(
-        &bytes == b"allow" && file.read(&mut [0])? == 0,
-        "Invalid local update permission"
-    );
-    Ok(true)
 }
 
 pub(super) fn last_check(root: &Path, digest: &str) -> Result<Option<SystemTime>, &'static str> {
@@ -102,6 +84,29 @@ fn read_policy(
     cancel: &impl Fn() -> bool,
 ) -> Result<Inspection> {
     use filelist_cache::PolicyHint;
+    if is_cache_list(path) {
+        // An inactive list only needs its header to offer Review. Never
+        // enable or schedule from a header without verifying the body.
+        if !review {
+            let policy = Policy::parse(&filelist_cache::standalone_header(path, cancel)?);
+            if !policy.enabled {
+                return Ok(Inspection {
+                    policy,
+                    verified: false,
+                    reviewed: None,
+                });
+            }
+        }
+        let (data, _) = filelist_cache::standalone_snapshot(path, cancel)?;
+        let policy = Policy::parse(&data);
+        let verified = policy.matches(&data);
+        let reviewed = (!verified).then(|| Sha256::digest(&data).into());
+        return Ok(Inspection {
+            policy,
+            verified,
+            reviewed,
+        });
+    }
     let cached_digest = match filelist_cache::policy_hint(path, len, cancel) {
         Some(PolicyHint::VerifiedHeader(header)) if !review => {
             return Ok(Inspection {
@@ -156,18 +161,19 @@ fn read_policy(
 pub(super) fn inspect(
     root: &Path,
     path: &Path,
-    permit: &Path,
+    receipt: Option<&Path>,
     review: bool,
     cancel: &impl Fn() -> bool,
 ) -> Result<Info> {
+    if is_cache_list(path) {
+        check_cache_root_selection(path, cancel)?;
+    }
     let meta = regular(path)?.context("FileList was removed")?;
     let Inspection {
         policy: p,
         verified,
         reviewed,
     } = read_policy(path, usize::try_from(meta.len())?, review, cancel)?;
-    let approved = permitted(permit).context("Cannot verify update permission on this PC")?;
-    // A shared check record cannot invalidate the independent local permission.
     let check = if p.enabled {
         last_check(root, p.digest.as_deref().unwrap_or_default())
     } else {
@@ -179,7 +185,7 @@ pub(super) fn inspect(
             line: None,
             text: String::new(),
             reason,
-            fix: "Restore access or have the folder owner repair the check record, then choose Check FileList settings. You can still revoke this PC's permission.",
+            fix: "Restore access or have the folder owner repair the check record, then choose Check FileList settings. You can still turn off auto-update for this FileList.",
             error: true,
         });
     }
@@ -212,9 +218,8 @@ pub(super) fn inspect(
         resolved_root: root.to_owned(),
         problems,
         enabled: p.enabled,
-        approved,
         paused: check.is_err() || p.invalid || (p.enabled && !verified),
-        hours: local::hours(permit, &p, root)?,
+        hours: p.hours(root),
         partial: p.partial,
         partial_at: None,
         saved_report: None,
@@ -226,14 +231,14 @@ pub(super) fn inspect(
         digest: p.digest,
         reviewed,
     };
-    info.restore_warnings(permit);
+    info.restore_warnings(receipt);
     Ok(info)
 }
 
 impl Info {
-    pub(super) fn restore_warnings(&mut self, permit: &Path) {
+    pub(super) fn restore_warnings(&mut self, receipt: Option<&Path>) {
         // This private receipt never authorizes a scan or a deletion.
-        if local::restore(permit, self).is_err() {
+        if receipt.is_some_and(|path| local::restore(path, self).is_err()) {
             self.problems.push(Problem {
                 line: None,
                 text: String::new(),
@@ -282,18 +287,8 @@ impl Info {
         self
     }
 
-    pub(crate) fn permission_status(&self) -> &'static str {
-        if self.approved && self.check_error.is_some() {
-            "This PC has permission, but updates are paused"
-        } else if self.approved {
-            "This PC can update the FileList"
-        } else {
-            "Updates from this PC are off"
-        }
-    }
-
     pub(crate) fn next_update_at(&self) -> Option<SystemTime> {
-        if !self.enabled || !self.approved || self.paused {
+        if !self.enabled || self.paused {
             return None;
         }
         let interval = Duration::from_secs(self.hours.checked_mul(3600)?);

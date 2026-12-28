@@ -1,4 +1,4 @@
-//! Per-profile preferences and receipts. A partial scan never advances the
+//! Per-profile warning receipts. A partial scan never advances the
 //! shared complete-check marker or discloses unreadable path names to peers.
 use super::*;
 
@@ -25,14 +25,14 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<Optio
     let Some(meta) = regular(path)? else {
         return Ok(None);
     };
-    ensure!(meta.len() <= limit, "Oversized local FileList setting");
+    ensure!(meta.len() <= limit, "Oversized FileList warning record");
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= limit,
-        "Oversized local FileList setting"
+        "Oversized FileList warning record"
     );
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
@@ -41,17 +41,6 @@ fn write(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     fs::create_dir_all(path.parent().context("Missing profile directory")?)?;
     crate::fs_atomic::write_bytes_atomic(path, &serde_json::to_vec(value)?)?;
     Ok(())
-}
-
-pub(super) fn hours(permit: &Path, p: &Policy, root: &Path) -> Result<u64> {
-    let hours =
-        read(&permit.with_extension("hours"), 1024 * 1024)?.unwrap_or_else(|| p.hours(root));
-    ensure!((1..=8760).contains(&hours), "Invalid local interval");
-    Ok(hours)
-}
-
-pub(super) fn save_hours(permit: &Path, hours: u64) -> Result<()> {
-    write(&permit.with_extension("hours"), &hours)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -72,11 +61,25 @@ pub(crate) fn save_warnings(
     warnings: Warnings,
     full: bool,
 ) -> Result<()> {
+    save_warnings_at(profile, list, &warnings, full, SystemTime::now())
+}
+
+pub(super) fn save_warnings_at(
+    profile: &Path,
+    list: &Path,
+    warnings: &Warnings,
+    full: bool,
+    at: SystemTime,
+) -> Result<()> {
     let root = list.parent().context("Missing root")?;
     let mut prefix = Vec::new();
     let file = fs::File::open(list)?;
     let modified = file.metadata()?.modified()?;
-    file.take(4100).read_to_end(&mut prefix)?;
+    if is_cache_list(list) {
+        prefix = filelist_cache::standalone_header(list, &|| false)?;
+    } else {
+        file.take(4100).read_to_end(&mut prefix)?;
+    }
     let digest = Policy::parse(&prefix).digest;
     // Keep small receipts compatible. Path validation excludes newlines.
     let mut legacy = Vec::new();
@@ -98,11 +101,11 @@ pub(crate) fn save_warnings(
         }
     }
     write(
-        &permit_path(profile, root).with_extension("partial"),
+        &receipt_path(profile, root).with_extension("partial"),
         &Receipt {
             modified,
             digest,
-            at: SystemTime::now(),
+            at,
             warnings: legacy,
             groups,
             full,
@@ -110,9 +113,9 @@ pub(crate) fn save_warnings(
     )
 }
 
-pub(super) fn restore(permit: &Path, info: &mut Info) -> Result<()> {
+pub(super) fn restore(receipt: &Path, info: &mut Info) -> Result<()> {
     let Some(r) = read::<Receipt>(
-        &permit.with_extension("partial"),
+        &receipt.with_extension("partial"),
         (MAX_WARNING_BYTES + 4096) as u64,
     )?
     else {

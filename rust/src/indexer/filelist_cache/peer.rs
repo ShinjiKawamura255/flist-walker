@@ -13,11 +13,15 @@ impl Cache {
 
     // Only an explicitly standalone directory is bound to FileList.cache
     // itself. A detached accelerator is bound to its original text filename.
-    pub(in crate::indexer::filelist_cache) fn lookup_standalone(
+    fn with_standalone<T>(
         list: &Path,
         cancel: &impl Fn() -> bool,
-    ) -> Option<Hit> {
+        read: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
         use crate::indexer::filelist_writer::file_metadata_fingerprint;
+        if !crate::indexer::is_cache_list(list) || cancel() {
+            return None;
+        }
         let file = shared::open_paths(list, None)?;
         let before = file_metadata_fingerprint(list, &file.metadata().ok()?).ok()?;
         let mut cache = Self::read_directory(
@@ -27,19 +31,46 @@ impl Cache {
             Some(list.with_file_name(shared::HEATMAP)),
             cancel,
         )?;
-        let Stamp::Content(expected) = cache.stamp else {
-            return None;
-        };
-        // No text fallback or shared update policy. Verify every row before
-        // offering the snapshot, even for a one-shot filtered query.
-        if !cache.prefix.is_empty() {
-            return None;
+        let prefix = std::str::from_utf8(&cache.bytes[cache.prefix.clone()]).ok()?;
+        if !prefix.is_empty() {
+            let settings = prefix.strip_prefix('\u{feff}').unwrap_or(prefix);
+            if !settings.ends_with('\n')
+                || settings.contains('\0')
+                || !settings.lines().all(crate::indexer::auto::is_directive)
+            {
+                return None;
+            }
         }
-        let (hit, blocks) = cache.read_all_rows(cancel)?;
-        cache.check_rows(list, &hit, &blocks, expected, cancel)?;
+        let result = read(&mut cache)?;
         let after = list.symlink_metadata().ok()?;
         (!cancel() && after.is_file() && file_metadata_fingerprint(list, &after).ok()? == before)
-            .then_some(hit)
+            .then_some(result)
+    }
+
+    pub(in crate::indexer::filelist_cache) fn standalone_header(
+        list: &Path,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<Vec<u8>> {
+        Self::with_standalone(list, cancel, |cache| {
+            Some(cache.bytes[cache.prefix.clone()].to_vec())
+        })
+    }
+
+    pub(in crate::indexer::filelist_cache) fn lookup_standalone(
+        list: &Path,
+        cancel: &impl Fn() -> bool,
+        text: Option<&mut Vec<u8>>,
+    ) -> Option<Hit> {
+        Self::with_standalone(list, cancel, |cache| {
+            let Stamp::Content(expected) = cache.stamp else {
+                return None;
+            };
+            // No text fallback. Verify every row and the embedded settings before
+            // offering the snapshot, even for a one-shot filtered query.
+            let (hit, blocks) = cache.read_all_rows(cancel)?;
+            cache.check_rows(list, &hit, &blocks, expected, cancel, text)?;
+            Some(hit)
+        })
     }
 
     pub(in crate::indexer::filelist_cache) fn lookup_shared(
@@ -98,7 +129,7 @@ impl Cache {
                 return Some(Lookup::Text(text));
             }
         }
-        self.check_rows(list, &hit, &blocks, expected, cancel)?;
+        self.check_rows(list, &hit, &blocks, expected, cancel, None)?;
         if cancel() || version::open(list, size)?.1 != before {
             return None;
         }
@@ -117,6 +148,7 @@ impl Cache {
         blocks: &[Frame],
         expected: [u8; 32],
         cancel: &impl Fn() -> bool,
+        mut text: Option<&mut Vec<u8>>,
     ) -> Option<()> {
         let prefix = &self.bytes[self.prefix.clone()];
         if !prefix.is_empty() {
@@ -131,6 +163,11 @@ impl Cache {
         }
         let mut hash = Sha256::new();
         hash.update(prefix);
+        let mut remaining = self.logical_size.checked_sub(prefix.len())?;
+        if let Some(text) = &mut text {
+            text.try_reserve_exact(self.logical_size).ok()?;
+            text.extend_from_slice(prefix);
+        }
         let mut ascii = Sha256::new();
         let mut japanese = Sha256::new();
         let mut line = String::new();
@@ -156,7 +193,11 @@ impl Cache {
                 line.clear();
                 crate::indexer::filelist_writer::append_path(&mut line, "", path);
                 line.push('\n');
+                remaining = remaining.checked_sub(line.len())?;
                 hash.update(line.as_bytes());
+                if let Some(text) = &mut text {
+                    text.extend_from_slice(line.as_bytes());
+                }
             }
             // Reproduce the expected map hashes without fetching the maps.
             let (a, j) = encoder::heatmaps(&paths);
@@ -167,7 +208,8 @@ impl Cache {
             japanese.update(j);
         }
         let sections = self.sections.as_ref()?;
-        (<[u8; 32]>::from(hash.finalize()) == expected
+        (remaining == 0
+            && <[u8; 32]>::from(hash.finalize()) == expected
             && <[u8; 32]>::from(ascii.finalize()) == sections.ascii.digest
             && <[u8; 32]>::from(japanese.finalize()) == sections.japanese.digest)
             .then_some(())

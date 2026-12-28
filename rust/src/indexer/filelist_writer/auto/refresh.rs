@@ -824,7 +824,7 @@ fn tc_241_full_update_omits_only_unobserved_rows_and_keeps_the_warning() -> Resu
         &|| false,
         |_, _, _| Ok(full),
     )?;
-    assert!(outcome.info.full_scan && !outcome.info.approved);
+    assert!(outcome.info.full_scan && !outcome.info.enabled);
     assert_eq!(outcome.info.warnings.path(0), "blocked");
     assert_eq!(fs::read_to_string(&list)?, "blocked\nvisible\n");
     assert!(!root.join(CHECK).exists());

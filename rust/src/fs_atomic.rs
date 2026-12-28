@@ -100,7 +100,7 @@ pub(crate) fn write_bytes_atomic_with_metadata(
     bytes: &[u8],
     metadata: AtomicWriteMetadata,
 ) -> std::io::Result<()> {
-    write_bytes_atomic_inner(path, bytes, metadata, |_| Ok(()), sync_directory)
+    write_bytes_atomic_with_metadata_observed(path, bytes, metadata, |_| Ok(()))
 }
 
 pub(crate) fn write_bytes_atomic_with_metadata_observed<B>(

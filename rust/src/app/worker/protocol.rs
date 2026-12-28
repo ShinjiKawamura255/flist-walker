@@ -249,7 +249,8 @@ pub(in crate::app) struct FileListRequest {
     pub(in crate::app) entries: Option<FileListInput>,
     pub(in crate::app) prepared_request_id: Option<u64>,
     pub(in crate::app) phase: FileListRequestPhase,
-    pub(in crate::app) managed: bool,
+    // None keeps the policy from the exact FileList snapshot being replaced.
+    pub(in crate::app) auto_update_change: Option<bool>,
     pub(in crate::app) propagate_to_ancestors: bool,
     pub(in crate::app) cancel: Arc<AtomicBool>,
 }
@@ -268,6 +269,7 @@ pub(in crate::app) enum FileListResponse {
         request_id: u64,
         root: PathBuf,
         existing_path: Option<PathBuf>,
+        auto_update: Option<bool>,
         ancestor_confirmation_needed: bool,
     },
     Finished {

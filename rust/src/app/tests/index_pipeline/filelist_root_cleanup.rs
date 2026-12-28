@@ -196,6 +196,7 @@ fn filelist_preflight_response_requests_confirmation_before_ancestor_propagation
     let request = request_rx.try_recv().expect("preflight request");
     response_tx
         .send(FileListResponse::PreflightFinished {
+            auto_update: Some(false),
             request_id: request.request_id,
             root: root.clone(),
             existing_path: None,
@@ -307,6 +308,7 @@ fn create_filelist_skips_ancestor_confirmation_when_child_reference_is_already_p
     let preflight = filelist_rx.try_recv().expect("preflight request");
     response_tx
         .send(FileListResponse::PreflightFinished {
+            auto_update: Some(false),
             request_id: preflight.request_id,
             root: root.clone(),
             existing_path: None,

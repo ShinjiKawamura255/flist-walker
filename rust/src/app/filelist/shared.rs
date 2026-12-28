@@ -21,7 +21,7 @@ use std::{
 };
 
 const FILELIST_BUSY: &str = "Wait for the current FileList operation to finish.";
-const UPDATE_SCOPE: &str = "Auto-update and its interval apply only to this PC and this folder. Updates scan the whole folder and replace the FileList. Unreadable entries are retained.";
+const UPDATE_SCOPE: &str = "Auto-update and its interval are saved for all PCs using this list. Updates scan the whole folder and replace the FileList. Unreadable entries are retained.";
 const UPDATE_HELP: &str = "Update Now scans this folder once, even when auto-update is off. It keeps old entries that cannot be verified.";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -114,6 +114,12 @@ struct Pending {
     updating: bool,
     scheduled: bool,
 }
+struct CreationUpdate {
+    request_id: u64,
+    initial: bool,
+    enabled: bool,
+}
+
 #[derive(Default)]
 pub(in crate::app) struct Maintenance {
     tx: Option<mpsc::SyncSender<Job>>,
@@ -128,7 +134,7 @@ pub(in crate::app) struct Maintenance {
     observed: Option<FileObservation>,
     interval_draft: u64,
     message: String,
-    create: Option<(u64, PathBuf)>,
+    create: Option<CreationUpdate>,
     confirm_full: bool,
     copying: Option<(Owner, Option<SystemTime>, mpsc::Receiver<String>)>,
 }
@@ -187,18 +193,34 @@ impl Maintenance {
         self.create = None;
     }
 
-    pub(in crate::app) fn take_creation(&mut self, tab: u64, root: &Path) -> bool {
-        if self
-            .create
+    pub(super) fn prepare_creation(&mut self, request_id: u64, enabled: Option<bool>) {
+        self.create = enabled.map(|initial| CreationUpdate {
+            request_id,
+            initial,
+            enabled: initial,
+        });
+    }
+
+    pub(in crate::app) fn can_choose_creation(&self, request_id: u64) -> bool {
+        self.create
             .as_ref()
-            .is_some_and(|(t, r)| *t == tab && r == root)
-        {
-            self.create = None;
-            true
-        } else {
-            false
+            .is_some_and(|c| c.request_id == request_id)
+    }
+
+    pub(in crate::app) fn toggle_creation(&mut self) {
+        if let Some(choice) = &mut self.create {
+            choice.enabled = !choice.enabled;
         }
     }
+
+    pub(in crate::app) fn take_creation(&mut self, request_id: u64) -> Option<bool> {
+        // Let the prepared write preserve the existing header unless explicitly changed.
+        self.create
+            .take()
+            .filter(|c| c.request_id == request_id && c.enabled != c.initial)
+            .map(|c| c.enabled)
+    }
+
     pub(in crate::app) fn running_for(&self, tab: u64) -> bool {
         self.pending
             .as_ref()
@@ -226,12 +248,9 @@ fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
         let result = (|| -> anyhow::Result<_> {
             anyhow::ensure!(!stop(), "Canceled");
             #[cfg(test)]
-            let profile = job
-                .profile
-                .ok_or_else(|| anyhow::anyhow!("No test profile"))?;
+            let profile = job.profile;
             #[cfg(not(test))]
-            let profile = crate::runtime_config::settings_base_dir()
-                .ok_or_else(|| anyhow::anyhow!("Settings unavailable"))?;
+            let profile = crate::runtime_config::settings_base_dir();
             anyhow::ensure!(
                 job.owner
                     .path
@@ -243,7 +262,7 @@ fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
             );
             let mut out = auto::run_inspected(
                 &job.owner.path,
-                &profile,
+                profile.as_deref(),
                 job.action,
                 job.inspected.as_deref(),
                 &stop,
@@ -255,6 +274,42 @@ fn worker(rx: mpsc::Receiver<Job>, shutdown: Arc<AtomicBool>) {
             Ok((out, schedule))
         })();
         let _ = job.reply.try_send(result.map_err(|e| e.to_string()));
+    }
+}
+
+fn creation_toggle(
+    ui: &mut egui::Ui,
+    choice: &mut CreationUpdate,
+    pending: &crate::app::PendingFileListConfirmation,
+    selected: bool,
+) {
+    let label = if pending.dialog_kind() == crate::app::FileListDialogKind::Output {
+        "Enable auto-update on creation"
+    } else {
+        "Enable auto-update"
+    };
+    let toggle = aligned_checkbox(ui, &mut choice.enabled, label).on_hover_text(UPDATE_SCOPE);
+    if selected {
+        ui.painter().rect_stroke(
+            toggle.rect.expand(2.),
+            3.,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Outside,
+        );
+    }
+    if pending.existing_path.is_none() {
+        if choice.enabled {
+            ui.label(
+                "All PCs using this list share the interval. It defaults to 1 h for local storage and 24 h otherwise.",
+            );
+        }
+    } else {
+        ui.label(match (choice.initial, choice.enabled) {
+            (true, true) => "Auto-update stays on for all PCs using this list.",
+            (true, false) => "Saving turns off auto-update for all PCs using this list.",
+            (false, true) => "Saving turns on auto-update for all PCs using this list.",
+            (false, false) => "Auto-update stays off for all PCs using this list.",
+        });
     }
 }
 
@@ -304,8 +359,7 @@ impl FlistWalkerApp {
         let IndexSource::FileList(path) = &s.source else {
             return None;
         };
-        if crate::indexer::is_cache_list(path)
-            || !self.shell.runtime.use_filelist
+        if !self.shell.runtime.use_filelist
             || s.root != self.shell.runtime.root
             || !self.shell.indexing.index_start_admitted(tab)
             || self.shell.indexing.lifecycle() != TabResourceLifecycle::Ready
@@ -506,7 +560,7 @@ impl FlistWalkerApp {
             }
             match reply {
                 Err(error) => {
-                    // The last known permission may no longer describe this PC.
+                    // The shared settings may have changed since the last inspection.
                     // Do not offer writes or resume scheduling until explicitly checked.
                     shared.info = None;
                     shared.message = format!(
@@ -606,7 +660,7 @@ impl FlistWalkerApp {
                 now: false,
                 expected: info.clone(),
             },
-            Some(info) if info.approved && info.enabled && !info.paused => {
+            Some(info) if info.enabled && !info.paused => {
                 let delay = info
                     .next_update_at()
                     .and_then(|t| t.duration_since(SystemTime::now()).ok())
@@ -621,36 +675,21 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn shared_creation_toggle(&mut self, ui: &mut egui::Ui) {
-        let Some(tab) = self.current_tab_id() else {
+        let selected = self.creation_toggle_selected();
+        let filelist = &mut self.shell.features.filelist;
+        let Some(pending) = &filelist.workflow.pending_confirmation else {
             return;
         };
-        let dialog = self.current_filelist_dialog_kind();
-        let choose_output = dialog == Some(crate::app::FileListDialogKind::Output);
-        if dialog.is_some() && !choose_output {
-            ui.label("If auto-update is already enabled, it stays on.");
-        }
-        let root = &self.shell.runtime.root;
-        let state = &mut self.shell.features.filelist.shared;
-        let mut enabled = state
+        let Some(choice) = filelist
+            .shared
             .create
-            .as_ref()
-            .is_some_and(|(t, r)| *t == tab && r == root);
-        if aligned_checkbox(ui, &mut enabled, "Enable auto-update on creation")
-            .on_hover_text(format!(
-                "Takes effect the next time you use Create File List. {UPDATE_SCOPE}"
-            ))
-            .changed()
-        {
-            state.create = enabled.then(|| (tab, root.clone()));
-        }
-        if enabled {
-            if choose_output {
-                ui.label("Cache only skips auto-update.");
-            }
-            ui.label(
-                "Default: 1 h locally, 24 h on remote or unknown storage. Applies to this PC only.",
-            );
-        }
+            .as_mut()
+            .filter(|c| c.request_id == pending.prepared_request_id)
+        else {
+            ui.label("Could not verify the FileList auto-update settings.");
+            return;
+        };
+        creation_toggle(ui, choice, pending, selected);
     }
 
     pub(in crate::app) fn shared_filelist_menu(&mut self, ui: &mut egui::Ui) {
@@ -682,14 +721,10 @@ impl FlistWalkerApp {
         ui.separator();
         ui.strong("Auto-update");
         let Some(owner) = self.shared_owner() else {
-            if self.shell.runtime.freshness.as_ref().is_some_and(|snapshot| {
-                matches!(&snapshot.source, IndexSource::FileList(path) if crate::indexer::is_cache_list(path))
-            }) {
-                ui.label("Auto-update requires FileList.txt. Use Create File List to include it.");
-            } else if self.filelist_source_selected() {
+            if self.filelist_source_selected() {
                 ui.label("Wait for indexing to finish or use Index... → Refresh Index.");
             } else {
-                self.shared_creation_toggle(ui);
+                ui.label("Choose auto-update when creating a FileList.");
                 ui.label("To manage an existing list, turn on Use FileList and load it.");
             }
             return None;
@@ -698,6 +733,7 @@ impl FlistWalkerApp {
         if state.owner.as_ref() != Some(&owner) {
             return None;
         }
+        ui.label("All PCs using this FileList share the auto-update setting and interval.");
         ui.label(UPDATE_HELP);
         ui.label(format!("FileList settings for {}", owner.path.display()))
             .on_hover_text(UPDATE_SCOPE);
@@ -713,20 +749,19 @@ impl FlistWalkerApp {
                 let schedule = &state.schedule;
                 ui.label(format!(
                     "Last checked: {}",
-                    schedule.checked.as_deref().unwrap_or(
-                        if info.approved && info.check_error.is_none() {
+                    schedule
+                        .checked
+                        .as_deref()
+                        .unwrap_or(if info.check_error.is_none() {
                             "No record"
                         } else {
                             "Unavailable"
-                        }
-                    )
+                        })
                 ));
                 if let Some(saved) = &schedule.saved {
                     ui.label(format!("Last saved: {saved}"));
                 }
-                let next = if !info.approved {
-                    "Off"
-                } else if info.paused || (!pending && state.next.is_none()) {
+                let next = if info.paused || (!pending && state.next.is_none()) {
                     "Paused"
                 } else if state.pending.as_ref().is_some_and(|p| p.updating) {
                     "Updating..."
@@ -736,6 +771,8 @@ impl FlistWalkerApp {
                     schedule.next.as_deref().unwrap_or("Unavailable")
                 };
                 ui.label(format!("Next update: {next}"));
+            } else if !info.paused {
+                ui.label("Next update: Off");
             }
             ui.add_enabled_ui(!pending, |ui| {
                 if info.enabled && !info.paused {
@@ -759,33 +796,28 @@ impl FlistWalkerApp {
                         action = Some(Action::Review);
                     }
                 } else {
-                    let mut enabled = info.enabled && info.approved;
-                    let permission = ui
-                        .add_enabled_ui(!info.paused || enabled, |ui| {
-                            aligned_checkbox(ui, &mut enabled, "Enable auto-update")
-                        })
-                        .inner;
+                    let mut enabled = info.enabled;
+                    let toggle = aligned_checkbox(ui, &mut enabled, "Enable auto-update");
                     // Let pointer movement dismiss keyboard help without moving focus.
-                    let keyboard_help = permission.enabled()
-                        && permission.has_focus()
-                        && (permission.gained_focus() || permission.is_tooltip_open())
+                    let keyboard_help = toggle.enabled()
+                        && toggle.has_focus()
+                        && (toggle.gained_focus() || toggle.is_tooltip_open())
                         && !ui.input(|i| {
                             i.events
                                 .iter()
                                 .any(|e| matches!(e, egui::Event::PointerMoved(_)))
                         });
                     let tooltip = if keyboard_help {
-                        egui::Tooltip::for_widget(&permission)
+                        egui::Tooltip::for_widget(&toggle)
                     } else {
-                        egui::Tooltip::for_enabled(&permission)
+                        egui::Tooltip::for_enabled(&toggle)
                     };
                     tooltip.show(|ui| ui.label(UPDATE_SCOPE));
-                    if permission.changed() {
+                    if toggle.changed() {
                         action = Some(if info.enabled {
-                            Action::Permit(enabled)
+                            Action::Disable { expected: info.clone() }
                         } else {
-                            Action::Configure {
-                                enable: true,
+                            Action::Enable {
                                 reviewed: info.reviewed,
                             }
                         });
@@ -801,8 +833,7 @@ impl FlistWalkerApp {
                         && info.reviewed.is_some()
                         && ui.add(action_button("Accept edits and resume")).clicked()
                     {
-                        action = Some(Action::Configure {
-                            enable: true,
+                        action = Some(Action::Enable {
                             reviewed: info.reviewed,
                         });
                     }
@@ -916,6 +947,44 @@ mod tests {
     use crate::app::tests::{test_root, test_settings_scope};
     use std::{fs, time::SystemTime};
 
+    fn pending_creation(name: Option<&str>) -> crate::app::PendingFileListConfirmation {
+        crate::app::PendingFileListConfirmation {
+            tab_id: 1,
+            root: PathBuf::new(),
+            prepared_request_id: 1,
+            existing_path: name.map(PathBuf::from),
+            ancestor_confirmation_needed: false,
+        }
+    }
+
+    #[test]
+    fn tc_238_overwrite_explains_the_shared_setting_before_and_after_toggling() {
+        use super::super::issues::tests::text_rect;
+        let ctx = egui::Context::default();
+        for (initial, unchanged, changed) in [
+            (true, "stays on", "Saving turns off"),
+            (false, "stays off", "Saving turns on"),
+        ] {
+            let mut choice = CreationUpdate {
+                request_id: 1,
+                initial,
+                enabled: initial,
+            };
+            for expected in [unchanged, changed] {
+                for name in ["FileList.txt", "FileList.cache"] {
+                    let pending = pending_creation(Some(name));
+                    let output = ctx.run_ui(Default::default(), |ui| {
+                        creation_toggle(ui, &mut choice, &pending, false);
+                    });
+                    assert!(text_rect(&output.shapes, expected).is_some());
+                    assert!(text_rect(&output.shapes, "for all PCs using this list").is_some());
+                    assert!(text_rect(&output.shapes, "It defaults to").is_none());
+                }
+                choice.enabled = !choice.enabled;
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn tc_241_unsaved_warnings_survive_only_the_updated_list_reload() {
@@ -930,17 +999,12 @@ mod tests {
         let settings = scope.saved_roots_path();
         let profile = settings.parent().unwrap();
         let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
-        run(Action::Configure {
-            enable: true,
+        run(Action::Enable {
             reviewed: run(Action::Review).reviewed,
         });
-        run(Action::Permit(true));
-        let permit = fs::read_dir(profile.join("filelist-writers"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| fs::read(p).unwrap() == b"allow")
-            .unwrap();
-        fs::create_dir(permit.with_extension("partial")).unwrap();
+        let receipt =
+            auto::receipt_path(profile, &root.canonicalize().unwrap()).with_extension("partial");
+        fs::create_dir_all(receipt).unwrap();
         let mut app = scope.app(root.clone(), 30, String::new());
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1003,7 +1067,7 @@ mod tests {
     }
 
     #[test]
-    fn tc_238_bad_check_record_shows_pause_and_allows_local_revoke() {
+    fn tc_238_bad_check_record_shows_pause_and_allows_disabling_updates() {
         use super::super::issues::tests::{click, text_rect};
         let scope = test_settings_scope("bad-check-record");
         let root = test_root("bad-check-record");
@@ -1013,11 +1077,9 @@ mod tests {
         let settings = scope.saved_roots_path();
         let profile = settings.parent().unwrap();
         let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
-        run(Action::Configure {
-            enable: true,
+        run(Action::Enable {
             reviewed: run(Action::Review).reviewed,
         });
-        run(Action::Permit(true));
         let marker = root.join(".filelist-auto.checked");
         fs::write(&marker, "bad").unwrap();
         let before = fs::read(&list).unwrap();
@@ -1031,7 +1093,10 @@ mod tests {
             app.poll_search_response();
             app.tick_shared_filelist(&ctx);
             let state = &app.shell.features.filelist.shared;
-            if state.owner.is_some() && state.pending.is_none() {
+            // Saving the header starts a reload in the same tick that clears
+            // pending. The previous owner remains visible until the next tick.
+            if state.pending.is_none() && state.owner.is_some() && state.owner == app.shared_owner()
+            {
                 break;
             }
             std::thread::yield_now();
@@ -1058,13 +1123,20 @@ mod tests {
         assert!(text_rect(&paused, "Next update: Paused").is_some());
         assert!(text_rect(&paused, "Last checked: Unavailable").is_some());
         assert!(text_rect(&paused, ".filelist-auto.checked").is_some());
-        let permission = text_rect(&paused, "Enable auto-update").unwrap();
-        menu(&mut app, click(permission.center()));
+        let toggle = text_rect(&paused, "Enable auto-update").unwrap();
+        let generation = app.shared_owner().unwrap().generation;
+        menu(&mut app, click(toggle.center()));
+        settle(&mut app);
+        assert_ne!(app.shared_owner().unwrap().generation, generation);
+        app.start_shared(Action::Inspect);
         settle(&mut app);
         let off = menu(&mut app, vec![]);
-        assert!(text_rect(&off, "Updates from this PC are off").is_some());
-        assert!(!run(Action::Inspect).approved);
-        assert_eq!(fs::read(&list).unwrap(), before);
+        assert!(text_rect(&off, "Next update: Off").is_some());
+        assert!(!run(Action::Inspect).enabled);
+        let saved = fs::read_to_string(&list).unwrap();
+        assert!(saved.starts_with("#@FlistWalker AutoUpdate=false\n"));
+        assert!(saved.ends_with("file\n"));
+        assert_ne!(saved.as_bytes(), before);
         assert_eq!(fs::read(&marker).unwrap(), b"bad");
         drop(app);
         fs::remove_dir_all(root).unwrap();
@@ -1080,8 +1152,7 @@ mod tests {
         let settings = scope.saved_roots_path();
         let profile = settings.parent().unwrap();
         let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
-        run(Action::Configure {
-            enable: true,
+        run(Action::Enable {
             reviewed: run(Action::Review).reviewed,
         });
         let before = fs::read(&list).unwrap();
@@ -1158,11 +1229,7 @@ mod tests {
         let profile = settings.parent().unwrap();
         let run = |action| auto::run(&list, profile, action, &|| false).unwrap().info;
         let reviewed = run(Action::Review).reviewed;
-        run(Action::Configure {
-            enable: true,
-            reviewed,
-        });
-        run(Action::Permit(true));
+        run(Action::Enable { reviewed });
         fs::File::options()
             .write(true)
             .open(&list)
@@ -1272,30 +1339,51 @@ mod tests {
 
     #[test]
     fn tc_238_gui_idle_refresh_and_stop_respect_the_loaded_generation() {
+        check_idle_refresh_and_stop(false);
+    }
+
+    #[test]
+    fn tc_238_cache_only_menu_and_idle_refresh_work_without_text() {
+        check_idle_refresh_and_stop(true);
+    }
+
+    fn check_idle_refresh_and_stop(cache_only: bool) {
+        use super::super::issues::tests::text_rect;
+        use crate::indexer::{plan_filelist_write, FileListWriteOptions};
         let scope = test_settings_scope("shared-worker-settings");
         let root = test_root("shared-worker");
         fs::create_dir(&root).unwrap();
-        let list = root.join("FileList.txt");
-        fs::write(&list, "one\n").unwrap();
         fs::write(root.join("one"), []).unwrap();
+        let list = if cache_only {
+            plan_filelist_write(
+                &root,
+                &[root.join("one")],
+                FileListWriteOptions {
+                    allow_root_overwrite: false,
+                    propagate_to_ancestors: false,
+                },
+            )
+            .unwrap()
+            .write_standalone(&|| false)
+            .unwrap();
+            root.join("FileList.cache")
+        } else {
+            fs::write(root.join("FileList.txt"), "one\n").unwrap();
+            root.join("FileList.txt")
+        };
         fs::write(root.join("two"), []).unwrap();
         let settings = scope.saved_roots_path();
         let profile = settings.parent().unwrap();
-        let reviewed = auto::run(&list, profile, Action::Inspect, &|| false)
+        let inspection = if cache_only {
+            Action::Review
+        } else {
+            Action::Inspect
+        };
+        let reviewed = auto::run(&list, profile, inspection, &|| false)
             .unwrap()
             .info
             .reviewed;
-        auto::run(
-            &list,
-            profile,
-            Action::Configure {
-                enable: true,
-                reviewed,
-            },
-            &|| false,
-        )
-        .unwrap();
-        auto::run(&list, profile, Action::Permit(true), &|| false).unwrap();
+        auto::run(&list, profile, Action::Enable { reviewed }, &|| false).unwrap();
         fs::File::options()
             .write(true)
             .open(&list)
@@ -1375,10 +1463,26 @@ mod tests {
         assert_eq!(app.shell.runtime.query_state.query, "two");
         assert_eq!(app.shell.runtime.results.len(), 1);
         assert_eq!(app.shell.runtime.results[0].0, root.join("two"));
-        assert!(fs::read_to_string(&list)
-            .unwrap()
-            .lines()
-            .any(|s| s == "two"));
+        if cache_only {
+            assert!(!root.join("FileList.txt").exists());
+        } else {
+            assert!(fs::read_to_string(&list)
+                .unwrap()
+                .lines()
+                .any(|s| s == "two"));
+        }
+        assert_eq!(app.shared_owner().unwrap().path, list);
+        let menu = ctx.run_ui(Default::default(), |ui| {
+            assert!(app.filelist_menu_contents(ui, true).is_none());
+        });
+        for caption in [
+            "Enable auto-update",
+            "Interval (hours)",
+            "Update Now",
+            "Full update...",
+        ] {
+            assert!(text_rect(&menu.shapes, caption).is_some(), "{caption}");
+        }
         let state = &app.shell.features.filelist.shared;
         let info = state.info.as_ref().unwrap();
         assert!(info.checked.is_none());
@@ -1447,17 +1551,7 @@ mod tests {
             .unwrap()
             .info
             .reviewed;
-        auto::run(
-            &list,
-            profile,
-            Action::Configure {
-                enable: true,
-                reviewed,
-            },
-            &|| false,
-        )
-        .unwrap();
-        auto::run(&list, profile, Action::Permit(false), &|| false).unwrap();
+        auto::run(&list, profile, Action::Enable { reviewed }, &|| false).unwrap();
         let good = fs::read_to_string(&list).unwrap();
         let mut app = scope.app(root.clone(), 50, String::new());
         app.filelist_auto_check_enabled = true;
@@ -1496,7 +1590,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
-        until(&mut app, |i| i.enabled && !i.approved && !i.paused);
+        until(&mut app, |i| i.enabled && !i.paused);
         let generation = app.shared_owner().unwrap().generation;
         let edit = |app: &mut FlistWalkerApp, text: String| {
             crate::fs_atomic::write_bytes_atomic(&list, text.as_bytes()).unwrap();
@@ -1555,7 +1649,7 @@ mod tests {
             good.replace("UpdateInterval=1h", "UpdateInterval = 6H"),
         );
         until(&mut app, |i| {
-            i.enabled && i.hours == 6 && !i.approved && i.problems.is_empty()
+            i.enabled && i.hours == 6 && i.problems.is_empty()
         });
         assert_ne!(app.shared_owner().unwrap().generation, generation);
         assert!(fs::read_to_string(&list)
@@ -1611,9 +1705,16 @@ mod tests {
         menu(&mut app, vec![egui::Event::PointerMoved(apply)]);
         menu(&mut app, click(apply));
         assert!(app.shell.features.filelist.shared.pending.is_some());
-        until(&mut app, |i| i.hours == 8 && !i.paused && !i.approved);
+        until(&mut app, |i| i.hours == 8 && !i.paused && i.enabled);
         let written = fs::read_to_string(&list).unwrap();
-        assert!(written.contains("UpdateInterval = 6H") && written.ends_with("資料.txt\n"));
+        assert!(written.contains("UpdateInterval=8h") && written.ends_with("資料.txt\n"));
+        assert_eq!(
+            auto::run(&list, &profile.join("peer"), Action::Inspect, &|| false)
+                .unwrap()
+                .info
+                .hours,
+            8
+        );
         drop(app);
         fs::remove_dir_all(root).unwrap();
     }
@@ -1787,7 +1888,6 @@ mod tests {
         let state = &mut app.shell.features.filelist.shared;
         let info = state.info.as_mut().unwrap();
         info.enabled = true;
-        info.approved = true;
         state.schedule = Schedule::for_list(info);
         let scheduled_without_monitor = state.schedule.next.clone().unwrap();
         let disabled = frame(&mut app, vec![]);
@@ -1810,12 +1910,12 @@ mod tests {
         assert!(text_rect(&scheduled, &format!("Next update: {next}")).is_some());
         let state = &mut app.shell.features.filelist.shared;
         let info = state.info.as_mut().unwrap();
-        info.approved = false;
+        info.enabled = false;
         info.checked = None;
         state.schedule = Schedule::for_list(info);
-        let unapproved = frame(&mut app, vec![]);
-        assert!(text_rect(&unapproved, "Next update: Off").is_some());
-        assert!(text_rect(&unapproved, "Last checked: Unavailable").is_some());
+        let off = frame(&mut app, vec![]);
+        assert!(text_rect(&off, "Next update: Off").is_some());
+        assert!(text_rect(&off, "Last checked:").is_none());
         frame(&mut app, click(button));
         let state = &mut app.shell.features.filelist.shared;
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1858,20 +1958,19 @@ mod tests {
             std::thread::yield_now();
         }
         app.shell.features.filelist.shared.owner = app.shared_owner();
-        for (scale, enabled, approved, offset, hours, theme) in [
-            (1.0, false, false, 0., 1, ThemeMode::Dark),
-            (1., false, false, 0., 1, ThemeMode::Light),
-            (1., true, true, 0., 24, ThemeMode::Dark),
-            (1., true, false, 0., 1, ThemeMode::Light),
-            (1., true, true, -3., 1, ThemeMode::Dark),
-            (1.25, true, true, 3., 8760, ThemeMode::Dark),
-            (2.0, true, true, 0., 1, ThemeMode::Dark),
-            (2.0, true, true, 0., 1, ThemeMode::Light),
+        for (scale, enabled, offset, hours, theme) in [
+            (1.0, false, 0., 1, ThemeMode::Dark),
+            (1., false, 0., 1, ThemeMode::Light),
+            (1., true, 0., 24, ThemeMode::Dark),
+            (1., true, 0., 1, ThemeMode::Light),
+            (1., true, -3., 1, ThemeMode::Dark),
+            (1.25, true, 3., 8760, ThemeMode::Dark),
+            (2.0, true, 0., 1, ThemeMode::Dark),
+            (2.0, true, 0., 1, ThemeMode::Light),
         ] {
             app.shell.features.filelist.shared.interval_draft = hours;
             app.shell.features.filelist.shared.info = Some(Info {
                 enabled,
-                approved,
                 hours: 1,
                 ..Default::default()
             });
@@ -1893,8 +1992,12 @@ mod tests {
             // Let the click suppression and hover delay expire without sleeping.
             let mut time = 0.0;
             let creation = std::cell::Cell::new(false);
+            let mut choice = CreationUpdate {
+                request_id: 1,
+                initial: false,
+                enabled: false,
+            };
             let mut frame = |events| {
-                app.shell.runtime.use_filelist = !creation.get();
                 time += 0.4;
                 ctx.run_ui(
                     egui::RawInput {
@@ -1906,7 +2009,15 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ui| app.shared_filelist_menu(ui),
+                    |ui| {
+                        if creation.get() {
+                            ui.set_max_width(340.);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            creation_toggle(ui, &mut choice, &pending_creation(None), false);
+                        } else {
+                            app.shared_filelist_menu(ui);
+                        }
+                    },
                 )
             };
             let text = |output: &egui::FullOutput, label: &str| {
@@ -2049,7 +2160,7 @@ mod tests {
             };
             if enabled && scale == 1. && offset == 0. {
                 frame(vec![egui::Event::PointerGone]);
-                let saw_permission_help = (0..12).any(|_| {
+                let saw_scope_help = (0..12).any(|_| {
                     frame(vec![egui::Event::Key {
                         key: egui::Key::Tab,
                         physical_key: None,
@@ -2064,9 +2175,9 @@ mod tests {
                         )
                     })
                 });
-                assert!(saw_permission_help, "missing keyboard permission tooltip");
+                assert!(saw_scope_help, "missing keyboard scope tooltip");
             }
-            let scope = "apply only to this PC";
+            let scope = "for all PCs using this list";
             let center = |caption| text(&output, caption).0.visual_bounding_rect().center();
             if !enabled {
                 let reason = "Review the FileList";
@@ -2081,11 +2192,9 @@ mod tests {
                 hover(&mut frame, center("Apply"), "Change the interval");
             }
             if enabled {
-                hover(&mut frame, checkbox(&output, "Enable auto-update").0, scope);
-                hover(&mut frame, center("Interval (hours)"), scope);
-            }
-            if enabled {
                 let toggle = checkbox(&output, "Enable auto-update").0;
+                hover(&mut frame, center("Interval (hours)"), scope);
+                hover(&mut frame, toggle, scope);
                 hover(&mut frame, toggle, "whole folder");
                 hover(&mut frame, toggle, "Unreadable entries");
                 hover(
@@ -2109,7 +2218,16 @@ mod tests {
             };
             frame(click(pos, true));
             frame(click(pos, false));
-            assert!(app.shell.features.filelist.shared.create.take().is_some());
+            assert!(choice.enabled);
+            app.shell.runtime.use_filelist = false;
+            let walker = ctx.run_ui(Default::default(), |ui| {
+                app.filelist_menu_contents(ui, true);
+            });
+            text(&walker, "Choose auto-update when creating a FileList.");
+            assert!(!walker.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text().starts_with("Enable auto-update")
+            )));
+            app.shell.runtime.use_filelist = true;
         }
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
@@ -2118,15 +2236,15 @@ mod tests {
 
 #[cfg(all(test, unix))]
 #[test]
-fn tc_238_permission_must_stay_bound_to_inspected_root() {
+fn tc_238_settings_must_stay_bound_to_inspected_root() {
     use super::issues::tests::{click, text_rect};
     use crate::app::tests::{test_root, test_settings_scope};
     use std::{fs, os::unix::fs::symlink};
-    for (redirect, approved) in [(false, false), (false, true), (true, false), (true, true)] {
-        let scope = test_settings_scope("permission-root-binding");
+    for (redirect, enabled) in [(false, false), (false, true), (true, false), (true, true)] {
+        let scope = test_settings_scope("settings-root-binding");
         let settings = scope.saved_roots_path();
         let profile = settings.parent().unwrap();
-        let base = test_root("permission-root-binding");
+        let base = test_root("settings-root-binding");
         let (a, b, link) = (base.join("a"), base.join("b"), base.join("link"));
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
@@ -2138,14 +2256,14 @@ fn tc_238_permission_must_stay_bound_to_inspected_root() {
         };
         for root in [&a, &b] {
             fs::write(root.join("FileList.txt"), "one\n").unwrap();
-            get(
-                root,
-                Action::Configure {
-                    enable: true,
-                    reviewed: get(root, Action::Review).reviewed,
-                },
-            );
-            get(root, Action::Permit(approved));
+            if enabled {
+                get(
+                    root,
+                    Action::Enable {
+                        reviewed: get(root, Action::Review).reviewed,
+                    },
+                );
+            }
         }
         let mut app = scope.app(link.clone(), 30, String::new());
         app.filelist_auto_check_enabled = false;
@@ -2188,10 +2306,10 @@ fn tc_238_permission_must_stay_bound_to_inspected_root() {
         menu(&mut app, click(checkbox.center()));
         settle(&mut app);
         assert_eq!(
-            get(&a, Action::Inspect).approved,
-            if redirect { approved } else { !approved }
+            get(&a, Action::Inspect).enabled,
+            if redirect { enabled } else { !enabled }
         );
-        assert_eq!(get(&b, Action::Inspect).approved, approved);
+        assert_eq!(get(&b, Action::Inspect).enabled, enabled);
         if redirect {
             assert!(app
                 .shell
@@ -2289,11 +2407,12 @@ fn tc_241_update_now_reloads_cache_kinds_without_refresh() {
     let settings = scope.saved_roots_path();
     let profile = settings.parent().unwrap();
     let run = |act| auto::run(&list, profile, act, &|| false).unwrap().info;
-    run(Action::Configure {
-        enable: true,
+    run(Action::Enable {
         reviewed: run(Action::Review).reviewed,
     });
-    run(Action::Permit(false));
+    run(Action::Disable {
+        expected: run(Action::Inspect),
+    });
     let before = fs::read(&list).unwrap();
     let mut app = scope.app(root.clone(), 30, String::new());
     app.filelist_auto_check_enabled = false;
@@ -2338,7 +2457,7 @@ fn tc_241_update_now_reloads_cache_kinds_without_refresh() {
             .join(" ")
     };
     settle(&mut app);
-    app.start_shared(Action::Inspect);
+    app.start_shared(Action::Review);
     settle(&mut app);
 
     let expected = app.shell.features.filelist.shared.info.clone().unwrap();
@@ -2416,7 +2535,7 @@ fn tc_241_update_now_reloads_cache_kinds_without_refresh() {
     assert!(!app.shell.runtime.include_files);
 
     // An update refreshes LINK membership even when the text has not changed.
-    app.start_shared(Action::Inspect);
+    app.start_shared(Action::Review);
     settle(&mut app);
     let expected = app.shell.features.filelist.shared.info.clone().unwrap();
     app.start_shared(Action::Update {

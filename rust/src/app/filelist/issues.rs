@@ -27,8 +27,6 @@ fn status(info: &Info) -> &'static str {
         "Automatic updates are paused."
     } else if !info.enabled {
         "Automatic updates are off."
-    } else if !info.approved {
-        "Automatic updates are off on this PC."
     } else {
         "Automatic updates remain enabled."
     }
@@ -343,7 +341,6 @@ pub(super) mod tests {
             let info = Info {
                 enabled: !error,
                 paused: error,
-                approved: true,
                 problems: vec![Problem {
                     line: Some(2),
                     text: "#@FlistWalker UpdateInterval=0h".into(),

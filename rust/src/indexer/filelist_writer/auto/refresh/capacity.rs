@@ -115,7 +115,7 @@ impl Dataset {
 
     fn refresh(&self, list: &Path, profile: &Path, stage: &str) -> Result<()> {
         let partial = stage == "partial";
-        let expected = run(list, profile, Action::Permit(true), &|| false)?.info;
+        let expected = run(list, profile, Action::Inspect, &|| false)?.info;
         let out = run_with(
             list,
             profile,
@@ -379,13 +379,13 @@ fn perf_filelist_warning_volume() -> Result<()> {
             _ => anyhow::bail!("Unknown benchmark stage"),
         }
         let elapsed = start.elapsed();
-        let receipt = permit_path(&pc, &root).with_extension("partial");
+        let receipt = receipt_path(&pc, &root).with_extension("partial");
         let start = Instant::now();
         let mut info = Info {
             modified: Some(fs::metadata(&list)?.modified()?),
             ..Default::default()
         };
-        local::restore(&permit_path(&pc, &root), &mut info)?;
+        local::restore(&receipt_path(&pc, &root), &mut info)?;
         let reload = start.elapsed();
         ensure!(info.warnings.len() == n && info.warnings.group_count() == 1);
         for (i, path) in info.warnings.paths().enumerate() {

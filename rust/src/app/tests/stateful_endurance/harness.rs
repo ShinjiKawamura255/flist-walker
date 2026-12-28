@@ -798,6 +798,7 @@ impl StatefulHarness {
         let response = match (request.phase, outcome) {
             (FileListRequestPhase::Preflight, TerminalOutcome::Finished) => {
                 FileListResponse::PreflightFinished {
+                    auto_update: Some(false),
                     request_id: request.request_id,
                     root: request.root,
                     existing_path: None,

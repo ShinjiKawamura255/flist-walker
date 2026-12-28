@@ -2,6 +2,145 @@ use super::*;
 use crate::indexer::filelist_cache as cache;
 
 #[test]
+fn tc_238_creation_disables_updates_without_listing_management_files() {
+    let tmp = TempDir::new("creation-off");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(
+        &list,
+        "#@FlistWalker AutoUpdate=true\n#@FlistWalker UpdateInterval=7h\nprior.txt\n",
+    )
+    .unwrap();
+    let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
+    for name in [
+        "a",
+        "FileList.txt",
+        ".filelist-auto.guard",
+        "b",
+        ".filelist-auto.checked",
+    ] {
+        snapshot.push(root.join(name), None);
+    }
+    let options = FileListWriteOptions {
+        allow_root_overwrite: true,
+        propagate_to_ancestors: false,
+    };
+    let pending = plan_walked_rows(
+        &root,
+        snapshot.rows(),
+        options,
+        snapshot.walked.as_ref(),
+        &|_| true,
+        &|| false,
+    )
+    .unwrap();
+    let plan = auto::creation_plan_cancellable(pending, Some(false), &|| false).unwrap();
+    assert_eq!(plan.created_entries, 2);
+    let report = execute_filelist_write_plan(&plan, &|| false);
+    assert_eq!(
+        report.status,
+        FileListWriteStatus::Completed,
+        "{}",
+        report.summary()
+    );
+    let expected = "#@FlistWalker AutoUpdate=false\n#@FlistWalker UpdateInterval=7h\na\nb\n";
+    assert_eq!(fs::read_to_string(&list).unwrap(), expected);
+    let preserved = plan_snapshot(&root, &snapshot, options, &|| false).unwrap();
+    let report = execute_filelist_write_plan(&preserved, &|| false);
+    assert_eq!(
+        report.status,
+        FileListWriteStatus::Completed,
+        "{}",
+        report.summary()
+    );
+    assert_eq!(fs::read_to_string(&list).unwrap(), expected);
+}
+
+#[test]
+fn tc_238_creation_preserves_shared_interval_through_staged_off_and_on() {
+    let tmp = TempDir::new("creation-policy");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let options = FileListWriteOptions {
+        allow_root_overwrite: true,
+        propagate_to_ancestors: false,
+    };
+    let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
+    for name in [
+        "FileList.txt",
+        ".filelist-auto.guard",
+        ".filelist-auto.checked",
+    ] {
+        snapshot.push(root.join(name), Some(EntryKind::file()));
+    }
+    for n in 0..14000 {
+        snapshot.push(
+            root.join(format!("folder_{n:06}_example.txt")),
+            Some(EntryKind::dir()),
+        );
+    }
+    cache::with_test_dir(&root.join("private"), || {
+        for (step, (current, change)) in [
+            (false, Some(true)),
+            (true, Some(false)),
+            (false, None),
+            (false, Some(true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let pending = plan_walked_rows(
+                &root,
+                snapshot.rows(),
+                options,
+                snapshot.walked.as_ref(),
+                &|_| true,
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(auto::creation_enabled(&pending), Some(current));
+            let plan = auto::creation_plan_cancellable(pending, change, &|| false).unwrap();
+            assert_eq!(plan.created_entries, 14000);
+            let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+            assert_eq!(
+                report.status,
+                FileListWriteStatus::Completed,
+                "{}",
+                report.summary()
+            );
+            assert_eq!(skip, None);
+            let text = fs::read_to_string(&list).unwrap();
+            let enabled = change.unwrap_or(current);
+            assert!(text.starts_with(&format!("#@FlistWalker AutoUpdate={enabled}\n")));
+            assert_eq!(text.matches("AutoUpdate=").count(), 1);
+            assert_eq!(text.matches("BodySHA256=").count(), usize::from(enabled));
+            let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+            assert!(hit.paths(&root).eq(snapshot.paths[3..].iter().cloned()));
+            assert!(hit
+                .rows(&root)
+                .all(|(_, kind)| kind.is_some_and(|k| k.display == EntryKind::dir().display)));
+            if step == 0 {
+                let interval = text
+                    .lines()
+                    .find(|s| s.contains("UpdateInterval="))
+                    .unwrap();
+                fs::write(
+                    &list,
+                    text.replace(
+                        interval,
+                        "#@FlistWalker UpdateInterval=7h\n#@FlistWalker ExampleFlag=keep",
+                    ),
+                )
+                .unwrap();
+            } else {
+                assert!(text.contains("#@FlistWalker UpdateInterval=7h\n"));
+                assert!(text.contains("#@FlistWalker ExampleFlag=keep\n"));
+            }
+        }
+    });
+}
+
+#[test]
 fn tc_237_duplicate_after_many_distinct_lines_is_not_cached() {
     let temp = TempDir::new("late-duplicate");
     let root = temp.path().canonicalize().unwrap();
@@ -1622,6 +1761,44 @@ fn tc_235_flat_cache_builds_requested_paths_only_without_hierarchy() {
 }
 
 #[test]
+fn tc_237_standalone_policy_roundtrips_small_and_staged_rows() {
+    for count in [0, 2, 12000] {
+        let tmp = TempDir::new("standalone-policy");
+        let root = tmp.path().canonicalize().unwrap();
+        let list = root.join("FileList.cache");
+        let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
+        for i in 0..count {
+            let name = format!("#report_{i:06}_from_inventory.txt");
+            snapshot.push(root.join(name), Some(EntryKind::file()));
+        }
+        let plan =
+            plan_snapshot(&root, &snapshot, FileListWriteOptions::default(), &|| false).unwrap();
+        let plan = auto::managed_plan(plan).unwrap();
+        plan.write_standalone(&|| false).unwrap();
+        assert!(!root.join("FileList.txt").exists());
+        let hit = cache::load(&list, &root, None, &|| false).unwrap().unwrap();
+        assert!(hit.header.starts_with(b"#@FlistWalker AutoUpdate=true\n"));
+        assert_eq!(
+            cache::standalone_header(&list, &|| false).unwrap(),
+            hit.header
+        );
+        let (text, kinds) = cache::standalone_snapshot(&list, &|| false).unwrap();
+        assert_eq!(auto::cache_prefix(&text), Some(hit.header.len()));
+        assert_eq!(&text[..hit.header.len()], hit.header);
+        assert_eq!(kinds, snapshot.kinds);
+        if count > 0 {
+            assert!(
+                text[hit.header.len()..].starts_with(b"\"#report_000000_from_inventory.txt\"\n")
+            );
+        }
+        assert!(hit.paths(&root).eq(snapshot.paths.iter().cloned()));
+        assert!(hit
+            .rows(&root)
+            .all(|(_, kind)| kind.is_some_and(|kind| kind.display == EntryKind::file().display)));
+    }
+}
+
+#[test]
 fn tc_237_standalone_requires_its_own_key_and_validates_before_delivery() {
     let tmp = TempDir::new("standalone-key");
     let root = tmp.path().canonicalize().unwrap();
@@ -1632,6 +1809,8 @@ fn tc_237_standalone_requires_its_own_key_and_validates_before_delivery() {
     let list = write_filelist(&root, &entries, "FileList.txt", false).unwrap();
     assert!(cache.is_file());
     fs::remove_file(list).unwrap();
+    assert!(cache::standalone_header(&cache, &|| false).is_err());
+    assert!(cache::standalone_snapshot(&cache, &|| false).is_err());
     assert_eq!(
         find_filelist(&root),
         None,
@@ -1643,6 +1822,7 @@ fn tc_237_standalone_requires_its_own_key_and_validates_before_delivery() {
         .write_standalone(&|| false)
         .unwrap();
     fs::remove_file(root.join("FileList.heatmap")).unwrap();
+    assert!(cache::standalone_snapshot(&cache, &|| true).is_err());
     assert_eq!(find_filelist(&root).as_ref(), Some(&cache));
     assert_eq!(build_index(&root, true, true, true).unwrap(), entries);
 
@@ -1661,6 +1841,7 @@ fn tc_237_standalone_requires_its_own_key_and_validates_before_delivery() {
     let mut image = fs::read(&cache).unwrap();
     *image.last_mut().unwrap() ^= 1;
     fs::write(&cache, image).unwrap();
+    assert!(cache::standalone_snapshot(&cache, &|| false).is_err());
     check(&|| false);
 }
 

@@ -405,8 +405,8 @@ fn separate_profiles_and_stale_headers_cannot_authorize_updates() -> Result<()> 
             assert!(!cold.reused);
             seed(&list, source.as_bytes())?;
             assert!(probe(&mut Source::open(&list)?, Mode::Directory, None, &|| false)?.reused);
-            let info = run(&list, client, Action::Permit(true), &|| false)?.info;
-            assert!(info.enabled && info.approved && !info.paused);
+            let info = run(&list, client, Action::Inspect, &|| false)?.info;
+            assert!(info.enabled && !info.paused);
             let builds = BUILDS.get();
             assert!(load(&list, &root, Some("改訂"), &|| false)?.is_some());
             let checked = run(&list, client, Action::Inspect, &|| false)?.info;
@@ -454,7 +454,7 @@ fn separate_profiles_and_stale_headers_cannot_authorize_updates() -> Result<()> 
             )?;
             assert!(!update.refresh);
             let info = run(&list, client, Action::Inspect, &|| false)?.info;
-            assert!(info.enabled && info.paused && info.approved);
+            assert!(info.enabled && info.paused);
             assert_eq!(info.hours, 24);
             assert_eq!(fs::read(&list)?, changed.as_bytes());
             Ok(())
