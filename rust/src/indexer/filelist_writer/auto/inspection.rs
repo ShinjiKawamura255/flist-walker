@@ -17,6 +17,7 @@ pub(crate) struct Info {
     pub check_error: Option<&'static str>,
     pub modified: Option<SystemTime>,
     pub digest: Option<String>,
+    pub(crate) ignore_rules: Option<String>,
     pub problems: Vec<Problem>,
     // Actual bytes inspected for opt-in, independent of the declared digest.
     pub reviewed: Option<[u8; 32]>,
@@ -123,6 +124,7 @@ fn read_policy(
     filelist_cache::SOURCE_READS.set(filelist_cache::SOURCE_READS.get() + 1);
     let mut data = Vec::new();
     file.by_ref().take(4100).read_to_end(&mut data)?;
+    ensure!(data.len() <= len, "FileList grew during verification");
     let p = Policy::parse(&data);
     if len > LIMIT || (!review && !p.enabled && len > data.len()) {
         return Ok(Inspection {
@@ -138,7 +140,7 @@ fn read_policy(
         if n == 0 {
             break;
         }
-        ensure!(data.len() + n <= LIMIT, "FileList grew during verification");
+        ensure!(data.len() + n <= len, "FileList grew during verification");
         data.extend_from_slice(&buf[..n]);
     }
     let valid = p.matches(&data);
@@ -168,12 +170,43 @@ pub(super) fn inspect(
     if is_cache_list(path) {
         check_cache_root_selection(path, cancel)?;
     }
-    let meta = regular(path)?.context("FileList was removed")?;
+    let fingerprint = || {
+        let meta = regular(path)?.context("FileList was removed")?;
+        file_metadata_fingerprint(path, &meta)
+    };
+    // A peer can replace the list while we read it, including immediately
+    // after releasing our lease. Never combine two different versions.
+    let mut before = fingerprint()?;
+    let mut retry = true;
+    loop {
+        let result = inspect_version(root, path, receipt, review, cancel, &before);
+        let after = fingerprint()?;
+        if after == before {
+            return result;
+        }
+        ensure!(!cancel(), "Canceled");
+        ensure!(
+            retry,
+            "FileList changed repeatedly. Check the settings again."
+        );
+        before = after;
+        retry = false;
+    }
+}
+
+fn inspect_version(
+    root: &Path,
+    path: &Path,
+    receipt: Option<&Path>,
+    review: bool,
+    cancel: &impl Fn() -> bool,
+    meta: &FileMetadataFingerprint,
+) -> Result<Info> {
     let Inspection {
         policy: p,
         verified,
         reviewed,
-    } = read_policy(path, usize::try_from(meta.len())?, review, cancel)?;
+    } = read_policy(path, usize::try_from(meta.len)?, review, cancel)?;
     let check = if p.enabled {
         last_check(root, p.digest.as_deref().unwrap_or_default())
     } else {
@@ -190,7 +223,7 @@ pub(super) fn inspect(
         });
     }
     if p.enabled && !verified {
-        let (reason, fix) = if meta.len() > LIMIT as u64 {
+        let (reason, fix) = if meta.len > LIMIT as u64 {
             (
                 "FileList exceeds 512 MiB.",
                 "Use manual updates for this list.",
@@ -227,8 +260,9 @@ pub(super) fn inspect(
         full_scan: false,
         checked: check.ok().flatten(),
         check_error: check.err(),
-        modified: Some(meta.modified()?),
+        modified: Some(meta.modified),
         digest: p.digest,
+        ignore_rules: p.ignore_rules,
         reviewed,
     };
     info.restore_warnings(receipt);
@@ -271,6 +305,7 @@ impl Info {
             && self.modified == previous.modified
             && self.digest.is_some()
             && self.digest == previous.digest
+            && self.ignore_rules == previous.ignore_rules
             && self.checked == previous.checked
             && self.partial_at < previous.partial_at
         {

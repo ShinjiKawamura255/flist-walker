@@ -3,22 +3,12 @@ use eframe::egui;
 
 impl FlistWalkerApp {
     fn filelist_dialog_button_count(&self, kind: FileListDialogKind) -> usize {
-        let state = &self.shell.features.filelist.workflow;
         let buttons = match kind {
+            // For partial scans Full update takes the place of Cache only.
             FileListDialogKind::Overwrite
-                if state
-                    .pending_confirmation
-                    .as_ref()
-                    .zip(state.partial_overwrite.as_ref())
-                    .is_some_and(|(pending, choice)| {
-                        pending.prepared_request_id == choice.request_id
-                    }) =>
-            {
-                3
-            }
-            FileListDialogKind::Overwrite => 2,
-            FileListDialogKind::Output | FileListDialogKind::Ancestor => 3,
-            FileListDialogKind::UseWalker => 2,
+            | FileListDialogKind::Output
+            | FileListDialogKind::Ancestor => 3,
+            FileListDialogKind::UseWalker | FileListDialogKind::ReplaceTextWithCache(_) => 2,
         };
         buttons + usize::from(self.creation_toggle_index(kind).is_some())
     }
@@ -34,8 +24,12 @@ impl FlistWalkerApp {
         }
         // Keep Full update last so Left from Overwrite still selects it.
         match kind {
-            FileListDialogKind::Overwrite => Some(2),
-            FileListDialogKind::Output => Some(3),
+            FileListDialogKind::Overwrite
+                if filelist.workflow.partial_for(pending.prepared_request_id) =>
+            {
+                Some(2)
+            }
+            FileListDialogKind::Output | FileListDialogKind::Overwrite => Some(3),
             _ => None,
         }
     }
@@ -196,7 +190,13 @@ impl FlistWalkerApp {
             .as_ref()
             .filter(|pending| pending.tab_id == current_tab_id)
         {
-            return Some(pending.dialog_kind());
+            return Some(
+                self.shell
+                    .features
+                    .filelist
+                    .workflow
+                    .confirmation_kind(pending),
+            );
         }
         if self
             .shell
@@ -227,7 +227,9 @@ impl FlistWalkerApp {
         let button_count = self.filelist_dialog_button_count(kind);
         if self.shell.features.filelist.workflow.active_dialog != Some(kind) {
             self.shell.features.filelist.workflow.active_dialog = Some(kind);
-            self.shell.features.filelist.workflow.active_dialog_button = 0;
+            // Holding Enter after choosing Cache only must never delete a file.
+            self.shell.features.filelist.workflow.active_dialog_button =
+                usize::from(matches!(kind, FileListDialogKind::ReplaceTextWithCache(_)));
             return;
         }
         self.shell.features.filelist.workflow.active_dialog_button %= button_count;
@@ -250,18 +252,37 @@ impl FlistWalkerApp {
             (Some(FileListDialogKind::Output | FileListDialogKind::Overwrite), 0) => {
                 self.confirm_pending_filelist_overwrite()
             }
+            (Some(FileListDialogKind::ReplaceTextWithCache(id)), 0) => {
+                self.confirm_replace_text_with_cache(id)
+            }
+            (Some(FileListDialogKind::ReplaceTextWithCache(_)), _) => {
+                self.cancel_pending_filelist_overwrite()
+            }
             (Some(FileListDialogKind::Output), 1) => self.confirm_pending_filelist_cache_only(),
             (Some(FileListDialogKind::Output), _) => self.cancel_pending_filelist_overwrite(),
-            (Some(FileListDialogKind::Overwrite), 2 | 3) => {
-                if let Some(choice) = self
-                    .shell
-                    .features
-                    .filelist
-                    .workflow
-                    .partial_overwrite
-                    .as_mut()
+            (Some(FileListDialogKind::Overwrite), 1) => {
+                let state = &self.shell.features.filelist.workflow;
+                if state
+                    .pending_confirmation
+                    .as_ref()
+                    .is_some_and(|p| state.partial_for(p.prepared_request_id))
                 {
+                    self.cancel_pending_filelist_overwrite();
+                } else {
+                    self.confirm_pending_filelist_cache_only();
+                }
+            }
+            (Some(FileListDialogKind::Overwrite), 2 | 3) => {
+                let state = &mut self.shell.features.filelist.workflow;
+                if let Some(choice) = state.partial_overwrite.as_mut().filter(|choice| {
+                    state
+                        .pending_confirmation
+                        .as_ref()
+                        .is_some_and(|pending| pending.prepared_request_id == choice.request_id)
+                }) {
                     choice.full = !choice.full;
+                } else {
+                    self.cancel_pending_filelist_overwrite();
                 }
             }
             (Some(FileListDialogKind::Overwrite), _) => self.cancel_pending_filelist_overwrite(),
@@ -282,9 +303,11 @@ impl FlistWalkerApp {
 
     fn cancel_active_filelist_dialog(&mut self) {
         match self.shell.features.filelist.workflow.active_dialog {
-            Some(FileListDialogKind::Output | FileListDialogKind::Overwrite) => {
-                self.cancel_pending_filelist_overwrite()
-            }
+            Some(
+                FileListDialogKind::Output
+                | FileListDialogKind::Overwrite
+                | FileListDialogKind::ReplaceTextWithCache(_),
+            ) => self.cancel_pending_filelist_overwrite(),
             Some(FileListDialogKind::Ancestor) => {
                 self.cancel_pending_filelist_ancestor_confirmation()
             }

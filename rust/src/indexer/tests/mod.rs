@@ -3314,3 +3314,242 @@ fn tc_161_case_variant_grandchild_obeys_the_nearest_active_list() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn tc165_text_creation_always_synchronizes_a_portable_copy() {
+    let tmp = TempDir::new("portable-text");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let cache = root.join("FileList.cache");
+    let options = FileListWriteOptions {
+        allow_root_overwrite: true,
+        propagate_to_ancestors: false,
+    };
+    for name in ["first", "second", "third"] {
+        let plan = plan_filelist_write(&root, &[root.join(name)], options).unwrap();
+        let (report, skipped) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+        assert_eq!(
+            report.status,
+            FileListWriteStatus::Completed,
+            "{}",
+            report.summary()
+        );
+        assert_eq!(skipped, None);
+        assert!(root.join("FileList.heatmap").is_file());
+        let (text, _) = super::filelist_cache::standalone_snapshot(&cache, &|| false).unwrap();
+        assert_eq!(text, fs::read(&list).unwrap());
+        if name == "second" {
+            fs::remove_file(&list).unwrap();
+            assert_eq!(find_filelist(&root), Some(cache.clone()));
+        }
+    }
+}
+
+#[test]
+fn tc165_confirmed_text_removal_is_last_and_restores_both_companions() {
+    let tmp = TempDir::new("confirmed-cache-switch");
+    let root = tmp.path().canonicalize().unwrap();
+    let cache = root.join("FileList.cache");
+    let maps = root.join("FileList.heatmap");
+    let list = root.join("FileList.txt");
+    let plan = |name: &str| {
+        plan_filelist_write(
+            &root,
+            &[root.join(name)],
+            FileListWriteOptions {
+                allow_root_overwrite: true,
+                propagate_to_ancestors: false,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        execute_filelist_write_plan(&plan("old"), &|| false).exit_code(),
+        0
+    );
+    let old = fs::read(&cache).unwrap();
+    let old_map = fs::read(&maps).unwrap();
+    let change = plan("new");
+    assert!(change.write_standalone(&|| false).is_err());
+    let result = change.write_cache_replacing_text(&|| fs::read(&cache).unwrap() != old);
+    assert_eq!(result.unwrap_err().exit_code(), 130);
+    assert_eq!(fs::read(&cache).unwrap(), old);
+    assert_eq!(fs::read(&maps).unwrap(), old_map);
+    assert_eq!(fs::read(&list).unwrap(), b"old\n");
+    let stale = plan("changed");
+    fs::write(&list, b"peer\n").unwrap();
+    assert!(stale.write_cache_replacing_text(&|| false).is_err());
+    assert_eq!(fs::read(&list).unwrap(), b"peer\n");
+    assert_eq!(fs::read(&cache).unwrap(), old);
+    plan("new").write_cache_replacing_text(&|| false).unwrap();
+    assert!(!list.exists());
+    assert_eq!(
+        build_index(&root, true, true, true).unwrap(),
+        [root.join("new")]
+    );
+}
+
+#[test]
+fn tc165_confirmed_text_removal_rejects_conflicting_outputs() {
+    for other in ["filelist.txt", "FileList.cache", "FileList.heatmap"] {
+        let tmp = TempDir::new("cache-switch-conflict");
+        let root = tmp.path().canonicalize().unwrap();
+        let list = root.join("FileList.txt");
+        fs::write(&list, "keep\n").unwrap();
+        let peer = root.join(other);
+        if peer.exists() {
+            continue;
+        } // Case-insensitive filesystem.
+        let plan = plan_filelist_write(
+            &root,
+            &[root.join("new")],
+            FileListWriteOptions {
+                allow_root_overwrite: true,
+                propagate_to_ancestors: false,
+            },
+        )
+        .unwrap();
+        fs::write(&peer, "unrelated\n").unwrap();
+        assert!(plan.write_cache_replacing_text(&|| false).is_err());
+        assert_eq!(fs::read(&list).unwrap(), b"keep\n");
+        assert_eq!(fs::read(&peer).unwrap(), b"unrelated\n");
+    }
+}
+
+#[test]
+fn tc165_confirmed_text_removal_can_convert_a_plain_lowercase_list() {
+    let tmp = TempDir::new("cache-switch-plain");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("filelist.txt");
+    fs::write(&list, "old\n").unwrap();
+    let plan = plan_filelist_write(
+        &root,
+        &[root.join("fresh")],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    plan.write_cache_replacing_text(&|| false).unwrap();
+    assert!(!list.exists());
+    assert_eq!(
+        build_index(&root, true, true, true).unwrap(),
+        [root.join("fresh")]
+    );
+}
+
+#[test]
+fn tc165_text_creation_leaves_unrelated_companions_untouched() {
+    let tmp = TempDir::new("portable-conflict");
+    let root = tmp.path().canonicalize().unwrap();
+    let other = root.join("FileList.heatmap");
+    fs::write(&other, "foreign").unwrap();
+    let plan = plan_filelist_write(
+        &root,
+        &[root.join("fresh")],
+        FileListWriteOptions::default(),
+    )
+    .unwrap();
+    let (report, skip) = execute_filelist_write_plan_with_cache(&plan, &|| false);
+    assert_eq!(report.status, FileListWriteStatus::Completed);
+    assert_eq!(skip, Some(CacheSkip::SharedStorage));
+    assert_eq!(fs::read(&other).unwrap(), b"foreign");
+    assert_eq!(fs::read(root.join("FileList.txt")).unwrap(), b"fresh\n");
+    assert!(!root.join("FileList.cache").exists());
+}
+
+#[test]
+fn tc165_text_creation_excludes_root_management_files_even_when_updates_are_off() {
+    let tmp = TempDir::new("manual-companions");
+    let root = tmp.path().canonicalize().unwrap();
+    let entries = [
+        "FileList.txt",
+        ".filelist-auto.guard",
+        ".filelist-auto.checked",
+        ".filelist-auto.lock",
+        "child/.filelist-auto.guard",
+        ".ordinary",
+    ]
+    .map(|name| root.join(name));
+    let plan = plan_filelist_write(&root, &entries, FileListWriteOptions::default()).unwrap();
+    assert_eq!(plan.created_entries, 3);
+    assert_eq!(execute_filelist_write_plan(&plan, &|| false).exit_code(), 0);
+    let text = fs::read_to_string(root.join("FileList.txt")).unwrap();
+    assert_eq!(
+        text.replace('\\', "/"),
+        "FileList.txt\nchild/.filelist-auto.guard\n.ordinary\n"
+    );
+}
+
+#[test]
+fn tc165_confirmed_text_removal_preserves_text_if_final_scan_loses_cache() {
+    let tmp = TempDir::new("cache-switch-disappeared");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    let cache = root.join("FileList.cache");
+    let moved = root.join("peer");
+    fs::write(&list, "manual\n").unwrap();
+    let plan = plan_filelist_write(
+        &root,
+        &[root.join("fresh")],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap();
+    let checks = std::cell::Cell::new(0usize);
+    let result = plan.write_cache_replacing_text(&|| {
+        if cache.exists() {
+            checks.set(checks.get() + 1);
+            // After both file checks, during validation of the text selection.
+            if checks.get() == 4 {
+                fs::rename(&cache, &moved).unwrap();
+            }
+        }
+        false
+    });
+    assert!(moved.exists(), "the peer must have moved the new cache");
+    assert!(result.is_err());
+    assert_eq!(fs::read(&list).unwrap(), b"manual\n");
+    assert!(!cache.exists());
+    assert!(!root.join("FileList.heatmap").exists());
+}
+
+#[test]
+fn tc165_confirmed_text_removal_omits_deleted_text_from_staged_rows() {
+    let tmp = TempDir::new("cache-switch-staged");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(&list, "manual\n").unwrap();
+    let mut snapshot = WalkSnapshot::for_root(&root).unwrap();
+    snapshot.push(list.clone(), Some(EntryKind::file()));
+    for index in 0..12000 {
+        snapshot.push(
+            root.join(format!("document_{index:06}_from_scan.txt")),
+            Some(EntryKind::file()),
+        );
+    }
+    let mut plan = plan_walked_rows(
+        &root,
+        snapshot.rows(),
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+        snapshot.walked.as_ref(),
+        &|_| true,
+        &|| false,
+    )
+    .unwrap();
+    plan.exclude_replaced_text(&|| false).unwrap();
+    let plan = auto::creation_plan_cancellable(plan, Some(false), &|| false).unwrap();
+    plan.write_cache_replacing_text(&|| false).unwrap();
+    assert_eq!(plan.created_entries, 12000);
+    assert!(!list.exists());
+    assert_eq!(
+        build_index(&root, true, true, true).unwrap(),
+        snapshot.paths[1..]
+    );
+}

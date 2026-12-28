@@ -86,8 +86,8 @@ pub(super) fn open_paths(list: &Path, local_digest: Option<&[u8]>) -> Option<fs:
     Some(file)
 }
 
-// The source name is part of the checksummed directory. An accelerator
-// left behind after removing its text source must never become a listing.
+// Only a cache with its own key is usable after removing the text. Older
+// text-bound accelerators are never promoted by changing file names.
 pub(in crate::indexer) fn standalone(path: &Path) -> bool {
     use std::io::{Seek, SeekFrom};
     if path.file_name().is_none_or(|name| name != CACHE) {
@@ -97,7 +97,7 @@ pub(in crate::indexer) fn standalone(path: &Path) -> bool {
         let mut source = [0; 32];
         file.seek(SeekFrom::Start(16)).is_ok()
             && file.read_exact(&mut source).is_ok()
-            && Some(source) == key(path)
+            && source == key()
     })
 }
 
@@ -125,8 +125,26 @@ fn existing(path: &Path, magic: &[u8; 8]) -> Option<Option<FileMetadataFingerpri
     Some(Some(file_metadata_fingerprint(path, &meta).ok()?))
 }
 
-pub(super) fn key(list: &Path) -> Option<[u8; 32]> {
-    Some(Sha256::digest(list.file_name()?.as_encoded_bytes()).into())
+pub(super) fn key() -> [u8; 32] {
+    Sha256::digest(CACHE.as_bytes()).into()
+}
+
+// The header is part of the logical text. Accept the same spelling when
+// publishing, inspecting settings and verifying the complete listing.
+pub(super) fn valid_prefix(prefix: &[u8]) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let Ok(header) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    let header = header.strip_prefix('\u{feff}').unwrap_or(header);
+    prefix.len() <= 4096
+        && header.ends_with('\n')
+        && !header.contains('\0')
+        && header
+            .lines()
+            .all(|s| s.starts_with('#') && crate::indexer::auto::is_directive(s))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -140,6 +158,9 @@ pub(super) fn save(
     bytes: &mut [u8],
     cancel: &impl Fn() -> bool,
 ) -> Option<()> {
+    if image.requires_source || size > MAX || bytes.len() > MAX_DIRECTORY {
+        return None;
+    }
     let root = list.parent()?;
     let current = || {
         !cancel()
@@ -191,7 +212,7 @@ pub(super) fn save(
         )
         .ok()
     };
-    let header = portable_headers(list, digest, image, bytes, cancel)?;
+    let header = portable_headers(digest, image, bytes, cancel)?;
     put(
         &maps,
         MAPS,
@@ -203,7 +224,6 @@ pub(super) fn save(
 }
 
 fn portable_headers(
-    list: &Path,
     digest: [u8; 32],
     image: &Image,
     bytes: &mut [u8],
@@ -211,7 +231,7 @@ fn portable_headers(
 ) -> Option<Vec<u8>> {
     let head = bytes.len() - 32;
     bytes[..8].copy_from_slice(PATHS);
-    bytes[16..48].copy_from_slice(&key(list)?);
+    bytes[16..48].copy_from_slice(&key());
     bytes[48..80].copy_from_slice(&digest);
     let tag = checksum(&bytes[..head], cancel)?;
     bytes[head..].copy_from_slice(&tag);
@@ -281,40 +301,43 @@ pub(in crate::indexer) fn standalone_parts(
     kinds: &[u8],
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<[StandalonePart; 2]> {
-    use anyhow::{ensure, Context};
+    standalone_parts_with_reuse(path, generated, text, kinds, cancel, None)
+}
+
+pub(in crate::indexer) fn standalone_parts_with_reuse(
+    path: &Path,
+    generated: Option<&std::sync::Arc<Generated>>,
+    text: &[u8],
+    kinds: &[u8],
+    cancel: &impl Fn() -> bool,
+    reuse: Option<Reuse>,
+) -> anyhow::Result<[StandalonePart; 2]> {
+    use anyhow::ensure;
     // A staged image can gain a settings prefix after its frames were built.
     ensure!(
-        generated.map_or(text.len(), |g| g.size) <= MAX && kinds.len() <= MAX_ROWS,
-        "Cache limit exceeded. Choose FileList.txt instead."
+        generated.map_or(text.len(), |g| g.size) <= MAX,
+        CacheSkip::TooLarge
     );
+    ensure!(kinds.len() <= MAX_ROWS, CacheSkip::TooManyRows);
     let data = if let Some(generated) = generated {
         generated.clone()
     } else {
-        // Small lists normally skip acceleration. Here this is the only copy.
-        let image = encoder::build_with_kinds(path, [0; 32], text, cancel, None, kinds).map_err(
-            |reason| {
-                anyhow::anyhow!(
-                    "Cannot encode FileList.cache ({reason:?}). Choose FileList.txt instead."
-                )
-            },
-        )?;
+        let image = encoder::build_with_kinds(path, [0; 32], text, cancel, reuse, kinds)?;
         std::sync::Arc::new(Generated {
             image,
             size: text.len(),
-            digest: checksum(text, cancel).context("Canceled")?,
+            digest: checksum(text, cancel).ok_or(CacheSkip::Canceled)?,
             needs_filter: false,
         })
     };
+    ensure!(!data.image.requires_source, CacheSkip::UnsupportedRows);
     let mut header = data
         .image
         .header([0; 32], Stamp::Content(data.digest), cancel)
-        .context("Canceled")?;
-    ensure!(
-        header.len() <= MAX_DIRECTORY,
-        "FileList cache directory limit exceeded"
-    );
-    let maps = portable_headers(path, data.digest, &data.image, &mut header, cancel)
-        .context("Canceled")?;
+        .ok_or(CacheSkip::Canceled)?;
+    ensure!(header.len() <= MAX_DIRECTORY, CacheSkip::CacheLimit);
+    let maps = portable_headers(data.digest, &data.image, &mut header, cancel)
+        .ok_or(CacheSkip::Canceled)?;
     Ok([
         StandalonePart {
             name: HEATMAP,

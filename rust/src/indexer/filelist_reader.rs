@@ -1024,7 +1024,7 @@ pub(super) fn read_stream(
     should_cancel: impl Fn() -> bool,
     mut on_entry: impl FnMut(FileListRow),
 ) -> Result<Option<usize>> {
-    use super::filelist_cache::{lookup, Lookup};
+    use super::filelist_cache::{lookup_for, Lookup, ReadMode};
     let (batch_query, gui) = match target {
         Some(Projection::Query(query)) => (Some(query), None),
         Some(Projection::Gui(gui)) => (None, Some(gui)),
@@ -1050,7 +1050,13 @@ pub(super) fn read_stream(
             selection.required.as_deref()
         };
         let base = filelist_path.parent().unwrap_or(root);
-        match lookup(filelist_path, base, projection, &should_cancel)? {
+        // GUI streams and nested overrides need the saved display hints.
+        let mode = if both && !selection.report_capacity && batch_query.is_none() && base == root {
+            ReadMode::Paths
+        } else {
+            ReadMode::Rows(projection)
+        };
+        match lookup_for(filelist_path, base, mode, &should_cancel)? {
             Some(Lookup::Cached(mut hit)) => {
                 selection.from_cache = true;
                 selection.header = Some(std::mem::take(&mut hit.header));

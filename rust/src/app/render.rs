@@ -259,6 +259,7 @@ pub(super) enum RenderPresetPickerCommand {
 #[derive(Clone, Copy)]
 pub(super) enum RenderFileListDialogCommand {
     ConfirmCacheOnly,
+    ConfirmReplaceTextWithCache(u64),
     ConfirmOverwrite,
     CancelOverwrite,
     ConfirmAncestorPropagation,
@@ -1142,6 +1143,11 @@ impl FlistWalkerApp {
                 }
                 RenderCommand::FileListDialog(RenderFileListDialogCommand::ConfirmCacheOnly) => {
                     self.confirm_pending_filelist_cache_only();
+                }
+                RenderCommand::FileListDialog(
+                    RenderFileListDialogCommand::ConfirmReplaceTextWithCache(id),
+                ) => {
+                    self.confirm_replace_text_with_cache(id);
                 }
                 RenderCommand::FileListDialog(RenderFileListDialogCommand::ConfirmOverwrite) => {
                     self.confirm_pending_filelist_overwrite();

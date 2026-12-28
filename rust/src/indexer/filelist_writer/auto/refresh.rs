@@ -27,6 +27,8 @@ pub(in crate::indexer) struct Changes {
 
 #[derive(Default)]
 pub(in crate::indexer) struct Budget {
+    ignore: Option<IgnoreFilter>,
+    skipped: AtomicUsize,
     // Publish the cause and the stop signal together. A sibling observing
     // the stop must never replace the original failure with its cancellation.
     failure: OnceLock<anyhow::Error>,
@@ -36,6 +38,10 @@ pub(in crate::indexer) struct Budget {
 }
 
 impl Budget {
+    fn progress(&self) -> usize {
+        self.count.load(Relaxed) + self.skipped.load(Relaxed)
+    }
+
     pub(super) fn is_stopped(&self) -> bool {
         self.failure.get().is_some()
     }
@@ -58,7 +64,22 @@ impl Listing {
         descend: bool,
         budget: &Budget,
     ) -> Result<()> {
+        self.push_filtered(dir, name, descend, budget, false)
+    }
+
+    fn push_filtered(
+        &mut self,
+        dir: &str,
+        name: &str,
+        descend: bool,
+        budget: &Budget,
+        ignored: bool,
+    ) -> Result<()> {
         ensure!(!budget.is_stopped(), "Scan canceled");
+        if ignored && !descend {
+            budget.skipped.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         let is_list = name.eq_ignore_ascii_case("filelist.txt");
         if !descend
             && !dir.is_empty()
@@ -67,7 +88,7 @@ impl Listing {
         {
             self.lists.push(name.to_owned());
         }
-        let exclude = dir.is_empty() && (is_list || management_entry(name));
+        let exclude = ignored || (dir.is_empty() && (is_list || management_entry(name)));
         if exclude && !descend {
             return Ok(());
         }
@@ -79,8 +100,8 @@ impl Listing {
                 && !name.is_empty(),
             "Unsupported path or automatic update limit reached"
         );
-        // Only the management row is excluded. A lookalike directory
-        // still owns ordinary children (and possibly a nested FileList).
+        // Like creation, filter each row independently. A hidden directory
+        // can still have matching children. Bound its queued path as usual.
         if !exclude {
             self.kinds.push(if descend { 2 } else { 1 });
             self.names.push_str(name);
@@ -113,7 +134,7 @@ fn read(root: &Path, dir: &str, budget: &Budget, full: bool) -> Result<Listing> 
         path.canonicalize()? == path,
         "Directory redirected during enumeration"
     );
-    read_entries(root, dir, budget, full, entries)
+    read_entries(root, dir, budget, full, entries, fs::DirEntry::file_type)
 }
 
 fn read_entries(
@@ -122,9 +143,32 @@ fn read_entries(
     budget: &Budget,
     full: bool,
     entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+    file_type: impl Fn(&fs::DirEntry) -> std::io::Result<fs::FileType>,
 ) -> Result<Listing> {
     use crate::walker_runtime::{classify_walker_entry, inventory_policy};
     let mut out = Listing::default();
+    let mut scratch = String::new();
+    let mut excluded = |entry: &fs::DirEntry, kind: Option<fs::FileType>| {
+        budget
+            .ignore
+            .as_ref()
+            .is_some_and(|(matcher, ignore_case)| {
+                let path = entry.path();
+                matcher.matches_entry_buffered(
+                    &path,
+                    crate::query::QueryScope {
+                        root: Some(root),
+                        prefer_relative: true,
+                        ignore_case: *ignore_case,
+                    },
+                    &mut scratch,
+                    || match kind {
+                        Some(ty) if !ty.is_symlink() => ty.is_dir(),
+                        _ => path.is_dir(),
+                    },
+                )
+            })
+    };
     for child in entries {
         let entry = match child {
             Ok(entry) => entry,
@@ -136,12 +180,16 @@ fn read_entries(
             }
             Err(error) => return Err(error.into()),
         };
-        let ty = match entry.file_type() {
+        let ty = match file_type(&entry) {
             Ok(ty) => ty,
             Err(e) if recoverable(&e) => {
                 let name = entry.file_name();
                 let name = name.to_str().context("Non-UTF-8 path")?;
-                if !dir.is_empty() && crate::indexer::hierarchy_name_supported(Path::new(name)) {
+                let ignored = excluded(&entry, None);
+                if !ignored
+                    && !dir.is_empty()
+                    && crate::indexer::hierarchy_name_supported(Path::new(name))
+                {
                     return Ok(Listing {
                         warnings: vec![directory_warning(
                             dir,
@@ -171,7 +219,10 @@ fn read_entries(
                     WARNING_LIMIT
                 );
                 out.warnings.push(warning);
-                if full {
+                // Excluding the row does not exclude all of its children.
+                // Keep the warning so a partial scan retains unverified rows.
+                if full || ignored {
+                    budget.skipped.fetch_add(1, Relaxed);
                     continue;
                 }
                 out.push(dir, name, false, budget)?;
@@ -197,7 +248,7 @@ fn read_entries(
         let kind = classify_walker_entry(Path::new(name), ty, true, true);
         if name.eq_ignore_ascii_case("FileList.txt") || kind.is_some() {
             let index = out.kinds.len();
-            out.push(dir, name, descend, budget)?;
+            out.push_filtered(dir, name, descend, budget, excluded(&entry, Some(ty)))?;
             if let Some(code) = out.kinds.get_mut(index) {
                 *code = match kind {
                     Some((k, _)) if k.is_link() => super::super::link_snapshot_code(&entry.path()),
@@ -429,7 +480,7 @@ pub(in crate::indexer) fn scan(
     body: &str,
     stop: &dyn Fn() -> bool,
 ) -> Result<Changes> {
-    scan_mode(root, body, stop, false, None)
+    scan_mode(root, body, stop, false, None, None)
 }
 
 fn directory_warning(dir: &str, error: &dyn std::fmt::Display) -> Result<Warning> {
@@ -447,8 +498,9 @@ pub(in crate::indexer) fn scan_mode(
     stop: &dyn Fn() -> bool,
     full: bool,
     baseline: Option<SystemTime>,
+    ignore: Option<IgnoreFilter>,
 ) -> Result<Changes> {
-    enumerate_with_base(root, body, stop, full, baseline, |dir, budget| {
+    enumerate_with_base(root, body, stop, full, baseline, ignore, |dir, budget| {
         read(root, dir, budget, full).or_else(|error| {
             if !dir.is_empty()
                 && error
@@ -484,7 +536,7 @@ fn enumerate_at(
     full: bool,
     list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
 ) -> Result<Changes> {
-    enumerate_with_base(root, body, stop, full, None, list)
+    enumerate_with_base(root, body, stop, full, None, None, list)
 }
 
 // Validate only potential overrides. Keep the physical inventory as fallback,
@@ -535,6 +587,7 @@ fn enumerate_with_base(
     stop: &dyn Fn() -> bool,
     full: bool,
     baseline: Option<SystemTime>,
+    ignore: Option<IgnoreFilter>,
     list: impl Fn(&str, &Budget) -> Result<Listing> + Sync,
 ) -> Result<Changes> {
     ensure!(
@@ -552,7 +605,10 @@ fn enumerate_with_base(
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(WORKERS)
         .build()?;
-    let mut budget = Budget::default();
+    let mut budget = Budget {
+        ignore,
+        ..Budget::default()
+    };
     let mut queue = VecDeque::from([(String::new(), baseline)]);
     let mut warning_bytes = 0;
     let (mut limit, mut prior) = (2, None);
@@ -579,12 +635,12 @@ fn enumerate_with_base(
             }
             drop(tx);
             // A stalled server must not keep the lease alive indefinitely.
-            let mut progress = budget.count.load(Relaxed);
+            let mut progress = budget.progress();
             while rx
                 .recv_timeout(Duration::from_millis(50))
                 .is_err_and(|e| e == mpsc::RecvTimeoutError::Timeout)
             {
-                let n = budget.count.load(Relaxed);
+                let n = budget.progress();
                 if n != progress && stop() {
                     let _ = budget.failure.set(anyhow::anyhow!("Canceled"));
                     break;
@@ -832,6 +888,41 @@ fn tc_241_full_update_omits_only_unobserved_rows_and_keeps_the_warning() -> Resu
 }
 
 #[test]
+fn tc_241_excluded_unknown_kind_protects_unverified_descendants() -> Result<()> {
+    let temp = crate::indexer::tests::TempDir::new("ignored-unknown-kind");
+    let root = temp.path().canonicalize()?.join("root");
+    fs::create_dir_all(root.join("foo"))?;
+    let path = temp.path().join("rules");
+    fs::write(&path, "/foo\n")?;
+    let rules = crate::ignore_list::IgnoreSource::Explicit { path, v2: true }.load(&root, true)?;
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+        for full in [false, true] {
+            let filter = crate::query::CompiledIgnoreTerms::from_rules(&rules, false);
+            let changes = enumerate_with_base(
+                &root,
+                "foo/keep\n",
+                &|| false,
+                full,
+                None,
+                Some((filter, false)),
+                |dir, budget| {
+                    assert!(dir.is_empty());
+                    read_entries(&root, dir, budget, full, fs::read_dir(&root)?, |_| {
+                        Err(kind.into())
+                    })
+                },
+            )?;
+            assert_eq!(changes.warnings.len(), 1);
+            assert_eq!(changes.warnings[0].path, "foo");
+            assert_eq!(changes.added, 0);
+            assert_eq!(changes.removed.len(), usize::from(full));
+            assert_eq!(changes.retained.len(), usize::from(!full));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn tc_241_interrupted_directory_preserves_observed_rows_and_descends() -> Result<()> {
     let temp = crate::indexer::tests::TempDir::new("mid-enumeration");
     let root = temp.path().canonicalize()?;
@@ -850,9 +941,9 @@ fn tc_241_interrupted_directory_preserves_observed_rows_and_descends() -> Result
                     let failure = std::io::Error::from(ErrorKind::PermissionDenied);
                     let entries =
                         fs::read_dir(root.join(dir))?.chain(std::iter::once(Err(failure)));
-                    read_entries(&root, dir, budget, full, entries)
+                    read_entries(&root, dir, budget, full, entries, fs::DirEntry::file_type)
                 } else if dir=="a/sub/blocked/"{
-                    read_entries(&root,dir,budget,full,std::iter::once(Err(ErrorKind::PermissionDenied.into())))
+                    read_entries(&root,dir,budget,full,std::iter::once(Err(ErrorKind::PermissionDenied.into())),fs::DirEntry::file_type)
                 } else {
                     read(&root, dir, budget, full)
                 }

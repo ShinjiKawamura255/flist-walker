@@ -69,6 +69,7 @@ impl Generator {
                         self.disabled = true;
                         break;
                     }
+                    self.image.requires_source |= paths::drive_path(path);
                     if matches!(
                         path.rsplit(['/', '\\']).next(),
                         Some("FileList.txt" | "filelist.txt")
@@ -258,6 +259,7 @@ impl Generated {
         header: &[u8],
         cancel: &impl Fn() -> bool,
     ) -> io::Result<()> {
+        self.image.requires_source |= !shared::valid_prefix(header);
         self.size += header.len();
         self.image.bytes[12..16].copy_from_slice(&(self.size as u32).to_le_bytes());
         self.image.bytes[FLAGS - 4..FLAGS].copy_from_slice(&(header.len() as u32).to_le_bytes());

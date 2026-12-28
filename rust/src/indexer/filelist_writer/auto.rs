@@ -11,6 +11,7 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod hidden;
+mod ignore;
 mod inspection;
 mod lease;
 mod local;
@@ -137,6 +138,31 @@ pub(crate) fn creation_enabled(plan: &FileListWritePlan) -> Option<bool> {
     Some(Policy::parse(target.prior_text()).enabled)
 }
 
+pub(crate) fn set_creation_ignore(
+    plan: &mut FileListWritePlan,
+    rules: Option<&crate::ignore_list::IgnoreRules>,
+    ignore_case: bool,
+) -> Result<()> {
+    let target = plan
+        .targets
+        .iter_mut()
+        .find(|target| target.kind == FileListWriteTargetKind::Root)
+        .context("Missing FileList target")?;
+    target.creation_ignore = Some(ignore::encode(rules, ignore_case)?);
+    Ok(())
+}
+
+type IgnoreFilter = (crate::query::CompiledIgnoreTerms, bool);
+
+pub(super) fn creation_ignore(target: &FileListWriteTarget) -> Result<Option<IgnoreFilter>> {
+    let policy = Policy::parse(target.prior_text());
+    ensure!(
+        !policy.invalid,
+        "Fix invalid FileList settings before recreating the list"
+    );
+    ignore::decode(policy.ignore_rules.as_deref())
+}
+
 pub(crate) fn creation_plan_cancellable(
     mut plan: FileListWritePlan,
     change: Option<bool>,
@@ -249,8 +275,16 @@ pub(super) fn apply_creation_policy(
     let prior = target.prior_text();
     let mut policy = Policy::parse(prior);
     let prior = if prior.starts_with(BOM) { BOM } else { &[] };
+    // A GUI recreation explicitly replaces the filter, including clearing
+    // it. Snapshot writers without that choice retain the existing filter.
+    if let Some(rules) = target.creation_ignore.take() {
+        policy.ignore_rules = (!rules.is_empty()).then_some(rules);
+    }
     let enabled = change.unwrap_or(policy.enabled);
-    if !enabled && (policy.invalid || (!policy.has_auto_update && policy.interval.is_none())) {
+    if !enabled
+        && policy.ignore_rules.is_none()
+        && (policy.invalid || (!policy.has_auto_update && policy.interval.is_none()))
+    {
         return Ok(target.kinds.len());
     }
     ensure!(
@@ -468,7 +502,7 @@ pub(crate) fn run_inspected(
         action,
         inspected,
         cancel,
-        |root, body, stop, base| refresh::scan_mode(root, body, stop, full, base),
+        |root, body, stop, (base, ignore)| refresh::scan_mode(root, body, stop, full, base, ignore),
     )
 }
 
@@ -478,7 +512,12 @@ fn run_checked(
     action: Action,
     inspected: Option<&Path>,
     cancel: &impl Fn() -> bool,
-    walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool, Option<SystemTime>) -> Result<refresh::Changes>,
+    walker: impl FnOnce(
+        &Path,
+        &str,
+        &dyn Fn() -> bool,
+        (Option<SystemTime>, Option<IgnoreFilter>),
+    ) -> Result<refresh::Changes>,
 ) -> Result<Outcome> {
     ensure!(!cancel(), "Canceled");
     let profile = profile.filter(|p| p.is_absolute());
@@ -654,6 +693,7 @@ fn run_checked(
                 && expected.modified == target.prior.modified
                 && expected.digest == p.digest
                 && expected.partial == p.partial
+                && expected.ignore_rules == p.ignore_rules
                 && expected.hours == p.hours(&root)
                 && p.matches(original),
             "FileList changed. Recheck the settings before saving."
@@ -668,6 +708,7 @@ fn run_checked(
             resolved_root: root.clone(),
             modified: target.prior.modified,
             digest: p.digest.clone(),
+            ignore_rules: p.ignore_rules.clone(),
             checked,
             ..Info::default()
         };
@@ -687,6 +728,7 @@ fn run_checked(
         ensure!(
             expected.enabled
                 && p.enabled
+                && expected.ignore_rules == p.ignore_rules
                 && expected.resolved_root == root
                 && expected.modified == target.prior.modified
                 && expected.digest == p.digest
@@ -731,10 +773,13 @@ fn run_checked(
             warnings: Warnings::default(),
             full_scan: false,
             problems: p.problems.clone(),
-            checked,
+            // Inspection hides check records while disabled. Still verify
+            // the actual marker again before committing a manual update.
+            checked: if p.enabled { checked } else { None },
             check_error: None,
             modified: target.prior.modified,
             digest: p.digest.clone(),
+            ignore_rules: p.ignore_rules.clone(),
             reviewed: None,
         };
         current.restore_warnings(receipt.as_deref());
@@ -777,7 +822,13 @@ fn run_checked(
         );
         #[cfg(windows)]
         hidden::existing_check(&root);
-        let mut changes = walker(&root, body_text, &|| cancel() || claim.stopped(), baseline)?;
+        let ignore = ignore::decode(p.ignore_rules.as_deref())?;
+        let mut changes = walker(
+            &root,
+            body_text,
+            &|| cancel() || claim.stopped(),
+            (baseline, ignore),
+        )?;
         ensure!(
             !cancel() && claim.current(),
             "Update canceled or ownership changed"
@@ -829,6 +880,8 @@ fn run_checked(
             };
             let mirrored = mirror.is_some();
             if mirror.as_ref().map(|pair| pair.current()).transpose()? == Some(false) {
+                refreshed =
+                    filelist_cache::needs_kind_refresh(&list, original, &changes.kinds, cancel);
                 let plan = FileListWritePlan {
                     root: root.clone(),
                     root_target: list.clone(),
@@ -848,7 +901,6 @@ fn run_checked(
                 if let Some(pair) = plan.mirror {
                     pair.publish_local(&list, cancel);
                 }
-                refreshed = true;
             } else {
                 finalize()?;
             }
@@ -857,6 +909,8 @@ fn run_checked(
                 && !cancel()
                 && !filelist_cache::current_kinds(&list, original, &changes.kinds, cancel)
             {
+                let reload =
+                    filelist_cache::needs_kind_refresh(&list, original, &changes.kinds, cancel);
                 let publication = filelist_cache::publish_inner(
                     &list,
                     original,
@@ -866,7 +920,7 @@ fn run_checked(
                     &changes.kinds,
                 );
                 local_only = matches!(publication, Err(filelist_cache::CacheSkip::SharedStorage));
-                refreshed = publication.is_ok() || local_only;
+                refreshed = reload && (publication.is_ok() || local_only);
             }
             let mut message = if warnings.is_empty() {
                 let mut message = "Checked — no changes".to_owned();
@@ -927,7 +981,7 @@ fn run_checked(
             data
         };
         expected_check = Some((p.digest.unwrap_or_default(), checked));
-        if !standalone && mirror.is_none() {
+        if !standalone {
             reuse = Some(
                 filelist_cache::prepare_reuse(&list, original, &changes, &|| {
                     cancel() || claim.stopped()
@@ -964,7 +1018,9 @@ fn run_checked(
             created_entries: 0, // Settings and automatic refresh use their own notices.
         }
     };
-    plan.stage_mirror(&|| cancel() || claim.stopped())?;
+    if plan.mirror.is_some() {
+        plan.stage_mirror_with_reuse(reuse.take(), &|| cancel() || claim.stopped())?;
+    }
     claim.seal()?;
     commit_update(
         &plan,
@@ -988,18 +1044,20 @@ fn run_checked(
     );
     drop(claim);
     // Publication is best effort, after the transaction and outside the lease.
-    if let Some(mirror) = &plan.mirror {
-        mirror.publish_local(&list, cancel);
-    } else if !standalone && !cancel() {
-        let target = &plan.targets[0];
-        let _ = filelist_cache::publish_inner(
-            &list,
-            &target.content,
-            cancel,
-            reuse,
-            Some(&target.parent_identity),
-            &target.kinds,
-        );
+    if !cancel() {
+        if let Some(mirror) = &plan.mirror {
+            mirror.publish_local(&list, cancel);
+        } else if !standalone {
+            let target = &plan.targets[0];
+            let _ = filelist_cache::publish_inner(
+                &list,
+                &target.content,
+                cancel,
+                reuse,
+                Some(&target.parent_identity),
+                &target.kinds,
+            );
+        }
     }
     drop(plan);
     // Inspect also seeds the cache on eligible volumes, including for peers.
@@ -1052,7 +1110,7 @@ fn commit_update(
                 },
             )
         },
-        finalize,
+        &|_| finalize(),
     );
     ensure!(
         report.status == FileListWriteStatus::Completed,

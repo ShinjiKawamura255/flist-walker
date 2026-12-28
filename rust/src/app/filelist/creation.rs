@@ -34,7 +34,7 @@ impl FlistWalkerApp {
         &mut self,
         tab_id: u64,
         root: PathBuf,
-        entries: impl Into<crate::indexer::WalkSnapshot>,
+        entries: impl Into<FileListInput>,
     ) {
         let snapshot = if self.current_tab_id() == Some(tab_id) {
             self.shell.runtime.freshness.as_ref()
@@ -48,12 +48,7 @@ impl FlistWalkerApp {
         let walked_root = snapshot
             .filter(|s| s.root == root)
             .and_then(|s| s.walked_root.clone());
-        self.request_walked_filelist_creation(
-            tab_id,
-            root,
-            FileListInput::Paths(entries.into()),
-            walked_root,
-        );
+        self.request_walked_filelist_creation(tab_id, root, entries.into(), walked_root);
     }
 
     pub(in crate::app) fn request_walked_filelist_creation(
@@ -89,7 +84,7 @@ impl FlistWalkerApp {
         let notice = match existing_path.as_deref() {
             Some(path) if !crate::indexer::is_cache_list(path) => {
                 format!(
-                    "{} already exists. Choose overwrite or cancel.",
+                    "{} already exists. Choose how to save the FileList.",
                     path.display()
                 )
             }

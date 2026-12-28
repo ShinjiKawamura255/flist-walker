@@ -20,15 +20,17 @@ pub(super) fn relative(line: &str, portable: bool) -> bool {
     relative_after(line, portable, 0)
 }
 
+pub(super) fn drive_path(line: &str) -> bool {
+    matches!(
+        line.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+    )
+}
+
 // `shared` bytes were copied from the immediately preceding validated
 // path. A changed suffix can still turn the beginning into a drive prefix.
 pub(super) fn relative_after(line: &str, portable: bool, shared: usize) -> bool {
-    if portable
-        && matches!(
-            line.as_bytes(),
-            [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
-        )
-    {
+    if portable && drive_path(line) {
         return false;
     }
     #[cfg(windows)]

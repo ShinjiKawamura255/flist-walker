@@ -11,8 +11,8 @@ impl Cache {
         Some((hit, blocks))
     }
 
-    // Only an explicitly standalone directory is bound to FileList.cache
-    // itself. A detached accelerator is bound to its original text filename.
+    // The same portable directory can serve as a list or accelerate text.
+    // Only the latter may use the text generation as a verification proof.
     fn with_standalone<T>(
         list: &Path,
         cancel: &impl Fn() -> bool,
@@ -26,21 +26,11 @@ impl Cache {
         let before = file_metadata_fingerprint(list, &file.metadata().ok()?).ok()?;
         let mut cache = Self::read_directory(
             file,
-            shared::key(list)?,
+            shared::key(),
             None,
             Some(list.with_file_name(shared::HEATMAP)),
             cancel,
         )?;
-        let prefix = std::str::from_utf8(&cache.bytes[cache.prefix.clone()]).ok()?;
-        if !prefix.is_empty() {
-            let settings = prefix.strip_prefix('\u{feff}').unwrap_or(prefix);
-            if !settings.ends_with('\n')
-                || settings.contains('\0')
-                || !settings.lines().all(crate::indexer::auto::is_directive)
-            {
-                return None;
-            }
-        }
         let result = read(&mut cache)?;
         let after = list.symlink_metadata().ok()?;
         (!cancel() && after.is_file() && file_metadata_fingerprint(list, &after).ok()? == before)
@@ -68,7 +58,7 @@ impl Cache {
             // No text fallback. Verify every row and the embedded settings before
             // offering the snapshot, even for a one-shot filtered query.
             let (hit, blocks) = cache.read_all_rows(cancel)?;
-            cache.check_rows(list, &hit, &blocks, expected, cancel, text)?;
+            cache.check_rows(&hit, &blocks, expected, cancel, text)?;
             Some(hit)
         })
     }
@@ -129,7 +119,7 @@ impl Cache {
                 return Some(Lookup::Text(text));
             }
         }
-        self.check_rows(list, &hit, &blocks, expected, cancel, None)?;
+        self.check_rows(&hit, &blocks, expected, cancel, None)?;
         if cancel() || version::open(list, size)?.1 != before {
             return None;
         }
@@ -143,7 +133,6 @@ impl Cache {
 
     fn check_rows(
         &self,
-        list: &Path,
         hit: &Hit,
         blocks: &[Frame],
         expected: [u8; 32],
@@ -151,16 +140,6 @@ impl Cache {
         mut text: Option<&mut Vec<u8>>,
     ) -> Option<()> {
         let prefix = &self.bytes[self.prefix.clone()];
-        if !prefix.is_empty() {
-            let header = std::str::from_utf8(prefix).ok()?;
-            let header = header.strip_prefix('\u{feff}').unwrap_or(header);
-            if header.contains('\0')
-                || !header.ends_with('\n')
-                || !header.lines().all(|s| s.starts_with('#'))
-            {
-                return None;
-            }
-        }
         let mut hash = Sha256::new();
         hash.update(prefix);
         let mut remaining = self.logical_size.checked_sub(prefix.len())?;
@@ -182,12 +161,7 @@ impl Cache {
                 if !seen.insert(shared::local_spelling(path)) {
                     return None;
                 }
-                if matches!(
-                    path.rsplit(['/', '\\']).next(),
-                    Some("FileList.txt" | "filelist.txt")
-                ) && list.file_name()? != path
-                    && self.bytes[self.prefix.end] & NESTED == 0
-                {
+                if Block::child_candidate(path) && self.bytes[self.prefix.end] & NESTED == 0 {
                     return None;
                 }
                 line.clear();

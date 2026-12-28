@@ -841,7 +841,7 @@ impl FileListInput {
         canceled: &'a impl Fn() -> bool,
     ) -> Box<dyn Iterator<Item = (&'a Path, u8)> + 'a> {
         match self {
-            Self::Paths(paths) => Box::new(paths.rows()),
+            Self::Paths { entries, .. } => Box::new(entries.rows()),
             Self::Dedicated { entries, .. } => Box::new(
                 entries
                     .iter()
@@ -919,6 +919,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                     FileListRequestPhase::Write
                         | FileListRequestPhase::WriteFull
                         | FileListRequestPhase::WriteCache
+                        | FileListRequestPhase::ReplaceTextWithCache
                 ) && prepared_write
                     .as_ref()
                     .is_some_and(|prepared| Some(prepared.request_id) == req.prepared_request_id)
@@ -965,10 +966,24 @@ pub(in crate::app) fn spawn_filelist_worker(
                     };
                     // A dedicated walk can finish the very first rules load.
                     // Never interpret a failed load as an empty write plan.
-                    if matches!(&entries,
-                        FileListInput::Dedicated { ignore_terms: Some(rules), .. }
-                        | FileListInput::Walker { ignore_terms: Some(rules), .. } if rules.unavailable
-                    ) {
+                    let (rules, ignore_case) = match &entries {
+                        FileListInput::Paths {
+                            ignore_terms,
+                            ignore_case,
+                            ..
+                        }
+                        | FileListInput::Dedicated {
+                            ignore_terms,
+                            ignore_case,
+                            ..
+                        }
+                        | FileListInput::Walker {
+                            ignore_terms,
+                            ignore_case,
+                            ..
+                        } => (ignore_terms.as_deref(), *ignore_case),
+                    };
+                    if rules.is_some_and(|rules| rules.unavailable) {
                         if tx_res
                             .send(FileListResponse::Failed {
                                 request_id: req.request_id,
@@ -985,24 +1000,16 @@ pub(in crate::app) fn spawn_filelist_worker(
                     let paths = entries.paths(&req.root, &cancellation_requested);
                     // The normal entries were filtered during finalization. Apply
                     // that same selection to rows recovered from the old list.
-                    let retained_filter = match &entries {
-                        FileListInput::Dedicated {
-                            ignore_terms: Some(terms),
-                            ignore_case,
-                            ..
-                        } if req
-                            .walked_root
-                            .as_ref()
-                            .is_some_and(|w| !w.warnings.is_empty())
-                            && !terms.is_empty() =>
-                        {
-                            Some((
-                                crate::query::CompiledIgnoreTerms::from_rules(terms, *ignore_case),
-                                *ignore_case,
-                            ))
-                        }
-                        _ => None,
-                    };
+                    let partial = req
+                        .walked_root
+                        .as_ref()
+                        .is_some_and(|w| !w.warnings.is_empty());
+                    let retained_filter =
+                        rules
+                            .filter(|terms| partial && !terms.is_empty())
+                            .map(|terms| {
+                                crate::query::CompiledIgnoreTerms::from_rules(terms, ignore_case)
+                            });
                     match plan_walked_rows(
                         &req.root,
                         paths,
@@ -1012,31 +1019,37 @@ pub(in crate::app) fn spawn_filelist_worker(
                         },
                         req.walked_root.as_ref(),
                         &|path| {
-                            retained_filter
-                                .as_ref()
-                                .is_none_or(|(matcher, ignore_case)| {
-                                    !matcher.matches_entry(
-                                        path,
-                                        crate::query::QueryScope {
-                                            root: Some(&req.root),
-                                            prefer_relative: true,
-                                            ignore_case: *ignore_case,
-                                        },
-                                        || path.is_dir(),
-                                    )
-                                })
+                            retained_filter.as_ref().is_none_or(|matcher| {
+                                !matcher.matches_entry(
+                                    path,
+                                    crate::query::QueryScope {
+                                        root: Some(&req.root),
+                                        prefer_relative: true,
+                                        ignore_case,
+                                    },
+                                    || path.is_dir(),
+                                )
+                            })
                         },
                         &cancellation_requested,
                     ) {
-                        Ok(plan) => 'preflight: {
+                        Ok(mut plan) => 'preflight: {
+                            if let Err(error) = crate::indexer::auto::set_creation_ignore(
+                                &mut plan,
+                                rules,
+                                ignore_case,
+                            ) {
+                                break 'preflight FileListResponse::Failed {
+                                    request_id: req.request_id,
+                                    root: req.root.clone(),
+                                    error: error.to_string(),
+                                };
+                            }
                             let existing_path = plan.existing_output();
-                            if existing_path
-                                .as_deref()
-                                .is_some_and(crate::indexer::is_cache_list)
-                                && req
-                                    .walked_root
-                                    .as_ref()
-                                    .is_some_and(|w| !w.warnings.is_empty())
+                            if partial
+                                && existing_path
+                                    .as_deref()
+                                    .is_some_and(crate::indexer::is_cache_list)
                             {
                                 break 'preflight FileListResponse::Failed {
                                     request_id: req.request_id,
@@ -1048,12 +1061,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                                 .targets()
                                 .iter()
                                 .any(|target| target.kind == FileListWriteTargetKind::Ancestor);
-                            let observed = (existing_path.is_some()
-                                && req
-                                    .walked_root
-                                    .as_ref()
-                                    .is_some_and(|w| !w.warnings.is_empty()))
-                            .then_some(entries);
+                            let observed = (existing_path.is_some() && partial).then_some(entries);
                             let auto_update = crate::indexer::auto::creation_enabled(&plan);
                             prepared_write = Some(PreparedFileListWrite {
                                 observed,
@@ -1087,7 +1095,8 @@ pub(in crate::app) fn spawn_filelist_worker(
                 }
                 FileListRequestPhase::Write
                 | FileListRequestPhase::WriteFull
-                | FileListRequestPhase::WriteCache => 'write: {
+                | FileListRequestPhase::WriteCache
+                | FileListRequestPhase::ReplaceTextWithCache => 'write: {
                     let prepared_matches = prepared_write.as_ref().is_some_and(|prepared| {
                         Some(prepared.request_id) == req.prepared_request_id
                             && prepared.tab_id == req.tab_id
@@ -1103,7 +1112,8 @@ pub(in crate::app) fn spawn_filelist_worker(
                         };
                         break 'write msg;
                     };
-                    let cache_only = req.phase == FileListRequestPhase::WriteCache;
+                    let replace_text = req.phase == FileListRequestPhase::ReplaceTextWithCache;
+                    let cache_only = req.phase == FileListRequestPhase::WriteCache || replace_text;
                     let plan = if req.propagate_to_ancestors && !cache_only {
                         prepared.plan
                     } else {
@@ -1113,6 +1123,10 @@ pub(in crate::app) fn spawn_filelist_worker(
                     let plan = {
                         let prepare = || -> anyhow::Result<_> {
                             let mut plan = plan;
+                            anyhow::ensure!(
+                                !replace_text || prepared.warnings.is_empty(),
+                                "Incomplete scan. FileList.txt was preserved. Resolve the scan warnings and try again."
+                            );
                             if full && !prepared.warnings.is_empty() {
                                 let observed = prepared
                                     .observed
@@ -1122,6 +1136,9 @@ pub(in crate::app) fn spawn_filelist_worker(
                                     observed.paths(&req.root, &cancellation_requested),
                                     &cancellation_requested,
                                 )?;
+                            }
+                            if replace_text {
+                                plan.exclude_replaced_text(&cancellation_requested)?;
                             }
                             crate::indexer::auto::creation_plan_cancellable(
                                 plan,
@@ -1143,7 +1160,12 @@ pub(in crate::app) fn spawn_filelist_worker(
                     };
                     drop(prepared.observed);
                     if cache_only {
-                        break 'write match plan.write_standalone(&cancellation_requested) {
+                        let result = if replace_text {
+                            plan.write_cache_replacing_text(&cancellation_requested)
+                        } else {
+                            plan.write_standalone(&cancellation_requested)
+                        };
+                        break 'write match result {
                             Ok(()) => FileListResponse::Finished {
                                 request_id: req.request_id,
                                 root: req.root.clone(),
@@ -1932,7 +1954,7 @@ mod filelist_worker_tests {
             request_id,
             tab_id,
             root,
-            entries: entries.map(|paths| FileListInput::Paths(paths.into())),
+            entries: entries.map(FileListInput::from),
             prepared_request_id,
             phase,
             auto_update_change: None,
@@ -2059,6 +2081,73 @@ mod filelist_worker_tests {
     }
 
     #[test]
+    fn tc_165_worker_replaces_text_only_after_confirmation_and_complete_scan() {
+        use FileListRequestPhase::{Preflight, ReplaceTextWithCache, WriteCache};
+        use FileListResponse::{Failed, Finished, PreflightFinished};
+        let root = test_root("worker-cache-replaces-text");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let list = root.join("FileList.txt");
+        let cache = root.join("FileList.cache");
+        std::fs::write(&list, "old\n").unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx, handle) = spawn_filelist_worker(shutdown.clone());
+        for (id, phase, partial) in [
+            (1, WriteCache, false),
+            (3, ReplaceTextWithCache, true),
+            (5, ReplaceTextWithCache, false),
+        ] {
+            let mut pre = request(
+                id,
+                9,
+                root.clone(),
+                Preflight,
+                Some(vec![root.join("new")]),
+                None,
+                false,
+            );
+            if partial {
+                pre.walked_root
+                    .as_mut()
+                    .unwrap()
+                    .warnings
+                    .push(crate::indexer::auto::Warning {
+                        path: "blocked".into(),
+                        reason: "denied".into(),
+                    });
+            }
+            tx.send(pre).unwrap();
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                PreflightFinished { existing_path: Some(path), .. } if path == list));
+            tx.send(request(
+                id + 1,
+                9,
+                root.clone(),
+                phase,
+                None,
+                Some(id),
+                false,
+            ))
+            .unwrap();
+            let result = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if partial || phase == WriteCache {
+                assert!(matches!(result, Failed { .. }));
+                assert_eq!(std::fs::read_to_string(&list).unwrap(), "old\n");
+                assert!(!cache.exists());
+            } else {
+                assert!(matches!(result, Finished { path, .. } if path == cache));
+                assert!(!list.exists());
+                assert_eq!(
+                    crate::indexer::build_index(&root, true, true, true).unwrap(),
+                    [root.join("new")]
+                );
+            }
+        }
+        stop_worker(&shutdown, tx, handle);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn filelist_worker_preflight_then_write_owns_snapshot_until_normal_completion() {
         let root = test_root("worker-owned-normal");
         std::fs::create_dir_all(&root).expect("create root");
@@ -2096,7 +2185,7 @@ mod filelist_worker_tests {
             rx.recv_timeout(Duration::from_secs(2))
                 .expect("write response"),
             FileListResponse::Finished {
-                cache_skip: Some(crate::indexer::CacheSkip::TooSmall),
+                cache_skip: None,
                 request_id: 2,
                 count: 1,
                 ..
@@ -2104,6 +2193,13 @@ mod filelist_worker_tests {
         ));
 
         stop_worker(&shutdown, tx, handle);
+        assert!(root.join("FileList.cache").is_file());
+        std::fs::write(root.join("late.txt"), "").unwrap();
+        std::fs::remove_file(root.join("FileList.txt")).unwrap();
+        assert_eq!(
+            crate::indexer::build_index(&root, true, true, true).unwrap(),
+            [root.canonicalize().unwrap().join("entry.txt")]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2370,6 +2466,76 @@ mod filelist_worker_tests {
     }
 
     #[test]
+    fn tc_238_worker_preserves_creation_ignore_rules_for_updates() -> anyhow::Result<()> {
+        use crate::indexer::auto::{run, Action};
+        use FileListRequestPhase::{Preflight, Write, WriteCache};
+        use FileListResponse::{Finished, PreflightFinished};
+        for walker in [false, true] {
+            let top = test_root("worker-ignore");
+            let root = top.join("root");
+            std::fs::create_dir_all(&root)?;
+            let root = root.canonicalize()?;
+            let keep = root.join("keep");
+            std::fs::write(&keep, "")?;
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (tx, rx, handle) = spawn_filelist_worker(shutdown.clone());
+            let mut pre = request(1, 9, root.clone(), Preflight, None, None, false);
+            let entries = vec![crate::app::Entry::file(keep.clone())];
+            let ignore_terms = Some(Arc::new(crate::ignore_list::IgnoreRules::from(vec![
+                "skip".into(),
+            ])));
+            pre.entries = Some(if walker {
+                FileListInput::Walker {
+                    entries: Arc::new(entries),
+                    ignore_terms,
+                    ignore_case: true,
+                }
+            } else {
+                FileListInput::Dedicated {
+                    entries,
+                    ignore_terms,
+                    ignore_case: false,
+                }
+            });
+            tx.send(pre).unwrap();
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(5))?,
+                PreflightFinished { .. }
+            ));
+            let phase = if walker { WriteCache } else { Write };
+            let mut write = request(2, 9, root.clone(), phase, None, Some(1), false);
+            write.auto_update_change = Some(true);
+            tx.send(write).unwrap();
+            let Finished { path, .. } = rx.recv_timeout(Duration::from_secs(5))? else {
+                panic!("Could not create FileList");
+            };
+            stop_worker(&shutdown, tx, handle);
+
+            // A different PC has no access to the original GUI's active rules.
+            let peer = top.join("peer");
+            let expected = run(&path, &peer, Action::Inspect, &|| false)?.info;
+            for name in ["new", "skip", "SKIP-other"] {
+                std::fs::write(root.join(name), "")?;
+            }
+            run(
+                &path,
+                &peer,
+                Action::Update {
+                    now: true,
+                    expected,
+                },
+                &|| false,
+            )?;
+            let rows = crate::indexer::build_index(&root, true, true, true)?;
+            assert!(rows.contains(&keep) && rows.contains(&root.join("new")));
+            assert!(!rows.contains(&root.join("skip")));
+            assert_eq!(rows.contains(&root.join("SKIP-other")), !walker);
+            std::fs::remove_dir_all(top)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn tc_238_overwrite_publishes_shared_settings_with_list() {
         check_shared_settings(FileListRequestPhase::Write);
     }
@@ -2408,7 +2574,7 @@ mod filelist_worker_tests {
                 1,
                 root.clone(),
                 phase,
-                (phase == Preflight).then(|| vec![root.join("one")]),
+                (phase == Preflight).then(|| vec![root.join(format!("entry-{id}"))]),
                 (phase != Preflight).then_some(id - 1),
                 false,
             );
@@ -2440,11 +2606,11 @@ mod filelist_worker_tests {
         assert!(matches!(send(4, write, Some(false)), Failed { .. }));
         assert_eq!(std::fs::read(&list).unwrap(), changed);
 
-        let assert_text = |enabled: bool| {
+        let assert_text = |enabled: bool, id| {
             let body = std::fs::read_to_string(&text).unwrap();
             assert!(body.contains(&format!("#@FlistWalker AutoUpdate={enabled}\n")));
             assert!(body.contains("#@FlistWalker UpdateInterval=7h\n"));
-            assert!(body.ends_with("one\n"));
+            assert!(body.ends_with(&format!("entry-{id}\n")));
         };
         for (id, change, initial, enabled) in [
             (5, Some(false), true, false),
@@ -2460,20 +2626,26 @@ mod filelist_worker_tests {
             if cache {
                 assert!(!text.exists());
             } else {
-                assert_text(enabled);
+                assert_text(enabled, id);
             }
             for pc in [&profile, &peer] {
                 let info = inspect(pc);
                 assert_eq!((info.enabled, info.hours, info.paused), (enabled, 7, false));
             }
             if cache && change.is_none() {
-                // Creating text inherits the active cache's settings and leaves it intact.
-                let before = std::fs::read(&list).unwrap();
+                // Both formats must reflect the new walk, even after the text is removed.
                 prepare(id + 2, enabled);
-                assert!(matches!(send(id + 3, Write, None), Finished { path, .. } if path == text));
-                assert_text(enabled);
-                assert_eq!(std::fs::read(&list).unwrap(), before);
+                assert!(
+                    matches!(send(id + 3, Write, None), Finished { path, cache_skip: None, .. } if path == text)
+                );
+                assert_text(enabled, id + 2);
                 std::fs::remove_file(&text).unwrap();
+                let info = inspect(&peer);
+                assert_eq!((info.enabled, info.hours), (enabled, 7));
+                assert_eq!(
+                    crate::indexer::build_index(&root, true, true, true).unwrap(),
+                    [root.join(format!("entry-{}", id + 2))]
+                );
             }
         }
         assert!(!profile.join("filelist-writers").exists());

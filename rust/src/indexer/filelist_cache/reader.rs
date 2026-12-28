@@ -78,7 +78,7 @@ impl Cache {
         let file = shared::open_paths(list, local_digest)?;
         Self::read_directory(
             file,
-            shared::key(list)?,
+            shared::key(),
             Some(size),
             Some(list.with_file_name(shared::HEATMAP)),
             cancel,
@@ -158,8 +158,8 @@ impl Cache {
             return None;
         }
         let pos = body.len() - src.len();
-        take(&mut src, prefix_len)?;
-        if src.is_empty() {
+        let prefix = take(&mut src, prefix_len)?;
+        if src.is_empty() || (portable && !shared::valid_prefix(prefix)) {
             return None;
         }
         Some(Self {
@@ -277,6 +277,7 @@ impl Cache {
         cancel: &impl Fn() -> bool,
     ) -> Option<(Hit, Vec<Frame>, usize)> {
         let q = match mode {
+            ReadMode::Paths => None,
             ReadMode::Rows(q) => q,
             ReadMode::Kinds => {
                 self.kind_digest()?;
@@ -578,7 +579,7 @@ impl Hit {
         self.has_child_candidate |= part.has_child_candidate;
         self.kinds.extend(part.kinds);
         // Kinds-only reads still validate every path, but retain none.
-        if matches!(mode, ReadMode::Rows(_)) {
+        if !matches!(mode, ReadMode::Kinds) {
             self.blocks.push(part.paths);
         }
     }

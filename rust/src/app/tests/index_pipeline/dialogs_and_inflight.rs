@@ -1703,6 +1703,17 @@ fn tc_165_keyboard_full_choice_needs_separate_confirmation() {
             warning_count: 10,
             full: false,
         });
+    let snapshot = app.gui_surface_snapshot();
+    assert_eq!(
+        snapshot.filelist_dialogs[0].buttons,
+        ["Overwrite", "Cancel"]
+    );
+    app.confirm_pending_filelist_cache_only();
+    assert_eq!(
+        app.current_filelist_dialog_kind(),
+        Some(FileListDialogKind::Overwrite)
+    );
+    assert!(rx.try_recv().is_err());
     let press = |app: &mut FlistWalkerApp, key| {
         run_shortcuts_frame(
             app,

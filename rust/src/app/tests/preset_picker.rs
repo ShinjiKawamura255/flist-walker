@@ -2629,7 +2629,22 @@ fn preset_ignore_is_tab_local_through_creation_and_session_save() {
             assert!(Instant::now() < until, "{}", app.shell.runtime.notice);
             thread::yield_now();
         }
-        assert_eq!(fs::read_to_string(list).unwrap(), "official\n");
+        let info = crate::indexer::auto::run(
+            &list,
+            ui.parent().unwrap(),
+            crate::indexer::auto::Action::Inspect,
+            &|| false,
+        )
+        .unwrap()
+        .info;
+        let rules = info.ignore_rules.expect("saved preset exclusion rules");
+        assert_eq!(
+            fs::read_to_string(list).unwrap(),
+            format!(
+                "#@FlistWalker AutoUpdate=false\n#@FlistWalker UpdateInterval={}h\n#@FlistWalker IgnoreRules={rules}\nofficial\n",
+                info.hours
+            )
+        );
         app.switch_to_tab_index(1);
         assert!(!app.shell.ui.ignore_list_enabled);
         app.shell.ui.ignore_list_enabled = true;

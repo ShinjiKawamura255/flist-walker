@@ -164,6 +164,7 @@ pub(super) struct UpdateInstallFailureState {
 pub(super) enum FileListDialogKind {
     Output,
     Overwrite,
+    ReplaceTextWithCache(u64),
     Ancestor,
     UseWalker,
 }
@@ -184,6 +185,7 @@ pub(super) struct PartialOverwrite {
 
 pub(super) struct FileListWorkflowState {
     pub(super) next_request_id: u64,
+    pub(super) ignore_rules_request: Option<u64>,
     pub(super) partial_overwrite: Option<PartialOverwrite>,
     pub(super) pending_request_id: Option<u64>,
     pub(super) pending_request_tab_id: Option<u64>,
@@ -200,10 +202,35 @@ pub(super) struct FileListWorkflowState {
     pub(super) active_dialog_button: usize,
 }
 
+impl FileListWorkflowState {
+    pub(super) fn partial_for(&self, request: u64) -> bool {
+        self.partial_overwrite
+            .as_ref()
+            .is_some_and(|p| p.request_id == request)
+    }
+
+    pub(super) fn confirmation_kind(
+        &self,
+        pending: &PendingFileListConfirmation,
+    ) -> FileListDialogKind {
+        let kind = pending.dialog_kind();
+        let replace = FileListDialogKind::ReplaceTextWithCache(pending.prepared_request_id);
+        if kind == FileListDialogKind::Overwrite
+            && self.active_dialog == Some(replace)
+            && !self.partial_for(pending.prepared_request_id)
+        {
+            replace
+        } else {
+            kind
+        }
+    }
+}
+
 impl Default for FileListWorkflowState {
     fn default() -> Self {
         Self {
             partial_overwrite: None,
+            ignore_rules_request: None,
             next_request_id: 1,
             pending_request_id: None,
             pending_request_tab_id: None,

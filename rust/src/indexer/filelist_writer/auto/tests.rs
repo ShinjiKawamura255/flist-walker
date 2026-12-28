@@ -167,6 +167,58 @@ fn tc_238_text_sync_settings_keep_standalone_ready_for_fallback() -> Result<()> 
 }
 
 #[test]
+fn tc_238_text_sync_small_text_only_creates_standalone_on_check_or_settings_save() -> Result<()> {
+    for change_settings in [false, true] {
+        for body in ["", "one\n"] {
+            let tmp = TempDir::new("text-sync-first-cache");
+            let base = tmp.path().canonicalize()?;
+            let root = base.join("shared");
+            fs::create_dir(&root)?;
+            let list = root.join("FileList.txt");
+            let cache = root.join("FileList.cache");
+            if !body.is_empty() {
+                fs::write(root.join("one"), [])?;
+            }
+            let text = Policy::default().render(&root, true, b"", body.as_bytes())?;
+            fs::write(&list, &text)?;
+            expire(&list);
+            let before = list.metadata()?.modified()?;
+            let pc = base.join("pc");
+            let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+            assert!(expected.due() && !cache.exists());
+            let action = if change_settings {
+                Action::SetInterval { hours: 7, expected }
+            } else {
+                Action::Update {
+                    now: false,
+                    expected,
+                }
+            };
+            let result = run(&list, &pc, action, &|| false)?;
+            if change_settings {
+                assert_eq!(result.info.hours, 7);
+            } else {
+                assert_eq!(fs::read(&list)?, text);
+                assert_eq!(list.metadata()?.modified()?, before);
+                assert!(result.info.checked.is_some());
+            }
+            let (snapshot, _) = filelist_cache::standalone_snapshot(&cache, &|| false)?;
+            assert_eq!(snapshot, fs::read(&list)?);
+            fs::remove_file(&list)?;
+            assert_eq!(crate::indexer::find_filelist(&root), Some(cache.clone()));
+            let peer = run(&cache, &base.join("peer"), Action::Inspect, &|| false)?.info;
+            assert!(peer.enabled && !peer.paused && !peer.due());
+            assert_eq!(peer.hours, result.info.hours);
+            assert_eq!(
+                crate::indexer::build_index(&root, true, true, true)?,
+                body.lines().map(|name| root.join(name)).collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn tc_238_text_sync_due_scan_repairs_stale_cache_even_with_unchanged_rows() -> Result<()> {
     for changed in [false, true] {
         let tmp = TempDir::new("text-sync-scan");
@@ -330,6 +382,221 @@ fn tc_238_text_sync_empty_manual_header_remains_readable() -> Result<()> {
         let policy = Policy::parse(&bytes);
         assert!(!policy.enabled && !policy.invalid && policy.offset == bytes.len());
         assert_eq!(policy.problems.len(), usize::from(text.contains("Future")));
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_creation_ignore_rules_survive_shared_refresh_and_reenable() -> Result<()> {
+    use crate::ignore_list::IgnoreSource;
+
+    for cache_only in [false, true] {
+        for ignore_case in [false, true] {
+            let tmp = TempDir::new("shared-ignore");
+            let base = tmp.path().canonicalize()?;
+            let root = base.join("shared");
+            fs::create_dir(&root)?;
+            let pc = base.join("pc");
+            let peer = base.join("peer");
+            let rules_path = base.join("rules");
+            fs::write(&rules_path, "*.tmp\n/private/\nplain/\n")?;
+            let source = IgnoreSource::Explicit {
+                path: rules_path.clone(),
+                v2: true,
+            };
+            let mut rules = source.load(&root, true)?;
+            rules.legacy.push("legacy".into());
+            let mut plan = ignore_preflight(&root)?;
+            set_creation_ignore(&mut plan, Some(&rules), ignore_case)?;
+            drop(rules);
+            fs::remove_file(rules_path)?;
+
+            // Cover creation with scheduling on as well as later opt-in.
+            let initially_on = ignore_case;
+            let plan = creation_plan_cancellable(plan, Some(initially_on), &|| false)?;
+            let list = if cache_only {
+                plan.write_standalone(&|| false).unwrap();
+                root.join("FileList.cache")
+            } else {
+                assert_eq!(
+                    execute_filelist_write_plan(&plan, &|| false).status,
+                    FileListWriteStatus::Completed
+                );
+                root.join("FileList.txt")
+            };
+            drop(plan);
+            let check = |names: &[&str]| -> Result<()> {
+                let mut expected = names.iter().map(|name| root.join(name)).collect::<Vec<_>>();
+                if !ignore_case {
+                    expected.push(root.join("UPPER.TMP"));
+                }
+                let mut actual = crate::indexer::build_index(&root, true, true, true)?;
+                actual.sort();
+                expected.sort();
+                assert_eq!(
+                    actual, expected,
+                    "cache_only={cache_only}, ignore_case={ignore_case}"
+                );
+                Ok(())
+            };
+            let review = || run(&list, &peer, Action::Review, &|| false).map(|o| o.info);
+            let initial = review()?;
+            assert_eq!(initial.enabled, initially_on);
+            if !initially_on {
+                run(
+                    &list,
+                    &peer,
+                    Action::Enable {
+                        reviewed: initial.reviewed,
+                    },
+                    &|| false,
+                )?;
+            }
+            fs::create_dir(root.join("private"))?;
+            for name in [
+                "private/secret",
+                "legacy",
+                "lower.tmp",
+                "UPPER.TMP",
+                "plain",
+            ] {
+                fs::write(root.join(name), [])?;
+            }
+            expire(&list);
+            let scheduled = update_list(&list, &peer, false)?;
+            assert!(scheduled.refresh);
+            check(&["one", "plain"])?;
+
+            run(
+                &list,
+                &peer,
+                Action::Disable {
+                    expected: scheduled.info,
+                },
+                &|| false,
+            )?;
+            fs::write(root.join("manual"), [])?;
+            fs::write(root.join("manual.tmp"), [])?;
+            let manual = run(
+                &list,
+                &peer,
+                Action::Update {
+                    now: true,
+                    expected: review()?,
+                },
+                &|| false,
+            )?;
+            assert!(manual.refresh && !manual.info.enabled);
+            check(&["one", "plain", "manual"])?;
+
+            run(
+                &list,
+                &peer,
+                Action::Enable {
+                    reviewed: review()?.reviewed,
+                },
+                &|| false,
+            )?;
+            fs::write(root.join("later"), [])?;
+            fs::write(root.join("later.tmp"), [])?;
+            expire(&list);
+            assert!(update_list(&list, &pc, false)?.refresh);
+            check(&["one", "plain", "manual", "later"])?;
+            assert_eq!(root.join("FileList.txt").exists(), !cache_only);
+        }
+    }
+    Ok(())
+}
+
+fn ignore_preflight(root: &Path) -> Result<FileListWritePlan> {
+    let first = root.join("one");
+    fs::write(&first, [])?;
+    Ok(plan_walked_rows(
+        root,
+        [(first.as_path(), 1)],
+        FileListWriteOptions {
+            allow_root_overwrite: true,
+            propagate_to_ancestors: false,
+        },
+        Some(&WalkedRoot::capture(root)?),
+        &|_| true,
+        &|| false,
+    )
+    .unwrap())
+}
+
+#[test]
+fn tc_238_creation_ignore_rules_cleared_when_recreated_without_filter() -> Result<()> {
+    let tmp = TempDir::new("reset-ignore");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("shared");
+    fs::create_dir(&root)?;
+    let pc = base.join("pc");
+    let list = root.join("FileList.txt");
+    let rules = crate::ignore_list::IgnoreRules::from(vec!["legacy".into()]);
+    for filter in [Some(&rules), None] {
+        let mut plan = ignore_preflight(&root)?;
+        set_creation_ignore(&mut plan, filter, true)?;
+        let plan = creation_plan_cancellable(plan, Some(true), &|| false)?;
+        assert_eq!(
+            execute_filelist_write_plan(&plan, &|| false).status,
+            FileListWriteStatus::Completed
+        );
+        fs::write(root.join("legacy"), [])?;
+        update_list(&list, &pc, true)?;
+        let actual = crate::indexer::build_index(&root, true, true, true)?;
+        assert_eq!(actual.contains(&root.join("legacy")), filter.is_none());
+        fs::remove_file(root.join("legacy"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_creation_ignore_rules_reject_oversize_and_invalid_settings() -> Result<()> {
+    let tmp = TempDir::new("reject-unsafe-ignore");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("shared");
+    fs::create_dir(&root)?;
+    let mut plan = ignore_preflight(&root)?;
+    let oversized = crate::ignore_list::IgnoreRules::from(vec!["x".repeat(65536)]);
+    let result = set_creation_ignore(&mut plan, Some(&oversized), true)
+        .and_then(|()| creation_plan_cancellable(plan, Some(true), &|| false));
+    assert!(result.is_err());
+    assert!(!root.join("FileList.cache").exists());
+    let list = root.join("FileList.txt");
+    assert!(!list.exists());
+
+    let pc = base.join("pc");
+    let original = Policy::default().render(&root, true, b"", b"one\n")?;
+    fs::write(&list, &original)?;
+    expire(&list);
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    assert!(expected.due());
+    let damaged = format!("{PREFIX}IgnoreRules=!\n{}", std::str::from_utf8(&original)?);
+    fs::write(&list, &damaged)?;
+    fs::File::options()
+        .write(true)
+        .open(&list)?
+        .set_modified(expected.modified.unwrap())?;
+    let info = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    assert!(info.paused && !info.due() && info.problems.iter().any(|p| p.error));
+    assert!(info
+        .problems
+        .iter()
+        .any(|p| p.error && p.fix.contains("Repair") && p.fix.contains("IgnoreRules")));
+    for now in [true, false] {
+        let result = run_with(
+            &list,
+            &pc,
+            Action::Update {
+                now,
+                expected: expected.clone(),
+            },
+            &|| false,
+            |_, _, _| panic!("invalid rules must not fall back to an unfiltered scan"),
+        );
+        assert!(result.is_err() || result.is_ok_and(|out| out.info.paused && !out.refresh));
+        assert_eq!(fs::read_to_string(&list)?, damaged);
     }
     Ok(())
 }
@@ -2402,6 +2669,59 @@ fn tc_238_update_now_reports_peer_check_without_scanning_then_retries_once() -> 
 }
 
 #[test]
+fn tc_241_small_text_refreshes_only_changed_known_kinds() -> Result<()> {
+    let tmp = TempDir::new("refresh-small-kinds");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    let item = root.join("same");
+    let pc = root.join("profile");
+    fs::write(&item, [])?;
+    fs::write(
+        &list,
+        Policy::default().render(&root, true, b"", b"same\n")?,
+    )?;
+    assert!(!update_list(&list, &pc, true)?.refresh);
+    assert!(root.join("FileList.cache").is_file());
+    fs::remove_file(&item)?;
+    fs::create_dir(&item)?;
+    assert!(update_list(&list, &pc, true)?.refresh);
+    assert!(!update_list(&list, &pc, true)?.refresh);
+    Ok(())
+}
+
+#[test]
+fn tc_241_inspection_retries_one_peer_replacement_and_rejects_churn() -> Result<()> {
+    let tmp = TempDir::new("inspect-peer-edit");
+    let root = tmp.path().canonicalize()?;
+    let list = root.join("FileList.txt");
+    fs::write(&list, "one\n")?;
+    expire(&list);
+    let changed = std::cell::Cell::new(false);
+    let info = inspection::inspect(&root, &list, None, true, &|| {
+        if !changed.replace(true) {
+            fs::write(&list, "after-peer-change\n").unwrap();
+        }
+        false
+    })?;
+    assert!(changed.get());
+    assert_eq!(
+        info,
+        inspection::inspect(&root, &list, None, true, &|| false)?
+    );
+    let count = std::cell::Cell::new(0);
+    let result = inspection::inspect(&root, &list, None, true, &|| {
+        count.set(count.get() + 1);
+        // Shorten the next version so the test never grows an open stream
+        // ahead of the reader on platforms with in-place writes.
+        assert!(count.get() < 64);
+        fs::write(&list, "x".repeat(64 - count.get())).unwrap();
+        false
+    });
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
 fn tc_241_same_paths_refresh_display_kinds_without_rewriting_list() -> Result<()> {
     let tmp = TempDir::new("refresh-kinds");
     let base = tmp.path().canonicalize()?;
@@ -2500,13 +2820,13 @@ fn tc_241_preserve_cache_hints_across_settings_and_peer_inspection() -> Result<(
     let text = Policy::default().render(&root, true, b"", body.as_bytes())?;
     fs::write(&list, &text)?;
     let parent = filelist_directory_identity(&root)?;
-    let seed = |code| {
+    let seed = |code, shared: bool| {
         filelist_cache::publish_inner(
             &list,
             &text,
             &|| false,
             None,
-            Some(&parent),
+            shared.then_some(&parent),
             &vec![code; 12000],
         )
         .unwrap()
@@ -2521,12 +2841,13 @@ fn tc_241_preserve_cache_hints_across_settings_and_peer_inspection() -> Result<(
     };
     let primary = base.join("primary");
     let peer = base.join("peer");
-    filelist_cache::with_test_dir(&primary, || seed(2));
+    filelist_cache::with_test_dir(&primary, || seed(2, true));
     filelist_cache::with_test_dir(&peer, || {
         check();
-        seed(1);
+        // Seed stale hints in the peer's private slot only. The authoritative
+        // standalone directory still has the primary's verified hints.
+        seed(1, false);
     });
-    filelist_cache::with_test_dir(&primary, || seed(2));
     filelist_cache::with_test_dir(&peer, || {
         check();
         assert!(!filelist_cache::current_kinds(
@@ -2915,6 +3236,39 @@ fn tc_238_shared_interval_survives_disable_and_manual_update() -> Result<()> {
 }
 
 #[test]
+fn tc_238_manual_off_after_complete_check_still_allows_update_now() -> Result<()> {
+    let tmp = TempDir::new("manual-off-checked");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    let checked = update_list(&list, &pc, false)?;
+    assert!(checked.info.checked.is_some());
+    let marker = fs::read(root.join(CHECK))?;
+    let text = fs::read_to_string(&list)?.replace("AutoUpdate=true", "AutoUpdate=false");
+    fs::write(&list, &text)?;
+    fs::write(root.join("new"), [])?;
+    let expected = run(&list, &pc, Action::Review, &|| false)?.info;
+    assert!(!expected.enabled && !expected.due());
+    assert_eq!(expected.digest, checked.info.digest);
+    let updated = run(
+        &list,
+        &pc,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(
+        updated.refresh && !updated.info.enabled,
+        "{}",
+        updated.message
+    );
+    assert_eq!(fs::read(root.join(CHECK))?, marker);
+    assert!(fs::read_to_string(&list)?.lines().any(|line| line == "new"));
+    Ok(())
+}
+
+#[test]
 fn tc_238_update_now_on_plain_text_does_not_opt_in_or_overwrite_edits() -> Result<()> {
     let tmp = TempDir::new("manual-plain");
     let base = tmp.path().canonicalize()?;
@@ -2946,10 +3300,21 @@ fn tc_238_update_now_on_plain_text_does_not_opt_in_or_overwrite_edits() -> Resul
 
 #[test]
 fn tc_241_interval_save_preserves_local_partial_warnings() -> Result<()> {
-    for with_profile in [true, false] {
+    for (with_profile, filtered) in [(true, false), (false, false), (true, true), (false, true)] {
         let tmp = TempDir::new("interval-partial");
         let (list, pc) = fixture(&tmp);
         let root = list.parent().unwrap();
+        if filtered {
+            let mut plan = ignore_preflight(root)?;
+            let rules = crate::ignore_list::IgnoreRules::from(vec!["excluded".into()]);
+            set_creation_ignore(&mut plan, Some(&rules), true)?;
+            let plan = creation_plan_cancellable(plan, Some(true), &|| false)?;
+            assert_eq!(
+                execute_filelist_write_plan(&plan, &|| false).status,
+                FileListWriteStatus::Completed
+            );
+            expire(&list);
+        }
         let peer = tmp.path().canonicalize()?.join("peer");
         let profile = with_profile.then_some(pc.as_path());
         let local = |action| run_inspected(&list, profile, action, Some(root), &|| false);
@@ -2976,6 +3341,7 @@ fn tc_241_interval_save_preserves_local_partial_warnings() -> Result<()> {
             })?
         };
         assert!(scan.info.partial && !scan.info.due());
+        assert_eq!(scan.info.ignore_rules.is_some(), filtered);
         assert_eq!(scan.info.warnings.len(), 1);
         let saved = local(Action::SetInterval {
             hours: 7,
@@ -2987,6 +3353,7 @@ fn tc_241_interval_save_preserves_local_partial_warnings() -> Result<()> {
         }
         for info in [&saved.info, &reopened] {
             assert_eq!(info.hours, 7);
+            assert_eq!(info.ignore_rules, scan.info.ignore_rules);
             assert_eq!(info.warnings, scan.info.warnings);
             assert_eq!(info.partial_at, scan.info.partial_at);
             assert!(info.partial && !info.due());

@@ -839,8 +839,11 @@ impl FlistWalkerApp {
                     }
                 }
                 let ready = !info.paused && (info.enabled || info.reviewed.is_some());
+                if ready && !info.enabled && !pending {
+                    ui.label("Choose Update Now to replace this list with a folder scan. Auto-update stays off.");
+                }
                 let update = ui.horizontal_wrapped(|ui| {
-                    let partial = ui.add_enabled(ready, action_button("Update Now"));
+                    let partial = ui.add_enabled(!info.paused, action_button("Update Now"));
                     if ui.add_enabled(ready, action_button("Full update..."))
                         .on_hover_text("Omit old rows that cannot be verified during this scan.").clicked() {
                         state.confirm_full = true;
@@ -850,12 +853,16 @@ impl FlistWalkerApp {
                 if !update.enabled() {
                     let reason = if pending {
                         FILELIST_BUSY
-                    } else if info.paused {
-                        "Resolve the issue shown beside Source first."
                     } else {
-                        "Review the FileList before updating."
+                        "Resolve the issue shown beside Source first."
                     };
                     update.on_disabled_hover_text(reason);
+                } else if !ready {
+                    // Checking the original never queues a write. A second click
+                    // supplies the reviewed snapshot for the worker to revalidate.
+                    if update.on_hover_text("Check this FileList first. Choose Update Now again to scan the folder once.").clicked() {
+                        action = Some(Action::Review);
+                    }
                 } else if update.on_hover_text(UPDATE_HELP).clicked() {
                     action = Some(Action::Update {
                         now: true,
@@ -1720,6 +1727,115 @@ mod tests {
     }
 
     #[test]
+    fn tc_238_update_now_reviews_before_replacing_an_inactive_list() {
+        use super::super::issues::tests::{click, text_rect};
+        let scope = test_settings_scope("review-once");
+        let root = test_root("review-once");
+        fs::create_dir_all(&root).unwrap();
+        let list = root.join("FileList.txt");
+        let original = "# curated comment\n".repeat(256) + "original.txt\n";
+        fs::write(&list, &original).unwrap();
+        fs::write(root.join("original.txt"), []).unwrap();
+        fs::write(root.join("new.txt"), []).unwrap();
+        let mut app = scope.app(root.clone(), 30, String::new());
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let frame = |app: &mut FlistWalkerApp, events| {
+            assert!(
+                Instant::now() < deadline,
+                "{}",
+                app.shell.features.filelist.shared.message
+            );
+            app.poll_index_response();
+            app.poll_search_response();
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.tick_shared_filelist(&ctx);
+                    app.shared_filelist_menu(ui);
+                },
+            )
+            .shapes
+        };
+        while app.shared_owner().is_none() {
+            frame(&mut app, vec![]);
+        }
+        let press = |app: &mut FlistWalkerApp, label: &str| {
+            let pos = loop {
+                let shapes = frame(app, vec![]);
+                let Some(rect) = shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                break rect.center();
+            };
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+            frame(app, click(pos));
+        };
+        press(&mut app, "File List...");
+        while app.shell.features.filelist.shared.info.is_none() {
+            frame(&mut app, vec![]);
+        }
+        assert!(app
+            .shell
+            .features
+            .filelist
+            .shared
+            .info
+            .as_ref()
+            .unwrap()
+            .reviewed
+            .is_none());
+        press(&mut app, "Update Now");
+        assert!(app
+            .shell
+            .features
+            .filelist
+            .shared
+            .pending
+            .as_ref()
+            .is_some_and(|p| !p.updating));
+        while app.shell.features.filelist.shared.pending.is_some() {
+            frame(&mut app, vec![]);
+        }
+        let reviewed = frame(&mut app, vec![]);
+        assert!(text_rect(&reviewed, "Auto-update stays off").is_some());
+        assert_eq!(fs::read_to_string(&list).unwrap(), original);
+        press(&mut app, "Update Now");
+        assert!(app
+            .shell
+            .features
+            .filelist
+            .shared
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.updating && !p.scheduled));
+        while app.shell.features.filelist.shared.pending.is_some() {
+            frame(&mut app, vec![]);
+        }
+        let written = fs::read_to_string(&list).unwrap();
+        assert!(written.lines().any(|s| s == "new.txt"), "{written}");
+        let settings = scope.saved_roots_path();
+        assert!(
+            !auto::run(&list, settings.parent().unwrap(), Action::Inspect, &|| {
+                false
+            })
+            .unwrap()
+            .info
+            .enabled
+        );
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tc_238_review_then_enable_in_place_keeps_the_existing_body() {
         use super::super::issues::tests::{click, text_rect};
         let scope = test_settings_scope("review-enable");
@@ -2058,7 +2174,8 @@ mod tests {
             check("Auto-update", None);
             check("Create File List", Some(true));
             check("Check FileList settings", Some(true));
-            check("Update Now", Some(enabled));
+            check("Update Now", Some(true));
+            check("Full update...", Some(enabled));
             if enabled {
                 check("Apply", Some(hours != 1));
             } else {
@@ -2180,11 +2297,12 @@ mod tests {
             let scope = "for all PCs using this list";
             let center = |caption| text(&output, caption).0.visual_bounding_rect().center();
             if !enabled {
-                let reason = "Review the FileList";
+                let reason = "Check this FileList";
                 let pos = center("Update Now");
                 hover(&mut frame, pos, reason);
-                frame(click(pos, true));
-                frame(click(pos, false));
+                let full = center("Full update...");
+                frame(click(full, true));
+                frame(click(full, false));
                 // A disabled action must leave the menu open and idle.
                 text(&frame(vec![]), "Check FileList settings");
             }

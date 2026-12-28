@@ -167,6 +167,10 @@ pub struct FileListWriteTarget {
     // A text destination may replace a standalone list. Keep its binary
     // rollback state separate from the verified logical settings.
     prior_standalone: Option<Box<FileListWriteTarget>>,
+    creation_ignore: Option<String>,
+    // No portable copy existed at confirmation. Its creation is best effort
+    // for text output, but required when explicitly removing the text.
+    optional_pair: Option<Box<TextMirror>>,
     prior: PriorFileState,
     parent_identity: FileSystemObjectIdentity,
     requested_root: Option<PathBuf>,
@@ -181,7 +185,7 @@ pub struct FileListWritePlan {
     targets: Vec<FileListWriteTarget>,
     // Snapshot the alternative output before requesting overwrite consent.
     prior_cache: Option<FileMetadataFingerprint>,
-    // Only a pre-existing standalone list beside an existing text source.
+    // A pre-existing portable list must be kept in sync transactionally.
     mirror: Option<Box<TextMirror>>,
     // Root paths emitted by Create File List, excluding headers and ancestor edits.
     pub(crate) created_entries: usize,
@@ -312,6 +316,19 @@ impl TextMirror {
         Ok(Some(Box::new(Self { cache, heatmap })))
     }
 
+    fn capture_new(source: &FileListWriteTarget, cancel: &impl Fn() -> bool) -> Result<Box<Self>> {
+        use super::filelist_cache::{standalone, CACHE_NAME, HEATMAP_NAME};
+        let cache = prepare_cache_part(source.path.with_file_name(CACHE_NAME), cancel)?;
+        let heatmap = prepare_cache_part(source.path.with_file_name(HEATMAP_NAME), cancel)?;
+        anyhow::ensure!(
+            cache.parent_identity == source.parent_identity
+                && heatmap.parent_identity == source.parent_identity
+                && !standalone(&cache.path),
+            "FileList.cache changed while planning"
+        );
+        Ok(Box::new(Self { cache, heatmap }))
+    }
+
     fn stage(
         &mut self,
         source: &FileListWriteTarget,
@@ -319,7 +336,18 @@ impl TextMirror {
         kinds: &[u8],
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
-        let text = if source.generated.is_none() {
+        self.stage_with_reuse(source, text, kinds, None, cancel)
+    }
+
+    fn stage_with_reuse(
+        &mut self,
+        source: &FileListWriteTarget,
+        text: &[u8],
+        kinds: &[u8],
+        reuse: Option<super::filelist_cache::Reuse>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let canonical = if source.generated.is_none() {
             auto::mirror_text(
                 source.path.parent().context("Missing FileList root")?,
                 text,
@@ -328,12 +356,27 @@ impl TextMirror {
         } else {
             Cow::Borrowed(text)
         };
-        let parts = super::filelist_cache::standalone_parts(
+        // Reuse spans have byte offsets into the exact updated text. Any
+        // normalization, even stripping a BOM, invalidates those offsets.
+        let reuse = reuse.filter(|_| std::ptr::eq(canonical.as_ref(), text));
+        self.stage_rows(source, &canonical, kinds, reuse, cancel)
+    }
+
+    fn stage_rows(
+        &mut self,
+        source: &FileListWriteTarget,
+        text: &[u8],
+        kinds: &[u8],
+        reuse: Option<super::filelist_cache::Reuse>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let parts = super::filelist_cache::standalone_parts_with_reuse(
             &self.cache.path,
             source.generated.as_ref(),
-            &text,
+            text,
             kinds,
             &cancel,
+            reuse,
         )
         .context("Cannot synchronize FileList.cache. Check the text list and cache limits.")?;
         for (target, part) in [&mut self.heatmap, &mut self.cache].into_iter().zip(parts) {
@@ -427,9 +470,17 @@ impl FileListWritePlan {
     }
 
     fn stage_mirror(&mut self, cancel: &dyn Fn() -> bool) -> Result<()> {
+        self.stage_mirror_with_reuse(None, cancel)
+    }
+
+    fn stage_mirror_with_reuse(
+        &mut self,
+        reuse: Option<super::filelist_cache::Reuse>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
         if let Some(mirror) = &mut self.mirror {
             let source = self.targets.last().context("Missing text source")?;
-            mirror.stage(source, &source.content, &source.kinds, cancel)?;
+            mirror.stage_with_reuse(source, &source.content, &source.kinds, reuse, cancel)?;
         }
         Ok(())
     }
@@ -455,35 +506,18 @@ impl FileListWritePlan {
         validate_requested_root(root)?;
         let path = self.root.join(super::filelist_cache::CACHE_NAME);
         check_cache_root_selection(&path, cancel)?;
-        let mut cache = match root.prior_standalone.as_deref() {
-            Some(target) => {
-                let meta = inspect_filelist_target(&path)?
-                    .context("FileList.cache disappeared after confirmation")?;
-                anyhow::ensure!(
-                    Some(file_metadata_fingerprint(&path, &meta)?) == self.prior_cache,
-                    "FileList.cache changed after confirmation"
-                );
-                target.clone()
-            }
-            None => prepare_cache_part(path.clone(), cancel)?,
-        };
+        let mut plan = self.pair_only(root, cancel)?;
+        let TextMirror { cache, heatmap } = *plan.mirror.take().context("Missing cache output")?;
+        let current = inspect_filelist_target(&path)?
+            .map(|meta| file_metadata_fingerprint(&path, &meta))
+            .transpose()?;
         anyhow::ensure!(
-            cache.parent_identity == root.parent_identity,
-            "FileList root changed"
-        );
-        anyhow::ensure!(
-            cache.prior.fingerprint == self.prior_cache,
+            current == self.prior_cache && cache.prior.fingerprint == self.prior_cache,
             "FileList.cache changed after confirmation"
         );
-        cache.requested_root.clone_from(&root.requested_root);
-        let parts = super::filelist_cache::standalone_parts(
-            &path,
-            root.generated.as_ref(),
-            &root.content,
-            &root.kinds,
-            cancel,
-        )?;
-        standalone_pair_plan(cache, parts, self.created_entries, cancel)
+        plan.root_target = path;
+        plan.targets = vec![heatmap, cache];
+        Ok(plan)
     }
 
     pub(crate) fn write_standalone(
@@ -498,11 +532,230 @@ impl FileListWritePlan {
                 FileListWriteReport::preflight_failed(cache.clone(), cache.clone(), error)
             })
         })?;
-        let report = commit_filelist_write_plan(&plan, self, cancel);
+        let (report, _) = commit_filelist_write_plan(&plan, self, cancel);
         if report.status == FileListWriteStatus::Completed {
             Ok(())
         } else {
             Err(Box::new(report))
+        }
+    }
+
+    fn pair_only(&self, source: &FileListWriteTarget, cancel: &impl Fn() -> bool) -> Result<Self> {
+        let pair = if let Some(pair) = &self.mirror {
+            pair.clone()
+        } else {
+            let mut pair = source
+                .optional_pair
+                .clone()
+                .context(super::CacheSkip::SharedStorage)?;
+            pair.stage_rows(source, &source.content, &source.kinds, None, cancel)?;
+            pair
+        };
+        Ok(Self {
+            root: self.root.clone(),
+            root_target: source.path.clone(),
+            prior_cache: None,
+            mirror: Some(pair),
+            targets: Vec::new(),
+            created_entries: self.created_entries,
+        })
+    }
+
+    // The walker saw the text while it still existed. Remove its row before
+    // hashing, encoding or applying the user's settings to the new cache.
+    pub(crate) fn exclude_replaced_text(&mut self, cancel: &impl Fn() -> bool) -> Result<()> {
+        let [source] = self.targets.as_mut_slice() else {
+            anyhow::bail!("Cache only cannot update ancestor lists");
+        };
+        if let Some(generated) = &source.generated {
+            if generated.needs_filter {
+                let mut text = String::new();
+                source.generated = generated
+                    .filter_managed(&source.path, &mut source.kinds, &mut text, cancel)?
+                    .map(std::sync::Arc::new);
+                source.content = text.into_bytes();
+            }
+        } else {
+            let mut offset = 0;
+            // A valid conversion has exactly one text spelling and the writer
+            // has already removed duplicates and management artifacts.
+            for (index, line) in std::str::from_utf8(&source.content)?
+                .split_inclusive('\n')
+                .enumerate()
+            {
+                if index % 1024 == 0 {
+                    anyhow::ensure!(!cancel(), "Canceled");
+                }
+                if auto::excluded(&source.path, line.trim_end_matches('\n')) {
+                    source.content.drain(offset..offset + line.len());
+                    source.kinds.remove(index);
+                    break;
+                }
+                offset += line.len();
+            }
+        }
+        self.created_entries = source.kinds.len();
+        Ok(())
+    }
+
+    // Only the separate, explicitly confirmed GUI action may remove a text
+    // list. Until the final unlink the text remains the authoritative copy.
+    pub(crate) fn write_cache_replacing_text(
+        &self,
+        cancel: &impl Fn() -> bool,
+    ) -> std::result::Result<(), Box<FileListWriteReport>> {
+        let error = |error: anyhow::Error| {
+            Box::new(if cancel() {
+                FileListWriteReport::canceled(self.root_target.clone())
+            } else {
+                FileListWriteReport::preflight_failed(
+                    self.root_target.clone(),
+                    self.root_target.clone(),
+                    error,
+                )
+            })
+        };
+        let [source] = self.targets.as_slice() else {
+            return Err(error(anyhow::anyhow!(
+                "Cache only cannot update ancestor lists"
+            )));
+        };
+        let check_source = || -> std::io::Result<()> {
+            if source.partial
+                || source.prior.bytes.is_none()
+                || source.kind != FileListWriteTargetKind::Root
+            {
+                return Err(std::io::Error::other(
+                    "Cache only requires a complete scan and one unchanged text list",
+                ));
+            }
+            for entry in fs::read_dir(&self.root)? {
+                check_canceled(cancel)?;
+                if filelist_candidate(&entry?).is_some_and(|path| path != source.path) {
+                    return Err(std::io::Error::other("Multiple text lists. Keep only one FileList.txt before switching to Cache only."));
+                }
+            }
+            // The second check runs after our own cache became visible.
+            // Validate the original text independently of its new companion.
+            validate_requested_root(source)?;
+            revalidate_filelist_state(source, false, source.prior.fingerprint.as_ref())
+        };
+        check_source().map_err(|e| error(e.into()))?;
+        let plan = self.pair_only(source, cancel).map_err(error)?;
+        let lease = auto::reserve_write(&plan, true).map_err(error)?;
+        let check = || -> std::io::Result<()> {
+            if cancel() {
+                return Err(std::io::Error::other(ReplacementCanceled));
+            }
+            if lease.as_ref().is_none_or(|lease| !lease.current()) {
+                return Err(std::io::Error::other("FileList update lock lost"));
+            }
+            Ok(())
+        };
+        let report = execute_and_finalize(
+            &plan,
+            cancel,
+            &mut |target, bytes, phase, fp| {
+                write_filelist_target_guarded(
+                    target,
+                    bytes,
+                    phase,
+                    fp,
+                    Some(source),
+                    || check_canceled(cancel),
+                    check,
+                )
+            },
+            &|committed| {
+                check()?;
+                check_source()?;
+                // The directory walk and full text comparison can take time.
+                // Recheck the lease, cancellation and all three identities
+                // after that pass, immediately before the irreversible step.
+                check()?;
+                validate_requested_root(source)?;
+                for (target, fingerprint) in committed {
+                    check_fingerprint(&target.path, fingerprint.as_ref())?;
+                }
+                check_fingerprint(&source.path, source.prior.fingerprint.as_ref())?;
+                fs::remove_file(&source.path)
+            },
+        );
+        if report.status == FileListWriteStatus::Completed {
+            Ok(())
+        } else {
+            Err(Box::new(report))
+        }
+    }
+
+    fn publish_new_pair(
+        &self,
+        source: &FileListWriteTarget,
+        committed: Option<&FileMetadataFingerprint>,
+        cancel: &impl Fn() -> bool,
+    ) -> std::result::Result<(), super::CacheSkip> {
+        use super::CacheSkip;
+        let plan = self.pair_only(source, cancel).map_err(|e| {
+            if cancel() {
+                CacheSkip::Canceled
+            } else {
+                e.downcast_ref::<CacheSkip>()
+                    .copied()
+                    .unwrap_or(CacheSkip::SharedStorage)
+            }
+        })?;
+        let check = || -> std::io::Result<()> {
+            check_canceled(cancel)?;
+            validate_requested_root(source)?;
+            check_root_selection(source)?;
+            if filelist_directory_identity(&self.root).map_err(std::io::Error::other)?
+                != source.parent_identity
+            {
+                return Err(std::io::Error::other(
+                    "FileList root changed during cache creation",
+                ));
+            }
+            check_fingerprint(&source.path, committed)
+        };
+        let report = execute_and_finalize(
+            &plan,
+            cancel,
+            &mut |target, bytes, phase, fp| {
+                write_filelist_target_checked(
+                    target,
+                    bytes,
+                    phase,
+                    fp,
+                    || check_canceled(cancel),
+                    || Ok(()),
+                    check,
+                )
+            },
+            &|_| {
+                check()?;
+                if let Some(generated) = &source.generated {
+                    // Private publication validates the complete committed text
+                    // even when storage is unavailable. Share that single scan.
+                    match generated.publish(&source.path, None, cancel) {
+                        Ok(()) | Err(CacheSkip::Storage) => return check(),
+                        Err(CacheSkip::Canceled) => {
+                            return Err(std::io::Error::other(ReplacementCanceled))
+                        }
+                        Err(CacheSkip::SourceUnavailable | CacheSkip::TooSmall) => {}
+                        Err(_) => {
+                            return Err(std::io::Error::other(
+                                "FileList changed during cache creation",
+                            ))
+                        }
+                    }
+                }
+                revalidate_filelist_state(source, true, committed)
+            },
+        );
+        match report.status {
+            FileListWriteStatus::Completed => Ok(()),
+            FileListWriteStatus::Canceled => Err(CacheSkip::Canceled),
+            FileListWriteStatus::Failed => Err(CacheSkip::SharedStorage),
         }
     }
 
@@ -643,6 +896,11 @@ fn serialize_filelist<'a, 'walk: 'a>(
     });
     let mut kinds = Vec::with_capacity(capacity);
     let mut insert = |line: Cow<'a, str>, entry: &Path, kind| -> Result<()> {
+        // Even a manual mirror uses the shared writer lease. Preserve the
+        // manual list's own text entry while excluding root control files.
+        if line.starts_with('.') && stage.is_some_and(|list| auto::excluded(list, &line)) {
+            return Ok(());
+        }
         let start = text.len();
         append(&mut text, &line, entry)?;
         text.push('\n');
@@ -1441,10 +1699,28 @@ where
     let mut root_write_target = prepare_filelist_target(root_target.clone(), read, should_cancel)
         .map_err(planning_error)?;
     root_write_target.partial = partial;
-    let mirror = TextMirror::capture(&root_write_target, should_cancel).map_err(planning_error)?;
+    let mut mirror =
+        TextMirror::capture(&root_write_target, should_cancel).map_err(planning_error)?;
     let prior_cache = root_write_target
         .capture_standalone(should_cancel)
         .map_err(planning_error)?;
+    if root_write_target.prior_standalone.is_some()
+        && !options.allow_root_overwrite
+        && matches!(source, PlanSource::Snapshot(_))
+    {
+        return Err(Box::new(FileListWriteReport::preflight_failed(
+            root_target.clone(),
+            destination.join(super::filelist_cache::CACHE_NAME),
+            "refusing to overwrite FileList.cache without explicit consent",
+        )));
+    }
+    if root_write_target.prior_standalone.is_none() && mirror.is_none() {
+        root_write_target.optional_pair =
+            TextMirror::capture_new(&root_write_target, should_cancel).ok();
+        if should_cancel() {
+            return Err(Box::new(FileListWriteReport::canceled(root_target.clone())));
+        }
+    }
     if let Some(cache) = &mut root_write_target.prior_standalone {
         if partial {
             prior_kinds = std::mem::take(&mut cache.kinds);
@@ -1454,6 +1730,31 @@ where
             cache.kinds = Vec::new();
         }
     }
+    let ignore = if matches!(source, PlanSource::Snapshot(_)) {
+        auto::creation_ignore(&root_write_target).map_err(planning_error)?
+    } else {
+        None
+    };
+    let mut scratch = String::new();
+    let include = |path: &Path, kind: u8, scratch: &mut String| {
+        !ignore.as_ref().is_some_and(|(matcher, ignore_case)| {
+            matcher.matches_entry_buffered(
+                path,
+                crate::query::QueryScope {
+                    root: Some(root),
+                    prefer_relative: true,
+                    ignore_case: *ignore_case,
+                },
+                scratch,
+                || match kind {
+                    1 | 4 => false,
+                    2 | 5 => true,
+                    _ => path.is_dir(),
+                },
+            )
+        })
+    };
+    let include_prior = |path: &Path| include(path, 0, &mut String::new());
     let retained = if partial {
         let bytes = root_write_target.prior_text();
         let text = std::str::from_utf8(bytes).map_err(|e| planning_error(e.into()))?;
@@ -1468,16 +1769,17 @@ where
             warnings,
             include: match source {
                 PlanSource::Preflight(_, include) => include,
-                _ => &|_| true,
+                _ => &include_prior,
             },
         })
     } else {
         None
     };
     let (root_text, kinds, generated) = serialize_filelist(
-        entries
-            .into_iter()
-            .filter(|(entry, _)| !super::filelist_cache::generated(entry)),
+        entries.into_iter().filter(|(entry, kind)| {
+            !super::filelist_cache::generated(entry)
+                && (ignore.is_none() || should_cancel() || include(entry, *kind, &mut scratch))
+        }),
         root,
         Some(&root_target),
         retained,
@@ -1490,6 +1792,20 @@ where
             cache.content.truncate(4104);
             cache.content.shrink_to_fit();
         }
+    }
+    if let Some(cache) = &root_write_target.prior_standalone {
+        let heatmap = prepare_cache_part(
+            destination.join(super::filelist_cache::HEATMAP_NAME),
+            should_cancel,
+        )
+        .map_err(planning_error)?;
+        if heatmap.parent_identity != root_write_target.parent_identity {
+            return Err(planning_error(anyhow::anyhow!("FileList root changed")));
+        }
+        mirror = Some(Box::new(TextMirror {
+            cache: (**cache).clone(),
+            heatmap,
+        }));
     }
     root_write_target.content = root_text.into_bytes();
     if let Some(walked) = walked {
@@ -1586,7 +1902,7 @@ pub(crate) fn execute_filelist_write_plan_with_cache(
     plan: &FileListWritePlan,
     should_cancel: &impl Fn() -> bool,
 ) -> (FileListWriteReport, Option<super::CacheSkip>) {
-    let report = commit_filelist_write_plan(plan, plan, should_cancel);
+    let (report, fingerprint) = commit_filelist_write_plan(plan, plan, should_cancel);
     // Only seed the disposable cache after a successful commit and releasing
     // the write claim. A cache failure never changes the transaction result.
     let mut cache_skip = None;
@@ -1600,19 +1916,9 @@ pub(crate) fn execute_filelist_write_plan_with_cache(
                 mirror.publish_local(&target.path, should_cancel);
                 return (report, None);
             }
-            cache_skip = if let Some(generated) = &target.generated {
-                generated.publish(&target.path, Some(&target.parent_identity), should_cancel)
-            } else {
-                super::filelist_cache::publish_inner(
-                    &target.path,
-                    &target.content,
-                    should_cancel,
-                    None,
-                    Some(&target.parent_identity),
-                    &target.kinds,
-                )
-            }
-            .err();
+            cache_skip = plan
+                .publish_new_pair(target, fingerprint.as_ref(), should_cancel)
+                .err();
         }
     }
     (report, cache_skip)
@@ -1622,26 +1928,33 @@ fn commit_filelist_write_plan(
     plan: &FileListWritePlan,
     logical: &FileListWritePlan,
     should_cancel: &impl Fn() -> bool,
-) -> FileListWriteReport {
+) -> (FileListWriteReport, Option<FileMetadataFingerprint>) {
     for target in &plan.targets {
         if let Err(error) = validate_requested_root(target) {
-            return FileListWriteReport::preflight_failed(
-                plan.root_target.clone(),
-                target.path.clone(),
-                error,
+            return (
+                FileListWriteReport::preflight_failed(
+                    plan.root_target.clone(),
+                    target.path.clone(),
+                    error,
+                ),
+                None,
             );
         }
     }
     let claim = match auto::reserve_write(logical, super::is_cache_list(&plan.root_target)) {
         Ok(claim) => claim,
         Err(error) => {
-            return FileListWriteReport::preflight_failed(
-                plan.root_target.clone(),
-                plan.root_target.clone(),
-                error,
+            return (
+                FileListWriteReport::preflight_failed(
+                    plan.root_target.clone(),
+                    plan.root_target.clone(),
+                    error,
+                ),
+                None,
             )
         }
     };
+    let mut root_fingerprint = None;
     let report =
         execute_filelist_write_plan_with(plan, should_cancel, &mut |target, bytes, phase, fp| {
             write_filelist_target_guarded(
@@ -1662,11 +1975,18 @@ fn commit_filelist_write_plan(
                     }
                     Ok(())
                 },
-            )
+            )?;
+            if matches!(phase, FileListReplacementPhase::Commit) && target.path == plan.root_target
+            {
+                root_fingerprint.clone_from(fp);
+            }
+            Ok(())
         });
     drop(claim);
-    report
+    (report, root_fingerprint)
 }
+
+type CommittedTarget<'a> = (&'a FileListWriteTarget, Option<FileMetadataFingerprint>);
 
 type ReplaceTarget<'a> = dyn FnMut(
         &FileListWriteTarget,
@@ -1681,7 +2001,7 @@ pub(super) fn execute_filelist_write_plan_with(
     should_cancel: &dyn Fn() -> bool,
     replace: &mut ReplaceTarget<'_>,
 ) -> FileListWriteReport {
-    execute_and_finalize(plan, should_cancel, replace, &|| Ok(()))
+    execute_and_finalize(plan, should_cancel, replace, &|_| Ok(()))
 }
 
 // An unchanged scan can still repair a stale standalone list. Keep its
@@ -1690,7 +2010,7 @@ fn execute_and_finalize(
     plan: &FileListWritePlan,
     should_cancel: &dyn Fn() -> bool,
     replace: &mut ReplaceTarget<'_>,
-    finalize: &dyn Fn() -> std::io::Result<()>,
+    finalize: &dyn Fn(&[CommittedTarget<'_>]) -> std::io::Result<()>,
 ) -> FileListWriteReport {
     let mut report = FileListWriteReport::completed(plan.root_target.clone());
     if !super::is_cache_list(&plan.root_target) {
@@ -1780,15 +2100,33 @@ fn execute_and_finalize(
         #[cfg(test)]
         abort_after_filelist_commit_if_requested(committed_targets.len());
     }
-    if let Err(error) = catch_unwind(AssertUnwindSafe(finalize))
+    let verify_and_finalize = || {
+        if plan.targets.is_empty() && plan.mirror.is_some() {
+            for (target, fingerprint) in &committed_targets {
+                if should_cancel() {
+                    return Err(std::io::Error::other(ReplacementCanceled));
+                }
+                revalidate_filelist_state(target, true, fingerprint.as_ref())?;
+            }
+        }
+        finalize(&committed_targets)
+    };
+    if let Err(error) = catch_unwind(AssertUnwindSafe(verify_and_finalize))
         .map_err(replacement_panic_error)
         .and_then(std::convert::identity)
     {
-        report.status = FileListWriteStatus::Failed;
-        report.failed.push(FileListWriteFailure {
-            path: plan.root_target.clone(),
-            error: error.to_string(),
-        });
+        if error
+            .get_ref()
+            .is_some_and(|e| e.is::<ReplacementCanceled>())
+        {
+            report.status = FileListWriteStatus::Canceled;
+        } else {
+            report.status = FileListWriteStatus::Failed;
+            report.failed.push(FileListWriteFailure {
+                path: plan.root_target.clone(),
+                error: error.to_string(),
+            });
+        }
         rollback_committed_targets(&committed_targets, &mut report, replace);
     }
     report
@@ -1833,19 +2171,51 @@ fn write_filelist_target_guarded(
     check_commit: impl Fn() -> std::io::Result<()>,
     before_commit: impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    crate::fs_atomic::write_stream_atomic(
-        &target.path,
-        |file| write_content(target, bytes, phase, file, &check_commit),
-        filelist_write_metadata(target, phase),
-        |tmp| {
-            let committing = matches!(phase, FileListReplacementPhase::Commit);
-            if committing && target.cache_part.is_some() {
+    write_filelist_target_checked(
+        target,
+        bytes,
+        phase,
+        fingerprint,
+        &check_commit,
+        || {
+            if target.cache_part.is_some() {
                 if let Some(text) = mirror_source {
                     check_root_selection(text)?;
                     revalidate_filelist_target(text)?;
                 } else {
                     check_cache_root_selection(&target.path, &|| check_commit().is_err())?;
                 }
+            }
+            Ok(())
+        },
+        before_commit,
+    )
+}
+
+fn check_canceled(cancel: &impl Fn() -> bool) -> std::io::Result<()> {
+    if cancel() {
+        return Err(std::io::Error::other(ReplacementCanceled));
+    }
+    Ok(())
+}
+
+fn write_filelist_target_checked(
+    target: &FileListWriteTarget,
+    bytes: &[u8],
+    phase: FileListReplacementPhase,
+    fingerprint: &mut Option<FileMetadataFingerprint>,
+    check_commit: impl Fn() -> std::io::Result<()>,
+    check_selection: impl Fn() -> std::io::Result<()>,
+    before_commit: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    crate::fs_atomic::write_stream_atomic(
+        &target.path,
+        |file| write_content(target, bytes, phase, file, &check_commit),
+        filelist_write_metadata(target, phase),
+        |tmp| {
+            let committing = matches!(phase, FileListReplacementPhase::Commit);
+            if committing {
+                check_selection()?;
             }
             capture_prepared_filelist_target(target, tmp, phase, fingerprint)?;
             if committing {
@@ -2226,13 +2596,29 @@ fn validate_requested_root(target: &FileListWriteTarget) -> std::io::Result<()> 
     Ok(())
 }
 
+fn check_fingerprint(
+    path: &Path,
+    expected: Option<&FileMetadataFingerprint>,
+) -> std::io::Result<()> {
+    let meta = inspect_filelist_target(path)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("FileList output disappeared"))?;
+    if Some(&file_metadata_fingerprint(path, &meta).map_err(std::io::Error::other)?) != expected {
+        return Err(std::io::Error::other(
+            "FileList output changed before commit",
+        ));
+    }
+    Ok(())
+}
+
 fn revalidate_filelist_target(target: &FileListWriteTarget) -> std::io::Result<()> {
     validate_requested_root(target)?;
-    if let Some(cache) = &target.prior_standalone {
-        revalidate_filelist_state(cache, false, cache.prior.fingerprint.as_ref())?;
-    } else if target.kind == FileListWriteTargetKind::Root
+    // An existing portable copy is checked and replaced by the mirror
+    // transaction itself, before the authoritative text is committed.
+    if target.prior_standalone.is_none()
+        && target.kind == FileListWriteTargetKind::Root
         && target.cache_part.is_none()
-        && target.prior.bytes.is_none()
+        && (target.prior.bytes.is_none() || target.optional_pair.is_some())
         && super::filelist_cache::standalone(
             &target
                 .path
@@ -2447,6 +2833,8 @@ fn prepare_filelist_target(
         generated: None,
         cache_part: None,
         prior_standalone: None,
+        creation_ignore: None,
+        optional_pair: None,
         prior,
         parent_identity,
         requested_root: None,
@@ -2456,7 +2844,7 @@ fn prepare_filelist_target(
 }
 
 fn rollback_committed_targets(
-    committed_targets: &[(&FileListWriteTarget, Option<FileMetadataFingerprint>)],
+    committed_targets: &[CommittedTarget<'_>],
     report: &mut FileListWriteReport,
     replace: &mut ReplaceTarget<'_>,
 ) {

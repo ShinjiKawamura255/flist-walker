@@ -111,6 +111,12 @@ fn active_filelist_finalization_waits_when_both_finalizer_slots_are_full() {
     app.shell.worker_bus.filelist.tx = filelist_tx;
     let tab_id = app.current_tab_id().expect("tab id");
     let active_request_id = 903;
+    let rules = Arc::new(crate::ignore_list::IgnoreRules::from(
+        vec!["omitted".into()],
+    ));
+    app.shell.runtime.ignore_list_terms = Arc::clone(&rules);
+    app.shell.runtime.ignore_case = true;
+    app.shell.ui.ignore_list_enabled = true;
     app.shell.features.filelist.workflow.pending_after_index = Some(PendingFileListAfterIndex {
         tab_id,
         root: root.clone(),
@@ -120,7 +126,10 @@ fn active_filelist_finalization_waits_when_both_finalizer_slots_are_full() {
         request_id: active_request_id,
         source: IndexSource::Walker,
     });
-    app.shell.indexing.build.index.entries = vec![unknown_entry(root.join("entry.txt"))];
+    app.shell.indexing.build.index.entries = vec![
+        unknown_entry(root.join("entry.txt")),
+        unknown_entry(root.join("OMITTED")),
+    ];
 
     for request_id in [901, 902] {
         let finalizer = PendingBackgroundIndexFinalize::new(
@@ -155,7 +164,7 @@ fn active_filelist_finalization_waits_when_both_finalizer_slots_are_full() {
 
     assert!(!app.try_finish_active_index_after_pending_drain());
     assert!(app.shell.indexing.pending_finish.is_some());
-    assert_eq!(app.shell.indexing.build.index.entries.len(), 1);
+    assert_eq!(app.shell.indexing.build.index.entries.len(), 2);
     assert!(app.shell.indexing.background_finalizations.is_full());
     app.shell
         .indexing
@@ -167,7 +176,9 @@ fn active_filelist_finalization_waits_when_both_finalizer_slots_are_full() {
         .try_recv()
         .expect("capacity release should resume FileList preflight");
     assert_eq!(preflight.phase, FileListRequestPhase::Preflight);
-    assert!(matches!(preflight.entries, Some(FileListInput::Paths(ref paths)) if paths.len() == 1));
+    assert!(matches!(preflight.entries, Some(FileListInput::Paths {
+        entries, ignore_terms: Some(saved), ignore_case: true,
+    }) if entries == vec![root.join("entry.txt")] && Arc::ptr_eq(&rules, &saved)));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -287,6 +298,39 @@ fn unmatched_background_terminal_does_not_supply_create_filelist_snapshot() {
             .and_then(|pending| pending.index_request_id),
         Some(dedicated.request_id)
     );
+
+    // The replacement scan finishes in a different tab from the one on screen.
+    let rules = Arc::new(crate::ignore_list::IgnoreRules::from(vec!["skip".into()]));
+    let tab = app.shell.tabs.get_mut(background_tab_index).unwrap();
+    tab.preset_ignore = Some(true);
+    tab.ignore_case = false;
+    tab.ignore_rules = Arc::clone(&rules);
+    app.shell.ui.ignore_list_enabled = false;
+    app.shell.runtime.ignore_case = true;
+    app.shell.indexing.background_states.insert(
+        dedicated.request_id,
+        BackgroundIndexState {
+            source: Some(IndexSource::Walker),
+            entries: vec![
+                file_entry(root.join("skip")),
+                file_entry(root.join("SKIP-other")),
+            ]
+            .into(),
+            replaced: true,
+        },
+    );
+    app.handle_background_index_response(
+        background_tab_index,
+        IndexResponse::Finished {
+            request_id: dedicated.request_id,
+            source: IndexSource::Walker,
+        },
+    );
+    let preflight = filelist_rx.try_recv().expect("background preflight");
+    assert_eq!(preflight.tab_id, background_tab_id);
+    assert!(matches!(preflight.entries, Some(FileListInput::Paths {
+        entries, ignore_terms: Some(saved), ignore_case: false,
+    }) if entries == vec![root.join("SKIP-other")] && Arc::ptr_eq(&rules, &saved)));
     let _ = fs::remove_dir_all(&root);
 }
 
