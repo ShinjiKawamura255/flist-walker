@@ -80,6 +80,20 @@ pub fn sidecar_lock_path(path: &Path) -> PathBuf {
     PathBuf::from(lock_path)
 }
 
+/// Atomically replace a disposable cache entry in an existing directory.
+/// No durability sync: callers must tolerate missing or damaged data after a crash.
+pub(crate) fn write_disposable_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = build_temp_path(path);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub fn write_text_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     write_bytes_atomic(path, text.as_bytes())
 }

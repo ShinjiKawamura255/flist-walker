@@ -1969,6 +1969,153 @@ fn tc_237_noncanonical_text_publication_stays_private() {
 }
 
 #[test]
+fn tc_237_standalone_reuses_only_fully_checked_content() {
+    use sha2::{Digest, Sha256};
+    let tmp = TempDir::new("standalone-proof");
+    let base = tmp.path().canonicalize().unwrap();
+    let root = base.join("share");
+    fs::create_dir(&root).unwrap();
+    let list = root.join("FileList.cache");
+    let entries: Vec<_> = (0..4096)
+        .map(|i| root.join(format!("資料_{i:05}")))
+        .collect();
+    plan_filelist_write(&root, &entries, FileListWriteOptions::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    fs::remove_file(root.join("FileList.heatmap")).unwrap();
+    let image = fs::read(&list).unwrap();
+    let read = || assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), entries);
+    let profile = base.join("pc");
+    cache::ROW_CHECKS.set(0);
+    cache::with_test_dir(&profile, || {
+        cache::standalone_header(&list, &|| false).unwrap();
+        read();
+        assert_eq!(cache::ROW_CHECKS.get(), 1);
+    });
+    cache::with_test_dir(&profile, || {
+        read();
+        assert_eq!(cache::ROW_CHECKS.get(), 1, "repeat read rebuilt the list");
+        // Maintenance needs the actual text even after an ordinary read.
+        let (text, _) = cache::standalone_snapshot(&list, &|| false).unwrap();
+        assert!(text.ends_with("資料_04095\n".as_bytes()));
+        assert_eq!(cache::ROW_CHECKS.get(), 2);
+    });
+    cache::with_test_dir(&base.join("second"), || {
+        read();
+        assert_eq!(cache::ROW_CHECKS.get(), 3);
+    });
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    cache::with_test_dir(&profile, || {
+        cache::NO_VERSION.set(true);
+        let mtime = list.metadata().unwrap().modified().unwrap();
+        let reject = |bytes: &[u8]| {
+            fs::write(&list, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&list)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            let mut delivered = 0;
+            let result =
+                parse_filelist_stream(&list, &root, true, true, || false, |_, _| delivered += 1);
+            assert!(result.is_err());
+            assert_eq!(delivered, 0);
+        };
+        // The directory still matches, but a late frame has been damaged.
+        let mut damaged = image.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        reject(&damaged);
+        // A different, internally consistent directory with a wrong text digest
+        // must never inherit the old verification result.
+        let mut changed = image.clone();
+        changed[48] ^= 1;
+        let end = u32::from_le_bytes(changed[8..12].try_into().unwrap()) as usize;
+        let tag = Sha256::digest(&changed[..end]);
+        changed[end..end + 32].copy_from_slice(&tag);
+        reject(&changed);
+        assert_eq!(cache::ROW_CHECKS.get(), 4);
+    });
+}
+
+#[test]
+fn tc_237_standalone_small_proof_stays_in_memory() {
+    let tmp = TempDir::new("standalone-small-proof");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.cache");
+    let entries = [root.join("small")];
+    plan_filelist_write(&root, &entries, FileListWriteOptions::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    let profile = root.join("private");
+    cache::with_test_dir(&profile, || {
+        cache::ROW_CHECKS.set(0);
+        for _ in 0..2 {
+            assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), entries);
+        }
+        assert_eq!(cache::ROW_CHECKS.get(), 1);
+        assert!(!profile.exists());
+        let mut image = fs::read(&list).unwrap();
+        *image.last_mut().unwrap() ^= 1;
+        fs::write(&list, image).unwrap();
+        assert!(parse_filelist(&list, &root, true, true).is_err());
+    });
+}
+
+#[test]
+fn tc_237_standalone_proof_is_optional_and_never_published_on_cancel() {
+    let tmp = TempDir::new("standalone-proof-fallback");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.cache");
+    let entries: Vec<_> = (0..4096)
+        .map(|i| root.join(format!("folder/entry_{i:05}.txt")))
+        .collect();
+    plan_filelist_write(&root, &entries, FileListWriteOptions::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    let read = || assert_eq!(parse_filelist(&list, &root, true, true).unwrap(), entries);
+    let unavailable = root.join("blocked");
+    fs::write(&unavailable, "occupied").unwrap();
+    cache::with_test_dir(&unavailable, || {
+        cache::ROW_CHECKS.set(0);
+        read();
+        read();
+        assert_eq!(cache::ROW_CHECKS.get(), 2);
+        assert_eq!(fs::read(&unavailable).unwrap(), b"occupied");
+    });
+    cache::with_test_dir(&root.join("private"), || {
+        let proof = cache::location(&list).unwrap().with_extension("verified");
+        cache::ROW_CHECKS.set(0);
+        assert!(cache::load(&list, &root, None, &|| cache::ROW_CHECKS.get() > 0).is_err());
+        assert!(!proof.exists());
+        read();
+        let original = fs::read(&proof).unwrap();
+        fs::write(&proof, b"invalid").unwrap();
+        read();
+        assert_eq!(fs::read(&proof).unwrap(), original);
+        read();
+        assert_eq!(cache::ROW_CHECKS.get(), 3);
+    });
+    // Simulate a replacement while preparing to save the verification record.
+    let profile = root.join("new-profile");
+    cache::with_test_dir(&profile, || {
+        let moved = root.join("old.cache");
+        let result = cache::load(&list, &root, None, &|| {
+            if profile.is_dir() && !moved.exists() {
+                fs::rename(&list, &moved).unwrap();
+                fs::write(&list, b"replaced").unwrap();
+            }
+            false
+        });
+        assert!(moved.exists());
+        assert!(result.is_err(), "returned rows from a replaced list");
+    });
+}
+
+#[test]
 fn tc_237_standalone_requires_its_own_key_and_validates_before_delivery() {
     let tmp = TempDir::new("standalone-key");
     let root = tmp.path().canonicalize().unwrap();

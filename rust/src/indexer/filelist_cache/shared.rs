@@ -364,11 +364,64 @@ pub(super) fn proof(list: &Path, generation: [u8; 32], tag: &[u8]) -> Option<(Pa
     Some((path.with_extension("verified"), hash.finalize().into()))
 }
 
+// The checked directory covers the settings and the digest of every frame.
+// The standalone reader always authenticates all of those frames again.
+// Keep this proof separate from the one that can skip reading a text file.
+pub(super) enum StandaloneProof {
+    Memory([u8; 32]),
+    Disk(PathBuf, [u8; 32]),
+}
+
+thread_local! {
+    static LAST_SMALL: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+}
+
+impl StandaloneProof {
+    pub(super) fn new(list: &Path, size: usize, tag: &[u8]) -> Option<Self> {
+        // Opening a local record can cost more than rechecking a small list.
+        if size < 16 * 1024 {
+            let mut hash = Sha256::new();
+            hash.update(list.as_os_str().as_encoded_bytes());
+            hash.update(tag);
+            return Some(Self::Memory(hash.finalize().into()));
+        }
+        let (path, key) = slot(list)?;
+        let mut hash = Sha256::new();
+        hash.update(b"FWPAIR01-standalone-v1");
+        hash.update(key);
+        hash.update(tag);
+        Some(Self::Disk(
+            path.with_extension("verified"),
+            hash.finalize().into(),
+        ))
+    }
+
+    pub(super) fn verified(&self) -> bool {
+        match self {
+            Self::Memory(key) => LAST_SMALL.get() == Some(*key),
+            Self::Disk(path, key) => trusted(path, key),
+        }
+    }
+
+    pub(super) fn remember(self, cancel: &impl Fn() -> bool) {
+        match self {
+            Self::Memory(key) => LAST_SMALL.set(Some(key)),
+            Self::Disk(path, key) => {
+                if prepare_store(&path).is_some() && !cancel() {
+                    let _ = crate::fs_atomic::write_disposable_bytes_atomic(&path, &key);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn trusted(path: &Path, expected: &[u8; 32]) -> bool {
     private(path.parent().unwrap())
         && regular(path).is_some_and(|mut file| {
             let mut bytes = [0; 32];
-            file.read_exact(&mut bytes).is_ok() && bytes == *expected
+            file.metadata().is_ok_and(|m| m.len() == 32)
+                && file.read_exact(&mut bytes).is_ok()
+                && bytes == *expected
         })
 }
 
