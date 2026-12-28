@@ -1,0 +1,184 @@
+{
+  "version": "v0.41.0",
+  "source": "fc14b571f56ac8591e6b805a75f82b37cba767a1",
+  "operator": "Codex release operator",
+  "reassess": "The release maintainer must verify the latest stable Action, pin, runtime, inputs, warnings and artifacts for each new candidate or tagged run. Reclassify any new callsite, message, unexplained increase or change in impact. Stop if the cause or impact remains unclear or a serious issue arises.",
+  "runs": [
+    {
+      "run": 52165494827,
+      "attempt": 1,
+      "mode": "candidate",
+      "latest_checked": "2026-12-27T20:56:01.828812+00:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24, runner >= 2.327.1 (https://github.com/actions/download-artifact/releases/tag/v7.0.0)",
+      "hosted": [
+        {
+          "job_id": 161321708206,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 161308220363,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        },
+        {
+          "job": 161313154775,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 161321708206,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-27T20:51:48.9925977Z (node:2382) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "pattern release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        }
+      ],
+      "bundle": {
+        "name": "validated-release-bundle-v0.41.0-fc14b571f56ac8591e6b805a75f82b37cba767a1",
+        "id": 17999607840,
+        "digest": "sha256:ae94ea2c1847f3c190d08eef305a779c612f0aab0fb887e0719be2f71101aa81",
+        "expires_at": "2027-01-10T20:53:57Z"
+      },
+      "producers": [
+        {
+          "name": "release-linux-x86_64",
+          "id": 17999580358,
+          "digest": "sha256:f0e1ac893d2d5b030d8ef124a1333570ff01a573e67d8bd1f03694dfc292ce96",
+          "expires_at": "2027-03-27T20:16:07Z"
+        },
+        {
+          "name": "release-macos-arm64",
+          "id": 18000385088,
+          "digest": "sha256:2f9201f10087a311dfd566958b477f556feed553013e51c4c54997311ac617b0",
+          "expires_at": "2027-03-27T20:16:07Z"
+        },
+        {
+          "name": "release-macos-x86_64",
+          "id": 17999932445,
+          "digest": "sha256:2702d9e91a41f96333a7f20a4cd57ca25e87323602b21916c9f10ca4b7e16ad6",
+          "expires_at": "2027-03-27T20:16:07Z"
+        },
+        {
+          "name": "release-windows-x86_64",
+          "id": 17999222837,
+          "digest": "sha256:c07af396a0bf6c7374411cc484d260d4f4048c8bd2a60b61878d2d84844098cb",
+          "expires_at": "2027-03-27T20:16:07Z"
+        }
+      ],
+      "classification": "Minor external Action warning. The operator and independent reviewer admitted only the single emission in this candidate attempt.",
+      "evidence": "The assembly job extracted four producer ZIPs into release-assets. Draft creation was skipped as planned. The hosted steps used the verified stable download-artifact pin with merge-multiple and skip-decompress set to false and digest-mismatch set to error. A loopback replay of the unmodified entry point with the same ZIPs and inputs reproduced one DEP0005 per extraction step. The local trace led from dist/index.js:126654 through Extract at lines 67422 and 67427 to new Buffer('') in UnzipStream at 67720:17. The hosted callsite is inferred from the replay. The constant empty string supplies no external size and exposes no uninitialized data. Every extracted file matched. Changing only skip-decompress to true returned identical ZIPs without warnings. No adverse security, integrity or functional impact was identified.",
+      "gates": "Ten jobs passed and one was skipped as planned. Review of all logs and annotations excluded 69 keyword matches and two macOS capacity notices. No product, build, test, Clippy, audit or runner download warnings occurred. Native Linux, macOS and Windows tests, Clippy and dependency audit passed. Checks passed for producer and bundle digests, 28 assets, 26 checksums, six archives, notices, PE metadata, eight embedded keys, the Ed25519 signature and updater compatibility with v0.40.0.",
+      "reviewer": "Independent read-only release reviewer"
+    },
+    {
+      "run": 52230294314,
+      "attempt": 1,
+      "mode": "tagged",
+      "latest_checked": "2026-12-28T06:06:30.660583+00:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24, runner >= 2.327.1 (https://github.com/actions/download-artifact/releases/tag/v7.0.0)",
+      "hosted": [
+        {
+          "job_id": 161532878892,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        },
+        {
+          "job_id": 161533684834,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 161516443170,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        },
+        {
+          "job": 161522447210,
+          "level": "notice",
+          "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 161532878892,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-28T05:57:52.0990092Z (node:2189) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "pattern release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        },
+        {
+          "job_id": 161533684834,
+          "job": "Create Draft Release",
+          "step": "Download validated candidate bundle",
+          "emission": "2026-12-28T05:59:39.7595368Z (node:2203) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "name validated-release-bundle-v0.41.0-fc14b571f56ac8591e6b805a75f82b37cba767a1",
+          "extracted_files_matched": 28,
+          "raw_downloads_matched": 1,
+          "raw_control_warnings": 0
+        }
+      ],
+      "bundle": {
+        "name": "validated-release-bundle-v0.41.0-fc14b571f56ac8591e6b805a75f82b37cba767a1",
+        "id": 18024788843,
+        "digest": "sha256:a3be0d82bf04c53fc4c949d44f80dd84b5d53222a8d7e80a837c9f2719a87ad8",
+        "expires_at": "2027-01-11T05:59:26Z"
+      },
+      "producers": [
+        {
+          "name": "release-linux-x86_64",
+          "id": 18023933493,
+          "digest": "sha256:7edb3563106a68b07a2518846283ca277b9642383232dd923596817dc1e11e08",
+          "expires_at": "2027-03-28T05:16:49Z"
+        },
+        {
+          "name": "release-macos-arm64",
+          "id": 18024134078,
+          "digest": "sha256:6fa25897940e21b1eb489eca2511575a7b4630a91bf954df2c2a07964fba8514",
+          "expires_at": "2027-03-28T05:16:49Z"
+        },
+        {
+          "name": "release-macos-x86_64",
+          "id": 18026355685,
+          "digest": "sha256:e7647975f6429a5040be435f17fc0c7d37e615ed121484e2163a213f5032f05c",
+          "expires_at": "2027-03-28T05:16:49Z"
+        },
+        {
+          "name": "release-windows-x86_64",
+          "id": 18023988406,
+          "digest": "sha256:8cc66a725243cf61666bfac52eb670e92d085af5c811c5c689634dfb9e030bc6",
+          "expires_at": "2027-03-28T05:16:49Z"
+        }
+      ],
+      "classification": "Minor external Action warnings. The operator and independent reviewer assessed this tagged attempt separately and admitted only the two listed emissions.",
+      "evidence": "The assembly job extracted four producer ZIPs into release-assets. Draft creation also extracted the validated bundle into release-bundle, accounting for the second emission. The hosted steps used the verified stable download-artifact pin with merge-multiple and skip-decompress set to false and digest-mismatch set to error. A loopback replay of the unmodified entry point with the same ZIPs and inputs reproduced one DEP0005 per extraction step. The local trace led from dist/index.js:126654 through Extract at lines 67422 and 67427 to new Buffer('') in UnzipStream at 67720:17. The hosted callsite is inferred from the replay. The constant empty string supplies no external size and exposes no uninitialized data. Every extracted file matched. Changing only skip-decompress to true returned identical ZIPs without warnings. No adverse security, integrity or functional impact was identified.",
+      "gates": "All eleven jobs passed. Review of all logs and annotations excluded 69 keyword matches and two macOS capacity notices. No product, build, test, Clippy, audit or runner download warnings occurred. Native Linux, macOS and Windows tests, Clippy and dependency audit passed. Checks passed for producer and bundle digests, 28 assets, 26 checksums, six archives, notices, PE metadata, eight embedded keys, the Ed25519 signature and updater compatibility with v0.40.0.",
+      "reviewer": "Independent read-only release reviewer"
+    }
+  ]
+}

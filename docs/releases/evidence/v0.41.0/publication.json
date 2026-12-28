@@ -1,0 +1,184 @@
+{
+  "id": 500421275,
+  "tag": "v0.41.0",
+  "source": "fc14b571f56ac8591e6b805a75f82b37cba767a1",
+  "tag_object": "bff1ec14b5b06f4b8c5dc347f47908ba9631f7b3",
+  "assets": [
+    {
+      "id": 956550143,
+      "name": "FlistWalker-0.41.0-linux-x86_64",
+      "size": 23907504,
+      "digest": "sha256:3e56020328d3a82fbcf71150ced1a086b72cb0bcfcecbc112cabbcd41b996f7d"
+    },
+    {
+      "id": 956550144,
+      "name": "FlistWalker-0.41.0-linux-x86_64.LICENSE.txt",
+      "size": 1071,
+      "digest": "sha256:9d976de27f537ee94eeb784fd6226c19e1cc39704be3e0d6ef327f555405200e"
+    },
+    {
+      "id": 956550142,
+      "name": "FlistWalker-0.41.0-linux-x86_64.README.txt",
+      "size": 6872,
+      "digest": "sha256:a190e94057d84452c031af89979553c7066454e6521f01d6f77b4ac292ca8ff0"
+    },
+    {
+      "id": 956550149,
+      "name": "FlistWalker-0.41.0-linux-x86_64.THIRD_PARTY_NOTICES.txt",
+      "size": 12837,
+      "digest": "sha256:875fe57cf35fb57ac6eb682cc410c395fe069d5b4a663a2140a5a6159314d908"
+    },
+    {
+      "id": 956550148,
+      "name": "FlistWalker-0.41.0-linux-x86_64.tar.gz",
+      "size": 10340932,
+      "digest": "sha256:de0d03631574a9769c4f64dec89765bcf0299afe0654dd7f1057dccd033ef32b"
+    },
+    {
+      "id": 956550205,
+      "name": "FlistWalker-0.41.0-macos-arm64",
+      "size": 17788560,
+      "digest": "sha256:2b71a5ab17aba4eab25b82e0ab9e42f8b3c24ab06a54e753e9733fca007ad5ef"
+    },
+    {
+      "id": 956550208,
+      "name": "FlistWalker-0.41.0-macos-arm64-app.zip",
+      "size": 8499826,
+      "digest": "sha256:900abeaca75513b7c2b296ca72b20ae1128f217e7512755c9bd54b12329cf59d"
+    },
+    {
+      "id": 956550210,
+      "name": "FlistWalker-0.41.0-macos-arm64.LICENSE.txt",
+      "size": 1071,
+      "digest": "sha256:9d976de27f537ee94eeb784fd6226c19e1cc39704be3e0d6ef327f555405200e"
+    },
+    {
+      "id": 956550248,
+      "name": "FlistWalker-0.41.0-macos-arm64.README.txt",
+      "size": 6799,
+      "digest": "sha256:721c7be2a50aa67e1d2d8fa05da0807f6901df7e3d6622cefd343c8d0b5a5e7f"
+    },
+    {
+      "id": 956550250,
+      "name": "FlistWalker-0.41.0-macos-arm64.THIRD_PARTY_NOTICES.txt",
+      "size": 12837,
+      "digest": "sha256:875fe57cf35fb57ac6eb682cc410c395fe069d5b4a663a2140a5a6159314d908"
+    },
+    {
+      "id": 956550272,
+      "name": "FlistWalker-0.41.0-macos-arm64.tar.gz",
+      "size": 8400231,
+      "digest": "sha256:149f4a6feb1eec457948fdff138fc3329c096dd8ea3607d053b2df0c42ca9193"
+    },
+    {
+      "id": 956550284,
+      "name": "FlistWalker-0.41.0-macos-x86_64",
+      "size": 19795680,
+      "digest": "sha256:0762fafc958ab2e483c97678834ef27f00e511e9d98523711cdd8f3c4705591b"
+    },
+    {
+      "id": 956550288,
+      "name": "FlistWalker-0.41.0-macos-x86_64-app.zip",
+      "size": 9215494,
+      "digest": "sha256:c5957a5e2c33239b5f7c3e307aecb5be97338c75b8a81eb6b30f1617c4258559"
+    },
+    {
+      "id": 956550308,
+      "name": "FlistWalker-0.41.0-macos-x86_64.LICENSE.txt",
+      "size": 1071,
+      "digest": "sha256:9d976de27f537ee94eeb784fd6226c19e1cc39704be3e0d6ef327f555405200e"
+    },
+    {
+      "id": 956550319,
+      "name": "FlistWalker-0.41.0-macos-x86_64.README.txt",
+      "size": 6803,
+      "digest": "sha256:42a915b07927ce4d484eabeb0f0a7b3ac5b14b6d7add9983edbce91dd7661313"
+    },
+    {
+      "id": 956550347,
+      "name": "FlistWalker-0.41.0-macos-x86_64.THIRD_PARTY_NOTICES.txt",
+      "size": 12837,
+      "digest": "sha256:875fe57cf35fb57ac6eb682cc410c395fe069d5b4a663a2140a5a6159314d908"
+    },
+    {
+      "id": 956550349,
+      "name": "FlistWalker-0.41.0-macos-x86_64.tar.gz",
+      "size": 9115555,
+      "digest": "sha256:ec436d7449978b4a660edbe37870669dedc71521f5a45b9798cda1eed15f463d"
+    },
+    {
+      "id": 956550352,
+      "name": "FlistWalker-0.41.0-windows-x86_64.LICENSE.txt",
+      "size": 1071,
+      "digest": "sha256:9d976de27f537ee94eeb784fd6226c19e1cc39704be3e0d6ef327f555405200e"
+    },
+    {
+      "id": 956550358,
+      "name": "FlistWalker-0.41.0-windows-x86_64.README.txt",
+      "size": 7209,
+      "digest": "sha256:cc31119ff617cc0647fe9eab9acef1f68afa9f9641e55965348cb8856212c25b"
+    },
+    {
+      "id": 956550400,
+      "name": "FlistWalker-0.41.0-windows-x86_64.THIRD_PARTY_NOTICES.txt",
+      "size": 12837,
+      "digest": "sha256:875fe57cf35fb57ac6eb682cc410c395fe069d5b4a663a2140a5a6159314d908"
+    },
+    {
+      "id": 956550411,
+      "name": "FlistWalker-0.41.0-windows-x86_64.exe",
+      "size": 20411392,
+      "digest": "sha256:d7f586518666c90401e6bf0e9744727716e3f2770fbd8f78d5b2ed65dc598f74"
+    },
+    {
+      "id": 956550436,
+      "name": "FlistWalker-0.41.0-windows-x86_64.zip",
+      "size": 9205129,
+      "digest": "sha256:7120f7196765c6de4c5f55c0225134df15343e0ff0846b8c82b83d4b6c8a2e06"
+    },
+    {
+      "id": 956550438,
+      "name": "SHA256SUMS",
+      "size": 2754,
+      "digest": "sha256:857f7a64421841f1e31eef6a0edf2ea3f51e6811b1109f1a5670c339d83be4f5"
+    },
+    {
+      "id": 956550490,
+      "name": "SHA256SUMS.sig",
+      "size": 64,
+      "digest": "sha256:7d3a71c402d58b25068fcc81db0f4460423eb7df13eefe26ec0bb0b7c8ac3df9"
+    },
+    {
+      "id": 956550497,
+      "name": "fw-0.41.0-linux-x86_64",
+      "size": 8500512,
+      "digest": "sha256:40aff0303c5fd12e79a1aeab770041831f15e14e92658bcf5448f779a58c5871"
+    },
+    {
+      "id": 956550499,
+      "name": "fw-0.41.0-macos-arm64",
+      "size": 7014656,
+      "digest": "sha256:4c61236988ee413b2d60e0ba39b4accb7b587d2d0a190f736e52b5117f3fd5cf"
+    },
+    {
+      "id": 956550531,
+      "name": "fw-0.41.0-macos-x86_64",
+      "size": 7728516,
+      "digest": "sha256:698c7e6e872e4dec3a5a2846f355ce52edf6265cb2ab13b83ad1d9167af3cd1c"
+    },
+    {
+      "id": 956550565,
+      "name": "fw-0.41.0-windows-x86_64.exe",
+      "size": 7950848,
+      "digest": "sha256:c7a2bce23bbeadc1fad6100567879fc5d9628dfeda4b65380901365872b394e7"
+    }
+  ],
+  "published_at": "2026-12-28T06:10:17Z",
+  "latest": true,
+  "url": "https://github.com/ShinjiKawamura255/flist-walker/releases/tag/v0.41.0",
+  "downloaded": 28,
+  "anonymous": true,
+  "verified_against_tagged_bundle": true,
+  "signature": "Verified with the v0.40.0 embedded public key. Modified manifest and signature rejected independently.",
+  "manifest_compatibility": "v0.40.0 accepts the v0.41.0 26-entry manifest."
+}
