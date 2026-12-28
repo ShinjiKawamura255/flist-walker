@@ -55,10 +55,33 @@ impl Cache {
             let Stamp::Content(expected) = cache.stamp else {
                 return None;
             };
-            // No text fallback. Verify every row and the embedded settings before
-            // offering the snapshot, even for a one-shot filtered query.
+            // Always decode and verify every frame, even for a filtered query.
+            // Only the extra cross-row checks can be reused. Maintenance still
+            // needs to reconstruct and verify the canonical text.
             let (hit, blocks) = cache.read_all_rows(cancel)?;
+            let proof = if text.is_none() {
+                shared::StandaloneProof::new(
+                    list,
+                    cache.logical_size,
+                    &cache.bytes[cache.bytes.len() - 32..],
+                )
+            } else {
+                None
+            };
+            if proof
+                .as_ref()
+                .is_some_and(shared::StandaloneProof::verified)
+            {
+                return Some(hit);
+            }
             cache.check_rows(&hit, &blocks, expected, cancel, text)?;
+            // The proof binds only the bytes just checked. Recheck the file
+            // identity in with_standalone after any local record I/O.
+            if let Some(proof) = proof {
+                if !cancel() {
+                    proof.remember(cancel);
+                }
+            }
             Some(hit)
         })
     }
@@ -139,6 +162,8 @@ impl Cache {
         cancel: &impl Fn() -> bool,
         mut text: Option<&mut Vec<u8>>,
     ) -> Option<()> {
+        #[cfg(test)]
+        ROW_CHECKS.set(ROW_CHECKS.get() + 1);
         let prefix = &self.bytes[self.prefix.clone()];
         let mut hash = Sha256::new();
         hash.update(prefix);

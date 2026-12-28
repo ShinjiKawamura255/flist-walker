@@ -81,6 +81,7 @@ thread_local! {
     pub(super) static CACHE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ROW_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::indexer) static REUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 // Independently locate the three section boundaries in test images.
