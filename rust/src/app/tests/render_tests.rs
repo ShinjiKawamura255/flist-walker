@@ -25,7 +25,8 @@ fn query_search_hints_tooltip_uses_english_application_copy() {
 fn filelist_dialog_copy_uses_english_application_copy() {
     for line in FlistWalkerApp::filelist_use_walker_dialog_lines()
         .into_iter()
-        .chain(FlistWalkerApp::filelist_ancestor_dialog_lines())
+        .chain(FlistWalkerApp::filelist_ancestor_dialog_lines(false))
+        .chain(FlistWalkerApp::filelist_ancestor_dialog_lines(true))
     {
         assert!(
             !line.chars().any(|character| {
@@ -2070,6 +2071,7 @@ fn render_panels_and_dialogs_execute_in_headless_frame() {
         .filelist
         .workflow
         .pending_ancestor_confirmation = Some(PendingFileListAncestorConfirmation {
+        cache_only: false,
         tab_id,
         root: root.clone(),
         prepared_request_id: 94,

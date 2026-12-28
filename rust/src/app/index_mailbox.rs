@@ -308,10 +308,10 @@ impl IndexResponseMailbox {
     // when discovery used a resolved alias. This projection performs no I/O.
     fn project_filelist_source(root: &std::path::Path, source: &mut crate::indexer::IndexSource) {
         if let crate::indexer::IndexSource::FileList(path) = source {
-            if let Some(name) = path.file_name().filter(|_| {
-                crate::indexer::hierarchy_name_supported(path)
-                    || crate::indexer::is_cache_list(path)
-            }) {
+            if let Some(name) = path
+                .file_name()
+                .filter(|_| crate::indexer::hierarchy_name_supported(path))
+            {
                 *path = root.join(name);
             }
         }

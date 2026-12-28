@@ -1096,6 +1096,7 @@ pub(crate) struct FileListSelection {
     pub(super) kinds: (bool, bool),
     pub(super) header: Option<Vec<u8>>,
     pub(super) managed_child: bool,
+    resolve_children: bool,
     required: Option<String>,
     folder_references: Option<Vec<PathBuf>>,
     report_capacity: bool,
@@ -1170,6 +1171,7 @@ impl FileListSelection {
             required: None,
             header: None,
             managed_child: false,
+            resolve_children: false,
             folder_references: None,
             report_capacity: false,
             from_cache: false,
@@ -1180,6 +1182,7 @@ impl FileListSelection {
         // Folder results cannot carry the links to child lists. Keep only
         // those links separately, without rereading the list or probing other paths.
         Self {
+            resolve_children: true,
             folder_references: (kinds == (false, true)).then(Vec::new),
             ..Self::new(kinds)
         }
@@ -1222,9 +1225,30 @@ impl FileListSelection {
             .all(|b| bytes.any(|c| c.eq_ignore_ascii_case(&b)))
     }
 
-    fn live_kind(&self, path: &Path) -> Option<bool> {
-        let meta = path.metadata().ok()?;
-        self.selected_kind(path, &meta)
+    // A typed read normally discards missing rows before hierarchy
+    // discovery. Keep a switched child discoverable on that path too.
+    fn live_kind(
+        &self,
+        path: &mut PathBuf,
+        base: &Path,
+        root: &Path,
+        cancel: &impl Fn() -> bool,
+    ) -> std::io::Result<Option<bool>> {
+        let meta = match path.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                if self.resolve_children && error.kind() == std::io::ErrorKind::NotFound {
+                    if let Some(peer) =
+                        super::filelist_hierarchy::resolve_child(path, base, root, cancel)
+                    {
+                        *path = peer;
+                        return Ok(Some(false));
+                    }
+                }
+                return Err(error);
+            }
+        };
+        Ok(self.selected_kind(path, &meta))
     }
 
     fn selected_kind(&self, path: &Path, meta: &std::fs::Metadata) -> Option<bool> {
@@ -1263,7 +1287,9 @@ impl FileListSelection {
 // Only validated cache rows have a canonical final component for the suffix check.
 fn cached_child_candidate(path: &Path, base: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
-    (bytes.ends_with(b"FileList.txt") || bytes.ends_with(b"filelist.txt"))
+    (bytes.ends_with(b"FileList.txt")
+        || bytes.ends_with(b"filelist.txt")
+        || bytes.ends_with(CACHE_NAME.as_bytes()))
         && hierarchy_name_supported(path)
         && path.parent() != Some(base)
 }
@@ -1353,7 +1379,7 @@ pub(super) fn read_stream(
                 }
                 let mut in_scope = 0;
                 let mut has_child = false;
-                for (path, hint) in hit.rows(base) {
+                for (mut path, hint) in hit.rows(base) {
                     if should_cancel() {
                         anyhow::bail!("superseded");
                     }
@@ -1368,7 +1394,9 @@ pub(super) fn read_stream(
                     } else if max_depth.includes_path(root, &path)
                         && selection.possible(&path, root)
                     {
-                        if let Some(is_dir) = selection.live_kind(&path) {
+                        if let Ok(Some(is_dir)) =
+                            selection.live_kind(&mut path, base, root, &should_cancel)
+                        {
                             selection.emit_typed(path, is_dir, root, &mut on_entry);
                         }
                     }
@@ -1497,22 +1525,19 @@ fn stream_text(
             continue;
         }
 
-        for candidate in candidates {
+        for mut candidate in candidates {
             if !max_depth.includes_path(root, &candidate) {
                 if nested {
                     break;
                 }
                 continue;
             }
-            let kind = if nested {
-                match candidate.metadata() {
-                    Ok(meta) => selection.selected_kind(&candidate, &meta),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            let kind =
+                match selection.live_kind(&mut candidate, filelist_base, root, &should_cancel) {
+                    Ok(kind) => kind,
+                    Err(err) if !nested || err.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(_) => break,
-                }
-            } else {
-                selection.live_kind(&candidate)
-            };
+                };
             let Some(is_dir) = kind else {
                 if nested {
                     break;

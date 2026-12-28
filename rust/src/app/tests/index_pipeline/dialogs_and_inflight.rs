@@ -746,6 +746,7 @@ fn dialog_arrow_keys_move_dialog_selection_not_results() {
         .filelist
         .workflow
         .pending_ancestor_confirmation = Some(PendingFileListAncestorConfirmation {
+        cache_only: false,
         tab_id: app.current_tab_id().expect("tab id"),
         root: root.clone(),
         prepared_request_id: 41,
@@ -784,6 +785,7 @@ fn dialog_space_confirms_selected_dialog_action() {
         .filelist
         .workflow
         .pending_ancestor_confirmation = Some(PendingFileListAncestorConfirmation {
+        cache_only: false,
         tab_id: app.current_tab_id().expect("tab id"),
         root: root.clone(),
         prepared_request_id: 42,

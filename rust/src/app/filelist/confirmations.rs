@@ -168,7 +168,7 @@ impl FlistWalkerApp {
 
     pub(in crate::app) fn confirm_pending_filelist_cache_only(&mut self) {
         match self.current_filelist_dialog_kind() {
-            Some(FileListDialogKind::Output) => self.save_cache_only(false),
+            Some(FileListDialogKind::Output) => self.choose_filelist_output(true),
             Some(FileListDialogKind::Overwrite) => {
                 let state = &self.shell.features.filelist.workflow;
                 let Some(pending) = &state.pending_confirmation else {
@@ -187,87 +187,50 @@ impl FlistWalkerApp {
     pub(in crate::app) fn confirm_replace_text_with_cache(&mut self, request_id: u64) {
         self.cancel_stale_pending_filelist_confirmations_for_active_root();
         if self.current_filelist_dialog_kind()
-            == Some(FileListDialogKind::ReplaceTextWithCache(request_id))
+            != Some(FileListDialogKind::ReplaceTextWithCache(request_id))
         {
-            self.save_cache_only(true);
+            return;
         }
-    }
-
-    fn save_cache_only(&mut self, replace_text: bool) {
         let filelist = &mut self.shell.features.filelist;
         let Some(pending) = filelist.workflow.pending_confirmation.take() else {
             return;
         };
-        let commands = filelist.start_cache_only_commands(
+        let commands = filelist.replace_text_with_cache_commands(
             pending.tab_id,
             pending.root,
             pending.prepared_request_id,
-            replace_text,
         );
         self.dispatch_filelist_commands(commands);
     }
 
     pub(in crate::app) fn confirm_pending_filelist_overwrite(&mut self) {
-        if !matches!(
+        if matches!(
             self.current_filelist_dialog_kind(),
             Some(FileListDialogKind::Output | FileListDialogKind::Overwrite)
         ) {
-            return;
+            self.choose_filelist_output(false);
         }
-        let Some(pending) = self
-            .shell
-            .features
-            .filelist
-            .workflow
-            .pending_confirmation
-            .take()
-        else {
-            return;
-        };
-        self.request_filelist_creation_after_overwrite_check(
-            pending.tab_id,
-            pending.root,
-            pending.prepared_request_id,
-            pending.ancestor_confirmation_needed,
-        );
     }
 
     pub(in crate::app) fn confirm_pending_filelist_ancestor_propagation(&mut self) {
-        let Some(pending) = self
-            .shell
-            .features
-            .filelist
-            .workflow
-            .pending_ancestor_confirmation
-            .take()
-        else {
-            return;
-        };
-        self.start_filelist_creation(
-            pending.tab_id,
-            pending.root,
-            pending.prepared_request_id,
-            true,
-        );
+        self.finish_filelist_ancestor_choice(true);
     }
 
     pub(in crate::app) fn skip_pending_filelist_ancestor_propagation(&mut self) {
-        let Some(pending) = self
+        self.finish_filelist_ancestor_choice(false);
+    }
+
+    fn finish_filelist_ancestor_choice(&mut self, propagate: bool) {
+        if let Some(pending) = self
             .shell
             .features
             .filelist
             .workflow
             .pending_ancestor_confirmation
             .take()
-        else {
-            return;
-        };
-        self.start_filelist_creation(
-            pending.tab_id,
-            pending.root,
-            pending.prepared_request_id,
-            false,
-        );
+        {
+            self.start_filelist_creation(pending, propagate);
+        }
     }
 
     pub(in crate::app) fn confirm_pending_filelist_use_walker(&mut self) {

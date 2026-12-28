@@ -168,10 +168,6 @@ pub(crate) fn creation_plan_cancellable(
     change: Option<bool>,
     cancel: &impl Fn() -> bool,
 ) -> Result<FileListWritePlan> {
-    ensure!(
-        change != Some(true) || plan.targets.len() == 1,
-        "Automatic updates cannot propagate to ancestors"
-    );
     let target = plan
         .targets
         .iter_mut()
@@ -356,27 +352,52 @@ pub(super) fn apply_creation_policy(
     Ok(entry_count)
 }
 
-pub(super) fn reserve_write(plan: &FileListWritePlan, standalone: bool) -> Result<Option<Claim>> {
-    let mut claim = None;
+pub(super) struct WriteClaims(Vec<Claim>);
+
+impl WriteClaims {
+    pub(super) fn current(&self) -> bool {
+        self.0.iter().all(Claim::current)
+    }
+}
+
+// A confirmed manual creation can update its parents once. Background
+// updates never build ancestor targets, and no managed parent accepts edits.
+pub(super) fn reserve_write(plan: &FileListWritePlan) -> Result<Option<WriteClaims>> {
+    let mut roots = Vec::new();
+    let mut lock_root = plan.mirror.is_some();
     for target in &plan.targets {
-        if standalone && target.kind != FileListWriteTargetKind::Root {
-            continue;
-        }
-        if Policy::parse(&target.content).enabled || Policy::parse(target.prior_text()).enabled {
+        let managed =
+            Policy::parse(&target.content).enabled || Policy::parse(target.prior_text()).enabled;
+        if target.kind == FileListWriteTargetKind::Root {
+            lock_root |= managed;
+        } else {
             ensure!(
-                target.kind == FileListWriteTargetKind::Root,
+                !managed,
                 "Cannot append to an automatically maintained ancestor. Choose current root only"
             );
-            claim = Some(Claim::take(&plan.root)?.context(LOCK_BUSY)?);
+            if target.has_parent_pair() {
+                let parent = target.path.parent().context("Missing ancestor")?;
+                ensure!(
+                    filelist_directory_identity(parent)? == target.parent_identity,
+                    "Parent FileList root changed"
+                );
+                roots.push(parent);
+            }
         }
     }
-    if claim.is_none() && plan.mirror.is_some() {
-        claim = Some(Claim::take(&plan.root)?.context(LOCK_BUSY)?);
+    if lock_root {
+        roots.push(&plan.root);
     }
-    if let Some(lock) = &mut claim {
-        lock.seal()?;
+    if roots.is_empty() {
+        return Ok(None);
     }
-    Ok(claim)
+    let mut claims = Vec::with_capacity(roots.len());
+    for root in roots {
+        let mut claim = Claim::take(root)?.context(LOCK_BUSY)?;
+        claim.seal()?;
+        claims.push(claim);
+    }
+    Ok(Some(WriteClaims(claims)))
 }
 
 #[derive(Clone, Debug)]
@@ -691,10 +712,10 @@ fn run_checked(
         };
         if !references_child {
             let path = strip_wrapping_quotes(entry);
-            references_child = path.ends_with(".txt")
-                && path
-                    .rsplit_once(['/', '\\'])
-                    .is_some_and(|(_, name)| matches!(name, "FileList.txt" | "filelist.txt"));
+            references_child = (path.ends_with(".txt") || path.ends_with(".cache"))
+                && path.rsplit_once(['/', '\\']).is_some_and(|(_, name)| {
+                    crate::indexer::hierarchy_name_supported(Path::new(name))
+                });
         }
         if enabling {
             paths += 1;

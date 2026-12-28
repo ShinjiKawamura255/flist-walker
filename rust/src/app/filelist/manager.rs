@@ -2,7 +2,7 @@ use super::super::{FileListInput, FileListRequest, FileListRequestPhase};
 use super::commands::{FileListCommand, FileListUiCommand, FileListWorkerCommand};
 use crate::app::state::{
     FileListManager, FileListRequestContext, FileListResponseContext, FileListResponseScope,
-    PartialOverwrite,
+    PartialOverwrite, PendingFileListAncestorConfirmation,
 };
 use crate::path_utils::path_key;
 use std::path::{Path, PathBuf};
@@ -11,11 +11,15 @@ use std::sync::Arc;
 impl FileListManager {
     pub(in crate::app::filelist) fn start_request_commands(
         &mut self,
-        tab_id: u64,
-        root: PathBuf,
-        prepared_request_id: u64,
+        pending: PendingFileListAncestorConfirmation,
         propagate_to_ancestors: bool,
     ) -> Vec<FileListCommand> {
+        let PendingFileListAncestorConfirmation {
+            tab_id,
+            root,
+            prepared_request_id,
+            cache_only,
+        } = pending;
         let full = self
             .workflow
             .partial_overwrite
@@ -26,7 +30,9 @@ impl FileListManager {
             root,
             None,
             Some(prepared_request_id),
-            if full {
+            if cache_only {
+                FileListRequestPhase::WriteCache
+            } else if full {
                 FileListRequestPhase::WriteFull
             } else {
                 FileListRequestPhase::Write
@@ -35,12 +41,11 @@ impl FileListManager {
         )
     }
 
-    pub(in crate::app::filelist) fn start_cache_only_commands(
+    pub(in crate::app::filelist) fn replace_text_with_cache_commands(
         &mut self,
         tab_id: u64,
         root: PathBuf,
         prepared_request_id: u64,
-        replace_text: bool,
     ) -> Vec<FileListCommand> {
         self.workflow.partial_overwrite = None;
         self.start_request_commands_for_phase(
@@ -48,11 +53,7 @@ impl FileListManager {
             root,
             None,
             Some(prepared_request_id),
-            if replace_text {
-                FileListRequestPhase::ReplaceTextWithCache
-            } else {
-                FileListRequestPhase::WriteCache
-            },
+            FileListRequestPhase::ReplaceTextWithCache,
             false,
         )
     }

@@ -131,6 +131,16 @@ pub(super) fn location(list: &Path) -> Option<PathBuf> {
     slot(list).map(|(path, _)| path)
 }
 
+// Invalidate private indexes and proofs made before the nested-list check
+// included FileList.cache. Their projection can omit a child reference.
+pub(super) fn slot_key(canonical: &Path) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"FileList-path-v2")
+        .chain_update(canonical.as_os_str().as_encoded_bytes())
+        .finalize()
+        .into()
+}
+
 fn slot(list: &Path) -> Option<(PathBuf, [u8; 32])> {
     #[cfg(test)]
     let dir = TEST_DIR.with(|d| d.borrow().clone())?;
@@ -146,9 +156,9 @@ fn slot(list: &Path) -> Option<(PathBuf, [u8; 32])> {
     if canonical.file_name() != list.file_name() {
         return None;
     }
-    let key = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let key = slot_key(&canonical);
     // Fixed slots bound disk use without directory scans or a cleanup task.
-    Some((dir.join(format!("{:02x}.bin", key[0] % 8)), key.into()))
+    Some((dir.join(format!("{:02x}.bin", key[0] % 8)), key))
 }
 
 fn private(dir: &Path) -> bool {

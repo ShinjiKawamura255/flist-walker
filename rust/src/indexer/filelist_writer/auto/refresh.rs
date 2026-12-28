@@ -239,17 +239,25 @@ fn read_entries(
         if dir.is_empty() && !descend && management_alias(root, name) {
             continue;
         }
-        if !descend
+        let child_cache = if !descend
             && filelist_cache::artifact_name(name)
             && filelist_cache::generated(&entry.path())
         {
-            continue;
-        }
+            if dir.is_empty() || !crate::indexer::standalone_child_cache(&entry.path()) {
+                continue;
+            }
+            true
+        } else {
+            false
+        };
         let kind = classify_walker_entry(Path::new(name), ty, true, true);
         if name.eq_ignore_ascii_case("FileList.txt") || kind.is_some() {
             let index = out.kinds.len();
             out.push_filtered(dir, name, descend, budget, excluded(&entry, Some(ty)))?;
             if let Some(code) = out.kinds.get_mut(index) {
+                if child_cache {
+                    out.lists.push(name.to_owned());
+                }
                 *code = match kind {
                     Some((k, _)) if k.is_link() => super::super::link_snapshot_code(&entry.path()),
                     other => crate::indexer::kind_code(other.map(|(k, _)| k)),
@@ -573,6 +581,19 @@ fn child_baseline(
     };
     let path = folder.join(name);
     ensure!(path.canonicalize()? == path, "Redirected child FileList");
+    if is_cache_list(&path) {
+        // The physical inventory is retained as fallback. Validate the child
+        // without materializing its paths again on a verified refresh.
+        let hit = filelist_cache::standalone_inspection(&path, &stop, |_| true)?;
+        ensure!(
+            regular(&path)?
+                .context("Child FileList disappeared")?
+                .modified()?
+                == modified,
+            "Child FileList changed"
+        );
+        return Ok(hierarchy_policy(hit.header.as_slice(), Some(modified))?.0);
+    }
     let reader = crate::indexer::filelist_reader::open_managed_child(&path, &stop)?;
     ensure!(
         reader.get_ref().metadata()?.modified()? == modified,
@@ -961,6 +982,39 @@ fn tc_241_interrupted_directory_preserves_observed_rows_and_descends() -> Result
         assert_eq!(rows.contains("a/sub/blocked/keep"), !full);
         assert_eq!(changes.retained.len(), 3 * usize::from(!full));
     }
+    Ok(())
+}
+
+#[test]
+fn tc_238_child_validation_keeps_only_standalone_cache_references() -> Result<()> {
+    use crate::indexer::{plan_filelist_write, tests::TempDir, FileListWriteOptions};
+    let tmp = TempDir::new("nested-standalone-validation");
+    let root = tmp.path().canonicalize()?;
+    let child = root.join("Team");
+    fs::create_dir(&child)?;
+    let cache = child.join("FileList.cache");
+    plan_filelist_write(
+        &child,
+        &[child.join("new")],
+        FileListWriteOptions::default(),
+    )
+    .unwrap()
+    .write_standalone(&|| false)
+    .unwrap();
+    let listing = read(&root, "Team/", &Budget::default(), false)?;
+    assert_eq!(listing.lists, ["FileList.cache"]);
+    assert!(listing.names.lines().any(|line| line == "FileList.cache"));
+    assert!(!listing.names.contains("FileList.heatmap"));
+    assert_eq!(
+        child_baseline(&root, "Team/", &listing.lists, None, &|| false)?,
+        Some(cache.metadata()?.modified()?)
+    );
+    fs::write(child.join("FileList.txt"), "old\n")?;
+    let listing = read(&root, "Team/", &Budget::default(), false)?;
+    assert_eq!(listing.lists, ["FileList.txt"]);
+    assert!(listing.names.lines().any(|line| line == "FileList.txt"));
+    assert!(!listing.names.contains("FileList.cache"));
+    assert!(!listing.names.contains("FileList.heatmap"));
     Ok(())
 }
 
