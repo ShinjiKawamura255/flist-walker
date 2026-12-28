@@ -1,0 +1,67 @@
+{
+  "previous": "082b132dfc1b8d950fa929842e51e91fe2dab8f5",
+  "source": "fc14b571f56ac8591e6b805a75f82b37cba767a1",
+  "compare_url": "https://github.com/ShinjiKawamura255/flist-walker/compare/v0.40.0...v0.41.0",
+  "commits": [
+    {
+      "sha": "68ed4d935451a1cb61165cf8b23265b05cf902ef",
+      "subject": "Record v0.40.0 publication and verified downloads",
+      "classification": "Previous release evidence"
+    },
+    {
+      "sha": "659c4d44c558f0d5614bff7a87869c143f1d3a11",
+      "subject": "Sanitize retained public evidence and add a pre-publication privacy check",
+      "classification": "Public evidence sanitization"
+    },
+    {
+      "sha": "df61634265f7067d0d3b580b0b0221c2f2a7659e",
+      "subject": "Close public evidence pre-publication inspection gaps",
+      "classification": "Public evidence inspection"
+    },
+    {
+      "sha": "c69d7b1a1a1daafab5911c328b906fccfe5255aa",
+      "subject": "Enforce public documentation and evidence checks before push and in CI",
+      "classification": "Pre-push and CI checks"
+    },
+    {
+      "sha": "75b45174743a65f0019e3430156421dea933e610",
+      "subject": "Inspect tag metadata and ref names before push",
+      "classification": "Tag and ref metadata checks"
+    },
+    {
+      "sha": "0c9c17aa0c387f2309b64d6808682c6070388d69",
+      "subject": "Record public evidence gate rollout and verified restoration",
+      "classification": "CI rollout evidence"
+    },
+    {
+      "sha": "c82e97a55469d93e195de53f4e54242db0aa04a8",
+      "subject": "Clarify checkout hook activation and local finding triage",
+      "classification": "Local hook guidance"
+    },
+    {
+      "sha": "dd8ce3c4c4a5c940fed278565414140dc805b249",
+      "subject": "Speed up Adaptive Walker ingestion and idle waits",
+      "classification": "Adaptive Walker throughput and idle I/O"
+    },
+    {
+      "sha": "9e0195dbc7c7a54dc95fc05c338b1a4c7d36c4f7",
+      "subject": "Accelerate Windows Adaptive Walker path handling and foreground ingestion",
+      "classification": "Windows path handling and ingestion"
+    },
+    {
+      "sha": "4c683f83674d8d658000f44c61b2be7db6cc7513",
+      "subject": "Preserve committed Walker kinds and show one resume hint after cancellation",
+      "classification": "File kinds and status after cancellation"
+    },
+    {
+      "sha": "dbed27965d35bcf135232ed4728d3d587a9602aa",
+      "subject": "Speed up name sorting and reduce work in result rows, previews and kind polling",
+      "classification": "Sorting, rendering and preview performance"
+    },
+    {
+      "sha": "fc14b571f56ac8591e6b805a75f82b37cba767a1",
+      "subject": "Prepare v0.41.0 and verify the v0.40.0 updater inventory",
+      "classification": "Release metadata and updater compatibility"
+    }
+  ]
+}
