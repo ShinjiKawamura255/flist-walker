@@ -219,6 +219,7 @@ impl FlistWalkerApp {
                     request_id,
                     root,
                     existing_path,
+                    auto_update,
                     ancestor_confirmation_needed,
                 } => {
                     let cancellation_requested =
@@ -254,6 +255,7 @@ impl FlistWalkerApp {
                             root,
                             request_id,
                             existing_path,
+                            auto_update,
                             ancestor_confirmation_needed,
                         );
                     } else {

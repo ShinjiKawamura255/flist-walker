@@ -24,13 +24,13 @@ FlistWalker は Rust 製の GUI/CLI ハイブリッド検索ツールで、FileL
   - public indexer facade、`IndexSource` / `IndexBuildResult`、index build orchestration を担当する。
 - [indexer/filelist_reader.rs](../rust/src/indexer/filelist_reader.rs)
   - FileList 検出、stream parse、hierarchy 読み込みを担当する。
-- [共有更新の GUI](../rust/src/app/filelist/shared.rs) は実行時期・取消と表示対象を管理する。[診断表示](../rust/src/app/filelist/issues.rs) は [設定解析](../rust/src/indexer/filelist_writer/auto/policy.rs) の結果を使い、[保存先の判定](../rust/src/indexer/filelist_writer/auto/location.rs) は worker が行う。[共有設定の確認](../rust/src/indexer/filelist_writer/auto/inspection.rs) は正本の設定と端末ごとの参加許可、最終確認時刻を読み取る。[共有更新の writer](../rust/src/indexer/filelist_writer/auto.rs) は排他取得後に更新可否を再判定し、確認記録または正本を確定する。[並列走査](../rust/src/indexer/filelist_writer/auto/refresh.rs) が全フォルダーを列挙し、既存本文と照合する。
+- [共有更新の GUI](../rust/src/app/filelist/shared.rs) は実行時期・取消と表示対象を管理する。[診断表示](../rust/src/app/filelist/issues.rs) は [設定解析](../rust/src/indexer/filelist_writer/auto/policy.rs) の結果を使い、[保存先の判定](../rust/src/indexer/filelist_writer/auto/location.rs) は worker が行う。[共有設定の確認](../rust/src/indexer/filelist_writer/auto/inspection.rs) は正本の自動更新設定と最終確認時刻を読み取る。[共有更新の writer](../rust/src/indexer/filelist_writer/auto.rs) は排他取得後に更新可否を再判定し、確認記録または正本を確定する。[並列走査](../rust/src/indexer/filelist_writer/auto/refresh.rs) が全フォルダーを列挙し、既存本文と照合する。
 - [indexer/filelist_cache](../rust/src/indexer/filelist_cache/mod.rs)
-  - キャッシュを作成できるかの判断、確定した原文との照合、端末ごとの保存を担当する。[符号化](../rust/src/indexer/filelist_cache/encoder.rs) は[生成時の圧縮ブロック](../rust/src/indexer/filelist_cache/encoder/generated.rs)を本文とキャッシュに共用し、大きな領域を[一時ファイル](../rust/src/indexer/filelist_cache/spool.rs)に退避する。[読み込み](../rust/src/indexer/filelist_cache/reader.rs) は形式を検証して原文の変更世代または全体の SHA-256 を照合し、単発検索に必要な範囲を選択する。[版の取得](../rust/src/indexer/filelist_cache/version.rs) が OS ごとの判定を担当する。[英数字の出現区間](../rust/src/path_bitmap.rs) と [日本語の文字判定](../rust/src/japanese_bitmap.rs) は対話検索と共有する。
+  - キャッシュを作成できるかの判断、確定した原文との照合、端末ごとの保存を担当する。[共有キャッシュ](../rust/src/indexer/filelist_cache/shared.rs) は正本名でテキスト用と単独一覧を区別し、単独一覧の設定と本文を符号化・検証する。[符号化](../rust/src/indexer/filelist_cache/encoder.rs) は[生成時の圧縮ブロック](../rust/src/indexer/filelist_cache/encoder/generated.rs)を本文とキャッシュに共用し、大きな領域を[一時ファイル](../rust/src/indexer/filelist_cache/spool.rs)に退避する。[読み込み](../rust/src/indexer/filelist_cache/reader.rs) は形式を検証して原文の変更世代または全体の SHA-256 を照合し、単発検索に必要な範囲を選択する。[版の取得](../rust/src/indexer/filelist_cache/version.rs) が OS ごとの判定を担当する。[英数字の出現区間](../rust/src/path_bitmap.rs) と [日本語の文字判定](../rust/src/japanese_bitmap.rs) は対話検索と共有する。
 - [indexer/filelist_hierarchy.rs](../rust/src/indexer/filelist_hierarchy.rs)
   - nested FileList override の queue/discovery、mtime precedence、subtree replacement を担当する。
 - [indexer/filelist_writer.rs](../rust/src/indexer/filelist_writer.rs)
-  - FileList text 生成、書き出し、ancestor 伝播、write 補助を担当する。
+  - テキスト一覧の生成・祖先への追記、単独一覧のヒートマップと本体の置換、失敗時の復旧を担当する。
 - [indexer/walker.rs](../rust/src/indexer/walker.rs)
   - walker ベースの file/dir 収集を担当する。
 - [query.rs](../rust/src/query.rs)

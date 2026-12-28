@@ -4,7 +4,7 @@ use eframe::egui;
 impl FlistWalkerApp {
     fn filelist_dialog_button_count(&self, kind: FileListDialogKind) -> usize {
         let state = &self.shell.features.filelist.workflow;
-        match kind {
+        let buttons = match kind {
             FileListDialogKind::Overwrite
                 if state
                     .pending_confirmation
@@ -19,7 +19,33 @@ impl FlistWalkerApp {
             FileListDialogKind::Overwrite => 2,
             FileListDialogKind::Output | FileListDialogKind::Ancestor => 3,
             FileListDialogKind::UseWalker => 2,
+        };
+        buttons + usize::from(self.creation_toggle_index(kind).is_some())
+    }
+
+    fn creation_toggle_index(&self, kind: FileListDialogKind) -> Option<usize> {
+        let filelist = &self.shell.features.filelist;
+        let pending = filelist.workflow.pending_confirmation.as_ref()?;
+        if !filelist
+            .shared
+            .can_choose_creation(pending.prepared_request_id)
+        {
+            return None;
         }
+        // Keep Full update last so Left from Overwrite still selects it.
+        match kind {
+            FileListDialogKind::Overwrite => Some(2),
+            FileListDialogKind::Output => Some(3),
+            _ => None,
+        }
+    }
+
+    pub(in crate::app) fn creation_toggle_selected(&self) -> bool {
+        let state = &self.shell.features.filelist.workflow;
+        state
+            .active_dialog
+            .and_then(|kind| self.creation_toggle_index(kind))
+            == Some(state.active_dialog_button)
     }
 
     pub(in crate::app) fn handle_previous_update_failure_shortcuts(
@@ -213,6 +239,10 @@ impl FlistWalkerApp {
     }
 
     fn activate_selected_filelist_dialog_button(&mut self) {
+        if self.creation_toggle_selected() {
+            self.shell.features.filelist.shared.toggle_creation();
+            return;
+        }
         match (
             self.shell.features.filelist.workflow.active_dialog,
             self.shell.features.filelist.workflow.active_dialog_button,
@@ -222,7 +252,7 @@ impl FlistWalkerApp {
             }
             (Some(FileListDialogKind::Output), 1) => self.confirm_pending_filelist_cache_only(),
             (Some(FileListDialogKind::Output), _) => self.cancel_pending_filelist_overwrite(),
-            (Some(FileListDialogKind::Overwrite), 2) => {
+            (Some(FileListDialogKind::Overwrite), 2 | 3) => {
                 if let Some(choice) = self
                     .shell
                     .features

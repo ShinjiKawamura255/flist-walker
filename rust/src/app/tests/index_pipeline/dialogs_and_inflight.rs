@@ -1689,13 +1689,14 @@ fn tc_165_keyboard_full_choice_needs_separate_confirmation() {
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
     let (tx, rx) = mpsc::channel::<FileListRequest>();
     app.shell.worker_bus.filelist.tx = tx;
-    app.shell.features.filelist.workflow.pending_confirmation = Some(PendingFileListConfirmation {
-        tab_id: app.current_tab_id().unwrap(),
-        root: root.clone(),
-        prepared_request_id: 42,
-        existing_path: Some(root.join("FileList.txt")),
-        ancestor_confirmation_needed: false,
-    });
+    app.complete_filelist_preflight(
+        app.current_tab_id().unwrap(),
+        root.clone(),
+        42,
+        Some(root.join("FileList.txt")),
+        Some(true),
+        false,
+    );
     app.shell.features.filelist.workflow.partial_overwrite =
         Some(crate::app::state::PartialOverwrite {
             request_id: 42,
@@ -1716,7 +1717,7 @@ fn tc_165_keyboard_full_choice_needs_separate_confirmation() {
         )
     };
     press(&mut app, egui::Key::ArrowLeft);
-    assert_eq!(app.shell.features.filelist.workflow.active_dialog_button, 2);
+    assert!(!app.creation_toggle_selected());
     press(&mut app, egui::Key::Space);
     assert!(
         app.shell
@@ -1731,9 +1732,8 @@ fn tc_165_keyboard_full_choice_needs_separate_confirmation() {
     assert!(rx.try_recv().is_err());
     press(&mut app, egui::Key::Tab);
     press(&mut app, egui::Key::Enter);
-    assert_eq!(
-        rx.try_recv().unwrap().phase,
-        FileListRequestPhase::WriteFull
-    );
+    let write = rx.try_recv().unwrap();
+    assert_eq!(write.phase, FileListRequestPhase::WriteFull);
+    assert_eq!(write.auto_update_change, None);
     fs::remove_dir_all(root).unwrap();
 }

@@ -39,38 +39,48 @@ The current list remains searchable during creation. Canceling the overwrite kee
 
 In the GUI, choose `File List...` → `Create File List`. For a new list, choose how to save it.
 
-- Choose `Include FileList.txt` for a text list. This supports automatic updates and references from parent lists. If a text list already exists, you can confirm or cancel overwriting it.
-- Choose `Cache only` to save `FileList.cache` and `FileList.heatmap`, even for small lists. Keep `FileList.cache` as it holds the list itself.
+- Choose `Include FileList.txt` for a text list. Use this option for references from parent lists. If a text list already exists, you can confirm or cancel overwriting it.
+- Choose `Cache only` to save `FileList.cache` and `FileList.heatmap`, even for small lists. Keep `FileList.cache` as it holds the list itself. Search and updates still work without `FileList.heatmap`.
 
-Search prefers a text list in the root folder. If none exists, it can load a list saved with `Cache only`. When results come from a cache, the GUI shows `Source: FileList (FileList.cache)`.
+Search and updates prefer a text list in the root folder. If none exists, they use a list saved with `Cache only`. A cache generated alongside a text list cannot serve as a list on its own. When results come from a cache, the GUI shows `Source: FileList (FileList.cache)`.
 
 ### Automatic FileList updates
 
-Load the existing list with `Use FileList` and open `File List...`. Select `Check FileList settings` if needed. If you see `Review FileList before enabling updates`, select it and wait for the check to finish. Choose `Enable auto-update` in the same menu. This saves settings without rescanning the folder or replacing the listed paths. This setting and the interval apply only to this PC and folder.
+Both formats support automatic updates. All PCs using the list share its `AutoUpdate` and `UpdateInterval` settings. Text lists store these settings in `FileList.txt`. `Cache only` lists store them in `FileList.cache`.
 
-To generate a new list, choose `File List...` → `Create File List`. You can select `Enable auto-update on creation` before creation. Rebuilding a managed list keeps auto-update enabled.
+When an update is due, any PC with write access and the list open in the selected GUI tab can update it after verification. Only one PC scans at a time.
+
+**This includes lists created with `AutoUpdate=true` in older versions.** FlistWalker ignores previous per-PC permissions and intervals. Update all PCs together because older versions still use their local settings.
+
+Load the existing list with `Use FileList` and open `File List...`. Select `Check FileList settings` if needed. If you see `Review FileList before enabling updates`, select it and wait for the check to finish. Choose `Enable auto-update` in the same menu. This saves settings without rescanning the folder or replacing the listed paths. Turning it off here stops auto-update for everyone and keeps the interval.
+
+In `Create File List`, select `Enable auto-update on creation` when choosing how to save the list. It starts off for new lists. With `Cache only`, scheduled updates and `Update Now` update `FileList.cache` and `FileList.heatmap` without creating `FileList.txt`.
+
+Rebuilding preserves the settings. The checkbox starts checked if auto-update is on. When overwriting a text list, the label is `Enable auto-update`. Clear it and save to turn off auto-update for everyone using the saved list and keep the interval. Canceling leaves the list and its settings unchanged.
+
+Switching from `Cache only` to `Include FileList.txt` also carries over the settings. The original `FileList.cache` stays intact. If you delete the text list, FlistWalker uses the original cache-only list and its settings again.
 
 Use `Update Now` for a single scan, even with auto-update off. It replaces the list with the folder inventory, so avoid using it on curated lists. Like scheduled updates, it keeps old rows under unreadable paths.
 
-To remove unverified rows, choose `Full update...` beside `Update Now` and select `Confirm full update`. When rebuilding an existing list with `Create File List`, the overwrite dialog also offers `Full update` if the scan has warnings. This changes the list for everyone who uses it. Files on disk and your schedule stay intact. If the large-deletion safeguard stops the update, review the target and rebuild it with `Create File List`.
+To remove unverified rows, choose `Full update...` beside `Update Now` and select `Confirm full update`. When rebuilding a text list with `Create File List`, the overwrite dialog also offers `Full update` if the scan has warnings. This changes the list for everyone who uses it. Full update itself leaves files on disk and the shared auto-update setting unchanged. If the large-deletion safeguard stops the update, review the target and rebuild it with `Create File List`. If the scan has warnings when rebuilding with `Cache only`, FlistWalker keeps the previous cache-only list.
 
 Open the warning beside `Source` to see paths grouped by cause. With nine or more warnings, expand the causes you need. Scan warnings use English headings. `Copy details` includes every path and the original OS message and error number when available, even in collapsed groups. If the scan exceeds 100,000 warnings or a 32 MiB warning budget, the list stays unchanged.
 
 The selected tab continues scheduled updates while you use another app or minimize the window. Switching tabs changes the target. Quitting the app stops updates. The separate `Check root FileList for changes` option in Settings controls notifications about external edits.
 
-Open `File List...` to see `Last checked` and `Next update`. The menu shows `No record` if there is no recorded check, or `Unavailable` if this PC lacks permission to retrieve it. A more recent save appears as `Last saved`. The next update is due one interval after the later of the last save and check. Input, searches and updates on another PC can delay the scan.
+With auto-update on, open `File List...` to see `Last checked` and `Next update`. With it off, `Next update` shows `Off`. The menu shows `No record` if there is no recorded check, or `Unavailable` if the check record cannot be read. A more recent save appears as `Last saved`. The next update is due one interval after the later of the last save and check. Input, searches and updates on another PC can delay the scan.
 
-If another PC checked the list before `Update Now` could scan, select `Check FileList settings` and try again. Use the same check after fixing a paused scan or a failed permission change. Revoke permission again if still enabled. `Change check delayed` means another check is taking longer than expected. The time shown is the last successful observation for this tab.
+If another PC checked the list before `Update Now` could scan, select `Check FileList settings` and try again. Use the same check after fixing a paused scan or to verify the saved settings after a failed change. `Change check delayed` means another check is taking longer than expected. The time shown is the last successful observation for this tab.
 
-A failure that prevents safe updates pauses updates in that tab, even when you switch away and back. If the shared check record cannot be read, updates pause and you can still revoke a verified local permission. After restoring access or repairing the record, select `Check FileList settings` to check again.
+A failure that prevents safe updates pauses updates in that tab, even when you switch away and back. If the shared check record cannot be read, updates pause and you can still turn off auto-update if the list is writable. After restoring access or repairing the record, select `Check FileList settings` to check again.
 
 Each automatic update checks all folders in parallel. Creating or updating a list with auto-update enabled supports up to 5 million entries including retained rows and 512 MiB including settings. If either limit is exceeded or the root becomes inaccessible, FlistWalker keeps the previous list. If files move into a folder that was already checked, use `Update Now` after the move finishes. A partial scan does not count as a complete check for other PCs. This PC waits for its next interval.
 
-Set `Interval (hours)` to 1–8760 and select `Apply` to save the interval locally. Until then, the list’s existing `UpdateInterval` applies. A new list defaults to **1 hour locally** or **24 hours on remote or unidentified storage**.
-
-The leading comments in `FileList.txt` identify a managed list and provide its default interval. They cannot enable scheduling on another PC by themselves. Editing the body or adding just these lines pauses updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Leave automatic updates off for a list whose entries you select by hand.
+With auto-update on, set `Interval (hours)` to 1–8760 and select `Apply` to save the interval in the list for everyone. A new list defaults to **1 hour locally** or **24 hours on remote or unidentified storage**.
 
 If another update holds the lock, the interval you entered stays in the editor while the list is unchanged. Press `Apply` again when the other update finishes.
+
+FlistWalker also saves `BodySHA256` to verify the listed paths. For text lists, editing the body or adding just the two settings below without a matching hash pauses automatic updates. Review the list and choose `Accept edits and resume` only if future scans may replace it with a full inventory. Leave automatic updates off for a list whose entries you select by hand.
 
 ```text
 #@FlistWalker AutoUpdate=true
@@ -79,9 +89,9 @@ If another update holds the lock, the interval you entered stays in the editor w
 
 With change checks enabled, the active tab picks up saved settings automatically. Names and values ignore case and allow spaces around `=` (for example, `UpdateInterval = 6H`). A yellow triangle beside `Source` indicates an unknown setting, which is preserved and ignored. A red × indicates that updates are paused, for example due to an invalid value or duplicate setting. Hover for the reason or click for details and suggested fixes. After saving a correction, select `Recheck` to check immediately.
 
-Select `Check FileList settings` to check the settings without closing the menu. The status bar at the bottom shows progress and results.
+Changes made on another PC may take time to appear in an open tab. Select `Check FileList settings` to load the latest settings immediately without closing the menu. The status bar at the bottom shows progress and results.
 
-During a scan the writer renews `.filelist-auto.lock` about once a minute. After **15 minutes** without renewal, another authorized PC can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A complete check without changes records `.filelist-auto.checked`.
+During a scan the writer renews `.filelist-auto.lock` about once a minute. After **15 minutes** without renewal, another PC with write access can take over on the next update attempt. A commit in progress retains exclusive access until the server releases its lock. A complete check without changes records `.filelist-auto.checked`.
 
 Parent and child lists can update independently. Scheduled updates and `Update Now` write only the selected folder’s list. When a referenced child `FileList.txt` or `filelist.txt` is newer than the parent’s baseline, search uses the child’s entries for that folder. Updating the parent preserves that baseline. Recreating it with `Create File List` resets the baseline to the new save time.
 
@@ -264,7 +274,7 @@ In CLI mode:
 - `--action print|open|reveal` defaults to `print`. Open/reveal write diagnostics only to stderr and require `--action-all` before targeting more than one result; they reject `--absolute` and `--print0`.
 - `-x` / `--exec` consumes the remaining command template and replaces exactly one standalone `{}` argument with every post-limit result as separate absolute argv values. Results are packed greedily up to the current platform command-line limit and run sequentially; `--exec-max-args N` adds a per-batch path cap and `--dry-run` reports counts without starting the command. Zero results start no command. Exec mode rejects output framing and built-in non-print action options and never invokes a shell implicitly; put all FlistWalker options before `-x`.
 - The child inherits FlistWalker's user privileges, environment, and standard streams. On Windows, direct `.bat` / `.cmd` programs are rejected to prevent an implicit shell launch. Shell interpreters and batch scripts have their own parsing rules; using `sh -c`, `cmd.exe /C script.cmd`, or PowerShell command strings explicitly opts into those rules.
-- The `Create File List` notice reports whether the cache was saved and why it was skipped. Text lists from 256 KiB to 512 MiB with up to 5 million rows can be cached even when the cache is larger than the list. `Cache only` has no minimum size. You can still create and search larger lists manually.
+- The `Create File List` notice reports whether the cache was saved and why it was skipped. Text lists from 256 KiB to 512 MiB with up to 5 million rows can be cached even when the cache is larger than the list. `Cache only` has no minimum size. You can still create and search larger text lists manually.
 - With `Use FileList` on, you can change `Files` and `Folders` after a list with saved types finishes loading. Filtering uses the saved types and does not rescan the folder. LINK rows follow their saved target type. Select both to include unknown types and links with unknown targets. Without usable saved types, both stay checked unless a preset restricts the search.
 - Creation and updates save compressed relative paths and the observed entry types in `FileList.cache` and search bitmaps in `FileList.heatmap` next to the list. Other computers can use these files on the share. The GUI shows stored FILE, DIR and LINK labels immediately and checks visible rows in the background. With an older cache, labels appear as visible rows are checked. To refresh stored labels, use `Update Now` only if replacing its contents with a new scan is appropriate.
 - For text lists, a new computer verifies the shared cache against the original text. On shares with a usable change indicator, subsequent searches skip reading the unchanged text. Otherwise the app checks the source contents. Search reads the bitmaps only when needed.

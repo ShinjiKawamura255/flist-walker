@@ -743,6 +743,38 @@ pub(super) fn lookup(
     lookup_for(list, root, ReadMode::Rows(q), cancel)
 }
 
+/// Validate the directory only. This is not proof of a valid list body.
+pub(super) fn standalone_header(
+    list: &Path,
+    cancel: &impl Fn() -> bool,
+) -> anyhow::Result<Vec<u8>> {
+    let header = reader::Cache::standalone_header(list, cancel);
+    anyhow::ensure!(!cancel(), "superseded");
+    header.ok_or_else(|| anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display()))
+}
+
+/// Recover the canonical list for maintenance without creating a text file.
+/// Keep the verified spelling (including separators) for the policy digest.
+pub(super) fn standalone_snapshot(
+    list: &Path,
+    cancel: &impl Fn() -> bool,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+    let mut text = Vec::new();
+    let hit = lookup_standalone(list, cancel, Some(&mut text))?;
+    Ok((text, hit.kinds))
+}
+
+fn lookup_standalone(
+    list: &Path,
+    cancel: &impl Fn() -> bool,
+    text: Option<&mut Vec<u8>>,
+) -> anyhow::Result<Hit> {
+    anyhow::ensure!(!cancel(), "superseded");
+    let hit = reader::Cache::lookup_standalone(list, cancel, text);
+    anyhow::ensure!(!cancel(), "superseded");
+    hit.ok_or_else(|| anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display()))
+}
+
 fn lookup_for(
     list: &Path,
     root: &Path,
@@ -750,17 +782,12 @@ fn lookup_for(
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<Option<Lookup>> {
     if super::is_cache_list(list) {
-        anyhow::ensure!(!cancel(), "superseded");
         anyhow::ensure!(
             list.parent() == Some(root),
             "invalid standalone FileList root"
         );
-        let hit = reader::Cache::lookup_standalone(list, cancel);
-        anyhow::ensure!(!cancel(), "superseded");
         // Binary data must never fall through to the text parser.
-        return hit.map(|hit| Some(Lookup::Cached(hit))).ok_or_else(|| {
-            anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display())
-        });
+        return Ok(Some(Lookup::Cached(lookup_standalone(list, cancel, None)?)));
     }
     // Shared caches still require the full row-by-row proof on first contact.
     let q = match mode {

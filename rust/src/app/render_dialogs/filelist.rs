@@ -50,7 +50,9 @@ pub(in crate::app) fn output_lines(has_cache: bool) -> Vec<String> {
         lines.push("Cache only replaces the existing FileList.cache.".into());
         lines.push("FileList.txt takes priority if created. The existing cache is kept.".into());
     }
-    lines.push("Auto-update and parent list references require FileList.txt.".into());
+    lines.push(
+        "Auto-update works with either option. Parent list references require FileList.txt.".into(),
+    );
     lines
 }
 
@@ -117,6 +119,8 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                 ));
                 app.shared_creation_toggle(ui);
                 let mut confirm = "Overwrite";
+                let full_selected = app.shell.features.filelist.workflow.active_dialog_button >= 2
+                    && !app.creation_toggle_selected();
                 if let Some(choice) = app.shell.features.filelist.workflow.partial_overwrite
                     .as_mut().filter(|choice| choice.request_id == prepared_id)
                 {
@@ -125,7 +129,7 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
                     let toggle = crate::app::render_panels::aligned_checkbox(
                         ui, &mut choice.full, "Full update (omit unverified entries)",
                     );
-                    if app.shell.features.filelist.workflow.active_dialog_button == 2 {
+                    if full_selected {
                         ui.painter().rect_stroke(toggle.rect.expand(2.), 3.,
                             ui.visuals().selection.stroke, egui::StrokeKind::Outside);
                     }
@@ -241,7 +245,6 @@ pub(super) fn render(app: &mut FlistWalkerApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 ui.label(line1);
                 ui.label(line2);
-                app.shared_creation_toggle(ui);
                 super::right_actions(ui, |ui| {
                     if app
                         .dialog_button(

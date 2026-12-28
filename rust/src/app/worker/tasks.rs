@@ -1054,6 +1054,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                                     .as_ref()
                                     .is_some_and(|w| !w.warnings.is_empty()))
                             .then_some(entries);
+                            let auto_update = crate::indexer::auto::creation_enabled(&plan);
                             prepared_write = Some(PreparedFileListWrite {
                                 observed,
                                 request_id: req.request_id,
@@ -1070,6 +1071,7 @@ pub(in crate::app) fn spawn_filelist_worker(
                                 request_id: req.request_id,
                                 root: req.root.clone(),
                                 existing_path,
+                                auto_update,
                                 ancestor_confirmation_needed,
                             }
                         }
@@ -1101,32 +1103,8 @@ pub(in crate::app) fn spawn_filelist_worker(
                         };
                         break 'write msg;
                     };
-                    if req.phase == FileListRequestPhase::WriteCache {
-                        break 'write match prepared.plan.write_standalone(&cancellation_requested) {
-                            Ok(()) => FileListResponse::Finished {
-                                request_id: req.request_id,
-                                root: req.root.clone(),
-                                path: prepared.plan.root_target().with_file_name("FileList.cache"),
-                                cache_skip: None,
-                                count: prepared.plan.created_entries,
-                                warning: if prepared.warnings.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(
-                                        " · {} scan warnings. Only verified entries saved.",
-                                        prepared.warnings.len()
-                                    )
-                                },
-                            },
-                            Err(report) if report.exit_code() == 130 => canceled_response(),
-                            Err(error) => FileListResponse::Failed {
-                                request_id: req.request_id,
-                                root: req.root.clone(),
-                                error: error.summary(),
-                            },
-                        };
-                    }
-                    let plan = if req.propagate_to_ancestors {
+                    let cache_only = req.phase == FileListRequestPhase::WriteCache;
+                    let plan = if req.propagate_to_ancestors && !cache_only {
                         prepared.plan
                     } else {
                         prepared.plan.into_root_only()
@@ -1145,14 +1123,11 @@ pub(in crate::app) fn spawn_filelist_worker(
                                     &cancellation_requested,
                                 )?;
                             }
-                            if req.managed {
-                                crate::indexer::auto::managed_plan_cancellable(
-                                    plan,
-                                    &cancellation_requested,
-                                )
-                            } else {
-                                Ok(plan)
-                            }
+                            crate::indexer::auto::creation_plan_cancellable(
+                                plan,
+                                req.auto_update_change,
+                                &cancellation_requested,
+                            )
                         };
                         match prepare() {
                             Ok(plan) => plan,
@@ -1167,44 +1142,61 @@ pub(in crate::app) fn spawn_filelist_worker(
                         }
                     };
                     drop(prepared.observed);
+                    if cache_only {
+                        break 'write match plan.write_standalone(&cancellation_requested) {
+                            Ok(()) => FileListResponse::Finished {
+                                request_id: req.request_id,
+                                root: req.root.clone(),
+                                path: plan.root_target().with_file_name("FileList.cache"),
+                                cache_skip: None,
+                                count: plan.created_entries,
+                                warning: if prepared.warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " · {} scan warnings. Only verified entries saved.",
+                                        prepared.warnings.len()
+                                    )
+                                },
+                            },
+                            Err(report) if report.exit_code() == 130 => canceled_response(),
+                            Err(error) => FileListResponse::Failed {
+                                request_id: req.request_id,
+                                root: req.root.clone(),
+                                error: error.summary(),
+                            },
+                        };
+                    }
                     let path = plan.root_target().to_path_buf();
                     let (report, cache_skip) =
                         execute_filelist_write_plan_with_cache(&plan, &cancellation_requested);
                     match report.status {
                         FileListWriteStatus::Completed => {
                             let mut warning = String::new();
-                            #[cfg(test)]
-                            let profile = req.profile.clone();
-                            #[cfg(not(test))]
-                            let profile = crate::runtime_config::settings_base_dir();
-                            if !prepared.warnings.is_empty() || req.managed {
-                                let saved = (|| -> anyhow::Result<()> {
-                                    let profile = profile
-                                        .as_deref()
-                                        .ok_or_else(|| anyhow::anyhow!("Settings unavailable"))?;
-                                    if !prepared.warnings.is_empty() {
-                                        warning = format!(
-                                            " · {} scan warnings. See File List...",
-                                            prepared.warnings.len()
-                                        );
+                            if !prepared.warnings.is_empty() {
+                                warning = format!(
+                                    " · {} scan warnings. See File List...",
+                                    prepared.warnings.len()
+                                );
+                                #[cfg(test)]
+                                let profile = req.profile;
+                                #[cfg(not(test))]
+                                let profile = crate::runtime_config::settings_base_dir();
+                                let saved = profile
+                                    .as_deref()
+                                    .ok_or_else(|| anyhow::anyhow!("Settings unavailable"))
+                                    .and_then(|profile| {
                                         crate::indexer::auto::save_warnings(
                                             profile,
                                             &path,
                                             prepared.warnings,
                                             full,
-                                        )?;
-                                    }
-                                    if req.managed && !cancellation_requested() {
-                                        crate::indexer::auto::enable_local(
-                                            profile,
-                                            path.parent().unwrap(),
-                                        )?;
-                                    }
-                                    Ok(())
-                                })();
+                                        )
+                                    });
                                 if let Err(e) = saved {
-                                    warning
-                                        .push_str(&format!(" · Check local update settings: {e}"));
+                                    warning.push_str(&format!(
+                                        " · Could not save warning details: {e}"
+                                    ));
                                 }
                             }
                             FileListResponse::Finished {
@@ -1943,7 +1935,7 @@ mod filelist_worker_tests {
             entries: entries.map(|paths| FileListInput::Paths(paths.into())),
             prepared_request_id,
             phase,
-            managed: false,
+            auto_update_change: None,
             propagate_to_ancestors: false,
             cancel: Arc::new(AtomicBool::new(canceled)),
         }
@@ -2191,7 +2183,7 @@ mod filelist_worker_tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx, rx, handle) = spawn_filelist_worker(Arc::clone(&shutdown));
 
-        let overwrite = |id, managed, names: &[&str], expected: &[&str]| {
+        let overwrite = |id, managed: bool, names: &[&str], expected: &[&str]| {
             let paths = names.iter().map(|name| root.join(name)).collect();
             tx.send(request(
                 id,
@@ -2219,7 +2211,7 @@ mod filelist_worker_tests {
                 Some(id),
                 false,
             );
-            write.managed = managed;
+            write.auto_update_change = managed.then_some(true);
             tx.send(write).unwrap();
             let FileListResponse::Finished { count, .. } =
                 rx.recv_timeout(Duration::from_secs(5)).unwrap()
@@ -2374,6 +2366,118 @@ mod filelist_worker_tests {
         stop_worker(&shutdown, tx, handle);
         #[cfg(windows)]
         std::fs::remove_dir(&root).unwrap();
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn tc_238_overwrite_publishes_shared_settings_with_list() {
+        check_shared_settings(FileListRequestPhase::Write);
+    }
+
+    #[test]
+    fn tc_238_cache_only_preserves_shared_settings_through_recreation_and_text_conversion() {
+        check_shared_settings(FileListRequestPhase::WriteCache);
+    }
+
+    fn check_shared_settings(write: FileListRequestPhase) {
+        use crate::indexer::auto::{run, Action};
+        use FileListRequestPhase::{Preflight, Write, WriteCache};
+        use FileListResponse::{Failed, Finished, PreflightFinished};
+        let cache = write == WriteCache;
+        let top = test_root(if cache {
+            "create-shared-cache"
+        } else {
+            "create-shared-settings"
+        });
+        let root = top.join("root");
+        let profile = top.join("settings");
+        let peer = top.join("peer");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let text = root.join("FileList.txt");
+        let list = if cache {
+            root.join("FileList.cache")
+        } else {
+            text.clone()
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx, handle) = spawn_filelist_worker(Arc::clone(&shutdown));
+        let send = |id, phase, change| {
+            let mut req = request(
+                id,
+                1,
+                root.clone(),
+                phase,
+                (phase == Preflight).then(|| vec![root.join("one")]),
+                (phase != Preflight).then_some(id - 1),
+                false,
+            );
+            req.profile = Some(profile.clone());
+            req.auto_update_change = change;
+            tx.send(req).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        let prepare = |id, enabled| {
+            assert!(matches!(send(id, Preflight, None),
+                PreflightFinished { auto_update: Some(actual), .. } if actual == enabled));
+        };
+        let inspect = |pc: &Path| run(&list, pc, Action::Inspect, &|| false).unwrap().info;
+        prepare(1, false);
+        assert!(matches!(send(2, write, Some(true)), Finished { path, .. } if path == list));
+        assert_eq!(text.exists(), !cache);
+        let expected = inspect(&peer);
+        assert!(expected.enabled && !expected.paused);
+        prepare(3, true);
+        // A peer's edit after preflight must not be undone by the pending overwrite.
+        run(
+            &list,
+            &peer,
+            Action::SetInterval { hours: 7, expected },
+            &|| false,
+        )
+        .unwrap();
+        let changed = std::fs::read(&list).unwrap();
+        assert!(matches!(send(4, write, Some(false)), Failed { .. }));
+        assert_eq!(std::fs::read(&list).unwrap(), changed);
+
+        let assert_text = |enabled: bool| {
+            let body = std::fs::read_to_string(&text).unwrap();
+            assert!(body.contains(&format!("#@FlistWalker AutoUpdate={enabled}\n")));
+            assert!(body.contains("#@FlistWalker UpdateInterval=7h\n"));
+            assert!(body.ends_with("one\n"));
+        };
+        for (id, change, initial, enabled) in [
+            (5, Some(false), true, false),
+            (7, None, false, false),
+            (11, Some(true), false, true),
+            (13, None, true, true),
+        ] {
+            prepare(id, initial);
+            assert!(matches!(
+                send(id + 1, write, change),
+                Finished { count: 1, .. }
+            ));
+            if cache {
+                assert!(!text.exists());
+            } else {
+                assert_text(enabled);
+            }
+            for pc in [&profile, &peer] {
+                let info = inspect(pc);
+                assert_eq!((info.enabled, info.hours, info.paused), (enabled, 7, false));
+            }
+            if cache && change.is_none() {
+                // Creating text inherits the active cache's settings and leaves it intact.
+                let before = std::fs::read(&list).unwrap();
+                prepare(id + 2, enabled);
+                assert!(matches!(send(id + 3, Write, None), Finished { path, .. } if path == text));
+                assert_text(enabled);
+                assert_eq!(std::fs::read(&list).unwrap(), before);
+                std::fs::remove_file(&text).unwrap();
+            }
+        }
+        assert!(!profile.join("filelist-writers").exists());
+        stop_worker(&shutdown, tx, handle);
         std::fs::remove_dir_all(top).unwrap();
     }
 

@@ -78,8 +78,14 @@ impl FlistWalkerApp {
         root: PathBuf,
         prepared_request_id: u64,
         existing_path: Option<PathBuf>,
+        auto_update: Option<bool>,
         ancestor_confirmation_needed: bool,
     ) {
+        self.shell
+            .features
+            .filelist
+            .shared
+            .prepare_creation(prepared_request_id, auto_update);
         let notice = match existing_path.as_deref() {
             Some(path) if !crate::indexer::is_cache_list(path) => {
                 format!(

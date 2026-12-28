@@ -278,14 +278,15 @@ pub(in crate::indexer) fn standalone_parts(
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<[StandalonePart; 2]> {
     use anyhow::{ensure, Context};
+    // A staged image can gain a settings prefix after its frames were built.
+    ensure!(
+        generated.map_or(text.len(), |g| g.size) <= MAX && kinds.len() <= MAX_ROWS,
+        "Cache limit exceeded. Choose FileList.txt instead."
+    );
     let data = if let Some(generated) = generated {
         generated.clone()
     } else {
         // Small lists normally skip acceleration. Here this is the only copy.
-        ensure!(
-            text.len() <= MAX && kinds.len() <= MAX_ROWS,
-            "Cache limit exceeded. Choose FileList.txt instead."
-        );
         let image = encoder::build_with_kinds(path, [0; 32], text, cancel, None, kinds).map_err(
             |reason| {
                 anyhow::anyhow!(
@@ -304,6 +305,10 @@ pub(in crate::indexer) fn standalone_parts(
         .image
         .header([0; 32], Stamp::Content(data.digest), cancel)
         .context("Canceled")?;
+    ensure!(
+        header.len() <= MAX_DIRECTORY,
+        "FileList cache directory limit exceeded"
+    );
     let maps = portable_headers(path, data.digest, &data.image, &mut header, cancel)
         .context("Canceled")?;
     Ok([

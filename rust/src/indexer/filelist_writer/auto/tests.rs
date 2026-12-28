@@ -7,7 +7,6 @@ fn tc_238_next_update_uses_newer_save_or_verified_check() {
     let checked = saved + Duration::from_secs(5400);
     let mut info = Info {
         enabled: true,
-        approved: true,
         hours: 1,
         modified: Some(saved),
         ..Default::default()
@@ -27,9 +26,6 @@ fn tc_238_next_update_uses_newer_save_or_verified_check() {
     info.paused = true;
     assert!(info.next_update_at().is_none());
     info.paused = false;
-    info.approved = false;
-    assert!(info.next_update_at().is_none());
-    info.approved = true;
     info.enabled = false;
     assert!(info.next_update_at().is_none());
 }
@@ -67,8 +63,7 @@ fn fixture(tmp: &TempDir) -> (PathBuf, PathBuf) {
     let marked = run(
         &file,
         &pc,
-        Action::Configure {
-            enable: true,
+        Action::Enable {
             reviewed: run(&file, &pc, Action::Inspect, &|| false)
                 .unwrap()
                 .info
@@ -77,9 +72,7 @@ fn fixture(tmp: &TempDir) -> (PathBuf, PathBuf) {
         &|| false,
     )
     .unwrap();
-    assert!(marked.info.enabled && marked.info.approved);
-    let approved = run(&file, &pc, Action::Permit(true), &|| false).unwrap();
-    assert!(!approved.info.due());
+    assert!(marked.info.enabled && !marked.info.due());
     expire(&file);
     (file, pc)
 }
@@ -91,6 +84,308 @@ fn expire(file: &Path) {
         .unwrap()
         .set_modified(SystemTime::now() - Duration::from_secs(90000))
         .unwrap();
+}
+
+fn standalone_fixture(tmp: &TempDir) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("shared");
+    fs::create_dir(&root)?;
+    let first = root.join("one");
+    fs::write(&first, [])?;
+    plan_filelist_write(
+        &root,
+        &[first],
+        FileListWriteOptions {
+            allow_root_overwrite: false,
+            propagate_to_ancestors: false,
+        },
+    )
+    .unwrap()
+    .write_standalone(&|| false)
+    .unwrap();
+    Ok((
+        root.join("FileList.cache"),
+        base.join("pc"),
+        base.join("peer"),
+    ))
+}
+
+fn managed_standalone_fixture(tmp: &TempDir) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let (cache, pc, peer) = standalone_fixture(tmp)?;
+    let reviewed = run(&cache, &pc, Action::Review, &|| false)?.info.reviewed;
+    run(&cache, &pc, Action::Enable { reviewed }, &|| false)?;
+    expire(&cache);
+    Ok((cache, pc, peer))
+}
+
+#[test]
+fn tc_238_cache_only_shares_schedule_and_refreshes_search_without_text() -> Result<()> {
+    let tmp = TempDir::new("standalone-schedule");
+    let (cache, pc, peer) = standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    let search = || crate::indexer::build_index(root, true, true, true);
+    let inspect = |profile: &Path| run(&cache, profile, Action::Inspect, &|| false).map(|o| o.info);
+    assert_eq!(search()?, [root.join("one")]);
+    assert!(!inspect(&pc)?.enabled);
+    let reviewed = run(&cache, &pc, Action::Review, &|| false)?.info.reviewed;
+    let enabled = run(&cache, &pc, Action::Enable { reviewed }, &|| false)?;
+    assert!(enabled.info.enabled && !enabled.info.paused);
+    run(
+        &cache,
+        &pc,
+        Action::SetInterval {
+            hours: 7,
+            expected: enabled.info,
+        },
+        &|| false,
+    )?;
+    expire(&cache);
+    let expected = inspect(&peer)?;
+    assert_eq!(expected.hours, 7);
+    assert!(expected.due());
+    fs::rename(root.join("one"), root.join("two"))?;
+    assert_eq!(search()?, [root.join("one")]);
+    let updated = run(
+        &cache,
+        &peer,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(updated.refresh && !updated.info.due());
+    assert_eq!(crate::indexer::find_filelist(root).as_ref(), Some(&cache));
+    assert_eq!(search()?, [root.join("two")]);
+    run(
+        &cache,
+        &pc,
+        Action::Disable {
+            expected: inspect(&pc)?,
+        },
+        &|| false,
+    )?;
+    expire(&cache);
+    let off = inspect(&peer)?;
+    assert!(!off.enabled && !off.due());
+    assert_eq!(off.hours, 7);
+    assert_eq!(search()?, [root.join("two")]);
+    fs::rename(root.join("two"), root.join("three"))?;
+    let expected = run(&cache, &peer, Action::Review, &|| false)?.info;
+    let manual = run(
+        &cache,
+        &peer,
+        Action::Update {
+            now: true,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(manual.refresh && !manual.info.enabled);
+    assert_eq!(inspect(&pc)?.hours, 7);
+    assert_eq!(search()?, [root.join("three")]);
+    assert!(!root.join("FileList.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn tc_238_cache_only_copy_without_heatmap_can_search_inspect_and_refresh() -> Result<()> {
+    let tmp = TempDir::new("standalone-portable");
+    let (source, pc, peer) = managed_standalone_fixture(&tmp)?;
+    let expected = run(&source, &pc, Action::Inspect, &|| false)?.info;
+    run(
+        &source,
+        &pc,
+        Action::SetInterval { hours: 7, expected },
+        &|| false,
+    )?;
+    let root = tmp.path().canonicalize()?.join("copy");
+    fs::create_dir(&root)?;
+    let cache = root.join("FileList.cache");
+    fs::copy(&source, &cache)?;
+    expire(&cache);
+    fs::write(root.join("two"), [])?;
+    let search = || crate::indexer::build_index(&root, true, true, true);
+    assert_eq!(search()?, [root.join("one")]);
+    let expected = run(&cache, &peer, Action::Inspect, &|| false)?.info;
+    assert!(expected.enabled && expected.due());
+    assert_eq!(expected.hours, 7);
+    assert!(!root.join("FileList.heatmap").exists());
+    let updated = run(
+        &cache,
+        &peer,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+    )?;
+    assert!(updated.refresh && !updated.info.due());
+    assert_eq!(updated.info.hours, 7);
+    assert_eq!(search()?, [root.join("two")]);
+    assert!(!root.join("FileList.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn tc_238_cache_only_unchanged_scan_shares_check_across_peers() -> Result<()> {
+    let tmp = TempDir::new("standalone-check");
+    let (cache, pc, peer) = managed_standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    // Start the unchanged scan with both paths and kind hints from a real refresh.
+    fs::rename(root.join("one"), root.join("two"))?;
+    assert!(update_list(&cache, &pc, false)?.refresh);
+    expire(&cache);
+    let before = fs::read(&cache)?;
+    let modified = cache.metadata()?.modified()?;
+    let expected = run(&cache, &peer, Action::Inspect, &|| false)?.info;
+    assert!(expected.due());
+    let checked = update_list(&cache, &pc, false)?;
+    assert!(!checked.refresh && !checked.info.due());
+    let stamp = root.join(CHECK).metadata()?.modified()?;
+    assert_eq!(checked.info.checked, Some(stamp));
+    let late = run_with(
+        &cache,
+        &peer,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+        |_, _, _| panic!("peer must wait for the next interval"),
+    )?;
+    let reopened = run(&cache, &peer, Action::Inspect, &|| false)?.info;
+    assert!(!late.refresh && !reopened.due());
+    assert_eq!(late.info, reopened);
+    assert_eq!(
+        reopened.next_update_at(),
+        Some(stamp + Duration::from_secs(reopened.hours * 3600))
+    );
+    assert_eq!(cache.metadata()?.modified()?, modified);
+    assert_eq!(fs::read(&cache)?, before);
+    Ok(())
+}
+
+#[test]
+fn tc_238_cache_only_peer_disable_blocks_stale_writes() -> Result<()> {
+    let tmp = TempDir::new("standalone-stale");
+    let (cache, pc, peer) = managed_standalone_fixture(&tmp)?;
+    let expected = run(&cache, &peer, Action::Inspect, &|| false)?.info;
+    assert!(expected.due());
+    run(
+        &cache,
+        &pc,
+        Action::Disable {
+            expected: expected.clone(),
+        },
+        &|| false,
+    )?;
+    let before = fs::read(&cache)?;
+    for now in [false, true] {
+        let stale = run_with(
+            &cache,
+            &peer,
+            Action::Update {
+                now,
+                expected: expected.clone(),
+            },
+            &|| false,
+            |_, _, _| panic!("stale peer must not scan"),
+        )?;
+        assert!(!stale.refresh && !stale.info.enabled);
+    }
+    assert!(run(
+        &cache,
+        &peer,
+        Action::SetInterval { hours: 3, expected },
+        &|| false
+    )
+    .is_err());
+    assert_eq!(fs::read(&cache)?, before);
+    Ok(())
+}
+
+#[test]
+fn tc_238_cache_only_cancel_or_new_text_during_scan_preserves_both_artifacts() -> Result<()> {
+    for cancel in [true, false] {
+        let tmp = TempDir::new("standalone-interrupted");
+        let (cache, pc, _) = managed_standalone_fixture(&tmp)?;
+        let root = cache.parent().unwrap();
+        let maps = root.join("FileList.heatmap");
+        let text = root.join("filelist.txt");
+        let before = (fs::read(&cache)?, fs::read(&maps)?);
+        let expected = run(&cache, &pc, Action::Inspect, &|| false)?.info;
+        let scanned = std::cell::Cell::new(false);
+        fs::write(root.join("two"), [])?;
+        let result = run_with(
+            &cache,
+            &pc,
+            Action::Update {
+                now: false,
+                expected,
+            },
+            &|| cancel && scanned.get(),
+            |dir, body, stop| {
+                let changes = refresh::scan(dir, body, stop)?;
+                if !cancel {
+                    fs::write(&text, "preferred\n")?;
+                }
+                scanned.set(true);
+                Ok(changes)
+            },
+        );
+        assert!(scanned.get() && result.is_err());
+        assert_eq!((fs::read(&cache)?, fs::read(&maps)?), before);
+        assert!(!root.join(LOCK).exists() && !root.join(CHECK).exists());
+        if cancel {
+            assert!(!text.exists());
+        } else {
+            assert_eq!(fs::read(&text)?, b"preferred\n");
+            assert_eq!(
+                crate::indexer::build_index(root, true, true, true)?,
+                [root.join("preferred")]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_cache_only_revalidates_damaged_body_before_writing() -> Result<()> {
+    let tmp = TempDir::new("standalone-damaged");
+    let (cache, pc, _) = managed_standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    let expected = run(&cache, &pc, Action::Inspect, &|| false)?.info;
+    let modified = cache.metadata()?.modified()?;
+    let mut damaged = fs::read(&cache)?;
+    *damaged.last_mut().unwrap() ^= 1;
+    fs::write(&cache, &damaged)?;
+    fs::File::options()
+        .write(true)
+        .open(&cache)?
+        .set_modified(modified)?;
+    for action in [
+        Action::Review,
+        Action::SetInterval {
+            hours: 7,
+            expected: expected.clone(),
+        },
+        Action::Disable {
+            expected: expected.clone(),
+        },
+        Action::Update {
+            now: false,
+            expected,
+        },
+    ] {
+        let result = run_with(&cache, &pc, action, &|| false, |_, _, _| {
+            panic!("corrupt cache must not initiate a scan")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&cache)?, damaged);
+    }
+    assert!(!root.join(LOCK).exists() && !root.join(CHECK).exists());
+    Ok(())
 }
 
 #[test]
@@ -147,9 +442,7 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
             fs::write(root.join("two"), []).unwrap();
         }
         let pc = base.join("pc2");
-        let expected = run(&file, &pc, Action::Permit(true), &|| false)
-            .unwrap()
-            .info;
+        let expected = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
         let try_update = || {
             run_with(
                 &file,
@@ -241,7 +534,7 @@ fn tc_238_separate_clients_share_one_scan_and_one_commit() {
 }
 
 #[test]
-fn tc_238_bad_check_record_blocks_updates_but_allows_revocation() -> Result<()> {
+fn tc_238_bad_check_record_blocks_updates_but_allows_shared_disable() -> Result<()> {
     for marker in [CHECK, LEGACY_CHECK] {
         let tmp = TempDir::new("broken-check");
         let (file, pc) = fixture(&tmp);
@@ -252,7 +545,7 @@ fn tc_238_bad_check_record_blocks_updates_but_allows_revocation() -> Result<()> 
         assert!(expected.due());
         fs::write(root.join(marker), "broken")?;
         let paused = inspect()?;
-        assert!(paused.approved && paused.paused && !paused.due());
+        assert!(paused.enabled && paused.paused && !paused.due());
         assert!(paused
             .problems
             .iter()
@@ -273,12 +566,16 @@ fn tc_238_bad_check_record_blocks_updates_but_allows_revocation() -> Result<()> 
         assert_eq!(inspect()?, expected);
         fs::create_dir(root.join(marker))?;
         assert_eq!(inspect()?, paused);
-        let off = run(&file, &pc, Action::Permit(false), &|| false)?;
-        assert!(!off.info.approved && !inspect()?.approved);
         assert_eq!(fs::read(&file)?, before);
+        let off = run(&file, &pc, Action::Disable { expected: paused }, &|| false)?;
+        assert!(!off.info.enabled && !inspect()?.enabled);
+        assert!(fs::read_to_string(&file)?.ends_with("one\n"));
         fs::remove_dir(root.join(marker))?;
-        assert!(!inspect()?.approved);
-        assert!(run(&file, &pc, Action::Permit(true), &|| false)?.info.due());
+        assert!(!inspect()?.enabled);
+        let reviewed = run(&file, &pc, Action::Review, &|| false)?.info.reviewed;
+        run(&file, &pc, Action::Enable { reviewed }, &|| false)?;
+        expire(&file);
+        assert!(inspect()?.due());
     }
     Ok(())
 }
@@ -306,12 +603,12 @@ fn tc_238_bad_check_record_during_scan_prevents_replacement() -> Result<()> {
     assert_eq!(fs::read(root.join(CHECK))?, b"broken");
     assert!(result.is_err());
     let info = run(&file, &pc, Action::Inspect, &|| false)?.info;
-    assert!(info.approved && info.paused && !info.due());
+    assert!(info.enabled && info.paused && !info.due());
     Ok(())
 }
 
 #[test]
-fn tc_238_manual_edits_errors_cancellation_and_permission_do_not_publish() {
+fn tc_238_manual_edits_errors_and_cancellation_do_not_publish() {
     let tmp = TempDir::new("shared-edits");
     let (file, pc) = fixture(&tmp);
     let root = file.parent().unwrap();
@@ -321,7 +618,11 @@ fn tc_238_manual_edits_errors_cancellation_and_permission_do_not_publish() {
         now: false,
         expected,
     };
-    assert!(run(&file, &tmp.path().join("reader"), action.clone(), &|| false).is_err());
+    let reader = tmp.path().canonicalize().unwrap().join("reader");
+    assert!(run(&file, &reader, Action::Inspect, &|| false)
+        .unwrap()
+        .info
+        .due());
     assert!(
         run_with(&file, &pc, action.clone(), &|| false, |_, _, _| bail!(
             "unreadable subtree"
@@ -366,9 +667,8 @@ fn tc_238_manual_edits_errors_cancellation_and_permission_do_not_publish() {
         !run(
             &file,
             &pc,
-            Action::Configure {
-                enable: false,
-                reviewed: None
+            Action::Disable {
+                expected: run(&file, &pc, Action::Inspect, &|| false).unwrap().info,
             },
             &|| false
         )
@@ -441,7 +741,7 @@ fn tc_238_managed_cache_keeps_policy_and_paths_without_source_reads() {
         let info = run(&list, &root.join("pc"), Action::Inspect, &|| false)
             .unwrap()
             .info;
-        assert!(info.enabled && !info.approved && !info.paused);
+        assert!(info.enabled && !info.paused);
         let hit = filelist_cache::load(&list, &root, None, &|| false)
             .unwrap()
             .unwrap();
@@ -464,8 +764,7 @@ fn tc_238_discovered_lowercase_name_is_preserved_on_update() {
     run(
         &file,
         &pc,
-        Action::Configure {
-            enable: true,
+        Action::Enable {
             reviewed: run(&file, &pc, Action::Inspect, &|| false)
                 .unwrap()
                 .info
@@ -474,9 +773,7 @@ fn tc_238_discovered_lowercase_name_is_preserved_on_update() {
         &|| false,
     )
     .unwrap();
-    let expected = run(&file, &pc, Action::Permit(true), &|| false)
-        .unwrap()
-        .info;
+    let expected = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
     let result = run(
         &file,
         &pc,
@@ -511,8 +808,7 @@ fn tc_238_resume_does_not_approve_a_later_same_size_same_mtime_edit() {
         .unwrap()
         .set_modified(review.modified.unwrap())
         .unwrap();
-    let resume = Action::Configure {
-        enable: true,
+    let resume = Action::Enable {
         reviewed: review.reviewed,
     };
     assert!(run(&file, &pc, resume, &|| false).is_err());
@@ -521,16 +817,7 @@ fn tc_238_resume_does_not_approve_a_later_same_size_same_mtime_edit() {
         .unwrap()
         .info
         .reviewed;
-    let accepted = run(
-        &file,
-        &pc,
-        Action::Configure {
-            enable: true,
-            reviewed,
-        },
-        &|| false,
-    )
-    .unwrap();
+    let accepted = run(&file, &pc, Action::Enable { reviewed }, &|| false).unwrap();
     assert!(accepted.info.enabled && !accepted.info.paused);
     assert!(fs::read_to_string(&file).unwrap().ends_with("six\n"));
 }
@@ -546,16 +833,7 @@ fn tc_238_generated_header_overflow_retains_original() {
         .unwrap()
         .info
         .reviewed;
-    let error = run(
-        &file,
-        &base,
-        Action::Configure {
-            enable: true,
-            reviewed,
-        },
-        &|| false,
-    )
-    .unwrap_err();
+    let error = run(&file, &base, Action::Enable { reviewed }, &|| false).unwrap_err();
     assert!(error.to_string().contains("4096"));
     assert_eq!(fs::read_to_string(file).unwrap(), original);
 }
@@ -574,16 +852,7 @@ fn tc_238_large_manual_list_only_reads_body_for_explicit_enrollment() {
         .info
         .reviewed;
     assert!(reviewed.is_some());
-    let marked = run(
-        &file,
-        &base,
-        Action::Configure {
-            enable: true,
-            reviewed,
-        },
-        &|| false,
-    )
-    .unwrap();
+    let marked = run(&file, &base, Action::Enable { reviewed }, &|| false).unwrap();
     assert!(marked.info.enabled && !marked.info.paused);
     assert!(fs::read_to_string(&file).unwrap().ends_with(&original));
 }
@@ -816,7 +1085,7 @@ fn tc_239_local_default_and_flexible_manual_interval() {
         .replace("UpdateInterval=1h", "UPDATEINTERVAL = 6H ");
     fs::write(&file, &edited).unwrap();
     let info = run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
-    assert!(info.enabled && !info.paused && info.approved);
+    assert!(info.enabled && !info.paused);
     assert_eq!(info.hours, 6);
     assert_eq!(fs::read_to_string(&file).unwrap(), edited);
 }
@@ -865,7 +1134,7 @@ fn tc_239_interval_save_preserves_body_unknown_keys_and_rejects_stale_edits() {
     fs::write(&file, &edited).unwrap();
     let inspect = || run(&file, &pc, Action::Inspect, &|| false).unwrap().info;
     let expected = inspect();
-    assert!(expected.enabled && !expected.paused && expected.approved);
+    assert!(expected.enabled && !expected.paused);
     assert_eq!(expected.hours, 24);
     assert_eq!(expected.problems.len(), 1);
     assert!(!expected.problems[0].error);
@@ -887,17 +1156,33 @@ fn tc_239_interval_save_preserves_body_unknown_keys_and_rejects_stale_edits() {
     };
     let saved = save().unwrap();
     assert_eq!(saved.info.hours, 12);
-    assert!(!saved.refresh);
+    assert!(saved.refresh);
     let new_text = fs::read_to_string(&file).unwrap();
     assert!(
         new_text.contains("  #@FlistWalker UpdateIntervel=6h  \r\n") && new_text.ends_with("one\n")
     );
-    assert_eq!(new_text, edited);
+    assert!(new_text.contains("UpdateInterval=12h\n"));
+    assert_eq!(saved.info.problems[0].text, expected.problems[0].text);
     assert_eq!(saved.info.digest, expected.digest);
     assert!(save().is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), new_text);
-    let manual = new_text.replace("UpdateInterval=24h", "UpdateInterval=7h");
+    let manual = new_text.replace("UpdateInterval=12h", "UpdateInterval=17h");
     fs::write(&file, &manual).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(saved.info.modified.unwrap())
+        .unwrap();
+    assert!(run(
+        &file,
+        &pc,
+        Action::Disable {
+            expected: saved.info.clone()
+        },
+        &|| false
+    )
+    .is_err());
     assert!(run(
         &file,
         &pc,
@@ -921,7 +1206,7 @@ fn tc_239_interval_save_preserves_body_unknown_keys_and_rejects_stale_edits() {
         &|| false,
     )
     .unwrap();
-    assert_eq!(after.info.hours, 12);
+    assert_eq!(after.info.hours, 17);
     assert_eq!(after.info.problems.len(), 1);
     let text = fs::read_to_string(&file).unwrap();
     assert!(
@@ -1023,7 +1308,7 @@ fn tc_241_managed_creation_over_128_mib() -> Result<()> {
         drop(plan);
         assert!(list.metadata()?.len() > 128 * 1024 * 1024);
         let info = run(&list, &base, Action::Inspect, &|| false)?.info;
-        assert!(info.enabled && !info.paused && !info.approved);
+        assert!(info.enabled && !info.paused);
         assert_eq!(filelist_cache::test_cached_paths(&list, &root), paths);
         Ok(())
     })
@@ -1062,8 +1347,7 @@ fn tc_241_cannot_enable_above_row_limit() -> Result<()> {
     let list = root.join("FileList.txt");
     let body = "p\n".repeat(filelist_cache::MAX_ROWS + 1);
     fs::write(&list, &body)?;
-    let action = Action::Configure {
-        enable: true,
+    let action = Action::Enable {
         reviewed: Some(Sha256::digest(body.as_bytes()).into()),
     };
     let result = run(&list, &root, action, &|| false);
@@ -1108,7 +1392,6 @@ fn check_reuse_after_deletion(no_version: bool) -> Result<()> {
             }
         };
         wait();
-        run(&list, &pc, Action::Permit(true), &|| false)?;
         let image = filelist_cache::location(&list).unwrap();
         for round in 0..3 {
             if round == 1 {
@@ -1362,7 +1645,7 @@ fn perf_production_managed_three_million() -> Result<()> {
     )?;
     drop(body);
     filelist_cache::with_test_dir(&base.join("cache"), || -> Result<()> {
-        let mut expected = run(&list, &pc, Action::Permit(true), &|| false)?.info;
+        let mut expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
         for changed in [true, false] {
             let start = std::time::Instant::now();
             let result = run_with(
@@ -1590,17 +1873,18 @@ fn tc_165_rollback_preserves_edits_made_while_preparing_restore() -> Result<()> 
 }
 
 #[test]
-fn tc_238_permission_result_names_the_saved_state() {
-    let tmp = TempDir::new("local-permission");
+fn tc_238_shared_toggle_reports_the_saved_state() -> Result<()> {
+    let tmp = TempDir::new("shared-toggle");
     let (file, pc) = fixture(&tmp);
-    for (allow, message) in [
-        (false, "Updates from this PC are off"),
-        (true, "This PC can update the FileList"),
-    ] {
-        let out = run(&file, &pc, Action::Permit(allow), &|| false).unwrap();
-        assert_eq!(out.info.approved, allow);
-        assert_eq!(out.message, message);
-    }
+    let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
+    let off = run(&file, &pc, Action::Disable { expected }, &|| false)?;
+    assert!(off.refresh && !off.info.enabled);
+    assert_eq!(off.message, "FileList auto-update disabled");
+    let reviewed = run(&file, &pc, Action::Review, &|| false)?.info.reviewed;
+    let on = run(&file, &pc, Action::Enable { reviewed }, &|| false)?;
+    assert!(on.refresh && on.info.enabled);
+    assert_eq!(on.message, "FileList auto-update enabled");
+    Ok(())
 }
 
 #[test]
@@ -1695,73 +1979,51 @@ fn tc_238_shared_pair_survives_update_with_mixed_separators() -> Result<()> {
 }
 
 #[test]
-fn tc_238_revoke_requires_verifiable_absence_and_preserves_other_permissions() -> Result<()> {
-    let tmp = TempDir::new("revoke");
+fn tc_238_shared_disable_blocks_stale_peer_writes() -> Result<()> {
+    let tmp = TempDir::new("shared-disable");
     let (file, pc) = fixture(&tmp);
     let root = file.parent().unwrap();
     let other = tmp.path().canonicalize()?.join("pc2");
-    run(&file, &other, Action::Permit(true), &|| false)?;
+    let inspect = |profile: &Path| run(&file, profile, Action::Inspect, &|| false).map(|o| o.info);
+    let expected = inspect(&other)?;
+    assert!(expected.due());
+    // Unreadable legacy settings cannot block a change to the shared header.
+    let legacy = receipt_path(&pc, root);
+    fs::create_dir_all(&legacy)?;
+    fs::create_dir(legacy.with_extension("hours"))?;
+    let disable = Action::Disable {
+        expected: inspect(&pc)?,
+    };
     let before = fs::read(&file)?;
-    let expected = run(&file, &pc, Action::Inspect, &|| false)?.info;
-    assert!(expected.approved && expected.due());
-    let permit = permit_path(&pc, root);
-    // Simulate an unreadable local permission without relying on Unix mode bits.
-    let saved = permit.with_extension("saved");
-    fs::rename(&permit, &saved)?;
-    fs::create_dir(&permit)?;
-    let error = run(&file, &pc, Action::Permit(false), &|| false).unwrap_err();
-    assert!(error.to_string().contains("revoke"));
-    assert!(run(&file, &pc, Action::Inspect, &|| false).is_err());
-    assert!(run(
-        &file,
-        &pc,
-        Action::Update {
-            now: false,
-            expected: expected.clone()
-        },
-        &|| false
-    )
-    .is_err());
-    fs::remove_dir(&permit)?;
-    fs::rename(saved, &permit)?;
-    assert!(revoke_permission(&permit, |_| Err(ErrorKind::PermissionDenied.into())).is_err());
-    assert!(run(&file, &pc, Action::Inspect, &|| false)?.info.approved);
-    for _ in 0..2 {
-        let off = run(&file, &pc, Action::Permit(false), &|| false)?;
-        assert_eq!(off.message, "Updates from this PC are off");
-        assert!(!run(&file, &pc, Action::Inspect, &|| false)?.info.approved);
-        assert!(!permit.try_exists()?);
-    }
-    assert!(
-        run(&file, &other, Action::Inspect, &|| false)?
-            .info
-            .approved
-    );
-    fs::write(root.join("new"), [])?;
-    assert!(run(
-        &file,
-        &pc,
-        Action::Update {
-            now: false,
-            expected
-        },
-        &|| false
-    )
-    .is_err());
+    let claim = Claim::take(root)?.unwrap();
+    let busy = run(&file, &pc, disable.clone(), &|| false)?;
+    assert_eq!(busy.message, LOCK_BUSY);
+    assert!(busy.info.enabled && !busy.refresh);
     assert_eq!(fs::read(&file)?, before);
-    let expected = run(&file, &pc, Action::Permit(true), &|| false)?.info;
-    assert!(
-        run(
+    drop(claim);
+    let off = run(&file, &pc, disable, &|| false)?;
+    assert!(off.refresh && !off.info.enabled && !inspect(&other)?.enabled);
+    assert!(legacy.is_dir() && legacy.with_extension("hours").is_dir());
+    let saved = fs::read(&file)?;
+    fs::write(root.join("new"), [])?;
+    for now in [true, false] {
+        let skipped = run_with(
             &file,
-            &pc,
+            &other,
             Action::Update {
-                now: false,
-                expected
+                now,
+                expected: expected.clone(),
             },
-            &|| false
-        )?
-        .refresh
-    );
+            &|| false,
+            |_, _, _| panic!("stale peer wrote after shared disable"),
+        )?;
+        assert!(!skipped.refresh && !skipped.info.enabled);
+    }
+    assert_eq!(fs::read(&file)?, saved);
+    let reviewed = run(&file, &pc, Action::Review, &|| false)?.info.reviewed;
+    run(&file, &pc, Action::Enable { reviewed }, &|| false)?;
+    expire(&file);
+    assert!(update_list(&file, &other, false)?.refresh);
     assert!(fs::read_to_string(&file)?.lines().any(|l| l == "new"));
     Ok(())
 }
@@ -1774,7 +2036,7 @@ fn tc_238_update_now_reports_peer_check_without_scanning_then_retries_once() -> 
     let other = tmp.path().canonicalize()?.join("other");
     let original = fs::read(&file)?;
     let local = run(&file, &pc, Action::Inspect, &|| false)?.info;
-    let expected = run(&file, &other, Action::Permit(true), &|| false)?.info;
+    let expected = run(&file, &other, Action::Inspect, &|| false)?.info;
     let peer = run(
         &file,
         &other,
@@ -1819,8 +2081,16 @@ fn tc_238_update_now_reports_peer_check_without_scanning_then_retries_once() -> 
     assert_eq!(scans.get(), 1);
     assert!(written.refresh);
     assert!(fs::read_to_string(&file)?.lines().any(|l| l == "new"));
-    run(&file, &pc, Action::Permit(false), &|| false)?;
-    assert!(update(written.info).is_err());
+    run(
+        &file,
+        &other,
+        Action::Disable {
+            expected: written.info.clone(),
+        },
+        &|| false,
+    )?;
+    let skipped = update(written.info)?;
+    assert!(!skipped.refresh && !skipped.info.enabled);
     assert_eq!(scans.get(), 1);
     Ok(())
 }
@@ -1840,7 +2110,6 @@ fn tc_241_same_paths_refresh_display_kinds_without_rewriting_list() -> Result<()
     fs::write(&list, &text)?;
     let fingerprint = file_metadata_fingerprint(&list, &list.metadata()?)?;
     filelist_cache::with_test_dir(&base.join("cache"), || -> Result<()> {
-        run(&list, &pc, Action::Permit(true), &|| false)?;
         for (directory, collision) in [(false, false), (true, false), (false, true)] {
             if collision {
                 fs::remove_file(root.join("FileList.cache"))?;
@@ -1947,12 +2216,10 @@ fn tc_241_preserve_cache_hints_across_settings_and_peer_inspection() -> Result<(
     let primary = base.join("primary");
     let peer = base.join("peer");
     filelist_cache::with_test_dir(&primary, || seed(2));
-    filelist_cache::with_test_dir(&peer, || -> Result<()> {
-        run(&list, &pc, Action::Inspect, &|| false)?;
+    filelist_cache::with_test_dir(&peer, || {
         check();
         seed(1);
-        Ok(())
-    })?;
+    });
     filelist_cache::with_test_dir(&primary, || seed(2));
     filelist_cache::with_test_dir(&peer, || {
         check();
@@ -1982,9 +2249,8 @@ fn tc_241_preserve_cache_hints_across_settings_and_peer_inspection() -> Result<(
         run(
             &list,
             &pc,
-            Action::Configure {
-                enable: false,
-                reviewed: None,
+            Action::Disable {
+                expected: run(&list, &pc, Action::Inspect, &|| false)?.info,
             },
             &|| false,
         )?;
@@ -2248,9 +2514,7 @@ fn tc_241_partial_scan_keeps_only_unreadable_subtrees_and_allows_peer_retry() ->
         );
         assert!(!partial.info.due() && partial.message.contains("warning"));
         let peer = tmp.path().canonicalize()?.join("other");
-        assert!(run(&list, &peer, Action::Permit(true), &|| false)?
-            .info
-            .due());
+        assert!(run(&list, &peer, Action::Inspect, &|| false)?.info.due());
         update(&peer)?;
         assert!(!fs::read_to_string(&list)?.contains("private/old"));
     }
@@ -2258,11 +2522,49 @@ fn tc_241_partial_scan_keeps_only_unreadable_subtrees_and_allows_peer_retry() ->
 }
 
 #[test]
-fn tc_238_interval_is_local_and_manual_update_does_not_require_scheduling() -> Result<()> {
-    let tmp = TempDir::new("local-interval");
+fn tc_238_shared_settings_ignore_legacy_local_overrides() -> Result<()> {
+    let tmp = TempDir::new("shared-interval");
     let (list, pc) = fixture(&tmp);
     let peer = tmp.path().canonicalize()?.join("other");
-    let before = fs::read(&list)?;
+    let legacy = receipt_path(&pc, list.parent().unwrap());
+    assert!(!legacy.exists() && !legacy.with_extension("hours").exists());
+    fs::create_dir_all(legacy.parent().unwrap())?;
+    fs::write(&legacy, b"allow")?;
+    fs::write(legacy.with_extension("hours"), b"42")?;
+    let inspect =
+        |profile: &Path| run(&list, profile, Action::Inspect, &|| false).map(|out| out.info);
+    let expected = inspect(&peer)?;
+    assert!(expected.due());
+    run(
+        &list,
+        &peer,
+        Action::SetInterval { hours: 7, expected },
+        &|| false,
+    )?;
+    assert_eq!(inspect(&pc)?.hours, 7);
+    assert!(fs::read_to_string(&list)?.contains("UpdateInterval=7h"));
+    run(
+        &list,
+        &peer,
+        Action::Disable {
+            expected: inspect(&peer)?,
+        },
+        &|| false,
+    )?;
+    expire(&list);
+    let disabled = inspect(&pc)?;
+    assert!(!disabled.enabled && !disabled.due());
+    assert_eq!(disabled.hours, 7);
+    assert_eq!(fs::read(&legacy)?, b"allow");
+    assert_eq!(fs::read(legacy.with_extension("hours"))?, b"42");
+    Ok(())
+}
+
+#[test]
+fn tc_238_shared_interval_survives_disable_and_manual_update() -> Result<()> {
+    let tmp = TempDir::new("shared-interval-off");
+    let (list, pc) = fixture(&tmp);
+    let peer = tmp.path().canonicalize()?.join("other");
     let inspect =
         |profile: &Path| run(&list, profile, Action::Inspect, &|| false).map(|out| out.info);
     let expected = inspect(&pc)?;
@@ -2273,11 +2575,19 @@ fn tc_238_interval_is_local_and_manual_update_does_not_require_scheduling() -> R
         &|| false,
     )?;
     assert_eq!(inspect(&pc)?.hours, 7);
-    assert_eq!(inspect(&peer)?.hours, 1);
-    assert_eq!(fs::read(&list)?, before);
-    fs::write(list.parent().unwrap().join("added"), [])?;
-    let expected = inspect(&peer)?;
+    assert_eq!(inspect(&peer)?.hours, 7);
     run(
+        &list,
+        &pc,
+        Action::Disable {
+            expected: inspect(&pc)?,
+        },
+        &|| false,
+    )?;
+    fs::write(list.parent().unwrap().join("added"), [])?;
+    let expected = run(&list, &peer, Action::Review, &|| false)?.info;
+    assert!(!expected.enabled && !expected.due());
+    let updated = run(
         &list,
         &peer,
         Action::Update {
@@ -2286,8 +2596,15 @@ fn tc_238_interval_is_local_and_manual_update_does_not_require_scheduling() -> R
         },
         &|| false,
     )?;
-    assert!(!inspect(&peer)?.approved);
-    assert!(fs::read_to_string(list)?.contains("added"));
+    assert!(updated.refresh && !updated.info.enabled);
+    let text = fs::read_to_string(&list)?;
+    assert!(text.contains("AutoUpdate=false") && text.contains("UpdateInterval=7h"));
+    assert!(text.lines().any(|l| l == "added"));
+    let reviewed = run(&list, &peer, Action::Review, &|| false)?.info.reviewed;
+    run(&list, &peer, Action::Enable { reviewed }, &|| false)?;
+    let enabled = inspect(&pc)?;
+    assert!(enabled.enabled && !enabled.paused);
+    assert_eq!(enabled.hours, 7);
     Ok(())
 }
 
@@ -2315,9 +2632,97 @@ fn tc_238_update_now_on_plain_text_does_not_opt_in_or_overwrite_edits() -> Resul
         now: true,
         expected,
     })?;
-    assert!(out.refresh && !out.info.enabled && !out.info.approved);
+    assert!(out.refresh && !out.info.enabled);
     assert_eq!(fs::read_to_string(&list)?, "# edited\nafter\n");
     assert!(!root.join(CHECK).exists());
+    Ok(())
+}
+
+#[test]
+fn tc_241_interval_save_preserves_local_partial_warnings() -> Result<()> {
+    for with_profile in [true, false] {
+        let tmp = TempDir::new("interval-partial");
+        let (list, pc) = fixture(&tmp);
+        let root = list.parent().unwrap();
+        let peer = tmp.path().canonicalize()?.join("peer");
+        let profile = with_profile.then_some(pc.as_path());
+        let local = |action| run_inspected(&list, profile, action, Some(root), &|| false);
+        let action = Action::Update {
+            now: false,
+            expected: local(Action::Inspect)?.info,
+        };
+        let partial = || {
+            Ok(refresh::Changes {
+                added: 1,
+                body: "one\ntwo\n".into(),
+                warnings: vec![Warning {
+                    path: "one".into(),
+                    reason: "Denied".into(),
+                }],
+                ..Default::default()
+            })
+        };
+        let scan = if let Some(pc) = profile {
+            run_with(&list, pc, action, &|| false, |_, _, _| partial())?
+        } else {
+            run_checked(&list, None, action, Some(root), &|| false, |_, _, _, _| {
+                partial()
+            })?
+        };
+        assert!(scan.info.partial && !scan.info.due());
+        assert_eq!(scan.info.warnings.len(), 1);
+        let saved = local(Action::SetInterval {
+            hours: 7,
+            expected: scan.info.clone(),
+        })?;
+        let mut reopened = local(Action::Inspect)?.info;
+        if profile.is_none() {
+            reopened.restore_unsaved(&saved.info);
+        }
+        for info in [&saved.info, &reopened] {
+            assert_eq!(info.hours, 7);
+            assert_eq!(info.warnings, scan.info.warnings);
+            assert_eq!(info.partial_at, scan.info.partial_at);
+            assert!(info.partial && !info.due());
+        }
+        assert!(!root.join(CHECK).exists());
+        let other = run(&list, &peer, Action::Inspect, &|| false)?.info;
+        assert_eq!(other.hours, 7);
+        assert!(other.partial && other.due() && other.warnings.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_241_interval_save_preserves_peer_completion() -> Result<()> {
+    let tmp = TempDir::new("interval-after-peer-check");
+    let (list, pc) = fixture(&tmp);
+    let root = list.parent().unwrap();
+    let peer = tmp.path().canonicalize()?.join("peer");
+    let mut policy = Policy::parse(&fs::read(&list)?);
+    policy.partial = true;
+    fs::write(&list, policy.render(root, true, b"", b"one\n")?)?;
+    expire(&list);
+    let completed = update_list(&list, &peer, false)?;
+    assert!(completed.info.partial && completed.info.checked.is_some());
+    // Make the complete check older than the next settings save on every filesystem.
+    fs::File::options()
+        .write(true)
+        .open(root.join(CHECK))?
+        .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+    let inspect = |profile: &Path| run(&list, profile, Action::Inspect, &|| false).map(|o| o.info);
+    let expected = inspect(&pc)?;
+    assert!(expected.partial && !expected.due());
+    let saved = run(
+        &list,
+        &pc,
+        Action::SetInterval { hours: 7, expected },
+        &|| false,
+    )?;
+    for info in [saved.info, inspect(&pc)?, inspect(&peer)?] {
+        assert_eq!(info.hours, 7);
+        assert!(info.enabled && !info.paused && !info.due());
+    }
     Ok(())
 }
 
@@ -2369,7 +2774,8 @@ fn tc_241_local_warning_receipt_cannot_block_an_authorized_update() -> Result<()
     let tmp = TempDir::new("damaged-warning-receipt");
     let (list, pc) = fixture(&tmp);
     let root = list.parent().unwrap();
-    let receipt = permit_path(&pc, root).with_extension("partial");
+    let receipt = receipt_path(&pc, root).with_extension("partial");
+    fs::create_dir_all(receipt.parent().unwrap())?;
     fs::write(&receipt, "invalid")?;
     let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
     assert!(expected.due() && !expected.paused);
@@ -2399,34 +2805,44 @@ fn tc_241_warning_storage_failure_does_not_discard_the_scan() -> Result<()> {
     let tmp = TempDir::new("blocked-warning-receipt");
     let (list, pc) = fixture(&tmp);
     let root = list.parent().unwrap();
-    fs::create_dir(permit_path(&pc, root).with_extension("partial"))?;
-    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
-    let result = run_with(
-        &list,
-        &pc,
-        Action::Update {
-            now: false,
-            expected,
-        },
-        &|| false,
-        |_, _, _| {
-            Ok(refresh::Changes {
-                warnings: vec![Warning {
-                    path: "one".into(),
-                    reason: "Denied".into(),
-                }],
-                ..Default::default()
-            })
-        },
-    )?;
-    assert!(
-        result.message.contains("Could not save warning details"),
-        "{}",
-        result.message
-    );
-    assert_eq!(result.info.warnings.len(), 1);
-    assert!(!result.info.due());
-    assert!(!root.join(CHECK).exists());
+    fs::create_dir_all(receipt_path(&pc, root).with_extension("partial"))?;
+    for profile in [Some(pc.as_path()), None] {
+        let inspect = || {
+            run_inspected(&list, profile, Action::Inspect, Some(root), &|| false).map(|o| o.info)
+        };
+        let expected = inspect()?;
+        assert!(expected.due());
+        let result = run_checked(
+            &list,
+            profile,
+            Action::Update {
+                now: false,
+                expected,
+            },
+            Some(root),
+            &|| false,
+            |_, _, _, _| {
+                Ok(refresh::Changes {
+                    warnings: vec![Warning {
+                        path: "one".into(),
+                        reason: "Denied".into(),
+                    }],
+                    ..Default::default()
+                })
+            },
+        )?;
+        assert!(
+            result.message.contains("Could not save warning details"),
+            "{}",
+            result.message
+        );
+        assert_eq!(result.info.warnings.len(), 1);
+        assert!(!result.info.due());
+        assert!(!root.join(CHECK).exists());
+        let mut reopened = inspect()?;
+        reopened.restore_unsaved(&result.info);
+        assert_eq!(reopened, result.info);
+    }
     Ok(())
 }
 
@@ -2491,7 +2907,7 @@ fn tc_241_unsaved_warnings_cannot_follow_a_peer_commit_or_check() -> Result<()> 
         let tmp = TempDir::new("peer-after-partial");
         let (list, pc) = fixture(&tmp);
         let root = list.parent().unwrap();
-        fs::create_dir(permit_path(&pc, root).with_extension("partial"))?;
+        fs::create_dir_all(receipt_path(&pc, root).with_extension("partial"))?;
         let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
         let scanned = std::cell::Cell::new(false);
         let intervened = std::cell::Cell::new(false);
@@ -2710,9 +3126,18 @@ fn tc_238_each_level_uses_its_own_base_after_opt_in_and_full_update() -> Result<
     run(
         &child,
         &pc,
-        Action::Configure {
-            enable: true,
+        Action::Enable {
             reviewed: inspect()?.reviewed,
+        },
+        &|| false,
+    )?;
+    assert!(hierarchy(&child)?.contains(&folder.join("grand/winner")));
+    run(
+        &child,
+        &pc,
+        Action::SetInterval {
+            hours: 7,
+            expected: inspect()?,
         },
         &|| false,
     )?;
@@ -2751,7 +3176,7 @@ fn tc_238_inactive_invalid_child_does_not_block_inventory() -> Result<()> {
 }
 
 #[test]
-fn tc_238_manual_off_keeps_bom_and_child_priority_without_permission() -> Result<()> {
+fn tc_238_manual_off_keeps_bom_and_child_priority() -> Result<()> {
     let tmp = TempDir::new("manual-hierarchy");
     let root = tmp.path().canonicalize()?.join("manual");
     let pc = tmp.path().canonicalize()?.join("profile");
@@ -2771,7 +3196,7 @@ fn tc_238_manual_off_keeps_bom_and_child_priority_without_permission() -> Result
         },
         &|| false,
     )?;
-    assert!(saved.refresh && !saved.info.enabled && !saved.info.approved);
+    assert!(saved.refresh && !saved.info.enabled);
     assert!(fs::read(&file)?.starts_with(BOM));
     assert!(hierarchy(&file)?.contains(&root.join("sub/custom")));
     Ok(())

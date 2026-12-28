@@ -320,6 +320,7 @@ fn filelist_preflight_response_requests_overwrite_confirmation_when_file_exists(
         .expect("preflight request should be sent");
     filelist_response_tx
         .send(FileListResponse::PreflightFinished {
+            auto_update: Some(false),
             request_id: request.request_id,
             root: root.clone(),
             existing_path: Some(root.join("FileList.txt")),
@@ -395,6 +396,7 @@ fn canceled_preflight_response_discards_worker_owned_snapshot() {
     app.cancel_create_filelist();
     response_tx
         .send(FileListResponse::PreflightFinished {
+            auto_update: Some(false),
             request_id: preflight.request_id,
             root: root.clone(),
             existing_path: None,
@@ -1692,7 +1694,14 @@ fn tc_052_filelist_output_cache_only_reloads_saved_rows() {
 }
 
 #[test]
-fn tc_052_filelist_output_cache_only_skips_auto_update_and_parent_references() {
+fn tc_052_filelist_output_cache_only_supports_auto_update_without_parent_references() {
+    check_cache_only_toggle(None);
+    check_cache_only_toggle(Some(false));
+    check_cache_only_toggle(Some(true));
+}
+
+fn check_cache_only_toggle(existing: Option<bool>) {
+    let initial = existing.unwrap_or(false);
     let root = test_root("filelist-output-replace");
     fs::create_dir_all(&root).unwrap();
     let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
@@ -1703,7 +1712,8 @@ fn tc_052_filelist_output_cache_only_skips_auto_update_and_parent_references() {
         tab,
         root.clone(),
         31,
-        Some(root.join("FileList.cache")),
+        existing.map(|_| root.join("FileList.cache")),
+        Some(initial),
         true,
     );
     let ctx = egui::Context::default();
@@ -1740,22 +1750,251 @@ fn tc_052_filelist_output_cache_only_skips_auto_update_and_parent_references() {
         };
         vec![egui::Event::PointerMoved(pos), button(true), button(false)]
     };
+    let check_update_help = |out: &egui::FullOutput, enabled: bool| {
+        let count = |label: &str| {
+            out.shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+                .count()
+        };
+        assert_eq!(count("Enable auto-update on creation"), 1);
+        assert_eq!(
+            count("Auto-update works with either option. Parent list references require FileList.txt."),
+            1
+        );
+        assert_eq!(count("Cache only skips auto-update."), 0);
+        assert_eq!(
+            count("All PCs using this list share the interval. It defaults to 1 h for local storage and 24 h otherwise."),
+            usize::from(existing.is_none() && enabled)
+        );
+        if let Some(previous) = existing {
+            let expected = match (previous, enabled) {
+                (true, true) => "Auto-update stays on for all PCs using this list.",
+                (true, false) => "Saving turns off auto-update for all PCs using this list.",
+                (false, true) => "Saving turns on auto-update for all PCs using this list.",
+                (false, false) => "Auto-update stays off for all PCs using this list.",
+            };
+            assert_eq!(count(expected), 1, "{expected}");
+        }
+    };
     let output = frame(vec![]);
-    label(&output, "Cache only replaces the existing FileList.cache.");
-    label(
-        &output,
-        "FileList.txt takes priority if created. The existing cache is kept.",
-    );
+    check_update_help(&output, initial);
+    if existing.is_some() {
+        label(&output, "Cache only replaces the existing FileList.cache.");
+        label(
+            &output,
+            "FileList.txt takes priority if created. The existing cache is kept.",
+        );
+    }
     frame(click(label(&output, "Enable auto-update on creation")));
     frame(vec![]);
     let output = frame(vec![]);
-    label(&output, "Cache only skips auto-update.");
+    check_update_help(&output, !initial);
     frame(click(label(&output, "Cache only")));
     let request = rx.try_recv().expect("cache-only request");
     assert_eq!(request.phase, FileListRequestPhase::WriteCache);
     assert_eq!(request.prepared_request_id, Some(31));
-    assert!(!request.propagate_to_ancestors && !request.managed);
-    assert!(!app.shell.features.filelist.shared.take_creation(tab, &root));
+    assert!(!request.propagate_to_ancestors);
+    assert_eq!(request.auto_update_change, Some(!initial));
+    assert!(app
+        .shell
+        .features
+        .filelist
+        .shared
+        .take_creation(31)
+        .is_none());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_238_creation_shows_auto_update_only_after_walker_confirmation() {
+    let root = test_root("creation-toggle-once");
+    fs::create_dir_all(&root).unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    app.shell.indexing.build.index.source = IndexSource::FileList(root.join("FileList.txt"));
+    app.create_filelist();
+    assert!(app
+        .shell
+        .features
+        .filelist
+        .workflow
+        .pending_use_walker_confirmation
+        .is_some());
+    let ctx = egui::Context::default();
+    let mut frame = || {
+        ctx.run_ui(Default::default(), |ui| {
+            crate::app::render_dialogs::render_filelist_dialogs(&mut app, ui.ctx());
+        })
+    };
+    frame();
+    let output = frame();
+    let has = |label| {
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label))
+    };
+    assert!(has("Continue"));
+    assert!(!has("Enable auto-update on creation"));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_238_overwrite_reflects_shared_settings_even_from_walker() {
+    use crate::indexer::auto::{run, Action};
+    let scope = test_settings_scope("overwrite-auto");
+    let settings = scope.saved_roots_path();
+    let profile = settings.parent().unwrap();
+    let root = test_root("overwrite-auto");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(&list, "one\n").unwrap();
+    let peer = profile.join("peer");
+    let apply = |action| run(&list, &peer, action, &|| false).unwrap().info;
+    let reviewed = apply(Action::Review).reviewed;
+    let expected = apply(Action::Enable { reviewed });
+    apply(Action::SetInterval { hours: 7, expected });
+    let mut app = scope.app(root.clone(), 50, String::new());
+    app.shell.runtime.use_filelist = false;
+    app.request_index_refresh();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.shell.indexing.in_progress || app.shell.indexing.pending_finish.is_some() {
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_search_response();
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    for (enabled, overwrite) in [(true, false), (false, false), (true, true)] {
+        let expected = apply(Action::Inspect);
+        if !enabled {
+            apply(Action::Disable { expected });
+        } else if !expected.enabled {
+            let reviewed = apply(Action::Review).reviewed;
+            apply(Action::Enable { reviewed });
+        }
+        let original = fs::read(&list).unwrap();
+        app.create_filelist();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.shell.features.filelist.workflow.in_progress {
+            app.poll_filelist_response();
+            assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+            thread::yield_now();
+        }
+        assert!(
+            app.shell
+                .features
+                .filelist
+                .workflow
+                .pending_confirmation
+                .is_some(),
+            "{}",
+            app.shell.runtime.notice
+        );
+        let ctx = egui::Context::default();
+        let mut frame = || {
+            ctx.run_ui(Default::default(), |ui| {
+                crate::app::render_dialogs::render_filelist_dialogs(&mut app, ui.ctx());
+            })
+        };
+        frame();
+        let output = frame();
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Enable auto-update" => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("auto-update checkbox");
+        let checked = output.shapes.iter().any(|s| {
+            matches!(&s.shape,
+                egui::Shape::Path(p) if p.points.len() == 3 && p.points[1].x < label.left()
+                    && (p.points[0].y - label.center().y).abs() < 3.
+            )
+        });
+        assert_eq!(checked, enabled);
+        for key in [egui::Key::ArrowLeft, egui::Key::Space] {
+            run_shortcuts_frame(
+                &mut app,
+                false,
+                vec![crate::app::tests::support::key_event(
+                    key,
+                    egui::Modifiers::NONE,
+                )],
+            );
+        }
+        assert!(app
+            .shell
+            .features
+            .filelist
+            .workflow
+            .pending_confirmation
+            .is_some());
+        assert_eq!(fs::read(&list).unwrap(), original);
+        if !overwrite {
+            app.cancel_pending_filelist_overwrite();
+            app.clear_filelist_dialog_selection();
+            assert_eq!(fs::read(&list).unwrap(), original);
+            continue;
+        }
+        app.confirm_pending_filelist_overwrite();
+        while app.shell.features.filelist.workflow.in_progress {
+            app.poll_filelist_response();
+            assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+            thread::yield_now();
+        }
+        let info = apply(Action::Inspect);
+        assert_eq!(info.hours, 7);
+        assert!(!info.enabled, "{}", app.shell.runtime.notice);
+        assert!(
+            !run(&list, profile, Action::Inspect, &|| false)
+                .unwrap()
+                .info
+                .enabled
+        );
+    }
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_238_creation_keyboard_opt_in_applies_only_to_confirmed_text_write() {
+    let (mut app, root) = settled_walker_for_creation("creation-auto-keys");
+    let (tx, rx) = mpsc::channel();
+    app.shell.worker_bus.filelist.tx = tx;
+    let tab = app.current_tab_id().unwrap();
+    let press = |app: &mut FlistWalkerApp, key| {
+        run_shortcuts_frame(
+            app,
+            false,
+            vec![crate::app::tests::support::key_event(
+                key,
+                egui::Modifiers::NONE,
+            )],
+        );
+    };
+    for (id, path, initial, change) in [
+        (1, None, false, Some(true)),
+        (2, Some(root.join("FileList.txt")), false, Some(true)),
+        (3, Some(root.join("FileList.txt")), true, None),
+    ] {
+        app.complete_filelist_preflight(tab, root.clone(), id, path, Some(initial), false);
+        if change.is_some() {
+            press(&mut app, egui::Key::ArrowLeft);
+            press(&mut app, egui::Key::Space);
+            assert!(rx.try_recv().is_err());
+            press(&mut app, egui::Key::Tab);
+        }
+        press(&mut app, egui::Key::Enter);
+        let req = rx.try_recv().unwrap();
+        assert_eq!(req.phase, FileListRequestPhase::Write);
+        assert_eq!(req.auto_update_change, change);
+    }
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

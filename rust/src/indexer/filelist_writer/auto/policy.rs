@@ -12,6 +12,7 @@ pub(crate) struct Problem {
 #[derive(Default, Debug)]
 pub(super) struct Policy {
     pub enabled: bool,
+    pub has_auto_update: bool,
     pub partial: bool,
     pub hierarchy_base: Option<SystemTime>,
     pub interval: Option<u64>,
@@ -204,6 +205,7 @@ impl Policy {
         if p.offset > 0 {
             p.offset += bom;
         }
+        p.has_auto_update = seen[0];
         p.enabled &= !p.invalid;
         p
     }
@@ -281,7 +283,7 @@ impl Policy {
             "Generated FileList header exceeds 4096 bytes"
         );
         ensure!(
-            data.len() + len <= LIMIT,
+            !enabled || data.len() + len <= LIMIT,
             "Managed FileList exceeds 512 MiB"
         );
         Ok(data)

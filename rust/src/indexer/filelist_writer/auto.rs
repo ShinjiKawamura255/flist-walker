@@ -1,7 +1,7 @@
-//! Shared, opt-in FileList maintenance. The header describes the shared
-//! policy. Authority to participate is stored only in the local profile.
+//! Shared, opt-in FileList maintenance. The root FileList header controls
+//! the schedule on every PC. Only scan warnings are kept in the profile.
 use super::*;
-use crate::indexer::filelist_cache;
+use crate::indexer::{filelist_cache, is_cache_list};
 #[cfg(test)]
 use anyhow::bail;
 use anyhow::ensure;
@@ -21,7 +21,7 @@ pub(crate) use warnings::{Warnings, MAX_WARNINGS, MAX_WARNING_BYTES, WARNING_LIM
 mod policy;
 pub(in crate::indexer) mod refresh;
 pub(crate) use inspection::Info;
-use inspection::{inspect, last_check, permitted};
+use inspection::{inspect, last_check};
 use lease::{Claim, GUARD};
 use policy::Policy;
 pub(crate) use policy::Problem;
@@ -55,32 +55,37 @@ pub(in crate::indexer) fn cache_prefix(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 pub(crate) fn managed_plan(plan: FileListWritePlan) -> Result<FileListWritePlan> {
-    managed_plan_cancellable(plan, &|| false)
+    // Snapshot plans have already preserved an enabled policy.
+    if creation_enabled(&plan) == Some(true) {
+        return Ok(plan);
+    }
+    creation_plan_cancellable(plan, Some(true), &|| false)
 }
-pub(crate) fn managed_plan_cancellable(
+
+pub(crate) fn creation_enabled(plan: &FileListWritePlan) -> Option<bool> {
+    let target = plan
+        .targets
+        .iter()
+        .find(|t| t.kind == FileListWriteTargetKind::Root)?;
+    Some(Policy::parse(target.prior_text()).enabled)
+}
+
+pub(crate) fn creation_plan_cancellable(
     mut plan: FileListWritePlan,
+    change: Option<bool>,
     cancel: &impl Fn() -> bool,
 ) -> Result<FileListWritePlan> {
     ensure!(
-        plan.targets.len() == 1,
+        change != Some(true) || plan.targets.len() == 1,
         "Automatic updates cannot propagate to ancestors"
     );
-    let target = &mut plan.targets[0];
-    if !Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled {
-        plan.created_entries = enable_target(target, cancel)?;
-    }
+    let target = plan
+        .targets
+        .iter_mut()
+        .find(|t| t.kind == FileListWriteTargetKind::Root)
+        .context("Missing FileList target")?;
+    plan.created_entries = apply_creation_policy(target, change, cancel)?;
     Ok(plan)
-}
-
-pub(super) fn preserve_policy(
-    target: &mut FileListWriteTarget,
-    entry_count: usize,
-    cancel: &impl Fn() -> bool,
-) -> Result<usize> {
-    if Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled {
-        return enable_target(target, cancel);
-    }
-    Ok(entry_count)
 }
 
 // Match the PID, timestamp and sequence from fs_atomic::build_temp_path.
@@ -168,7 +173,27 @@ pub(in crate::indexer) fn excluded(list: &Path, line: &str) -> bool {
             .is_some_and(|root| management_alias(root, line))
 }
 
-fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -> Result<usize> {
+pub(super) fn apply_creation_policy(
+    target: &mut FileListWriteTarget,
+    change: Option<bool>,
+    cancel: &impl Fn() -> bool,
+) -> Result<usize> {
+    let prior = target.prior_text();
+    let mut policy = Policy::parse(prior);
+    let prior = if prior.starts_with(BOM) { BOM } else { &[] };
+    let enabled = change.unwrap_or(policy.enabled);
+    if !enabled && (policy.invalid || (!policy.has_auto_update && policy.interval.is_none())) {
+        return Ok(target.kinds.len());
+    }
+    ensure!(
+        !policy.invalid,
+        "Fix malformed FileList directives before enabling updates"
+    );
+    ensure!(!cancel(), "Canceled");
+    policy.partial = target.partial;
+    // Explicit recreation starts a fresh snapshot.
+    policy.hierarchy_base = None;
+    let root = target.path.parent().context("Missing FileList root")?;
     if target.generated.as_ref().is_some_and(|g| g.needs_filter) {
         let old = target.generated.take().unwrap();
         let mut text = String::new();
@@ -177,42 +202,31 @@ fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -
             .map(std::sync::Arc::new);
         target.content = text.into_bytes();
     }
-    let prior = target.prior.bytes.as_deref().unwrap_or_default();
-    let mut policy = Policy::parse(prior);
-    policy.partial = target.partial;
-    // Explicit recreation starts a fresh snapshot.
-    policy.hierarchy_base = None;
-    ensure!(
-        !policy.invalid,
-        "Fix malformed FileList directives before enabling updates"
-    );
-    if let Some(mut generated) = target.generated.take() {
-        if let Some(g) = std::sync::Arc::get_mut(&mut generated) {
-            let digest = g
-                .digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            let header = policy.header(
-                target.path.parent().context("Missing root")?,
-                true,
-                prior,
-                g.size,
-                Some(digest),
-            )?;
-            g.prepend(&header, cancel)?;
-            target.content = header;
-            target.generated = Some(generated);
-            return Ok(target.kinds.len());
-        }
-        generated.write_text(&mut target.content, || Ok(()))?;
+    if let Some(generated) = target.generated.as_mut() {
+        let g = std::sync::Arc::get_mut(generated).context("FileList scratch is in use")?;
+        let digest = enabled.then(|| g.digest.iter().map(|b| format!("{b:02x}")).collect());
+        let header = policy.header(root, enabled, prior, g.size, digest)?;
+        g.prepend(&header, cancel)?;
+        target.content = header;
+        return Ok(target.kinds.len());
     }
-    let mut body = Vec::with_capacity(target.content.len());
+    // The plain-text fallback can exceed the managed limits while disabled.
+    // Compact complete serialized rows and their kind hints in place.
+    let body = &mut target.content;
+    let mut read = 0;
+    let mut written = 0;
     let mut entry_count = 0;
-    for (i, line) in std::str::from_utf8(&target.content)?.lines().enumerate() {
+    for i in 0..target.kinds.len() {
         if i % 1024 == 0 {
             ensure!(!cancel(), "Canceled");
         }
+        let start = read;
+        let len = body[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .context("Incomplete FileList row")?;
+        read += len + 1;
+        let line = std::str::from_utf8(&body[start..start + len])?;
         if excluded(&target.path, line) {
             continue;
         }
@@ -221,32 +235,32 @@ fn enable_target(target: &mut FileListWriteTarget, cancel: &impl Fn() -> bool) -
             "Reserved directive in path"
         );
         ensure!(
-            entry_count < filelist_cache::MAX_ROWS,
+            !enabled || entry_count < filelist_cache::MAX_ROWS,
             "Managed FileList exceeds row limit"
         );
-        body.extend_from_slice(line.as_bytes());
-        body.push(b'\n');
-        if i < target.kinds.len() {
+        if start != written {
+            body.copy_within(start..read, written);
             target.kinds[entry_count] = target.kinds[i];
         }
+        written += len + 1;
         entry_count += 1;
     }
+    ensure!(read == body.len(), "FileList row count mismatch");
+    body.truncate(written);
     target.kinds.truncate(entry_count);
-    target.content = policy.render(
-        target.path.parent().context("Missing FileList root")?,
-        true,
-        prior,
-        &body,
-    )?;
+    let header = policy.header(root, enabled, prior, written, enabled.then(|| hash(body)))?;
+    body.reserve_exact(header.len());
+    body.splice(..0, header);
     Ok(entry_count)
 }
 
-pub(super) fn reserve_write(plan: &FileListWritePlan) -> Result<Option<Claim>> {
+pub(super) fn reserve_write(plan: &FileListWritePlan, standalone: bool) -> Result<Option<Claim>> {
     let mut claim = None;
     for target in &plan.targets {
-        if Policy::parse(&target.content).enabled
-            || Policy::parse(target.prior.bytes.as_deref().unwrap_or_default()).enabled
-        {
+        if standalone && target.kind != FileListWriteTargetKind::Root {
+            continue;
+        }
+        if Policy::parse(&target.content).enabled || Policy::parse(target.prior_text()).enabled {
             ensure!(
                 target.kind == FileListWriteTargetKind::Root,
                 "Cannot append to an automatically maintained ancestor. Choose current root only"
@@ -263,23 +277,12 @@ pub(super) fn reserve_write(plan: &FileListWritePlan) -> Result<Option<Claim>> {
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Inspect,
-    Permit(bool),
     Review,
-    Configure {
-        enable: bool,
-        reviewed: Option<[u8; 32]>,
-    },
-    SetInterval {
-        hours: u64,
-        expected: Info,
-    },
-    FullUpdate {
-        expected: Info,
-    },
-    Update {
-        now: bool,
-        expected: Info,
-    },
+    Enable { reviewed: Option<[u8; 32]> },
+    Disable { expected: Info },
+    SetInterval { hours: u64, expected: Info },
+    FullUpdate { expected: Info },
+    Update { now: bool, expected: Info },
 }
 #[derive(Debug)]
 pub(crate) struct Outcome {
@@ -288,15 +291,7 @@ pub(crate) struct Outcome {
     pub message: String,
 }
 
-pub(crate) fn enable_local(profile: &Path, root: &Path) -> Result<()> {
-    ensure!(profile.is_absolute(), "Missing settings directory");
-    let permit = permit_path(profile, root);
-    fs::create_dir_all(permit.parent().unwrap())?;
-    crate::fs_atomic::write_bytes_atomic(&permit, b"allow")?;
-    Ok(())
-}
-
-fn permit_path(profile: &Path, root: &Path) -> PathBuf {
+pub(crate) fn receipt_path(profile: &Path, root: &Path) -> PathBuf {
     profile
         .join("filelist-writers")
         .join(hash(root.as_os_str().as_encoded_bytes()))
@@ -337,13 +332,6 @@ fn regular(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-fn revoke_permission(path: &Path, remove: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
-    if permitted(path)? {
-        remove(path)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) fn run(
     path: &Path,
@@ -352,7 +340,7 @@ pub(crate) fn run(
     cancel: &impl Fn() -> bool,
 ) -> Result<Outcome> {
     let root = path.parent().context("Missing root")?.canonicalize()?;
-    run_inspected(path, profile, action, Some(&root), cancel)
+    run_inspected(path, Some(profile), action, Some(&root), cancel)
 }
 
 pub(in crate::indexer) fn is_directive(line: &str) -> bool {
@@ -387,7 +375,7 @@ fn run_with(
     let root = path.parent().context("Missing root")?.canonicalize()?;
     run_checked(
         path,
-        profile,
+        Some(profile),
         action,
         Some(&root),
         cancel,
@@ -397,7 +385,7 @@ fn run_with(
 
 pub(crate) fn run_inspected(
     path: &Path,
-    profile: &Path,
+    profile: Option<&Path>,
     action: Action,
     inspected: Option<&Path>,
     cancel: &impl Fn() -> bool,
@@ -415,32 +403,33 @@ pub(crate) fn run_inspected(
 
 fn run_checked(
     path: &Path,
-    profile: &Path,
+    profile: Option<&Path>,
     action: Action,
     inspected: Option<&Path>,
     cancel: &impl Fn() -> bool,
     walker: impl FnOnce(&Path, &str, &dyn Fn() -> bool, Option<SystemTime>) -> Result<refresh::Changes>,
 ) -> Result<Outcome> {
-    ensure!(
-        profile.is_absolute() && !cancel(),
-        "Unavailable local profile or canceled"
-    );
+    ensure!(!cancel(), "Canceled");
+    let profile = profile.filter(|p| p.is_absolute());
     let root = path.parent().context("Missing root")?.canonicalize()?;
     // The menu may have been open across a symlink retarget. Bind the
-    // operation to the same canonical root we will use for permission and I/O.
+    // operation to the same canonical root used by the inspected FileList.
     ensure!(
         matches!(action, Action::Inspect | Action::Review) || inspected == Some(root.as_path()),
         "FileList folder changed. Check the folder and its settings again"
     );
     let list = root.join(path.file_name().context("Missing FileList name")?);
+    let standalone = is_cache_list(&list);
     ensure!(
-        list.file_name()
-            .unwrap()
-            .eq_ignore_ascii_case("FileList.txt"),
+        standalone
+            || list
+                .file_name()
+                .unwrap()
+                .eq_ignore_ascii_case("FileList.txt"),
         "Unexpected FileList name"
     );
-    let permit = permit_path(profile, &root);
-    let status = || inspect(&root, &list, &permit, false, cancel);
+    let receipt = profile.map(|profile| receipt_path(profile, &root));
+    let status = || inspect(&root, &list, receipt.as_deref(), false, cancel);
     let finish = |info, refresh, message: &str| {
         Ok(Outcome {
             info,
@@ -451,7 +440,7 @@ fn run_checked(
     match action {
         Action::Inspect => return finish(status()?, false, ""),
         Action::Review => {
-            let info = inspect(&root, &list, &permit, true, cancel)?;
+            let info = inspect(&root, &list, receipt.as_deref(), true, cancel)?;
             ensure!(
                 info.enabled || info.reviewed.is_some(),
                 "FileList exceeds the update limit"
@@ -462,26 +451,10 @@ fn run_checked(
                 "FileList checked. Review settings in File List...",
             );
         }
-        Action::Permit(enable) => {
-            ensure!(!cancel(), "Canceled");
-            if enable {
-                enable_local(profile, &root)?;
-            } else {
-                revoke_permission(&permit, |path| fs::remove_file(path))
-                    .context("Could not revoke update permission on this PC")?;
-            }
-            let info = status().context("Could not confirm update permission on this PC")?;
-            ensure!(
-                info.approved == enable,
-                "Update permission on this PC changed. Check it again"
-            );
-            let message = info.permission_status();
-            return finish(info, false, message);
-        }
         _ => {}
     }
     // Only the explicit one-shot action can request removal of unverified rows.
-    let full = matches!(action, Action::FullUpdate { .. });
+    let mut full = matches!(action, Action::FullUpdate { .. });
     let action = match action {
         Action::FullUpdate { expected } => Action::Update {
             now: true,
@@ -489,15 +462,12 @@ fn run_checked(
         },
         other => other,
     };
-    let manual_off =
-        matches!(&action, Action::Update { now: true, expected } if !expected.approved);
-    let authorize = || permitted(&permit).ok() == Some(!manual_off);
-    if let Action::Update { now, ref expected } = action {
-        ensure!(
-            authorize() && (now || expected.approved),
-            "This PC is not authorized to update this folder"
-        );
-        if !now && !expected.due() {
+    if let Action::Update {
+        now: false,
+        ref expected,
+    } = action
+    {
+        if !expected.due() {
             return finish(status()?, false, "");
         }
     }
@@ -513,16 +483,41 @@ fn run_checked(
     // Discovery probes FileList.txt first, which also opens filelist.txt
     // on case-insensitive volumes. Preserve the actual directory spelling.
     let requested = list;
-    let list = preferred_root_filelist_write_target(&root)?;
+    let list = if standalone {
+        check_cache_root_selection(&requested, cancel)?;
+        requested.clone()
+    } else {
+        preferred_root_filelist_write_target(&root)?
+    };
     if list != requested {
         let id = |path: &Path| {
             file_system_object_identity(path, &regular(path)?.context("FileList removed")?)
         };
         ensure!(id(&list)? == id(&requested)?, "FileList selection changed");
     }
-    let status = || inspect(&root, &list, &permit, false, cancel);
-    let mut target = prepare_filelist_target(list.clone(), TargetRead::Managed, cancel)?;
-    let original = target.prior.bytes.as_deref().context("FileList removed")?;
+    let status = || inspect(&root, &list, receipt.as_deref(), false, cancel);
+    let read = if standalone {
+        TargetRead::Manual
+    } else {
+        TargetRead::Managed
+    };
+    let mut target = prepare_filelist_target(list.clone(), read, cancel)?;
+    // Keep the original binary and its fingerprint for rollback and commit
+    // validation. Only the decoded text participates in the policy and merge.
+    let decoded = if standalone {
+        let (text, kinds) =
+            filelist_cache::standalone_snapshot(&list, &|| cancel() || claim.stopped())?;
+        revalidate_filelist_target(&target)?;
+        check_cache_root_selection(&list, cancel)?;
+        target.kinds = kinds;
+        Some(text)
+    } else {
+        None
+    };
+    let original = decoded
+        .as_deref()
+        .or(target.prior.bytes.as_deref())
+        .context("FileList removed")?;
     let mut p = Policy::parse(original);
     let body = if p.offset == 0 {
         original.strip_prefix(BOM).unwrap_or(original)
@@ -530,7 +525,7 @@ fn run_checked(
         &original[p.offset..]
     };
     let body_text = std::str::from_utf8(body)?;
-    let enabling = matches!(action, Action::Configure { enable: true, .. });
+    let enabling = matches!(action, Action::Enable { .. });
     let mut paths = 0;
     let baseline = p.baseline(target.prior.modified);
     let mut references_child = false;
@@ -566,11 +561,15 @@ fn run_checked(
             );
         }
     }
-    let mut scan_check = None;
+    let mut expected_check = None;
     let message: String;
     let mut warnings = Warnings::default();
-    let mut activate = false;
+    let mut warning_at = None;
     let mut reuse = None;
+    let updating = matches!(action, Action::Update { .. });
+    if references_child && !updating {
+        p.hierarchy_base = baseline;
+    }
     if let Action::SetInterval { hours, expected } = action {
         ensure!(
             (1..=8760).contains(&hours),
@@ -579,37 +578,66 @@ fn run_checked(
         ensure!(
             expected.enabled
                 && !expected.paused
-                && p.matches(original)
+                && expected.resolved_root == root
                 && expected.modified == target.prior.modified
                 && expected.digest == p.digest
-                && expected.hours == local::hours(&permit, &p, &root)?,
+                && expected.partial == p.partial
+                && expected.hours == p.hours(&root)
+                && p.matches(original),
             "FileList changed. Recheck the settings before saving."
         );
-        ensure!(!cancel() && claim.current(), "Canceled or lock lost");
-        revalidate_filelist_target(&target)?;
-        local::save_hours(&permit, hours)?;
-        return finish(status()?, false, "Update interval saved on this PC");
-    } else if let Action::Configure { enable, reviewed } = action {
-        if enable {
-            ensure!(
-                reviewed == Some(Sha256::digest(original).into()),
-                "FileList changed. Check FileList settings and review the text again"
-            );
-        }
+        let digest = p.digest.clone().context("Missing FileList digest")?;
+        let checked = last_check(&root, &digest).map_err(anyhow::Error::msg)?;
+        expected_check = Some((digest, checked));
+        // A settings write advances mtime. Preserve a complete check of this
+        // body and rebind only this PC's outstanding report to the new mtime.
+        p.partial &= checked < target.prior.modified;
+        let mut current = Info {
+            resolved_root: root.clone(),
+            modified: target.prior.modified,
+            digest: p.digest.clone(),
+            checked,
+            ..Info::default()
+        };
+        current.restore_warnings(receipt.as_deref());
+        current.restore_unsaved(&expected);
+        warnings = current.warnings;
+        warning_at = current.partial_at;
+        full = current.full_scan;
+        p.interval = Some(hours);
+        // The body is unchanged and p.matches already verified its digest.
+        target.content = p.header(&root, true, original, body.len(), p.digest.clone())?;
+        target.content.extend_from_slice(body);
+        message = "FileList update interval saved".into();
+    } else if let Action::Disable { expected } = action {
+        // Disabling must remain possible when a check record is unreadable
+        // or the body was edited. In both cases require the inspected bytes.
+        ensure!(
+            expected.enabled
+                && p.enabled
+                && expected.resolved_root == root
+                && expected.modified == target.prior.modified
+                && expected.digest == p.digest
+                && expected.hours == p.hours(&root)
+                && match expected.reviewed {
+                    Some(reviewed) => reviewed == <[u8; 32]>::from(Sha256::digest(original)),
+                    None => p.matches(original),
+                },
+            "FileList changed. Recheck the settings before saving."
+        );
+        target.content = p.render(&root, false, original, body)?;
+        message = "FileList auto-update disabled".into();
+    } else if let Action::Enable { reviewed } = action {
+        ensure!(
+            reviewed == Some(Sha256::digest(original).into()),
+            "FileList changed. Check FileList settings and review the FileList again"
+        );
         ensure!(
             !p.invalid,
             "Fix duplicate or malformed directives in the FileList"
         );
-        activate = enable && !p.enabled;
-        if references_child {
-            p.hierarchy_base = baseline;
-        }
-        target.content = p.render(&root, enable, original, body)?;
-        message = if enable {
-            "FileList auto-update enabled".into()
-        } else {
-            "FileList auto-update disabled".into()
-        };
+        target.content = p.render(&root, true, original, body)?;
+        message = "FileList auto-update enabled".into();
     } else {
         // Read the authoritative text exactly once for the under-lock decision
         // and the transaction snapshot. Cached settings cannot authorize a scan.
@@ -623,9 +651,8 @@ fn run_checked(
         let mut current = Info {
             resolved_root: root.clone(),
             enabled: p.enabled,
-            approved: permitted(&permit)?,
             paused: p.invalid || (p.enabled && !p.matches(original)),
-            hours: local::hours(&permit, &p, &root)?,
+            hours: p.hours(&root),
             partial: p.partial,
             partial_at: None,
             saved_report: None,
@@ -638,7 +665,7 @@ fn run_checked(
             digest: p.digest.clone(),
             reviewed: None,
         };
-        current.restore_warnings(&permit);
+        current.restore_warnings(receipt.as_deref());
         let expected = expected.without_unsaved();
         if now
             && !p.enabled
@@ -669,9 +696,7 @@ fn run_checked(
             return finish(info, false, message);
         }
         ensure!(
-            !current.paused
-                && ((current.enabled && (now || current.approved))
-                    || (now && current.reviewed.is_some())),
+            !current.paused && (current.enabled || (now && current.reviewed.is_some())),
             "Automatic update paused"
         );
         ensure!(
@@ -682,26 +707,28 @@ fn run_checked(
         hidden::existing_check(&root);
         let mut changes = walker(&root, body_text, &|| cancel() || claim.stopped(), baseline)?;
         ensure!(
-            !cancel() && claim.current() && authorize(),
+            !cancel() && claim.current(),
             "Update canceled or ownership changed"
         );
         warnings = Warnings::collect(std::mem::take(&mut changes.warnings))?;
         if !changes.retained.is_empty() {
-            if let Some(old) = filelist_cache::preserved_kinds(&list, cancel) {
-                for &(new, prior) in &changes.retained {
-                    if let Some(&code) = old.get(prior) {
-                        changes.kinds[new] = code;
-                    }
+            if !standalone {
+                target.kinds = filelist_cache::preserved_kinds(&list, cancel).unwrap_or_default();
+            }
+            for &(new, prior) in &changes.retained {
+                if let Some(&code) = target.kinds.get(prior) {
+                    changes.kinds[new] = code;
                 }
             }
         }
         let added = changes.added;
         let removed = changes.removed.len();
-        if added == 0 && removed == 0 {
+        let same_rows = added == 0 && removed == 0;
+        if same_rows && (!standalone || changes.kinds == target.kinds) {
             claim.seal()?;
             revalidate_filelist_target(&target)?;
             ensure!(!cancel() && claim.current(), "Canceled");
-            let digest = p.digest.unwrap_or_default();
+            let digest = p.digest.as_deref().unwrap_or_default();
             if warnings.is_empty() && p.enabled {
                 write_marker(
                     &root.join(CHECK),
@@ -711,8 +738,7 @@ fn run_checked(
                         revalidate_filelist_target(&target)?;
                         if cancel()
                             || !claim.current()
-                            || !authorize()
-                            || last_check(&root, &digest).ok() != Some(checked)
+                            || last_check(&root, digest).ok() != Some(checked)
                         {
                             return Err(std::io::Error::other(
                                 "FileList check canceled or changed",
@@ -725,16 +751,15 @@ fn run_checked(
                 check_root_selection(&target)?;
                 revalidate_filelist_target(&target)?;
                 ensure!(
-                    !cancel()
-                        && claim.current()
-                        && authorize()
-                        && last_check(&root, &digest).ok() == Some(checked),
+                    !cancel() && claim.current() && last_check(&root, digest).ok() == Some(checked),
                     "FileList check canceled or changed"
                 );
             }
             let mut refreshed = false;
             let mut local_only = false;
-            if !cancel() && !filelist_cache::current_kinds(&list, original, &changes.kinds, cancel)
+            if !standalone
+                && !cancel()
+                && !filelist_cache::current_kinds(&list, original, &changes.kinds, cancel)
             {
                 let publication = filelist_cache::publish_inner(
                     &list,
@@ -750,7 +775,9 @@ fn run_checked(
             let mut message = if warnings.is_empty() {
                 let mut message = "Checked — no changes".to_owned();
                 if current.partial_at.is_some()
-                    && fs::remove_file(permit.with_extension("partial")).is_err()
+                    && receipt.as_ref().is_some_and(|path| {
+                        fs::remove_file(path.with_extension("partial")).is_err()
+                    })
                 {
                     message.push_str(" Could not clear previous FileList warnings.");
                 }
@@ -762,7 +789,7 @@ fn run_checked(
                     warnings.summary(full)
                 )
             };
-            let unsaved = record_warnings(profile, &list, original, warnings, full, &mut message);
+            let unsaved = record_warnings(profile, &list, p, warnings, full, None, &mut message);
             if local_only {
                 message.push_str(" · Local cache saved. Shared cache unavailable.");
             }
@@ -782,27 +809,36 @@ fn run_checked(
         if add_base {
             p.hierarchy_base = baseline;
         }
+        // The merger omits the body when only kinds changed. A standalone
+        // list still needs a replacement to expose the corrected kinds.
+        let updated = if same_rows {
+            body
+        } else {
+            changes.body.as_bytes()
+        };
         target.content = if p.enabled {
-            p.render(&root, true, original, changes.body.as_bytes())?
+            p.render(&root, true, original, updated)?
         } else {
             let mut data = original[..original.len() - body.len()].to_vec();
             if add_base {
                 p.append_base(&mut data)?;
                 ensure!(
-                    data.len() <= 4096 && data.len() + changes.body.len() <= LIMIT,
+                    data.len() <= 4096 && data.len() + updated.len() <= LIMIT,
                     "FileList hierarchy header exceeds update limit"
                 );
             }
-            data.extend_from_slice(changes.body.as_bytes());
+            data.extend_from_slice(updated);
             data
         };
-        scan_check = Some((p.digest.unwrap_or_default(), checked));
-        reuse = Some(
-            filelist_cache::prepare_reuse(&list, original, &changes, &|| {
-                cancel() || claim.stopped()
-            })
-            .unwrap_or_default(),
-        );
+        expected_check = Some((p.digest.unwrap_or_default(), checked));
+        if !standalone {
+            reuse = Some(
+                filelist_cache::prepare_reuse(&list, original, &changes, &|| {
+                    cancel() || claim.stopped()
+                })
+                .unwrap_or_default(),
+            );
+        }
         target.kinds = changes.kinds;
         message = if warnings.is_empty() {
             format!("FileList updated (+{added}, −{removed})")
@@ -814,27 +850,40 @@ fn run_checked(
             )
         };
     }
-    if scan_check.is_none() {
+    if !updating && !standalone {
         target.kinds = filelist_cache::preserved_kinds(&list, cancel).unwrap_or_default();
         ensure!(!cancel(), "Canceled");
     }
-    let plan = FileListWritePlan {
-        prior_cache: None,
-        root: root.clone(),
-        root_target: list.clone(),
-        targets: vec![target],
-        created_entries: 0, // Settings and automatic refresh use their own notices.
+    drop(decoded);
+    let saved_policy = Policy::parse(&target.content);
+    let plan = if standalone {
+        standalone_update_plan(target, &|| cancel() || claim.stopped())?
+    } else {
+        FileListWritePlan {
+            prior_cache: None,
+            root: root.clone(),
+            root_target: list.clone(),
+            targets: vec![target],
+            created_entries: 0, // Settings and automatic refresh use their own notices.
+        }
     };
     claim.seal()?;
     let report =
         execute_filelist_write_plan_with(&plan, cancel, &mut |target, bytes, phase, fp| {
-            write_bytes_atomic_with_metadata_observed(
-                &target.path,
+            write_filelist_target_guarded(
+                target,
                 bytes,
-                filelist_write_metadata(target, phase),
-                |tmp| {
-                    let committing = matches!(phase, FileListReplacementPhase::Commit);
-                    if let Some((digest, checked)) = scan_check.as_ref().filter(|_| committing) {
+                phase,
+                fp,
+                || {
+                    if cancel() {
+                        Err(std::io::Error::other(ReplacementCanceled))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    if let Some((digest, checked)) = expected_check.as_ref() {
                         // A replacement, like an unchanged scan, requires the
                         // same verified check record at publication time.
                         if last_check(&root, digest).ok() != Some(*checked) {
@@ -843,10 +892,7 @@ fn run_checked(
                             ));
                         }
                     }
-                    capture_prepared_filelist_target(target, tmp, phase, fp)?;
-                    if committing
-                        && (cancel() || !claim.current() || (scan_check.is_some() && !authorize()))
-                    {
+                    if cancel() || !claim.current() {
                         return Err(std::io::Error::other("Update canceled or lock lost"));
                     }
                     Ok(())
@@ -859,22 +905,18 @@ fn run_checked(
         report.summary()
     );
     let mut message = message;
-    if activate && !cancel() {
-        if let Err(error) = enable_local(profile, &root) {
-            message = format!("FileList saved. Could not enable updates on this PC: {error}");
-        }
-    }
     let unsaved = record_warnings(
         profile,
         &list,
-        &plan.targets[0].content,
+        saved_policy,
         warnings,
         full,
+        warning_at,
         &mut message,
     );
     drop(claim);
     // Publication is best effort, after the transaction and outside the lease.
-    if !cancel() {
+    if !standalone && !cancel() {
         let target = &plan.targets[0];
         let _ = filelist_cache::publish_inner(
             &list,
@@ -919,17 +961,21 @@ impl PendingReport {
 }
 
 fn record_warnings(
-    profile: &Path,
+    profile: Option<&Path>,
     list: &Path,
-    content: &[u8],
+    policy: Policy,
     warnings: Warnings,
     full: bool,
+    previous_at: Option<SystemTime>,
     message: &mut String,
 ) -> Option<PendingReport> {
     if !warnings.is_empty() {
-        if let Err(error) = save_warnings(profile, list, warnings.clone(), full) {
+        let at = previous_at.unwrap_or_else(SystemTime::now);
+        if let Err(error) = profile
+            .context("Settings unavailable")
+            .and_then(|profile| local::save_warnings_at(profile, list, &warnings, full, at))
+        {
             message.push_str(&format!(" Could not save warning details: {error}"));
-            let policy = Policy::parse(content);
             let checked = if policy.enabled {
                 last_check(list.parent()?, policy.digest.as_deref().unwrap_or_default()).ok()?
             } else {
@@ -941,7 +987,7 @@ fn record_warnings(
                 checked,
                 warnings,
                 full,
-                at: SystemTime::now(),
+                at,
             });
         }
     }
