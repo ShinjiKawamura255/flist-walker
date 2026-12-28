@@ -383,6 +383,7 @@ pub(super) fn reserve_write(plan: &FileListWritePlan, standalone: bool) -> Resul
 pub(crate) enum Action {
     Inspect,
     Review,
+    AcceptCache { reviewed: Option<[u8; 32]> },
     Enable { reviewed: Option<[u8; 32]> },
     Disable { expected: Info },
     SetInterval { hours: u64, expected: Info },
@@ -628,6 +629,38 @@ fn run_checked(
         .as_deref()
         .or(target.prior.bytes.as_deref())
         .context("FileList removed")?;
+    // A queued action may predate the observation of a conflicting text
+    // list. Bind acknowledgement to the verified logical cache, not just
+    // to the folder or a displayed checkbox.
+    let conflict = if standalone {
+        inspection::source::recorded(receipt.as_deref())?
+            .filter(|digest| filelist_cache::matches_content(original, *digest, cancel))
+    } else {
+        None
+    };
+    if let Action::AcceptCache { reviewed } = action {
+        let digest = conflict.context("FileList changed. Check the settings again.")?;
+        ensure!(
+            reviewed == Some(digest),
+            "Review the current FileList.cache before using it"
+        );
+        claim.seal()?;
+        check_cache_root_selection(&list, cancel)?;
+        revalidate_filelist_target(&target)?;
+        ensure!(!cancel() && claim.current(), "Canceled");
+        inspection::source::clear(receipt.as_deref(), digest)?;
+        drop(decoded);
+        drop(target);
+        drop(claim);
+        return finish(
+            inspect(&root, &list, receipt.as_deref(), true, cancel)?,
+            false,
+            "Using the reviewed FileList.cache",
+        );
+    }
+    if conflict.is_some() && !matches!(action, Action::Disable { .. }) {
+        return finish(status()?, false, "Review FileList.cache before updating.");
+    }
     let mut p = Policy::parse(original);
     let body = if p.offset == 0 {
         original.strip_prefix(BOM).unwrap_or(original)
@@ -1033,6 +1066,11 @@ fn run_checked(
         &|| Ok(()),
     )?;
     let mut message = message;
+    if let Some(digest) = conflict {
+        if inspection::source::clear(receipt.as_deref(), digest).is_err() {
+            message.push_str(" Could not clear the previous cache warning.");
+        }
+    }
     let unsaved = record_warnings(
         profile,
         &list,

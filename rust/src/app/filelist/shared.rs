@@ -361,6 +361,7 @@ impl FlistWalkerApp {
         };
         if !self.shell.runtime.use_filelist
             || s.root != self.shell.runtime.root
+            || s.change == FileListChange::SelectionChanged
             || !self.shell.indexing.index_start_admitted(tab)
             || self.shell.indexing.lifecycle() != TabResourceLifecycle::Ready
             || self.shell.indexing.in_progress
@@ -524,7 +525,7 @@ impl FlistWalkerApp {
                 .map(|(_, message)| message.clone())
                 .unwrap_or_default();
             shared.last_input = Some(now);
-            shared.next = pause.is_none().then_some(now);
+            shared.next = (owner.is_some() && pause.is_none()).then_some(now);
             shared.observed = None;
         }
         let new_edit = observation != shared.observed;
@@ -559,6 +560,22 @@ impl FlistWalkerApp {
                 return;
             }
             match reply {
+                Err(error)
+                    if matches!(
+                        error.as_str(),
+                        "FileList selection changed" | "FileList removed" | "FileList was removed"
+                    ) =>
+                {
+                    // Selection belongs to the loaded generation. Rechecking
+                    // its settings cannot select a newly preferred sibling.
+                    if let Some(snapshot) = self.shell.runtime.snapshot_freshness_mut() {
+                        snapshot.change = FileListChange::SelectionChanged;
+                    }
+                    shared.info = None;
+                    shared.next = None;
+                    ctx.request_repaint();
+                    return;
+                }
                 Err(error) => {
                     // The shared settings may have changed since the last inspection.
                     // Do not offer writes or resume scheduling until explicitly checked.
@@ -721,7 +738,19 @@ impl FlistWalkerApp {
         ui.separator();
         ui.strong("Auto-update");
         let Some(owner) = self.shared_owner() else {
-            if self.filelist_source_selected() {
+            if self
+                .shell
+                .runtime
+                .freshness
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.change == FileListChange::SelectionChanged)
+            {
+                ui.label("FileList selection changed. Updates paused.");
+                if ui.add(action_button("Refresh Index")).clicked() {
+                    self.refresh_changed_filelist();
+                    ui.close();
+                }
+            } else if self.filelist_source_selected() {
                 ui.label("Wait for indexing to finish or use Index... → Refresh Index.");
             } else {
                 ui.label("Choose auto-update when creating a FileList.");
@@ -786,7 +815,9 @@ impl FlistWalkerApp {
                     ui.label(format!("Interval: {} h", info.hours))
                         .on_hover_text(UPDATE_SCOPE);
                 }
-                if !info.enabled && info.paused {
+                if !info.enabled && info.stale_cache() {
+                    ui.label("Auto-update is off.");
+                } else if !info.enabled && info.paused {
                     ui.label("Fix the FileList settings before enabling updates.");
                 } else if !info.enabled && info.reviewed.is_none() {
                     if ui
@@ -828,7 +859,18 @@ impl FlistWalkerApp {
                         ui.label(reason);
                     }
                     ui.label("Select the icon beside Source for details.");
-                    if info.enabled
+                    if info.stale_cache() {
+                        ui.label("FileList.cache may be out of date. Restore FileList.txt to keep its edits, then choose Refresh Index.");
+                        let label = if info.enabled {
+                            "Use cached FileList and resume"
+                        } else {
+                            "Use cached FileList"
+                        };
+                        if info.check_error.is_none() && info.reviewed.is_some()
+                            && ui.add(action_button(label)).clicked() {
+                            action = Some(Action::AcceptCache { reviewed: info.reviewed });
+                        }
+                    } else if info.enabled
                         && info.check_error.is_none()
                         && info.reviewed.is_some()
                         && ui.add(action_button("Accept edits and resume")).clicked()
@@ -917,7 +959,12 @@ impl FlistWalkerApp {
                 ui.label("Partial scan on another PC. A full check is due.");
             }
         }
-        if action.is_some() && !matches!(action, Some(Action::Inspect | Action::Review)) {
+        if action.is_some()
+            && !matches!(
+                action,
+                Some(Action::Inspect | Action::Review | Action::AcceptCache { .. })
+            )
+        {
             ui.close();
         }
         action
@@ -1354,26 +1401,208 @@ mod tests {
         check_idle_refresh_and_stop(true);
     }
 
+    fn standalone_list(root: &Path) -> PathBuf {
+        use crate::indexer::{plan_filelist_write, FileListWriteOptions};
+        plan_filelist_write(
+            root,
+            &[root.join("one")],
+            FileListWriteOptions {
+                allow_root_overwrite: false,
+                propagate_to_ancestors: false,
+            },
+        )
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+        root.join("FileList.cache")
+    }
+
+    fn settle_shared(app: &mut FlistWalkerApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_index_response();
+            app.poll_search_response();
+            app.tick_shared_filelist(ctx);
+            let state = &app.shell.features.filelist.shared;
+            if state.pending.is_none()
+                && !app.shell.indexing.in_progress
+                && app.shell.indexing.pending_finish.is_none()
+                && state.owner == app.shared_owner()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{}", state.message);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn tc_238_higher_priority_text_stops_cache_updates_until_refresh() {
+        use super::super::issues::tests::text_rect;
+        for monitor in [true, false] {
+            let scope = test_settings_scope("promote-text");
+            let root = test_root("promote-text");
+            fs::create_dir_all(&root).unwrap();
+            let cache = standalone_list(&root);
+            let settings = scope.saved_roots_path();
+            let run = |action| {
+                auto::run(&cache, settings.parent().unwrap(), action, &|| false)
+                    .unwrap()
+                    .info
+            };
+            run(Action::Enable {
+                reviewed: run(Action::Review).reviewed,
+            });
+            let original = fs::read(&cache).unwrap();
+            let mut app = scope.app(root.clone(), 30, String::new());
+            app.filelist_auto_check_enabled = monitor;
+            let ctx = egui::Context::default();
+            settle_shared(&mut app, &ctx);
+            app.start_shared(Action::Inspect);
+            settle_shared(&mut app, &ctx);
+            let expected = app.shell.features.filelist.shared.info.clone().unwrap();
+            assert!(expected.enabled && !expected.paused);
+            let text = root.join("FileList.txt");
+            fs::write(&text, "two\n").unwrap();
+            if monitor {
+                app.shell
+                    .runtime
+                    .snapshot_freshness_mut()
+                    .unwrap()
+                    .last_checked_at = Instant::now() - Duration::from_secs(6);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            focused: true,
+                            ..Default::default()
+                        },
+                        |_| {
+                            app.tick_freshness(&ctx);
+                            app.tick_shared_filelist(&ctx);
+                        },
+                    );
+                    if !app.freshness_monitor.in_progress() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            } else {
+                app.start_shared(Action::Disable { expected });
+                settle_shared(&mut app, &ctx);
+            }
+            let output = ctx.run_ui(Default::default(), |ui| {
+                assert!(app.filelist_menu_contents(ui, true).is_none());
+            });
+            assert!(
+                text_rect(&output.shapes, "FileList selection changed").is_some(),
+                "monitor={monitor}"
+            );
+            assert!(
+                text_rect(&output.shapes, "Refresh Index").is_some(),
+                "monitor={monitor}"
+            );
+            assert!(text_rect(&output.shapes, "Enable auto-update").is_none());
+            assert!(app.shell.features.filelist.shared.next.is_none());
+            assert_eq!(fs::read(&cache).unwrap(), original);
+            assert_eq!(fs::read_to_string(&text).unwrap(), "two\n");
+            assert!(app
+                .source_text()
+                .starts_with("Source: FileList.cache · Loaded"));
+            app.refresh_changed_filelist();
+            settle_shared(&mut app, &ctx);
+            assert_eq!(app.shared_owner().unwrap().path, text);
+            assert!(app
+                .shell
+                .runtime
+                .entries
+                .iter()
+                .any(|entry| entry.path.ends_with("two")));
+            drop(app);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn tc_238_stale_cache_warns_before_resuming_or_updating_once() {
+        use super::super::issues::tests::{click, text_rect};
+        for enabled in [false, true] {
+            let scope = test_settings_scope("stale-cache");
+            let root = test_root("stale-cache");
+            fs::create_dir_all(&root).unwrap();
+            let cache = standalone_list(&root);
+            let settings = scope.saved_roots_path();
+            let run = |path: &Path, action| {
+                auto::run(path, settings.parent().unwrap(), action, &|| false)
+                    .unwrap()
+                    .info
+            };
+            if enabled {
+                run(
+                    &cache,
+                    Action::Enable {
+                        reviewed: run(&cache, Action::Review).reviewed,
+                    },
+                );
+            }
+            let original = fs::read(&cache).unwrap();
+            let text = root.join("FileList.txt");
+            fs::write(&text, "other\n").unwrap();
+            run(&text, Action::Inspect);
+            fs::remove_file(&text).unwrap();
+            let mut app = scope.app(root.clone(), 30, String::new());
+            let ctx = egui::Context::default();
+            settle_shared(&mut app, &ctx);
+            app.start_shared(Action::Inspect);
+            settle_shared(&mut app, &ctx);
+            let menu = |app: &mut FlistWalkerApp, events| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if let Some(action) = app.filelist_menu_contents(ui, true) {
+                            app.start_shared(action);
+                        }
+                    },
+                )
+                .shapes
+            };
+            let paused = menu(&mut app, vec![]);
+            assert!(text_rect(&paused, "Restore FileList.txt").is_some());
+            assert_eq!(fs::read(&cache).unwrap(), original);
+            let label = if enabled {
+                "Use cached FileList and resume"
+            } else {
+                "Use cached FileList"
+            };
+            let button = text_rect(&paused, label).unwrap().center();
+            menu(&mut app, click(button));
+            settle_shared(&mut app, &ctx);
+            if app.shell.features.filelist.shared.info.is_none() {
+                app.start_shared(Action::Inspect);
+                settle_shared(&mut app, &ctx);
+            }
+            let info = app.shell.features.filelist.shared.info.as_ref().unwrap();
+            assert_eq!(info.enabled, enabled);
+            assert!(!info.paused);
+            assert!(enabled || info.reviewed.is_some());
+            assert!(!text.exists());
+            drop(app);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     fn check_idle_refresh_and_stop(cache_only: bool) {
         use super::super::issues::tests::text_rect;
-        use crate::indexer::{plan_filelist_write, FileListWriteOptions};
         let scope = test_settings_scope("shared-worker-settings");
         let root = test_root("shared-worker");
         fs::create_dir(&root).unwrap();
         fs::write(root.join("one"), []).unwrap();
         let list = if cache_only {
-            plan_filelist_write(
-                &root,
-                &[root.join("one")],
-                FileListWriteOptions {
-                    allow_root_overwrite: false,
-                    propagate_to_ancestors: false,
-                },
-            )
-            .unwrap()
-            .write_standalone(&|| false)
-            .unwrap();
-            root.join("FileList.cache")
+            standalone_list(&root)
         } else {
             fs::write(root.join("FileList.txt"), "one\n").unwrap();
             root.join("FileList.txt")

@@ -10,6 +10,53 @@ use std::time::{Duration, Instant, SystemTime};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const VARIANT_RECHECK: Duration = Duration::from_secs(60);
+
+// Keep only the active path. Probe standard names every time, but avoid
+// enumerating a large, unchanged case-sensitive directory on every tick.
+// The periodic fallback covers coarse or unavailable directory timestamps.
+#[derive(Default)]
+struct VariantCheck {
+    last: Option<(PathBuf, Option<SystemTime>, Instant)>,
+}
+
+impl VariantCheck {
+    fn due(&self, path: &Path, modified: Option<SystemTime>, now: Instant) -> bool {
+        self.last.as_ref().is_none_or(|(previous, stamp, checked)| {
+            previous != path
+                || modified != *stamp
+                || now.duration_since(*checked) >= VARIANT_RECHECK
+        })
+    }
+
+    fn superseded(&mut self, path: &Path, cancel: impl Fn() -> bool) -> bool {
+        let Some(root) = path.parent() else {
+            return false;
+        };
+        let scan = match path.file_name().and_then(|name| name.to_str()) {
+            Some("FileList.txt") => return false,
+            Some("filelist.txt") => false,
+            _ => {
+                let modified = root.metadata().and_then(|m| m.modified()).ok();
+                let now = Instant::now();
+                let due = self.due(path, modified, now);
+                if due {
+                    self.last = Some((path.to_owned(), modified, now));
+                }
+                due
+            }
+        };
+        match crate::indexer::higher_priority_text(path, scan, cancel) {
+            Ok(false) => false,
+            result => {
+                // A positive or cancelled probe may be discarded on a tab
+                // switch. Only a finished negative scan can defer the next one.
+                self.last = None;
+                result.is_ok()
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) struct CheckIdentity {
@@ -22,7 +69,7 @@ pub(in crate::app) struct CheckIdentity {
 
 fn suspend_monitor(snapshot: &mut SnapshotFreshness) {
     snapshot.monitor_suspended = true;
-    if snapshot.change != FileListChange::Changed {
+    if !snapshot.change.latched() {
         snapshot.change = FileListChange::Unavailable;
     }
 }
@@ -56,6 +103,7 @@ impl CheckIdentity {
 struct CheckResponse {
     identity: CheckIdentity,
     observation: FileObservation,
+    superseded: bool,
     completed_at: Instant,
     observed_at: SystemTime,
 }
@@ -93,17 +141,23 @@ impl FreshnessMonitor {
         let handle = thread::Builder::new()
             .name("flistwalker-filelist-freshness".into())
             .spawn(move || {
+                let mut variants = VariantCheck::default();
                 while let Ok(identity) = requests.recv() {
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
+                    let started = Instant::now();
                     let observation = observe(&identity.path);
+                    let superseded = variants.superseded(&identity.path, || {
+                        shutdown.load(Ordering::Acquire) || started.elapsed() >= CHECK_TIMEOUT
+                    });
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
                     let response = CheckResponse {
                         identity,
                         observation,
+                        superseded,
                         completed_at: Instant::now(),
                         observed_at: SystemTime::now(),
                     };
@@ -189,7 +243,9 @@ impl FreshnessMonitor {
                             {
                                 // Keep the stale-results notice latched while observing
                                 // subsequent saves, including fixes to malformed settings.
-                                if snapshot.change != FileListChange::Changed {
+                                if response.superseded {
+                                    snapshot.change = FileListChange::SelectionChanged;
+                                } else if !snapshot.change.latched() {
                                     snapshot.change = FileListChange::compare(
                                         &snapshot.baseline,
                                         &response.observation,
@@ -246,7 +302,10 @@ impl FreshnessMonitor {
         let (Some(snapshot), Some(tab_id)) = (snapshot, tab_id) else {
             return result;
         };
-        if snapshot.root != root || snapshot.monitor_suspended {
+        if snapshot.root != root
+            || snapshot.monitor_suspended
+            || snapshot.change == FileListChange::SelectionChanged
+        {
             return result;
         }
         let IndexSource::FileList(path) = &snapshot.source else {
@@ -295,6 +354,20 @@ impl FreshnessMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freshness_variant_scan_is_deferred_only_for_the_same_unchanged_root() {
+        let path = Path::new("a/FileList.cache");
+        let stamp = Some(SystemTime::UNIX_EPOCH);
+        let now = Instant::now();
+        let checks = VariantCheck {
+            last: Some((path.to_owned(), stamp, now)),
+        };
+        assert!(!checks.due(path, stamp, now + CHECK_INTERVAL));
+        assert!(checks.due(path, stamp, now + VARIANT_RECHECK));
+        assert!(checks.due(path, None, now + CHECK_INTERVAL));
+        assert!(checks.due(Path::new("b/FileList.cache"), stamp, now + CHECK_INTERVAL));
+    }
 
     #[test]
     fn tc_239_freshness_other_root_delay_is_visible_until_probe_resumes() {
@@ -591,6 +664,7 @@ mod tests {
             .try_send(CheckResponse {
                 identity: stale,
                 observation: FileObservation::Missing,
+                superseded: false,
                 completed_at: now,
                 observed_at: SystemTime::now(),
             })
@@ -603,6 +677,7 @@ mod tests {
             .try_send(CheckResponse {
                 identity,
                 observation: FileObservation::Missing,
+                superseded: false,
                 completed_at: now,
                 observed_at: SystemTime::now(),
             })

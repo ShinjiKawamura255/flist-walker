@@ -29,7 +29,7 @@ Language docs:
 - Global and per-root ignore lists
 - Runtime config and session file support under `%LocalAppData%\flistwalker\` on Windows, or under `~/.flistwalker/` on Linux/macOS
 
-The GUI source label shows when its index snapshot was loaded (FileList) or indexed (Walker). Hover it for the source path, UTC acquisition time, and scope. With `filelist_auto_check_enabled=true` (default), only the loaded root FileList is checked about every five seconds while the tab and app are active. Changes or an unavailable check show a notice; its `Refresh Index` preserves the query, filters, sort, and selected path when it still exists. Child FileLists, new FileLists, and filesystem tree changes are outside this check. Disable it in Settings → Search; saved settings apply immediately.
+The GUI shows the age of the current snapshot in `Source`. Hover over it for the source path, UTC acquisition time and scope. By default, while the app and tab are active, FlistWalker checks the loaded list about every five seconds for changes and for a higher-priority list in the root. Choose `Refresh Index` in the notice to reload while keeping the query, filters, sort order and selection if the path still exists. These checks exclude child lists and changes elsewhere in the tree. Disable them in `Settings` → `Search` (`filelist_auto_check_enabled`).
 
 Open `Index...` and choose `Refresh Index` to retry the current tab, `Stop Indexing` to stop its indexing, or `Stop All Indexing` to stop every tab. The last committed results remain available. An explicit refresh resumes only that tab; new tabs also stay paused after a global stop. An unavailable server can still fail to load. If the OS cannot terminate old work and the process budget is exhausted, the application reports the failure instead of spawning unlimited replacements.
 
@@ -42,7 +42,7 @@ In the GUI, choose `File List...` → `Create File List` and select a format.
 - Choose `Include FileList.txt` to save both the text list and the cache. Parent lists need the text file to reference this list.
 - Choose `Cache only` to save just `FileList.cache` and the search bitmaps in `FileList.heatmap`. Keep `FileList.cache` as it holds the list itself. Search and updates still work without `FileList.heatmap`.
 
-When both files exist, the text list takes priority. FlistWalker can load the cache after verifying it against the text. The GUI shows `Source: FileList (FileList.cache)` when it uses the cache. If the text list is absent, the same `FileList.cache` works on its own for search and updates.
+The text list takes priority. `Source: FileList.txt (cached)` means FlistWalker loaded the text list through a verified cache. `Source: FileList.txt` means it read the text directly. When the text is absent and the cache serves as the list itself, the GUI shows `Source: FileList.cache`.
 
 **To remove the text list and keep only the cache**, choose `Cache only...` in the overwrite dialog. Check the path and select `Save cache and delete text`. FlistWalker deletes the text list only after saving the cache. Parent lists can no longer reference it. You cannot switch if the scan has warnings or the root contains multiple text lists.
 
@@ -61,6 +61,11 @@ In `Create File List`, select `Enable auto-update on creation` when choosing how
 Rebuilding preserves the auto-update settings. The checkbox starts checked if auto-update is on. When overwriting a text list, the label is `Enable auto-update`. Clear it and save to turn off auto-update for everyone using the saved list and keep the interval. Canceling leaves the list and its settings unchanged.
 
 Switching from `Cache only` to `Include FileList.txt` saves the same entries and settings in both files. FlistWalker keeps the cache in sync with the text list when you save auto-update settings, overwrite the list, or run a scheduled update, `Update Now` or `Full update...`. This includes scans that find no changes. If FlistWalker cannot safely sync an existing cache, it stops the save.
+
+If you edit the text by hand and later remove it, the cache may contain older entries or settings. A PC that detected the mismatch during a settings check warns you and pauses scheduled and manual updates when you open that cache by itself. PCs that never observed the mismatch cannot detect it later.
+
+- To keep using the text list, restore it and choose `Refresh Index`.
+- To use the cached copy, open `File List...` and choose `Use cached FileList and resume` if auto-update is on, or `Use cached FileList` if it is off. This keeps the shared setting and interval.
 
 **Review your ignore rules before sharing a list.** Creating or rebuilding a list in the GUI saves the active global and root [Ignore List](#ignore-list) rules and case sensitivity in the list. People with access to the list can read names and paths in the global rules. Updates use the saved rules even after a restart or on another PC. To change which rules apply to updates, change your settings and rebuild the list.
 

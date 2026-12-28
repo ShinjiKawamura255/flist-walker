@@ -65,7 +65,13 @@ impl Cache {
             } else {
                 None
             };
-            Some(StandaloneInspection { header, text, body })
+            let tag = cache.bytes[cache.bytes.len() - 32..].try_into().ok()?;
+            Some(StandaloneInspection {
+                header,
+                text,
+                body,
+                tag,
+            })
         })
     }
 

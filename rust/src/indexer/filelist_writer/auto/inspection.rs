@@ -1,6 +1,8 @@
 //! Read the shared settings. A verified snapshot may seed a local cache,
 //! but the writer rechecks the authoritative text before scanning.
 use super::*;
+pub(super) mod source;
+use source::Observation;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Info {
@@ -83,13 +85,16 @@ fn read_policy(
     len: usize,
     review: bool,
     cancel: &impl Fn() -> bool,
+    observation: &mut Observation,
 ) -> Result<Inspection> {
     use filelist_cache::PolicyHint;
     if is_cache_list(path) {
         // An inactive list only needs its header to offer Review. Never
         // enable or schedule from a header without verifying the body.
         let snapshot = filelist_cache::standalone_inspection(path, cancel, |header| {
-            review || Policy::parse(header).enabled
+            review
+                || matches!(observation, Observation::Cache { .. })
+                || Policy::parse(header).enabled
         })?;
         let policy = Policy::parse(&snapshot.header);
         let verified = policy.enabled
@@ -97,20 +102,34 @@ fn read_policy(
                 let digest = crate::update_security::encode_hex(&body);
                 policy.digest.as_ref() == Some(&digest)
             });
-        let reviewed = (!verified && snapshot.body.is_some()).then_some(snapshot.text);
+        let stale = observation.check_cache(snapshot.text);
+        let reviewed = ((!verified || stale) && snapshot.body.is_some()).then_some(snapshot.text);
         return Ok(Inspection {
             policy,
             verified,
             reviewed,
         });
     }
-    let cached_digest = match filelist_cache::policy_hint(path, len, cancel) {
-        Some(PolicyHint::VerifiedHeader(header)) if !review => {
+    if !review {
+        if let Some(policy) = observation.verified_inactive() {
             return Ok(Inspection {
-                policy: Policy::parse(&header),
-                verified: true,
+                policy,
+                verified: false,
                 reviewed: None,
             });
+        }
+    }
+    let cached_digest = match filelist_cache::policy_hint(path, len, cancel) {
+        Some(PolicyHint::VerifiedHeader(header)) if !review => {
+            let policy = Policy::parse(&header);
+            if observation.decided(&policy, true) {
+                return Ok(Inspection {
+                    policy,
+                    verified: true,
+                    reviewed: None,
+                });
+            }
+            None
         }
         Some(PolicyHint::ContentDigest(digest)) => Some(digest),
         _ => None,
@@ -122,7 +141,8 @@ fn read_policy(
     file.by_ref().take(4100).read_to_end(&mut data)?;
     ensure!(data.len() <= len, "FileList grew during verification");
     let p = Policy::parse(&data);
-    if len > LIMIT || (!review && !p.enabled && len > data.len()) {
+    let defer_review = !review && !p.enabled && len > data.len();
+    if len > LIMIT || (defer_review && observation.decided(&p, false)) {
         return Ok(Inspection {
             policy: p,
             verified: false,
@@ -140,6 +160,9 @@ fn read_policy(
         data.extend_from_slice(&buf[..n]);
     }
     let valid = p.matches(&data);
+    if !observation.decided(&p, valid) {
+        observation.compare(path, &data, cancel)?;
+    }
     if valid
         && data.len() == len
         && !cancel()
@@ -148,7 +171,7 @@ fn read_policy(
     {
         filelist_cache::publish(path, &data, cancel);
     }
-    let reviewed = (!valid).then(|| Sha256::digest(&data).into());
+    let reviewed = (!valid && !defer_review).then(|| Sha256::digest(&data).into());
     Ok(Inspection {
         policy: p,
         verified: valid,
@@ -163,9 +186,18 @@ pub(super) fn inspect(
     review: bool,
     cancel: &impl Fn() -> bool,
 ) -> Result<Info> {
-    if is_cache_list(path) {
-        check_cache_root_selection(path, cancel)?;
-    }
+    let check_selection = || -> Result<()> {
+        if is_cache_list(path) {
+            check_cache_root_selection(path, cancel)?;
+        } else {
+            let replaced =
+                crate::indexer::filelist_reader::higher_priority_text(path, true, cancel)
+                    .map_err(|_| anyhow::anyhow!("Canceled"))?;
+            ensure!(!replaced, "FileList selection changed");
+        }
+        Ok(())
+    };
+    check_selection()?;
     let fingerprint = || {
         let meta = regular(path)?.context("FileList was removed")?;
         file_metadata_fingerprint(path, &meta)
@@ -175,10 +207,25 @@ pub(super) fn inspect(
     let mut before = fingerprint()?;
     let mut retry = true;
     loop {
-        let result = inspect_version(root, path, receipt, review, cancel, &before);
+        let mut observation =
+            Observation::start(path, usize::try_from(before.len)?, receipt, cancel)?;
+        let result = inspect_version(
+            root,
+            path,
+            receipt,
+            review,
+            cancel,
+            &before,
+            &mut observation,
+        );
+        // A lower-ranked name can be displaced without changing its
+        // fingerprint. It must not clear a conflict found by another tab.
+        check_selection()?;
         let after = fingerprint()?;
         if after == before {
-            return result;
+            let mut info = result?;
+            observation.finish(&mut info, receipt)?;
+            return Ok(info);
         }
         ensure!(!cancel(), "Canceled");
         ensure!(
@@ -197,12 +244,19 @@ fn inspect_version(
     review: bool,
     cancel: &impl Fn() -> bool,
     meta: &FileMetadataFingerprint,
+    observation: &mut Observation,
 ) -> Result<Info> {
     let Inspection {
         policy: p,
         verified,
         reviewed,
-    } = read_policy(path, usize::try_from(meta.len)?, review, cancel)?;
+    } = read_policy(
+        path,
+        usize::try_from(meta.len)?,
+        review,
+        cancel,
+        observation,
+    )?;
     let check = if p.enabled {
         last_check(root, p.digest.as_deref().unwrap_or_default())
     } else {
@@ -266,6 +320,10 @@ fn inspect_version(
 }
 
 impl Info {
+    pub(crate) fn stale_cache(&self) -> bool {
+        self.problems.iter().any(|p| p.reason == source::STALE)
+    }
+
     pub(super) fn restore_warnings(&mut self, receipt: Option<&Path>) {
         // This private receipt never authorizes a scan or a deletion.
         if receipt.is_some_and(|path| local::restore(path, self).is_err()) {

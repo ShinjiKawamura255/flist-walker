@@ -315,9 +315,11 @@
 - 設定の問題は `Source` 横のアイコンで示す。未知キーは黄色い三角に !、記法エラーや本文の変更による停止は赤い丸に × とし、停止を優先する。ホバーで概要、クリックで正本パス、該当する行番号と原文、理由、修正方法を英語で示す。利用者のパス・原文はそのまま表示する。`Recheck` で再確認し、問題解消後はアイコンを消す。変更通知と停止が重なる場合は詳細内に `Refresh Index` を置く（TC-239）。
 ### Requirements
 - MUST: 成功したsnapshotがない初回index要求では、受付からsnapshot公開までSource欄に `Indexing...` を表示する。source確定前は `Detecting...`、workerのStarted応答後は選択されたFileList名またはWalkerを表示し、取得成功前のLoaded/Indexedや取得時刻は表示しない。未取得かつindex要求がない場合は `None · Not loaded` とする。
-- キャッシュからルートの一覧を復元した場合は `Source: FileList (FileList.cache)` に取得からの経過時間を添える。テキスト解析に戻った場合は実際の一覧名を表示する。変更確認とツールチップは正本のパスを使う（[TC-237](../../rust/src/app/tests/freshness_refresh.rs) の `tc_237_freshness_reports_the_cache_hit_and_then_text_fallback`）。
+- `Source` は正本のファイル名を示す。テキスト一覧をキャッシュから復元したときだけ `FileList.txt (cached)` のように末尾に `(cached)` を添える。テキストを直接読み込んだときはその一覧名だけ、キャッシュ単独なら `FileList.cache` を表示する。変更確認とツールチップは正本のパスを使う（[TC-237](../../rust/src/app/tests/freshness_refresh.rs) の `tc_237_freshness_reports_the_cache_hit_and_then_text_fallback`）。
 - MUST: 成功して公開したindex snapshotにsource、root、request generation、取得時刻を保持する。FileListは Loaded、Walkerは Indexed と相対経過時間を表示し、tooltipでpathとUTC取得時刻を示す。取得情報は独立した幅制約付きrowへ配置し、長い更新・失敗表示も折り返して表示する。更新中・失敗時は直前の取得情報を維持し、起動間の永続化は行わない。
-- MUST: 読込に選ばれたroot直下のFileListについて、取得時のfile ID・size・mtimeをworkerで記録し、foregroundのactive tabで約5秒間隔に比較する。child FileList、未選択の新規FileList、tree内の増減は監視対象としない。最新性の保証とは表現しない。
+- MUST: 読込に選ばれたroot直下のFileListについて、取得時のfile ID・size・mtimeをworkerで記録し、foregroundのactive tabで約5秒間隔に比較する。同じルートでより優先される一覧の出現も確認する。子一覧や配下の項目の増減は監視しない。
+- 優先度の高い一覧の出現を監視または書き込み時の再検証で検出したら、旧一覧の更新を止めて `Refresh Index` を案内する。書き込み時の検査は監視の有効・無効にかかわらず行う（TC-238）。
+- テキスト一覧との不一致を設定確認で検出したキャッシュだけが残った場合、その端末では警告し、定期・即時更新を止める。テキスト一覧を復元して `Refresh Index` するか、キャッシュを確認して `Use cached FileList and resume`（オン）または `Use cached FileList`（オフ）を選ぶ。後者の確認操作は一覧に保存した設定を変えない。オンのときは共有の自動更新をオフにもできる（TC-238）。
 - MUST: 変更・置換・削除は変更通知を一度表示して保持する。確認失敗は確認不能と表示する。通知はmodalを開かず、手動管理ではRefresh Indexからだけ更新する。通知からの更新ではquery・filters・sortを保持し、同じpathが残る場合は選択を復元する。
 - MUST: workerは1本、request/resultは各1件までとする。tab/root/index generation/path/確認request IDを照合し、旧応答は破棄する。確認が2秒を超えたsnapshotは確認不能として監視を停止し、遅れて届いた応答は採用しない。OS I/O自体の強制中断は保証せず、占有workerに追加要求を積まない。
 - MUST: `filelist_auto_check_enabled`は既定trueとし、SettingsのSearchで無効にできる。GUI での保存成功応答を受け取った時点で、ウィンドウが非表示でも有効・無効を反映する（[設定の保存](operations-release-config.md)、[TC-238](../../rust/src/app/tests/settings_dialog.rs) の `tc_238_hidden_window_applies_saved_check_setting_in_both_directions`）。

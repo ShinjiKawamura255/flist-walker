@@ -119,6 +119,221 @@ fn managed_standalone_fixture(tmp: &TempDir) -> Result<(PathBuf, PathBuf, PathBu
 }
 
 #[test]
+fn tc_238_inspection_rechecks_selection_before_returning_cache_settings() -> Result<()> {
+    let tmp = TempDir::new("inspection-text-appears");
+    let (source, pc, _) = managed_standalone_fixture(&tmp)?;
+    let root = tmp.path().canonicalize()?.join("other");
+    fs::create_dir(&root)?;
+    let cache = root.join("FileList.cache");
+    let text = root.join("FileList.txt");
+    fs::copy(&source, &cache)?;
+    filelist_cache::ROW_CHECKS.set(0);
+    let result = run(&cache, &pc, Action::Inspect, &|| {
+        if filelist_cache::ROW_CHECKS.get() > 0 && !text.exists() {
+            fs::write(&text, "other\n").unwrap();
+        }
+        false
+    });
+    assert!(text.exists());
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "FileList selection changed"
+    );
+    Ok(())
+}
+
+#[test]
+fn tc_238_superseded_text_cannot_clear_cache_conflicts() -> Result<()> {
+    let tmp = TempDir::new("higher-priority-list");
+    let (cache, pc, _) = managed_standalone_fixture(&tmp)?;
+    let upper = cache.with_file_name("FileList.txt");
+    let lower = cache.with_file_name("filelist.txt");
+    fs::write(
+        &lower,
+        filelist_cache::standalone_snapshot(&cache, &|| false)?.0,
+    )?;
+    let inspect = || run(&lower, &pc, Action::Inspect, &|| false);
+    assert!(inspect()?.info.enabled);
+    let same_file = upper.exists();
+    fs::write(&upper, "replacement\n")?;
+    run(&upper, &pc, Action::Inspect, &|| false)?;
+    if same_file {
+        assert!(!inspect()?.info.enabled);
+    } else {
+        assert_eq!(
+            inspect().unwrap_err().to_string(),
+            "FileList selection changed"
+        );
+        fs::remove_file(&lower)?;
+    }
+    fs::remove_file(&upper)?;
+    let info = run(&cache, &pc, Action::Inspect, &|| false)?.info;
+    assert!(info.stale_cache() && !info.due());
+    Ok(())
+}
+
+#[test]
+fn tc_238_disabled_pair_reuses_verified_text_until_either_side_changes() -> Result<()> {
+    let tmp = TempDir::new("off-pair-verify");
+    let base = tmp.path().canonicalize()?;
+    let root = base.join("shared");
+    fs::create_dir(&root)?;
+    let list = root.join("FileList.txt");
+    let cache = root.join("FileList.cache");
+    let paths: Vec<_> = (0..3000)
+        .map(|i| root.join(format!("item_{i:05}")))
+        .collect();
+    plan_filelist_write(&root, &paths, Default::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    let original = filelist_cache::standalone_snapshot(&cache, &|| false)?.0;
+    fs::write(&list, &original)?;
+    filelist_cache::with_test_dir(&base.join("local"), || -> Result<()> {
+        let pc = base.join("pc");
+        let inspect = || run(&list, &pc, Action::Inspect, &|| false).map(|o| o.info);
+        let info = inspect()?;
+        assert!(!info.enabled && !info.paused);
+        filelist_cache::SOURCE_READS.set(0);
+        assert_eq!(inspect()?, info);
+        assert_eq!(filelist_cache::SOURCE_READS.get(), 0);
+        // Replacing only the cache must also invalidate the text proof.
+        let other = TempDir::new("off-pair-other");
+        let (different, _, _) = standalone_fixture(&other)?;
+        let saved = fs::read(&cache)?;
+        fs::copy(different, &cache)?;
+        inspect()?;
+        fs::rename(&list, root.join("backup"))?;
+        assert!(run(&cache, &pc, Action::Inspect, &|| false)?
+            .info
+            .stale_cache());
+        fs::write(&cache, saved)?;
+        fs::rename(root.join("backup"), &list)?;
+        inspect()?;
+        let changed = String::from_utf8(original)?.replace("item_00001", "item_30001");
+        fs::write(&list, changed)?;
+        fs::File::options()
+            .write(true)
+            .open(&list)?
+            .set_modified(info.modified.unwrap())?;
+        inspect()?;
+        fs::remove_file(&list)?;
+        assert!(run(&cache, &pc, Action::Inspect, &|| false)?
+            .info
+            .stale_cache());
+        Ok(())
+    })
+}
+
+#[test]
+fn tc_238_cache_only_pauses_after_observing_a_different_text_list() -> Result<()> {
+    for edit in ["disabled", "interval", "body", "unverified"] {
+        let tmp = TempDir::new("cache-source-conflict");
+        let (cache, pc, peer) = managed_standalone_fixture(&tmp)?;
+        let root = cache.parent().unwrap();
+        let list = root.join("FileList.txt");
+        let original = filelist_cache::standalone_snapshot(&cache, &|| false)?.0;
+        let text = std::str::from_utf8(&original)?;
+        let prior = run(&cache, &pc, Action::Inspect, &|| false)?.info;
+        assert!(prior.due());
+        let changed = match edit {
+            "disabled" => text.replace("AutoUpdate=true", "AutoUpdate=false"),
+            "interval" => text.replace(
+                &format!("UpdateInterval={}h", prior.hours),
+                "UpdateInterval=777h",
+            ),
+            "body" => String::from_utf8(Policy::default().render(root, true, b"", b"other\n")?)?,
+            _ => text.replace("one\n", "hand-edited\n"),
+        };
+        assert_ne!(text, changed);
+        fs::write(&list, changed)?;
+        run(&list, &pc, Action::Inspect, &|| false)?;
+        fs::remove_file(&list)?;
+        let inspect = || run(&cache, &pc, Action::Inspect, &|| false).map(|o| o.info);
+        let paused = inspect()?;
+        assert!(paused.enabled && paused.paused && !paused.due(), "{edit}");
+        assert!(paused
+            .problems
+            .iter()
+            .any(|p| p.error && p.reason.contains("FileList.cache")));
+        assert_eq!(inspect()?, paused);
+        assert!(run(&cache, &peer, Action::Inspect, &|| false)?.info.due());
+        let stale = run_with(
+            &cache,
+            &pc,
+            Action::Update {
+                now: false,
+                expected: prior,
+            },
+            &|| false,
+            |_, _, _| panic!("a stale schedule must not run"),
+        )?;
+        assert!(stale.info.paused && !stale.refresh);
+        assert!(!root.join(CHECK).exists());
+        match edit {
+            "disabled" => {
+                run(&cache, &pc, Action::Disable { expected: paused }, &|| false)?;
+                assert!(!inspect()?.enabled && !inspect()?.paused);
+            }
+            "interval" => {
+                fs::write(&list, &original)?;
+                run(&list, &pc, Action::Inspect, &|| false)?;
+                fs::remove_file(&list)?;
+                assert!(inspect()?.due());
+            }
+            _ => {
+                let reviewed = paused.reviewed;
+                let before = fs::read(&cache)?;
+                assert!(
+                    run(&cache, &pc, Action::AcceptCache { reviewed: None }, &|| {
+                        false
+                    })
+                    .is_err()
+                );
+                run(&cache, &pc, Action::AcceptCache { reviewed }, &|| false)?;
+                assert_eq!(fs::read(&cache)?, before);
+                assert!(inspect()?.enabled && !inspect()?.paused);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_cache_only_disabled_conflict_requires_explicit_review_for_manual_updates() -> Result<()> {
+    let tmp = TempDir::new("cache-disabled-conflict");
+    let (cache, pc, _) = standalone_fixture(&tmp)?;
+    let text = cache.with_file_name("filelist.txt");
+    fs::write(&text, "changed\n")?;
+    run(&text, &pc, Action::Inspect, &|| false)?;
+    fs::remove_file(&text)?;
+    let review = run(&cache, &pc, Action::Review, &|| false)?.info;
+    assert!(review.stale_cache() && review.paused && !review.enabled);
+    let accepted = run(
+        &cache,
+        &pc,
+        Action::AcceptCache {
+            reviewed: review.reviewed,
+        },
+        &|| false,
+    )?
+    .info;
+    assert!(!accepted.enabled && !accepted.paused && accepted.reviewed.is_some());
+    fs::write(cache.with_file_name("new"), [])?;
+    let updated = run(
+        &cache,
+        &pc,
+        Action::Update {
+            now: true,
+            expected: accepted,
+        },
+        &|| false,
+    )?;
+    assert!(updated.refresh && !updated.info.enabled);
+    Ok(())
+}
+
+#[test]
 fn tc_238_cache_only_reuses_verified_inspection_but_rechecks_before_writing() -> Result<()> {
     let tmp = TempDir::new("cache-verify-once");
     let (source, pc, peer) = managed_standalone_fixture(&tmp)?;

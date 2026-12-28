@@ -1111,13 +1111,8 @@ fn check_cache_root_selection(path: &Path, cancel: &impl Fn() -> bool) -> std::i
     let root = path
         .parent()
         .ok_or_else(|| std::io::Error::other("Missing FileList root"))?;
-    for entry in fs::read_dir(root)? {
-        if cancel() {
-            return Err(std::io::Error::other(ReplacementCanceled));
-        }
-        if filelist_candidate(&entry?).is_some() {
-            return Err(std::io::Error::other("FileList selection changed"));
-        }
+    if super::filelist_reader::has_text_candidate(root, || check_canceled(cancel))? {
+        return Err(std::io::Error::other("FileList selection changed"));
     }
     Ok(())
 }
@@ -2162,7 +2157,7 @@ pub(super) fn write_filelist_target_atomically(
     )
 }
 
-fn write_filelist_target_guarded(
+pub(super) fn write_filelist_target_guarded(
     target: &FileListWriteTarget,
     bytes: &[u8],
     phase: FileListReplacementPhase,
@@ -2192,7 +2187,7 @@ fn write_filelist_target_guarded(
     )
 }
 
-fn check_canceled(cancel: &impl Fn() -> bool) -> std::io::Result<()> {
+pub(super) fn check_canceled(cancel: &impl Fn() -> bool) -> std::io::Result<()> {
     if cancel() {
         return Err(std::io::Error::other(ReplacementCanceled));
     }

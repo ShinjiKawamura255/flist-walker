@@ -818,6 +818,59 @@ pub(super) struct StandaloneInspection {
     // Directory value only until body is Some.
     pub(super) text: [u8; 32],
     pub(super) body: Option<[u8; 32]>,
+    tag: [u8; 32],
+}
+
+// A normalized mirror may differ byte-for-byte from the original text.
+// Keep recent successful comparisons for inspection only. They must never
+// authorize serving cached rows, skipping frame checks or writing a list.
+static COMPARISONS: std::sync::Mutex<std::collections::VecDeque<[u8; 32]>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+pub(super) struct PairCheck {
+    list: PathBuf,
+    size: usize,
+    generation: [u8; 32],
+    key: [u8; 32],
+    matched: bool,
+}
+
+pub(super) fn verified_pair(
+    list: &Path,
+    size: usize,
+    snapshot: &StandaloneInspection,
+) -> Option<PairCheck> {
+    let generation = version::observe(list, size)?;
+    let (slots, key) = shared::proof(list, generation, &snapshot.tag)?;
+    let remembered = COMPARISONS.lock().is_ok_and(|recent| recent.contains(&key));
+    Some(PairCheck {
+        list: list.to_owned(),
+        size,
+        generation,
+        key,
+        matched: remembered || slots.trusted(&key),
+    })
+}
+
+impl PairCheck {
+    pub(super) fn verified(&self) -> bool {
+        self.matched && version::observe(&self.list, self.size) == Some(self.generation)
+    }
+
+    pub(super) fn remember(&self) {
+        if version::observe(&self.list, self.size) != Some(self.generation) {
+            return;
+        }
+        if let Ok(mut recent) = COMPARISONS.lock() {
+            if recent.contains(&self.key) {
+                return;
+            }
+            if recent.len() == 16 {
+                recent.pop_front();
+            }
+            recent.push_back(self.key);
+        }
+    }
 }
 
 pub(super) fn standalone_inspection(
