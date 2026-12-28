@@ -1,0 +1,184 @@
+{
+  "version": "v0.42.0",
+  "source": "b4f025f206bddad13da764911eb10d3984285e82",
+  "operator": "Codex release operator",
+  "reassess": "The release maintainer must repeat the stable pin, runner, inputs, log, callsite and artifact review for every new run. Reclassify any changed message, unexplained count or impact. Stop for serious or unexplained risks.",
+  "runs": [
+    {
+      "run": 52328272354,
+      "attempt": 2,
+      "mode": "candidate",
+      "latest_checked": "2026-12-28T17:06:39.269475+00:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24 requires runner 2.327.1 or later (https://github.com/actions/download-artifact/releases/tag/v7.0.0)",
+      "hosted": [
+        {
+          "job_id": 161887723563,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 161840536087,
+          "level": "notice",
+          "message": "The original macOS preflight had the same capacity notice. Job 161862580415 failed to obtain a runner in attempt 1."
+        },
+        {
+          "job": 161878891443,
+          "level": "notice",
+          "message": "GitHub reported macOS arm64 capacity constraints."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 161887723563,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-28T16:57:33.4525004Z (node:2192) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        }
+      ],
+      "bundle": {
+        "id": 18069696930,
+        "name": "validated-release-bundle-v0.42.0-b4f025f206bddad13da764911eb10d3984285e82",
+        "digest": "sha256:9d56878f806dd364d3f6aa96fb5ed3522d748b51c16e62e89949831a6ffbcdb5",
+        "expires_at": "2027-01-11T16:59:05Z"
+      },
+      "producers": [
+        {
+          "id": 18070306172,
+          "name": "release-macos-arm64",
+          "digest": "sha256:3f39c34be922ec5c8f192c976e375b3ac7fa513e2f645e826e7d51d351a15161",
+          "expires_at": "2027-03-28T16:42:34Z"
+        },
+        {
+          "id": 18069750078,
+          "name": "release-macos-x86_64",
+          "digest": "sha256:29e6e820065c834b830203d48807af5bdd2959a5132bc4a899ed89d7db71672e",
+          "expires_at": "2027-03-28T15:40:18Z"
+        },
+        {
+          "id": 18068055620,
+          "name": "release-linux-x86_64",
+          "digest": "sha256:fdc6c745f61db2822d189b58a5a5cddd8c763b4c115e4d2680320c0a4973ff59",
+          "expires_at": "2027-03-28T15:40:18Z"
+        },
+        {
+          "id": 18064734624,
+          "name": "release-windows-x86_64",
+          "digest": "sha256:3e105a5b90130efe59058172df046cb45302dc9f505acf236c3e88ffa2eec869",
+          "expires_at": "2027-03-28T15:40:18Z"
+        }
+      ],
+      "classification": "Minor external Action deprecation. Admission applies only to the listed emissions in this run and attempt.",
+      "evidence": "The hosted Action extracted ZIPs with merge-multiple and skip-decompress false and digest-mismatch set to error. A local loopback replay of the complete unmodified Action with those inputs and exact ZIPs emitted DEP0005 once per extraction step. The local stack reached dist/index.js:126654, Extract at 67422 and 67427 and UnzipStream at 67720:17. The hosted callsite is inferred from this reproduction. The constructor uses new Buffer('') with a constant empty string. It accepts no external size and returns no uninitialized bytes. All extracted files matched. The skip-decompress control returned identical ZIPs without emissions. No adverse effect on security, integrity or functionality was found.",
+      "gates": "Ten jobs passed. Draft skipped. Both attempts reviewed, including the original context job aggregate for six steps without separate step files. All logs and annotations reviewed. No product, test, build, Clippy, audit or transport warning. Native tests and Clippy on three systems and fresh audit passed. All producer digests, 28 assets, 26 checksums, notices, six archives, PE metadata, eight embedded keys, Ed25519 signature and v0.41.0 updater compatibility verified.",
+      "reviewer": "An independent read-only reviewer confirmed the warning origin, impact and scope for this specific attempt."
+    },
+    {
+      "run": 52344158174,
+      "attempt": 1,
+      "mode": "tagged",
+      "latest_checked": "2026-12-28T18:31:33.881111+00:00",
+      "stable_release": "https://github.com/actions/download-artifact/releases/tag/v8.0.2",
+      "action_sha": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+      "stock_js_sha256": "7834b909df0fd656f5ac1c4c4ab4ee3b5e2673e4f4f763549d8abbca16bc5bbe",
+      "action_blob": "e5fe23803e0378f1f365aa0d6326cd288f5b660c",
+      "node_local": "v24.21.0",
+      "runtime": "Node 24 requires runner 2.327.1 or later (https://github.com/actions/download-artifact/releases/tag/v7.0.0)",
+      "hosted": [
+        {
+          "job_id": 161941398686,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        },
+        {
+          "job_id": 161942895871,
+          "runner": "2.338.2",
+          "image": "20261129.29.1"
+        }
+      ],
+      "annotations": [
+        {
+          "job": 161894980808,
+          "level": "notice",
+          "message": "GitHub reported macOS arm64 capacity constraints."
+        },
+        {
+          "job": 161923467307,
+          "level": "notice",
+          "message": "GitHub reported macOS arm64 capacity constraints."
+        }
+      ],
+      "warnings": [
+        {
+          "job_id": 161941398686,
+          "job": "Assemble Release Bundle",
+          "step": "Download packaged assets",
+          "emission": "2026-12-28T18:25:50.3534683Z (node:2376) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "release-*",
+          "extracted_files_matched": 30,
+          "raw_downloads_matched": 4,
+          "raw_control_warnings": 0
+        },
+        {
+          "job_id": 161942895871,
+          "job": "Create Draft Release",
+          "step": "Download validated candidate bundle",
+          "emission": "2026-12-28T18:28:03.3294832Z (node:1939) [DEP0005] DeprecationWarning: Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.",
+          "count": 1,
+          "input": "validated-release-bundle-v0.42.0-b4f025f206bddad13da764911eb10d3984285e82",
+          "extracted_files_matched": 28,
+          "raw_downloads_matched": 1,
+          "raw_control_warnings": 0
+        }
+      ],
+      "bundle": {
+        "id": 18077245496,
+        "name": "validated-release-bundle-v0.42.0-b4f025f206bddad13da764911eb10d3984285e82",
+        "digest": "sha256:d293fa843308a2c190370d7434ce5d2352600eea30cc2793d883a43feab753dd",
+        "expires_at": "2027-01-11T18:27:48Z"
+      },
+      "producers": [
+        {
+          "id": 18077375098,
+          "name": "release-macos-x86_64",
+          "digest": "sha256:65d1a54f9f327e919417a0418d4a358d6f32721b4293352f3ca5ec2738127e44",
+          "expires_at": "2027-03-28T17:08:40Z"
+        },
+        {
+          "id": 18075561683,
+          "name": "release-macos-arm64",
+          "digest": "sha256:6c1214c76104dd6a54b122af6e9111aace4b7ce0fe384d836796830315e1be17",
+          "expires_at": "2027-03-28T17:08:40Z"
+        },
+        {
+          "id": 18073902567,
+          "name": "release-linux-x86_64",
+          "digest": "sha256:4f816eb3db14df940d52740b11aa4bcdad3eab74595e345ee146ad02cb89c4de",
+          "expires_at": "2027-03-28T17:08:40Z"
+        },
+        {
+          "id": 18073048784,
+          "name": "release-windows-x86_64",
+          "digest": "sha256:159c0dc9ea9414edf82a473b11cb496e85389fc6fa4f203b90bb623ffebfba34",
+          "expires_at": "2027-03-28T17:08:40Z"
+        }
+      ],
+      "classification": "Minor external Action deprecation. Admission applies only to the listed emissions in this run and attempt.",
+      "evidence": "The hosted Action extracted ZIPs with merge-multiple and skip-decompress false and digest-mismatch set to error. A local loopback replay of the complete unmodified Action with those inputs and exact ZIPs emitted DEP0005 once per extraction step. The local stack reached dist/index.js:126654, Extract at 67422 and 67427 and UnzipStream at 67720:17. The hosted callsite is inferred from this reproduction. The constructor uses new Buffer('') with a constant empty string. It accepts no external size and returns no uninitialized bytes. All extracted files matched. The skip-decompress control returned identical ZIPs without emissions. No adverse effect on security, integrity or functionality was found.",
+      "gates": "All eleven jobs passed including draft creation. All logs and annotations reviewed. No product, test, build, Clippy, audit or transport warning. Native tests and Clippy on three systems and fresh audit passed. All producer digests, 28 assets, 26 checksums, notices, six archives, PE metadata, eight embedded keys, Ed25519 signature and v0.41.0 updater compatibility verified. The context, Linux preflight and audit step boundaries were verified in the complete aggregate logs with API timestamps.",
+      "reviewer": "An independent read-only reviewer confirmed the warning origin, impact and scope for this specific attempt."
+    }
+  ]
+}
