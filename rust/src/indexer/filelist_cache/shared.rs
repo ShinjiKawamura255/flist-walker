@@ -226,7 +226,7 @@ fn portable_headers(
 pub(in crate::indexer) struct StandalonePart {
     pub(in crate::indexer) name: &'static str,
     header: Vec<u8>,
-    data: std::sync::Arc<Generated>,
+    pub(in crate::indexer) data: std::sync::Arc<Generated>,
 }
 
 impl StandalonePart {
@@ -256,6 +256,10 @@ impl StandalonePart {
 
     pub(in crate::indexer) fn matches(&self, path: &Path) -> std::io::Result<bool> {
         let mut file = fs::File::open(path)?;
+        let size = self.header.len() + self.sections().map(Spool::len).sum::<usize>();
+        if file.metadata()?.len() != size as u64 {
+            return Ok(false);
+        }
         let mut header = vec![0; self.header.len()];
         file.read_exact(&mut header)?;
         if header != self.header {

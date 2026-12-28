@@ -15,6 +15,7 @@ mod version;
 use super::filelist_writer::FileSystemObjectIdentity;
 pub(super) use shared::{artifact_name, generated, standalone, standalone_parts, StandalonePart};
 pub(super) const CACHE_NAME: &str = shared::CACHE;
+pub(super) const HEATMAP_NAME: &str = shared::HEATMAP;
 
 use crate::path_bitmap::BLOCK;
 #[cfg(test)]
@@ -416,16 +417,19 @@ impl Generated {
     pub(super) fn publish(
         &self,
         list: &Path,
-        parent: &FileSystemObjectIdentity,
+        parent: Option<&FileSystemObjectIdentity>,
         cancel: &impl Fn() -> bool,
     ) -> Result<(), CacheSkip> {
+        if parent.is_none() && self.size < MIN {
+            return Err(CacheSkip::TooSmall);
+        }
         #[cfg(target_os = "linux")]
         version::wait_after_replace(list, cancel);
         let (_, before) = version::open(list, self.size).ok_or(CacheSkip::SourceUnavailable)?;
         let local = slot(list).filter(|(path, _)| prepare_store(path).is_some());
         publish_image(
             list,
-            Some(parent),
+            parent,
             before,
             local,
             &self.image,
