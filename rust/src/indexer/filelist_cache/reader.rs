@@ -276,6 +276,16 @@ impl Cache {
         mode: ReadMode<'_>,
         cancel: &impl Fn() -> bool,
     ) -> Option<(Hit, Vec<Frame>, usize)> {
+        self.parse_frames(size, mode, FramePolicy::Selected, cancel)
+    }
+
+    fn parse_frames(
+        &mut self,
+        size: usize,
+        mode: ReadMode<'_>,
+        policy: FramePolicy,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<(Hit, Vec<Frame>, usize)> {
         let q = match mode {
             ReadMode::Paths => None,
             ReadMode::Rows(q) => q,
@@ -412,8 +422,9 @@ impl Cache {
                     return None;
                 }
                 let digest = take(&mut src, 32)?;
-                if needed {
+                if needed || !matches!(policy, FramePolicy::Selected) {
                     blocks.push(Frame {
+                        verify_only: !needed || matches!(policy, FramePolicy::Checksums),
                         ascii_range,
                         japanese_range,
                         raw_start: raw - len,
@@ -724,7 +735,17 @@ impl Block {
     }
 }
 
+enum FramePolicy {
+    Selected,
+    // A standalone cache has no text fallback. Even frames outside
+    // a projected result must still match the verified directory.
+    VerifyAll,
+    // Policy inspection only needs to establish that all bytes still match.
+    Checksums,
+}
+
 struct Frame {
+    verify_only: bool,
     ascii_range: Range<usize>,
     japanese_range: Range<usize>,
     raw_start: usize,
@@ -735,15 +756,18 @@ struct Frame {
 }
 
 impl Frame {
-    fn decode(&self, portable: bool, mut data: &[u8]) -> Option<DecodedBlock> {
+    fn decode(&self, portable: bool, mut data: &[u8]) -> Result<Option<DecodedBlock>, ()> {
         if Sha256::digest(data)[..] != self.digest {
-            return None;
+            return Err(());
         }
-        let raw = unpack(&mut data)?;
+        if self.verify_only {
+            return Ok(None);
+        }
+        let raw = unpack(&mut data).ok_or(())?;
         if data.len() != self.block.packing.len(self.block.count) {
-            return None;
+            return Err(());
         }
-        self.block.decode(portable, &raw, data)
+        self.block.decode(portable, &raw, data).map(Some).ok_or(())
     }
 }
 
@@ -797,7 +821,9 @@ fn read_frames(
                     if cancel() {
                         return None;
                     }
-                    hit.append_block(frame.decode(hit.portable, data(frame))?, mode);
+                    if let Some(part) = frame.decode(hit.portable, data(frame)).ok()? {
+                        hit.append_block(part, mode);
+                    }
                 }
                 continue;
             }
@@ -807,7 +833,9 @@ fn read_frames(
                 if cancel() {
                     return None;
                 }
-                hit.append_block(part?, mode);
+                if let Some(part) = part.ok()? {
+                    hit.append_block(part, mode);
+                }
             }
         }
         frames = &frames[count..];

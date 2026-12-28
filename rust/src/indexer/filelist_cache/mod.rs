@@ -813,6 +813,23 @@ pub(super) fn standalone_header(
     header.ok_or_else(|| anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display()))
 }
 
+pub(super) struct StandaloneInspection {
+    pub(super) header: Vec<u8>,
+    // Directory value only until body is Some.
+    pub(super) text: [u8; 32],
+    pub(super) body: Option<[u8; 32]>,
+}
+
+pub(super) fn standalone_inspection(
+    list: &Path,
+    cancel: &impl Fn() -> bool,
+    verify: impl FnOnce(&[u8]) -> bool,
+) -> anyhow::Result<StandaloneInspection> {
+    let result = reader::Cache::standalone_inspection(list, cancel, verify);
+    anyhow::ensure!(!cancel(), "superseded");
+    result.ok_or_else(|| anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display()))
+}
+
 /// Recover the canonical list for maintenance without creating a text file.
 /// Keep the verified spelling (including separators) for the policy digest.
 pub(super) fn standalone_snapshot(
@@ -820,17 +837,18 @@ pub(super) fn standalone_snapshot(
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let mut text = Vec::new();
-    let hit = lookup_standalone(list, cancel, Some(&mut text))?;
+    let hit = lookup_standalone(list, None, cancel, Some(&mut text))?;
     Ok((text, hit.kinds))
 }
 
 fn lookup_standalone(
     list: &Path,
+    query: Option<&str>,
     cancel: &impl Fn() -> bool,
     text: Option<&mut Vec<u8>>,
 ) -> anyhow::Result<Hit> {
     anyhow::ensure!(!cancel(), "superseded");
-    let hit = reader::Cache::lookup_standalone(list, cancel, text);
+    let hit = reader::Cache::lookup_standalone(list, query, cancel, text);
     anyhow::ensure!(!cancel(), "superseded");
     hit.ok_or_else(|| anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display()))
 }
@@ -841,19 +859,21 @@ pub(super) fn lookup_for(
     mode: ReadMode<'_>,
     cancel: &impl Fn() -> bool,
 ) -> anyhow::Result<Option<Lookup>> {
+    let q = match mode {
+        ReadMode::Rows(q) => q,
+        ReadMode::Paths | ReadMode::Kinds => None,
+    };
     if super::is_cache_list(list) {
         anyhow::ensure!(
             list.parent() == Some(root),
             "invalid standalone FileList root"
         );
         // Binary data must never fall through to the text parser.
-        return Ok(Some(Lookup::Cached(lookup_standalone(list, cancel, None)?)));
+        return Ok(Some(Lookup::Cached(lookup_standalone(
+            list, q, cancel, None,
+        )?)));
     }
     // Shared caches still require the full row-by-row proof on first contact.
-    let q = match mode {
-        ReadMode::Rows(q) => q,
-        ReadMode::Paths | ReadMode::Kinds => None,
-    };
     let result = (|| {
         if list.parent() != Some(root) || cancel() {
             return None;

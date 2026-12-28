@@ -352,16 +352,63 @@ pub(in crate::indexer) fn standalone_parts_with_reuse(
     ])
 }
 
+// Keep small verification records separate from the eight large .bin slots.
+// A second deterministic location avoids evicting a frequently read peer on
+// the first collision. Neither placement nor an existing record grants trust.
+pub(super) struct ProofSlots([PathBuf; 2]);
+
+impl ProofSlots {
+    fn new(path: &Path, key: &[u8; 32]) -> Self {
+        let second = if key[1] == key[0] { !key[0] } else { key[1] };
+        Self([key[0], second].map(|i| path.with_file_name(format!("{i:02x}.verified"))))
+    }
+
+    fn read<const N: usize>(&self, valid: impl Fn(&[u8; N]) -> bool) -> Option<[u8; N]> {
+        if !private(self.0[0].parent()?) {
+            return None;
+        }
+        self.0.iter().find_map(|path| {
+            let mut file = regular(path)?;
+            let mut bytes = [0; N];
+            if file.metadata().ok()?.len() != N as u64 {
+                return None;
+            }
+            file.read_exact(&mut bytes).ok()?;
+            valid(&bytes).then_some(bytes)
+        })
+    }
+
+    pub(super) fn trusted(&self, key: &[u8; 32]) -> bool {
+        self.read::<32>(|bytes| bytes == key).is_some()
+    }
+
+    pub(super) fn destination(&self) -> &Path {
+        let [first, second] = &self.0;
+        if first
+            .symlink_metadata()
+            .is_ok_and(|m| matches!(m.len(), 32 | 64))
+        {
+            second
+        } else {
+            first
+        }
+    }
+}
+
 // A peer has a different path, device ID and possibly a different change
 // indicator. Bind *its* observation to the verified portable directory hash.
-pub(super) fn proof(list: &Path, generation: [u8; 32], tag: &[u8]) -> Option<(PathBuf, [u8; 32])> {
+pub(super) fn proof(
+    list: &Path,
+    generation: [u8; 32],
+    tag: &[u8],
+) -> Option<(ProofSlots, [u8; 32])> {
     let (path, key) = slot(list)?;
     let mut hash = Sha256::new();
     hash.update(b"FWPAIR01");
     hash.update(key);
     hash.update(generation);
     hash.update(tag);
-    Some((path.with_extension("verified"), hash.finalize().into()))
+    Some((ProofSlots::new(&path, &key), hash.finalize().into()))
 }
 
 // The checked directory covers the settings and the digest of every frame.
@@ -369,11 +416,27 @@ pub(super) fn proof(list: &Path, generation: [u8; 32], tag: &[u8]) -> Option<(Pa
 // Keep this proof separate from the one that can skip reading a text file.
 pub(super) enum StandaloneProof {
     Memory([u8; 32]),
-    Disk(PathBuf, [u8; 32]),
+    Disk(ProofSlots, [u8; 32]),
+}
+
+#[derive(Clone, Copy)]
+struct VerifiedBody {
+    key: [u8; 32],
+    digest: [u8; 32],
 }
 
 thread_local! {
-    static LAST_SMALL: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+    static LAST_SMALL: std::cell::Cell<Option<VerifiedBody>> = const { std::cell::Cell::new(None) };
+}
+
+// Bind the independently calculated body digest to this path and directory.
+// Damage to either half of the local record forces another full validation.
+fn body_tag(key: &[u8; 32], digest: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(key)
+        .chain_update(digest)
+        .finalize()
+        .into()
 }
 
 impl StandaloneProof {
@@ -387,42 +450,42 @@ impl StandaloneProof {
         }
         let (path, key) = slot(list)?;
         let mut hash = Sha256::new();
-        hash.update(b"FWPAIR01-standalone-v1");
+        hash.update(b"FWPAIR01-standalone-v2");
         hash.update(key);
         hash.update(tag);
         Some(Self::Disk(
-            path.with_extension("verified"),
+            ProofSlots::new(&path, &key),
             hash.finalize().into(),
         ))
     }
 
-    pub(super) fn verified(&self) -> bool {
+    pub(super) fn verified_body(&self) -> Option<[u8; 32]> {
         match self {
-            Self::Memory(key) => LAST_SMALL.get() == Some(*key),
-            Self::Disk(path, key) => trusted(path, key),
+            Self::Memory(key) => LAST_SMALL
+                .get()
+                .filter(|record| record.key == *key)
+                .map(|record| record.digest),
+            Self::Disk(slots, key) => {
+                let bytes = slots.read::<64>(|bytes| bytes[..32] == body_tag(key, &bytes[32..]))?;
+                bytes[32..].try_into().ok()
+            }
         }
     }
 
-    pub(super) fn remember(self, cancel: &impl Fn() -> bool) {
+    pub(super) fn remember(self, digest: [u8; 32], cancel: &impl Fn() -> bool) {
         match self {
-            Self::Memory(key) => LAST_SMALL.set(Some(key)),
-            Self::Disk(path, key) => {
-                if prepare_store(&path).is_some() && !cancel() {
-                    let _ = crate::fs_atomic::write_disposable_bytes_atomic(&path, &key);
+            Self::Memory(key) => LAST_SMALL.set(Some(VerifiedBody { key, digest })),
+            Self::Disk(slots, key) => {
+                let path = slots.destination();
+                if prepare_store(path).is_some() && !cancel() {
+                    let mut record = [0u8; 64];
+                    record[..32].copy_from_slice(&body_tag(&key, &digest));
+                    record[32..].copy_from_slice(&digest);
+                    let _ = crate::fs_atomic::write_disposable_bytes_atomic(path, &record);
                 }
             }
         }
     }
-}
-
-pub(super) fn trusted(path: &Path, expected: &[u8; 32]) -> bool {
-    private(path.parent().unwrap())
-        && regular(path).is_some_and(|mut file| {
-            let mut bytes = [0; 32];
-            file.metadata().is_ok_and(|m| m.len() == 32)
-                && file.read_exact(&mut bytes).is_ok()
-                && bytes == *expected
-        })
 }
 
 pub(super) fn local_spelling(line: &str) -> std::borrow::Cow<'_, str> {

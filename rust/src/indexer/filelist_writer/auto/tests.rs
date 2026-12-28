@@ -119,6 +119,34 @@ fn managed_standalone_fixture(tmp: &TempDir) -> Result<(PathBuf, PathBuf, PathBu
 }
 
 #[test]
+fn tc_238_cache_only_reuses_verified_inspection_but_rechecks_before_writing() -> Result<()> {
+    let tmp = TempDir::new("cache-verify-once");
+    let (source, pc, peer) = managed_standalone_fixture(&tmp)?;
+    let root = tmp.path().canonicalize()?.join("other");
+    fs::create_dir(&root)?;
+    let cache = root.join("FileList.cache");
+    fs::copy(&source, &cache)?;
+    filelist_cache::with_test_dir(&peer, || -> Result<()> {
+        filelist_cache::ROW_CHECKS.set(0);
+        let inspect = || run(&cache, &pc, Action::Inspect, &|| false).map(|o| o.info);
+        let expected = inspect()?;
+        assert!(expected.enabled && !expected.paused);
+        assert_eq!(filelist_cache::ROW_CHECKS.get(), 1);
+        assert_eq!(inspect()?, expected);
+        assert_eq!(filelist_cache::ROW_CHECKS.get(), 1);
+        let result = run(
+            &cache,
+            &pc,
+            Action::SetInterval { hours: 7, expected },
+            &|| false,
+        )?;
+        assert_eq!(result.info.hours, 7);
+        assert!(filelist_cache::ROW_CHECKS.get() >= 2);
+        Ok(())
+    })
+}
+
+#[test]
 fn tc_238_text_sync_settings_keep_standalone_ready_for_fallback() -> Result<()> {
     let tmp = TempDir::new("text-sync-settings");
     let (cache, pc, peer) = standalone_fixture(&tmp)?;
