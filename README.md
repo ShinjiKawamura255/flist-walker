@@ -58,7 +58,9 @@ In `Create File List`, select `Enable auto-update on creation` when choosing how
 
 Rebuilding preserves the settings. The checkbox starts checked if auto-update is on. When overwriting a text list, the label is `Enable auto-update`. Clear it and save to turn off auto-update for everyone using the saved list and keep the interval. Canceling leaves the list and its settings unchanged.
 
-Switching from `Cache only` to `Include FileList.txt` also carries over the settings. The original `FileList.cache` stays intact. If you delete the text list, FlistWalker uses the original cache-only list and its settings again.
+Switching from `Cache only` to `Include FileList.txt` copies the settings to the new text list and keeps the original `FileList.cache`.
+
+When both lists exist, the text list takes priority. FlistWalker copies its entries and settings to `FileList.cache` when you save auto-update settings or overwrite the text list with `Create File List`. Scheduled updates, `Update Now` and `Full update...` also sync the lists, even when the scan finds no changes. FlistWalker stops the save if it cannot sync the lists safely. If you remove the text list, FlistWalker uses the entries and settings currently stored in `FileList.cache`.
 
 Use `Update Now` for a single scan, even with auto-update off. It replaces the list with the folder inventory, so avoid using it on curated lists. Like scheduled updates, it keeps old rows under unreadable paths.
 

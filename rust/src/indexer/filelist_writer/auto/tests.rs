@@ -119,6 +119,313 @@ fn managed_standalone_fixture(tmp: &TempDir) -> Result<(PathBuf, PathBuf, PathBu
 }
 
 #[test]
+fn tc_238_text_sync_settings_keep_standalone_ready_for_fallback() -> Result<()> {
+    let tmp = TempDir::new("text-sync-settings");
+    let (cache, pc, peer) = standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    let list = root.join("filelist.txt");
+    let maps = root.join("FileList.heatmap");
+    let old_maps = fs::read(&maps)?;
+    fs::rename(root.join("one"), root.join("two"))?;
+    fs::write(&list, "two\n")?;
+    let reviewed = run(&list, &pc, Action::Review, &|| false)?.info.reviewed;
+    let check = || -> Result<()> {
+        let (snapshot, _) = filelist_cache::standalone_snapshot(&cache, &|| false)?;
+        assert_eq!(snapshot, fs::read(&list)?);
+        Ok(())
+    };
+    let enabled = run(&list, &pc, Action::Enable { reviewed }, &|| false)?;
+    check()?;
+    assert_ne!(fs::read(&maps)?, old_maps);
+    let changed = run(
+        &list,
+        &pc,
+        Action::SetInterval {
+            hours: 7,
+            expected: enabled.info,
+        },
+        &|| false,
+    )?;
+    check()?;
+    run(
+        &list,
+        &pc,
+        Action::Disable {
+            expected: changed.info,
+        },
+        &|| false,
+    )?;
+    check()?;
+    fs::remove_file(&list)?;
+    let info = run(&cache, &peer, Action::Inspect, &|| false)?.info;
+    assert!(!info.enabled && info.hours == 7);
+    assert_eq!(
+        crate::indexer::build_index(root, true, true, true)?,
+        [root.join("two")]
+    );
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_due_scan_repairs_stale_cache_even_with_unchanged_rows() -> Result<()> {
+    for changed in [false, true] {
+        let tmp = TempDir::new("text-sync-scan");
+        let (cache, pc, peer) = standalone_fixture(&tmp)?;
+        let root = cache.parent().unwrap();
+        let list = root.join("FileList.txt");
+        let maps = root.join("FileList.heatmap");
+        fs::rename(root.join("one"), root.join("two"))?;
+        fs::remove_file(&maps)?;
+        let body = if changed { b"one\n" } else { b"two\n" };
+        let policy = Policy::parse(b"#@FlistWalker UpdateInterval=7h\n");
+        fs::write(&list, policy.render(root, true, body, body)?)?;
+        expire(&list);
+        let before = list.metadata()?.modified()?;
+        let updated = update_list(&list, &pc, false)?;
+        assert!(updated.info.enabled && !updated.info.due());
+        if !changed {
+            assert_eq!(list.metadata()?.modified()?, before);
+            assert!(updated.info.checked.is_some());
+        }
+        let (snapshot, _) = filelist_cache::standalone_snapshot(&cache, &|| false)?;
+        assert_eq!(snapshot, fs::read(&list)?);
+        assert!(filelist_cache::generated(&maps));
+        fs::remove_file(&list)?;
+        let info = run(&cache, &peer, Action::Inspect, &|| false)?.info;
+        assert!(info.enabled && !info.paused && info.hours == 7);
+        assert_eq!(
+            crate::indexer::build_index(root, true, true, true)?,
+            [root.join("two")]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_repairs_shorter_cache_once_without_touching_text() -> Result<()> {
+    let tmp = TempDir::new("text-sync-short");
+    let (cache, pc, _) = standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    let list = root.join("FileList.txt");
+    let body = b"one\n";
+    let policy = Policy::parse(format!("#@FlistWalker Future={}\n", "x".repeat(256)).as_bytes());
+    fs::write(&list, policy.render(root, true, body, body)?)?;
+    expire(&list);
+    let before = list.metadata()?.modified()?;
+    update_list(&list, &pc, false)?;
+    assert_eq!(
+        filelist_cache::standalone_snapshot(&cache, &|| false)?.0,
+        fs::read(&list)?
+    );
+    let saved = file_metadata_fingerprint(&cache, &cache.metadata()?)?;
+    update_list(&list, &pc, true)?;
+    assert_eq!(
+        saved,
+        file_metadata_fingerprint(&cache, &cache.metadata()?)?
+    );
+    assert_eq!(list.metadata()?.modified()?, before);
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_keeps_text_format_and_a_readable_fallback() -> Result<()> {
+    let tmp = TempDir::new("text-sync-manual");
+    let (cache, pc, _) = standalone_fixture(&tmp)?;
+    let list = cache.with_file_name("FileList.txt");
+    let body = "# notes\r\n\"one\"\r\n";
+    fs::write(&list, body)?;
+    let reviewed = run(&list, &pc, Action::Review, &|| false)?.info.reviewed;
+    run(&list, &pc, Action::Enable { reviewed }, &|| false)?;
+    assert!(fs::read_to_string(&list)?.ends_with(body));
+    let (snapshot, _) = filelist_cache::standalone_snapshot(&cache, &|| false)?;
+    let policy = Policy::parse(&snapshot);
+    assert!(policy.matches(&snapshot));
+    assert_eq!(&snapshot[policy.offset..], b"one\n");
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_cancel_before_text_commit_restores_pair() -> Result<()> {
+    let tmp = TempDir::new("text-sync-cancel");
+    let (cache, pc, _) = standalone_fixture(&tmp)?;
+    let list = cache.with_file_name("FileList.txt");
+    let maps = cache.with_file_name("FileList.heatmap");
+    fs::write(&list, "two\n")?;
+    let before = fs::read(&cache)?;
+    let prior_maps = fs::read(&maps)?;
+    let reviewed = run(&list, &pc, Action::Review, &|| false)?.info.reviewed;
+    let canceled = std::cell::Cell::new(false);
+    let result = run(&list, &pc, Action::Enable { reviewed }, &|| {
+        if fs::read(&cache).is_ok_and(|data| data != before) {
+            canceled.set(true);
+        }
+        canceled.get()
+    });
+    assert!(result.is_err() && canceled.get());
+    assert_eq!(fs::read(&list)?, b"two\n");
+    assert_eq!(fs::read(&cache)?, before);
+    assert_eq!(fs::read(&maps)?, prior_maps);
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_canceled_before_check_marker_restores_pair() -> Result<()> {
+    let tmp = TempDir::new("text-sync-cancel-check");
+    let (cache, pc, _) = standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    let list = root.join("FileList.txt");
+    let maps = root.join("FileList.heatmap");
+    fs::rename(root.join("one"), root.join("two"))?;
+    fs::write(&list, Policy::parse(b"").render(root, true, b"", b"two\n")?)?;
+    expire(&list);
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    let before = fs::read(&cache)?;
+    let prior_maps = fs::read(&maps)?;
+    let stopped = std::cell::Cell::new(false);
+    let result = run(
+        &list,
+        &pc,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| {
+            if fs::read(&cache).is_ok_and(|data| data != before) {
+                stopped.set(true);
+            }
+            stopped.get()
+        },
+    );
+    assert!(stopped.get() && result.is_err());
+    assert!(!root.join(CHECK).exists());
+    assert_eq!(fs::read(&cache)?, before);
+    assert_eq!(fs::read(&maps)?, prior_maps);
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_empty_manual_header_remains_readable() -> Result<()> {
+    for text in [
+        "#@FlistWalker AutoUpdate=false",
+        "  #@FlistWalker AutoUpdate=false\n  #@FlistWalker Future=abc\n",
+    ] {
+        let tmp = TempDir::new("text-sync-empty");
+        let (cache, pc, _) = standalone_fixture(&tmp)?;
+        let list = cache.with_file_name("FileList.txt");
+        fs::remove_file(cache.with_file_name("one"))?;
+        fs::write(&list, text)?;
+        let expected = run(&list, &pc, Action::Review, &|| false)?.info;
+        run(
+            &list,
+            &pc,
+            Action::Update {
+                now: true,
+                expected,
+            },
+            &|| false,
+        )?;
+        assert_eq!(fs::read_to_string(&list)?, text);
+        fs::remove_file(list)?;
+        let (bytes, _) = filelist_cache::standalone_snapshot(&cache, &|| false)?;
+        let policy = Policy::parse(&bytes);
+        assert!(!policy.enabled && !policy.invalid && policy.offset == bytes.len());
+        assert_eq!(policy.problems.len(), usize::from(text.contains("Future")));
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_recreation_applies_checkbox_to_existing_pair() -> Result<()> {
+    let tmp = TempDir::new("text-sync-recreate");
+    let (cache, _, _) = standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(&list, "one\n")?;
+    for (enabled, name) in [(true, "two"), (false, "three")] {
+        // GUI preflight defers header generation until the checkbox is confirmed.
+        let entry = root.join(name);
+        let plan = plan_walked_rows(
+            root,
+            [(entry.as_path(), 1)],
+            FileListWriteOptions {
+                allow_root_overwrite: true,
+                propagate_to_ancestors: false,
+            },
+            Some(&WalkedRoot::capture(root)?),
+            &|_| true,
+            &|| false,
+        )
+        .unwrap();
+        let plan = creation_plan_cancellable(plan, Some(enabled), &|| false)?;
+        assert_eq!(
+            execute_filelist_write_plan(&plan, &|| false).status,
+            FileListWriteStatus::Completed
+        );
+        let (snapshot, _) = filelist_cache::standalone_snapshot(&cache, &|| false)?;
+        assert_eq!(snapshot, fs::read(&list)?);
+        let policy = Policy::parse(&snapshot);
+        assert_eq!(policy.enabled, enabled);
+        assert_eq!(&snapshot[policy.offset..], format!("{name}\n").as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_refuses_unrelated_heatmap_before_enabling() -> Result<()> {
+    let tmp = TempDir::new("text-sync-unrelated");
+    let (cache, pc, _) = standalone_fixture(&tmp)?;
+    let list = cache.with_file_name("FileList.txt");
+    let maps = cache.with_file_name("FileList.heatmap");
+    fs::write(&list, "one\n")?;
+    fs::write(&maps, "unrelated")?;
+    let before = fs::read(&cache)?;
+    let reviewed = run(&list, &pc, Action::Review, &|| false)?.info.reviewed;
+    assert!(run(&list, &pc, Action::Enable { reviewed }, &|| false).is_err());
+    assert_eq!(fs::read(&list)?, b"one\n");
+    assert_eq!(fs::read(&maps)?, b"unrelated");
+    assert_eq!(fs::read(&cache)?, before);
+    Ok(())
+}
+
+#[test]
+fn tc_238_text_sync_rechecks_cache_replaced_during_scan() -> Result<()> {
+    let other = TempDir::new("text-sync-other");
+    let (replacement, _, _) = managed_standalone_fixture(&other)?;
+    let incoming = fs::read(&replacement)?;
+    let tmp = TempDir::new("text-sync-conflict");
+    let (cache, pc, _) = standalone_fixture(&tmp)?;
+    let root = cache.parent().unwrap();
+    let list = root.join("FileList.txt");
+    let maps = root.join("FileList.heatmap");
+    let before = Policy::parse(b"").render(root, true, b"", b"one\n")?;
+    fs::write(&list, &before)?;
+    expire(&list);
+    fs::write(root.join("two"), [])?;
+    let prior_maps = fs::read(&maps)?;
+    let expected = run(&list, &pc, Action::Inspect, &|| false)?.info;
+    let result = run_with(
+        &list,
+        &pc,
+        Action::Update {
+            now: false,
+            expected,
+        },
+        &|| false,
+        |dir, body, stop| {
+            let changes = refresh::scan(dir, body, stop)?;
+            fs::rename(&replacement, &cache)?;
+            Ok(changes)
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read(&cache)?, incoming);
+    assert_eq!(fs::read(&maps)?, prior_maps);
+    assert_eq!(fs::read(&list)?, before);
+    assert!(!root.join(CHECK).exists());
+    Ok(())
+}
+
+#[test]
 fn tc_238_cache_only_shares_schedule_and_refreshes_search_without_text() -> Result<()> {
     let tmp = TempDir::new("standalone-schedule");
     let (cache, pc, peer) = standalone_fixture(&tmp)?;
@@ -1859,8 +2166,7 @@ fn tc_165_rollback_preserves_edits_made_while_preparing_restore() -> Result<()> 
         &mut fp,
     )?;
     rollback_committed_targets(
-        &plan.targets,
-        &[(0, fp)],
+        &[(target, fp)],
         &mut report,
         &mut |target, bytes, phase, fp| {
             fs::write(&file, "foreign edit\n")?;

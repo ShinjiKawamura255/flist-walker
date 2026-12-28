@@ -181,6 +181,8 @@ pub struct FileListWritePlan {
     targets: Vec<FileListWriteTarget>,
     // Snapshot the alternative output before requesting overwrite consent.
     prior_cache: Option<FileMetadataFingerprint>,
+    // Only a pre-existing standalone list beside an existing text source.
+    mirror: Option<Box<TextMirror>>,
     // Root paths emitted by Create File List, excluding headers and ancestor edits.
     pub(crate) created_entries: usize,
 }
@@ -277,6 +279,96 @@ fn prepare_cache_part(path: PathBuf, cancel: &impl Fn() -> bool) -> Result<FileL
     Ok(target)
 }
 
+// Capture both sidecars before scanning or asking about an overwrite. A
+// disposable accelerator must never become a standalone list by accident.
+#[derive(Debug, Clone)]
+struct TextMirror {
+    cache: FileListWriteTarget,
+    heatmap: FileListWriteTarget,
+}
+
+impl TextMirror {
+    fn capture(
+        source: &FileListWriteTarget,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<Box<Self>>> {
+        use super::filelist_cache::{standalone, CACHE_NAME, HEATMAP_NAME};
+        if source.prior.bytes.is_none() || super::is_cache_list(&source.path) {
+            return Ok(None);
+        }
+        let path = source.path.with_file_name(CACHE_NAME);
+        if !standalone(&path) {
+            return Ok(None);
+        }
+        let cache = prepare_cache_part(path, &cancel)?;
+        let heatmap = prepare_cache_part(source.path.with_file_name(HEATMAP_NAME), &cancel)?;
+        anyhow::ensure!(
+            cache.parent_identity == source.parent_identity
+                && heatmap.parent_identity == source.parent_identity
+                && cache.prior.bytes.is_some()
+                && standalone(&cache.path),
+            "FileList.cache changed while planning"
+        );
+        Ok(Some(Box::new(Self { cache, heatmap })))
+    }
+
+    fn stage(
+        &mut self,
+        source: &FileListWriteTarget,
+        text: &[u8],
+        kinds: &[u8],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let text = if source.generated.is_none() {
+            auto::mirror_text(
+                source.path.parent().context("Missing FileList root")?,
+                text,
+                cancel,
+            )?
+        } else {
+            Cow::Borrowed(text)
+        };
+        let parts = super::filelist_cache::standalone_parts(
+            &self.cache.path,
+            source.generated.as_ref(),
+            &text,
+            kinds,
+            &cancel,
+        )
+        .context("Cannot synchronize FileList.cache. Check the text list and cache limits.")?;
+        for (target, part) in [&mut self.heatmap, &mut self.cache].into_iter().zip(parts) {
+            target.requested_root.clone_from(&source.requested_root);
+            target.cache_part = Some(part);
+        }
+        Ok(())
+    }
+
+    fn targets(&self) -> [&FileListWriteTarget; 2] {
+        [&self.heatmap, &self.cache]
+    }
+
+    fn current(&self) -> std::io::Result<bool> {
+        for target in self.targets() {
+            revalidate_filelist_target(target)?;
+            let Some(part) = &target.cache_part else {
+                return Err(std::io::Error::other("Missing prepared cache data"));
+            };
+            if target.prior.bytes.is_none() || !part.matches(&target.path)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn publish_local(&self, list: &Path, cancel: &impl Fn() -> bool) {
+        // Reuse the encoded frames. Publication verifies the exact text digest,
+        // so a normalized mirror cannot be used to accelerate different bytes.
+        if let Some(part) = &self.cache.cache_part {
+            let _ = part.data.publish(list, None, cancel);
+        }
+    }
+}
+
 // The cache is the authoritative artifact. Commit the heatmap first and
 // retain the original binary snapshots for comparison and rollback.
 fn standalone_pair_plan(
@@ -308,6 +400,7 @@ fn standalone_pair_plan(
         root,
         root_target: cache.path.clone(),
         prior_cache: None,
+        mirror: None,
         targets: vec![heatmap, cache],
         created_entries,
     })
@@ -329,6 +422,18 @@ fn standalone_update_plan(
 }
 
 impl FileListWritePlan {
+    fn mirror_source(&self) -> Option<&FileListWriteTarget> {
+        self.targets.last().filter(|_| self.mirror.is_some())
+    }
+
+    fn stage_mirror(&mut self, cancel: &dyn Fn() -> bool) -> Result<()> {
+        if let Some(mirror) = &mut self.mirror {
+            let source = self.targets.last().context("Missing text source")?;
+            mirror.stage(source, &source.content, &source.kinds, cancel)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn existing_output(&self) -> Option<PathBuf> {
         self.existing_root_target().map(Path::to_owned).or_else(|| {
             self.targets.iter().find_map(|target| {
@@ -1336,6 +1441,7 @@ where
     let mut root_write_target = prepare_filelist_target(root_target.clone(), read, should_cancel)
         .map_err(planning_error)?;
     root_write_target.partial = partial;
+    let mirror = TextMirror::capture(&root_write_target, should_cancel).map_err(planning_error)?;
     let prior_cache = root_write_target
         .capture_standalone(should_cancel)
         .map_err(planning_error)?;
@@ -1449,13 +1555,18 @@ where
     };
     targets.push(root_write_target);
 
-    Ok(FileListWritePlan {
+    let mut plan = FileListWritePlan {
         root: destination,
         prior_cache,
-        root_target,
+        mirror,
+        root_target: root_target.clone(),
         targets,
         created_entries,
-    })
+    };
+    if !matches!(source, PlanSource::Preflight(..)) {
+        plan.stage_mirror(should_cancel).map_err(planning_error)?;
+    }
+    Ok(plan)
 }
 
 /// Execute a previously validated plan. Cancellation is sampled immediately
@@ -1485,8 +1596,12 @@ pub(crate) fn execute_filelist_write_plan_with_cache(
             .iter()
             .find(|t| t.kind == FileListWriteTargetKind::Root)
         {
+            if let Some(mirror) = &plan.mirror {
+                mirror.publish_local(&target.path, should_cancel);
+                return (report, None);
+            }
             cache_skip = if let Some(generated) = &target.generated {
-                generated.publish(&target.path, &target.parent_identity, should_cancel)
+                generated.publish(&target.path, Some(&target.parent_identity), should_cancel)
             } else {
                 super::filelist_cache::publish_inner(
                     &target.path,
@@ -1534,6 +1649,7 @@ fn commit_filelist_write_plan(
                 bytes,
                 phase,
                 fp,
+                plan.mirror_source(),
                 || {
                     if should_cancel() {
                         return Err(std::io::Error::other(ReplacementCanceled));
@@ -1552,20 +1668,30 @@ fn commit_filelist_write_plan(
     report
 }
 
-pub(super) fn execute_filelist_write_plan_with<C, W>(
-    plan: &FileListWritePlan,
-    should_cancel: &C,
-    replace: &mut W,
-) -> FileListWriteReport
-where
-    C: Fn() -> bool,
-    W: FnMut(
+type ReplaceTarget<'a> = dyn FnMut(
         &FileListWriteTarget,
         &[u8],
         FileListReplacementPhase,
         &mut Option<FileMetadataFingerprint>,
-    ) -> std::io::Result<()>,
-{
+    ) -> std::io::Result<()>
+    + 'a;
+
+pub(super) fn execute_filelist_write_plan_with(
+    plan: &FileListWritePlan,
+    should_cancel: &dyn Fn() -> bool,
+    replace: &mut ReplaceTarget<'_>,
+) -> FileListWriteReport {
+    execute_and_finalize(plan, should_cancel, replace, &|| Ok(()))
+}
+
+// An unchanged scan can still repair a stale standalone list. Keep its
+// rollback snapshots until the check record has also been committed.
+fn execute_and_finalize(
+    plan: &FileListWritePlan,
+    should_cancel: &dyn Fn() -> bool,
+    replace: &mut ReplaceTarget<'_>,
+    finalize: &dyn Fn() -> std::io::Result<()>,
+) -> FileListWriteReport {
     let mut report = FileListWriteReport::completed(plan.root_target.clone());
     if !super::is_cache_list(&plan.root_target) {
         match preferred_root_filelist_write_target(&plan.root) {
@@ -1588,11 +1714,21 @@ where
             }
         }
     }
-    let mut committed_indexes = Vec::new();
-    for (index, target) in plan.targets.iter().enumerate() {
+    // Write the two companions before the authoritative text. They participate
+    // in the same reverse-order rollback if a later replacement fails.
+    let mirror = plan.mirror.iter().flat_map(|pair| pair.targets());
+    if let Some(missing) = mirror.clone().find(|target| target.cache_part.is_none()) {
+        return FileListWriteReport::preflight_failed(
+            plan.root_target.clone(),
+            missing.path.clone(),
+            "Missing prepared cache data",
+        );
+    }
+    let mut committed_targets = Vec::new();
+    for target in mirror.chain(&plan.targets) {
         if should_cancel() {
             report.status = FileListWriteStatus::Canceled;
-            rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
+            rollback_committed_targets(&committed_targets, &mut report, replace);
             return report;
         }
         if let Err(error) = revalidate_filelist_target(target) {
@@ -1601,12 +1737,12 @@ where
                 path: target.path.clone(),
                 error: error.to_string(),
             });
-            rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
+            rollback_committed_targets(&committed_targets, &mut report, replace);
             return report;
         }
         if should_cancel() {
             report.status = FileListWriteStatus::Canceled;
-            rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
+            rollback_committed_targets(&committed_targets, &mut report, replace);
             return report;
         }
         // The second check belongs in the atomic writer, after syncing
@@ -1624,25 +1760,36 @@ where
                 .is_some_and(|e| e.is::<ReplacementCanceled>())
             {
                 report.status = FileListWriteStatus::Canceled;
-                rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
+                rollback_committed_targets(&committed_targets, &mut report, replace);
                 return report;
             }
             if atomic_write_replaced_destination(&error) {
                 report.committed.push(target.path.clone());
-                committed_indexes.push((index, committed_fingerprint));
+                committed_targets.push((target, committed_fingerprint));
             }
             report.status = FileListWriteStatus::Failed;
             report.failed.push(FileListWriteFailure {
                 path: target.path.clone(),
                 error: error.to_string(),
             });
-            rollback_committed_targets(&plan.targets, &committed_indexes, &mut report, replace);
+            rollback_committed_targets(&committed_targets, &mut report, replace);
             return report;
         }
         report.committed.push(target.path.clone());
-        committed_indexes.push((index, committed_fingerprint));
+        committed_targets.push((target, committed_fingerprint));
         #[cfg(test)]
-        abort_after_filelist_commit_if_requested(committed_indexes.len());
+        abort_after_filelist_commit_if_requested(committed_targets.len());
+    }
+    if let Err(error) = catch_unwind(AssertUnwindSafe(finalize))
+        .map_err(replacement_panic_error)
+        .and_then(std::convert::identity)
+    {
+        report.status = FileListWriteStatus::Failed;
+        report.failed.push(FileListWriteFailure {
+            path: plan.root_target.clone(),
+            error: error.to_string(),
+        });
+        rollback_committed_targets(&committed_targets, &mut report, replace);
     }
     report
 }
@@ -1666,7 +1813,15 @@ pub(super) fn write_filelist_target_atomically(
     phase: FileListReplacementPhase,
     fingerprint: &mut Option<FileMetadataFingerprint>,
 ) -> std::io::Result<()> {
-    write_filelist_target_guarded(target, bytes, phase, fingerprint, || Ok(()), || Ok(()))
+    write_filelist_target_guarded(
+        target,
+        bytes,
+        phase,
+        fingerprint,
+        None,
+        || Ok(()),
+        || Ok(()),
+    )
 }
 
 fn write_filelist_target_guarded(
@@ -1674,6 +1829,7 @@ fn write_filelist_target_guarded(
     bytes: &[u8],
     phase: FileListReplacementPhase,
     fingerprint: &mut Option<FileMetadataFingerprint>,
+    mirror_source: Option<&FileListWriteTarget>,
     check_commit: impl Fn() -> std::io::Result<()>,
     before_commit: impl Fn() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
@@ -1684,7 +1840,12 @@ fn write_filelist_target_guarded(
         |tmp| {
             let committing = matches!(phase, FileListReplacementPhase::Commit);
             if committing && target.cache_part.is_some() {
-                check_cache_root_selection(&target.path, &|| check_commit().is_err())?;
+                if let Some(text) = mirror_source {
+                    check_root_selection(text)?;
+                    revalidate_filelist_target(text)?;
+                } else {
+                    check_cache_root_selection(&target.path, &|| check_commit().is_err())?;
+                }
             }
             capture_prepared_filelist_target(target, tmp, phase, fingerprint)?;
             if committing {
@@ -1790,21 +1951,13 @@ where
     )
 }
 
-fn replace_filelist_target<W>(
-    replace: &mut W,
+fn replace_filelist_target(
+    replace: &mut ReplaceTarget<'_>,
     target: &FileListWriteTarget,
     bytes: &[u8],
     phase: FileListReplacementPhase,
     fingerprint: &mut Option<FileMetadataFingerprint>,
-) -> std::io::Result<()>
-where
-    W: FnMut(
-        &FileListWriteTarget,
-        &[u8],
-        FileListReplacementPhase,
-        &mut Option<FileMetadataFingerprint>,
-    ) -> std::io::Result<()>,
-{
+) -> std::io::Result<()> {
     catch_unwind(AssertUnwindSafe(|| {
         replace(target, bytes, phase, fingerprint)
     }))
@@ -2302,21 +2455,12 @@ fn prepare_filelist_target(
     })
 }
 
-fn rollback_committed_targets<W>(
-    targets: &[FileListWriteTarget],
-    committed_indexes: &[(usize, Option<FileMetadataFingerprint>)],
+fn rollback_committed_targets(
+    committed_targets: &[(&FileListWriteTarget, Option<FileMetadataFingerprint>)],
     report: &mut FileListWriteReport,
-    replace: &mut W,
-) where
-    W: FnMut(
-        &FileListWriteTarget,
-        &[u8],
-        FileListReplacementPhase,
-        &mut Option<FileMetadataFingerprint>,
-    ) -> std::io::Result<()>,
-{
-    for (index, fingerprint) in committed_indexes.iter().rev() {
-        let target = &targets[*index];
+    replace: &mut ReplaceTarget<'_>,
+) {
+    for &(target, ref fingerprint) in committed_targets.iter().rev() {
         let result = fingerprint
             .as_ref()
             .ok_or_else(|| std::io::Error::other("FileList committed object identity unavailable"))

@@ -62,6 +62,73 @@ pub(crate) fn managed_plan(plan: FileListWritePlan) -> Result<FileListWritePlan>
     creation_plan_cancellable(plan, Some(true), &|| false)
 }
 
+// The portable reader reconstructs canonical rows to verify its digest.
+// Preserve comments, quoting and line endings in the original text only.
+// Generated lists already match, so avoid a second body allocation for them.
+pub(super) fn mirror_text<'a>(
+    root: &Path,
+    text: &'a [u8],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Cow<'a, [u8]>> {
+    let policy = Policy::parse(text);
+    let body = if policy.offset == 0 {
+        text.strip_prefix(BOM).unwrap_or(text)
+    } else {
+        &text[policy.offset..]
+    };
+    let mut canonical = None;
+    let mut row = String::new();
+    let mut offset = 0;
+    for (i, raw) in std::str::from_utf8(body)?.split_inclusive('\n').enumerate() {
+        if i % 1024 == 0 {
+            ensure!(!cancel(), "Canceled");
+        }
+        row.clear();
+        if let Some(line) = crate::indexer::filelist_reader::entry_line(raw) {
+            let path = strip_wrapping_quotes(line);
+            let normalized;
+            let path = if path.contains('\\') {
+                normalized = path.replace('\\', "/");
+                &normalized
+            } else {
+                path
+            };
+            append_path(&mut row, "", prior_relative(path, root)?);
+            row.push('\n');
+        }
+        if canonical.is_none() && row != raw {
+            canonical = Some(body[..offset].to_vec());
+        }
+        if let Some(bytes) = &mut canonical {
+            bytes.extend_from_slice(row.as_bytes());
+            ensure!(bytes.len() <= LIMIT, "FileList.cache exceeds update limit");
+        }
+        offset += raw.len();
+    }
+    let data = if let Some(bytes) = canonical {
+        Cow::Owned(policy.render(root, policy.enabled, text, &bytes)?)
+    } else {
+        Cow::Borrowed(if policy.offset == 0 { body } else { text })
+    };
+    // Text directives allow indentation and a final line without a newline.
+    // Standalone verification requires every header row to begin with '#'
+    // and the last directive to be separated from the reconstructed paths.
+    let offset = Policy::parse(&data).offset;
+    if offset > 0 {
+        let header = std::str::from_utf8(&data[..offset])?.trim_start_matches('\u{feff}');
+        if !header.ends_with('\n') || header.lines().any(|s| !s.starts_with('#')) {
+            let mut normalized = Vec::with_capacity(data.len() + 1);
+            for line in header.lines() {
+                normalized.extend_from_slice(line.trim_start().as_bytes());
+                normalized.push(b'\n');
+            }
+            normalized.extend_from_slice(&data[offset..]);
+            return Ok(Cow::Owned(normalized));
+        }
+    }
+    Ok(data)
+}
+
 pub(crate) fn creation_enabled(plan: &FileListWritePlan) -> Option<bool> {
     let target = plan
         .targets
@@ -85,6 +152,7 @@ pub(crate) fn creation_plan_cancellable(
         .find(|t| t.kind == FileListWriteTargetKind::Root)
         .context("Missing FileList target")?;
     plan.created_entries = apply_creation_policy(target, change, cancel)?;
+    plan.stage_mirror(cancel)?;
     Ok(plan)
 }
 
@@ -267,6 +335,9 @@ pub(super) fn reserve_write(plan: &FileListWritePlan, standalone: bool) -> Resul
             );
             claim = Some(Claim::take(&plan.root)?.context(LOCK_BUSY)?);
         }
+    }
+    if claim.is_none() && plan.mirror.is_some() {
+        claim = Some(Claim::take(&plan.root)?.context(LOCK_BUSY)?);
     }
     if let Some(lock) = &mut claim {
         lock.seal()?;
@@ -561,6 +632,7 @@ fn run_checked(
             );
         }
     }
+    let mut mirror = TextMirror::capture(&target, &|| cancel() || claim.stopped())?;
     let mut expected_check = None;
     let message: String;
     let mut warnings = Warnings::default();
@@ -725,39 +797,63 @@ fn run_checked(
         let removed = changes.removed.len();
         let same_rows = added == 0 && removed == 0;
         if same_rows && (!standalone || changes.kinds == target.kinds) {
+            if let Some(pair) = &mut mirror {
+                pair.stage(&target, original, &changes.kinds, &|| {
+                    cancel() || claim.stopped()
+                })?;
+            }
             claim.seal()?;
             revalidate_filelist_target(&target)?;
             ensure!(!cancel() && claim.current(), "Canceled");
             let digest = p.digest.as_deref().unwrap_or_default();
-            if warnings.is_empty() && p.enabled {
-                write_marker(
-                    &root.join(CHECK),
-                    format!("FWCHECK1{digest}").as_bytes(),
-                    || {
-                        check_root_selection(&target)?;
-                        revalidate_filelist_target(&target)?;
-                        if cancel()
-                            || !claim.current()
-                            || last_check(&root, digest).ok() != Some(checked)
-                        {
-                            return Err(std::io::Error::other(
-                                "FileList check canceled or changed",
-                            ));
-                        }
-                        Ok(())
-                    },
-                )?;
-            } else {
-                check_root_selection(&target)?;
-                revalidate_filelist_target(&target)?;
-                ensure!(
-                    !cancel() && claim.current() && last_check(&root, digest).ok() == Some(checked),
-                    "FileList check canceled or changed"
-                );
-            }
             let mut refreshed = false;
             let mut local_only = false;
+            let verify = || {
+                check_root_selection(&target)?;
+                revalidate_filelist_target(&target)?;
+                if cancel() || !claim.current() || last_check(&root, digest).ok() != Some(checked) {
+                    return Err(std::io::Error::other("FileList check canceled or changed"));
+                }
+                Ok(())
+            };
+            let finalize = || {
+                if warnings.is_empty() && p.enabled {
+                    write_marker(
+                        &root.join(CHECK),
+                        format!("FWCHECK1{digest}").as_bytes(),
+                        verify,
+                    )
+                } else {
+                    verify()
+                }
+            };
+            let mirrored = mirror.is_some();
+            if mirror.as_ref().map(|pair| pair.current()).transpose()? == Some(false) {
+                let plan = FileListWritePlan {
+                    root: root.clone(),
+                    root_target: list.clone(),
+                    targets: Vec::new(),
+                    prior_cache: None,
+                    mirror,
+                    created_entries: 0,
+                };
+                commit_update(
+                    &plan,
+                    Some(&target),
+                    &claim,
+                    Some((digest, checked)),
+                    cancel,
+                    &finalize,
+                )?;
+                if let Some(pair) = plan.mirror {
+                    pair.publish_local(&list, cancel);
+                }
+                refreshed = true;
+            } else {
+                finalize()?;
+            }
             if !standalone
+                && !mirrored
                 && !cancel()
                 && !filelist_cache::current_kinds(&list, original, &changes.kinds, cancel)
             {
@@ -831,7 +927,7 @@ fn run_checked(
             data
         };
         expected_check = Some((p.digest.unwrap_or_default(), checked));
-        if !standalone {
+        if !standalone && mirror.is_none() {
             reuse = Some(
                 filelist_cache::prepare_reuse(&list, original, &changes, &|| {
                     cancel() || claim.stopped()
@@ -856,54 +952,30 @@ fn run_checked(
     }
     drop(decoded);
     let saved_policy = Policy::parse(&target.content);
-    let plan = if standalone {
+    let mut plan = if standalone {
         standalone_update_plan(target, &|| cancel() || claim.stopped())?
     } else {
         FileListWritePlan {
             prior_cache: None,
+            mirror,
             root: root.clone(),
             root_target: list.clone(),
             targets: vec![target],
             created_entries: 0, // Settings and automatic refresh use their own notices.
         }
     };
+    plan.stage_mirror(&|| cancel() || claim.stopped())?;
     claim.seal()?;
-    let report =
-        execute_filelist_write_plan_with(&plan, cancel, &mut |target, bytes, phase, fp| {
-            write_filelist_target_guarded(
-                target,
-                bytes,
-                phase,
-                fp,
-                || {
-                    if cancel() {
-                        Err(std::io::Error::other(ReplacementCanceled))
-                    } else {
-                        Ok(())
-                    }
-                },
-                || {
-                    if let Some((digest, checked)) = expected_check.as_ref() {
-                        // A replacement, like an unchanged scan, requires the
-                        // same verified check record at publication time.
-                        if last_check(&root, digest).ok() != Some(*checked) {
-                            return Err(std::io::Error::other(
-                                "FileList check record changed or unavailable",
-                            ));
-                        }
-                    }
-                    if cancel() || !claim.current() {
-                        return Err(std::io::Error::other("Update canceled or lock lost"));
-                    }
-                    Ok(())
-                },
-            )
-        });
-    ensure!(
-        report.status == FileListWriteStatus::Completed,
-        "{}",
-        report.summary()
-    );
+    commit_update(
+        &plan,
+        plan.mirror_source(),
+        &claim,
+        expected_check
+            .as_ref()
+            .map(|(digest, checked)| (digest.as_str(), *checked)),
+        cancel,
+        &|| Ok(()),
+    )?;
     let mut message = message;
     let unsaved = record_warnings(
         profile,
@@ -916,7 +988,9 @@ fn run_checked(
     );
     drop(claim);
     // Publication is best effort, after the transaction and outside the lease.
-    if !standalone && !cancel() {
+    if let Some(mirror) = &plan.mirror {
+        mirror.publish_local(&list, cancel);
+    } else if !standalone && !cancel() {
         let target = &plan.targets[0];
         let _ = filelist_cache::publish_inner(
             &list,
@@ -934,6 +1008,58 @@ fn run_checked(
         report.attach(&mut info);
     }
     finish(info, true, &message)
+}
+
+fn commit_update(
+    plan: &FileListWritePlan,
+    mirror_source: Option<&FileListWriteTarget>,
+    claim: &Claim,
+    expected_check: Option<(&str, Option<SystemTime>)>,
+    cancel: &dyn Fn() -> bool,
+    finalize: &dyn Fn() -> std::io::Result<()>,
+) -> Result<()> {
+    let report = execute_and_finalize(
+        plan,
+        cancel,
+        &mut |target, bytes, phase, fp| {
+            write_filelist_target_guarded(
+                target,
+                bytes,
+                phase,
+                fp,
+                mirror_source,
+                || {
+                    if cancel() {
+                        Err(std::io::Error::other(ReplacementCanceled))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    if let Some((digest, checked)) = expected_check {
+                        // A replacement, like an unchanged scan, requires the
+                        // same verified check record at publication time.
+                        if last_check(&plan.root, digest).ok() != Some(checked) {
+                            return Err(std::io::Error::other(
+                                "FileList check record changed or unavailable",
+                            ));
+                        }
+                    }
+                    if cancel() || !claim.current() {
+                        return Err(std::io::Error::other("Update canceled or lock lost"));
+                    }
+                    Ok(())
+                },
+            )
+        },
+        finalize,
+    );
+    ensure!(
+        report.status == FileListWriteStatus::Completed,
+        "{}",
+        report.summary()
+    );
+    Ok(())
 }
 
 // Pin the scan to the committed body while the lease still excludes peers.
