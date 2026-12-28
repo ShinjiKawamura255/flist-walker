@@ -24,6 +24,36 @@
 ### Known issues
 - なし。
 
+## [0.42.0] - 2026-12-28
+### Added
+- `Cache only` で保存した一覧も、`FileList.txt` を作らずに定期更新や `Update Now` を使える。親・子のどちらもキャッシュだけで運用でき、保存形式を切り替えても既存の参照が使える。
+- テキスト一覧の上書き時に `Cache only...` を選ぶと、削除対象を確認してからキャッシュだけに切り替えられる。
+- GUI の `Source` でテキストの直接読み込み、照合済みキャッシュの利用、キャッシュ単独の読み込みを区別できる。優先する一覧が変わると更新を一時停止し、再読み込みを案内する。
+
+### Changed
+- 作成時の自動更新のチェック欄を保存方法の確認画面に集約した。再作成時は前回の設定を引き継ぎ、チェックを外して保存すると、更新間隔を残して自動更新がオフになる。
+- `FileList.txt` と `FileList.cache` が両方ある場合はテキストを優先し、設定変更時や一覧の更新時にキャッシュも同期する。
+- キャッシュ単独でも、再読み込みや設定確認で前回の検証結果を再利用する。`FileList.heatmap` があれば、対応する CLI 検索で必要な範囲だけを展開する。
+
+### Fixed
+- GUI で一覧を作成したときの除外条件を保存し、再起動後や別の PC からの更新でも適用するようにした。
+- TUI で上書きの確認中に対象の一覧が入れ替わった場合は、書き込みを中止するようにした。
+
+### Breaking
+- 自動更新のオン・オフと更新間隔を一覧ごとに共有する。旧版の PC ごとの許可や間隔は使わない。旧版で作成した `AutoUpdate=true` の一覧も対象になるため、共有する全 PC でアプリを更新し、一覧の設定を確認すること。
+- CLI で `FileList.cache` だけがある場所にテキスト一覧を作成してキャッシュを置き換える場合も、`--create-filelist` に `--overwrite-filelist` の指定が必要になった。
+
+### Deprecated
+- なし。
+
+### Security
+- GUI で作成した一覧には、有効な共通・フォルダー別の除外ルールも保存される。ルールに含まれる名前やパスを共有してよいか、事前に確認すること。
+
+### Known issues
+- テキストを手で編集して削除すると、古いキャッシュの内容や設定に戻ることがある。両者の不一致を確認済みの PC では警告して更新を止めるが、未確認の PC では検出できない。
+- Windows でキーイベントを高速に自動送信すると、検索語の一部が欠けることがある。実際のキーボードでの再現は未確認。
+- macOS 版は未公証。
+
 ## [0.41.0] - 2026-12-28
 ### Added
 - なし。
@@ -2654,7 +2684,8 @@
 ### Known issues
 - macOS アセットは未提供。
 
-[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.42.0...HEAD
+[0.42.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/ShinjiKawamura255/flist-walker/compare/v0.38.0...v0.39.0
