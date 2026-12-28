@@ -2786,6 +2786,39 @@ fn tc_238_shared_pair_managed_quotes_and_refresh() {
 }
 
 #[test]
+fn tc_238_mirror_preserves_native_manual_and_portable_managed_separators() -> Result<()> {
+    let temp = TempDir::new("mirror-separators");
+    let root = temp.path().canonicalize()?;
+    let cache = root.join("FileList.cache");
+    let sep = std::path::MAIN_SEPARATOR;
+    let manual = format!("child{sep}FileList.txt\n\"#dir{sep}file\"\n").into_bytes();
+    let mixed = b"child\\FileList.txt\nother/item\n\"#dir\\nested/file\"\n";
+    for text in [
+        manual,
+        Policy::default().render(&root, false, b"", mixed)?,
+        Policy::default().render(&root, true, b"", mixed)?,
+    ] {
+        let mirror = mirror_text(&root, &text, &|| false)?;
+        assert_eq!(mirror.as_ref(), text);
+        assert!(matches!(mirror, Cow::Borrowed(_)));
+        for part in filelist_cache::standalone_parts(&cache, None, &mirror, &[], &|| false)? {
+            part.write(&mut fs::File::create(root.join(part.name))?, &|| false)?;
+        }
+        assert_eq!(
+            filelist_cache::standalone_snapshot(&cache, &|| false)?.0,
+            text
+        );
+    }
+    for path in [r"child\..\outside", r"child/..\outside", r"child\\item"] {
+        let body = format!("{path}\n");
+        let managed = Policy::default().render(&root, true, b"", body.as_bytes())?;
+        assert!(mirror_text(&root, body.as_bytes(), &|| false).is_err());
+        assert!(mirror_text(&root, &managed, &|| false).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn tc_238_shared_pair_survives_update_with_mixed_separators() -> Result<()> {
     let tmp = TempDir::new("shared-separators");
     let root = tmp.path().canonicalize()?;

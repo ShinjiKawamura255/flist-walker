@@ -88,13 +88,22 @@ pub(super) fn mirror_text<'a>(
         if let Some(line) = crate::indexer::filelist_reader::entry_line(raw) {
             let path = strip_wrapping_quotes(line);
             let normalized;
-            let path = if path.contains('\\') {
+            let relative = if path.contains('\\') {
                 normalized = path.replace('\\', "/");
-                &normalized
+                let checked = prior_relative(&normalized, root)?;
+                // Preserve the exact bytes used for the text digest. Headerless
+                // rows require native separators, configured rows allow either.
+                if checked == normalized
+                    && (policy.offset != 0 || filelist_cache::safe_relative(path))
+                {
+                    path
+                } else {
+                    checked
+                }
             } else {
-                path
+                prior_relative(path, root)?
             };
-            append_path(&mut row, "", prior_relative(path, root)?);
+            append_path(&mut row, "", relative);
             row.push('\n');
         }
         if canonical.is_none() && row != raw {
