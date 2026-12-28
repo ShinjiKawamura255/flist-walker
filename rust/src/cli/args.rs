@@ -332,7 +332,7 @@ pub struct Args {
     )]
     pub(super) create_filelist: bool,
 
-    /// Permit replacing an existing root FileList during --create-filelist.
+    /// Permit replacing a root FileList.txt or FileList.cache during --create-filelist.
     #[arg(long, default_value_t = false, requires = "create_filelist")]
     pub(super) overwrite_filelist: bool,
 

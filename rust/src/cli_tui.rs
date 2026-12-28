@@ -574,12 +574,10 @@ fn run_event_loop<W: Write>(
                         }
                         KeyAction::StartFileList {
                             propagate_to_ancestors,
-                            allow_root_overwrite,
+                            confirmed_output,
                         } => {
-                            let request = state.next_filelist_request(
-                                propagate_to_ancestors,
-                                allow_root_overwrite,
-                            );
+                            let request = state
+                                .next_filelist_request(propagate_to_ancestors, confirmed_output);
                             match spawn_filelist_worker(request) {
                                 Ok(worker) => filelist_worker = Some(worker),
                                 Err(error) => {
@@ -677,7 +675,7 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
         WorkerResponse::IndexedFinished {
             request_id,
             root,
-            has_root_filelist,
+            root_filelist,
         } => {
             if state.active_index_request.as_ref() != Some(&(request_id, root)) {
                 return Ok(());
@@ -686,7 +684,7 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
             state.indexed = true;
             // Explicit Walker intentionally performs no discovery while indexing;
             // F6 owns the cancellable lazy existence check instead.
-            state.apply_index_discovery(has_root_filelist);
+            state.apply_index_discovery(root_filelist);
             state.status = state
                 .index_truncated_limit
                 .map(walker_truncated_notice)
@@ -713,7 +711,7 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
         WorkerResponse::IndexFailed {
             request_id,
             root,
-            has_root_filelist,
+            root_filelist,
             error,
         } => {
             if state.active_index_request.as_ref() == Some(&(request_id, root)) {
@@ -721,7 +719,7 @@ fn apply_worker_response(state: &mut TuiState, response: WorkerResponse) -> Resu
                 state.cancel_active_search();
                 state.last_query_change = None;
                 state.indexed = false;
-                state.apply_index_discovery(has_root_filelist);
+                state.apply_index_discovery(root_filelist);
                 state.status = format!("Indexing failed: {error}. Adjust options in F2 and retry.");
                 state.dirty = true;
             }

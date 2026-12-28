@@ -119,7 +119,7 @@
 - MUST: root selector は `--root PATH`、`--use-default-root`、`--saved-root INDEX` の高々 1 つとする。saved-root index は `--list-saved-roots` の one-based order とし、selector 無しは current-directory behavior を維持する。無効 default/index は indexing 前に exit 2 とする。
 - 保存済みルート一覧が存在しないときは空として扱う。読込不能や不正な UTF-8 では標準出力に候補を出さず、一覧表示とプリセット保存は終了コード 1、検索・作成・TUI 起動での番号指定は 2 とし、標準エラーに原因を示す。TUI は F4 で読込失敗を知らせる（TC-163）。
 - MUST: `--list-saved-roots` は exclusive batch operation とし、indexing/action/write を行わない。通常は one-based index と absolute stored path を newline で、`--print0` では path-only record を NUL で出力する。
-- MUST: `--create-filelist` は query search/action/listing と排他的であり、non-default search/filter/sort option を拒否する。`--overwrite-filelist` と `--propagate-ancestors` は `--create-filelist` を必要とし、root selector は有効である。
+- MUST: `--create-filelist` は query search/action/listing と排他的であり、non-default search/filter/sort option を拒否する。`--overwrite-filelist` と `--propagate-ancestors` は `--create-filelist` を必要とし、root selector は有効である。ルートに `FileList.cache` だけがある場合も、テキスト一覧を作ってキャッシュを置き換えるには `--overwrite-filelist` が必要となる（TC-165）。
 - MUST: batch CLI の既定出力は root 相対 path の改行区切りとし、スコアや ANSI 装飾を付加してはならない。既定の一致なしは stdout 空・exit 0 とする。
 - 診断ログを有効にしてもログは標準エラーに出力する。専用版と統合版で、`--print0` の出力と該当なしの空出力を維持する。[出力契約試験](../../rust/tests/cli_contract.rs) `tc_193_tracing_never_contaminates_print0_results`。
 - Compatibility: query 指定時に `[score] absolute-path` を出力していた旧形式は、script-safe な単一path形式へ意図的に置き換える。旧 invocation は維持するが旧出力 framing は維持せず、絶対pathが必要なconsumerは `--absolute` へ移行する。score出力はCLI契約に含めない。
@@ -142,6 +142,7 @@
 - TUI の長い結果は表示幅に合わせて途中を省略し、末尾の一致強調と出力する元のパスを維持する。F1 は折り返して表示し、上下キーまたは PageUp / PageDown でヘルプだけをスクロールする（[TC-162](../../rust/src/cli_tui/tests.rs) の `tc_162_long_result_keeps_distinct_suffix_and_original_highlights` と `tc_162_narrow_help_wraps_and_scrolls_without_moving_the_selection`）。
 - 画面内で省略後のパスが重なった場合、共通部分をさらに省略し、表示幅に収まる範囲で異なる箇所と末尾を表示する。元の検索位置に基づいて強調し、選択と出力には完全なパスを使う。上限で一致結果が減った場合は、同じ検索応答の返却件数と全一致件数を `2 of 9 result(s)` の形で表示する。全一致件数は現在の索引の検索対象に限る。Walker の索引上限にも達している場合、件数の後に上限の警告を表示する。[TC-162](../../rust/src/cli_tui/tests.rs) `tc_162_middle_only_path_difference_is_visible`、`tc_162_clipped_groups_retain_three_separated_differences`、`tc_162_limit_shows_total_from_the_same_worker_response`。
 - F1 の `Ctrl+R` は Emacs キーと履歴検索がともに有効なときだけ表示する。[ヘルプ試験](../../rust/src/cli_tui/tests.rs) `tc_162_help_only_advertises_available_history`。
+- F6 は現在の検索元にかかわらず既存の一覧を確認する。`FileList.cache` だけがある場合は、その置換と `FileList.txt` の作成を明示する。確認中にテキスト一覧が現れるなど、対象が変わった場合は書き込まない（TC-166）。
 - F6 の存在確認中も、受理した終了取消を出力やルート変更より優先する。存在確認だけを止める内部処理と区別し、終了処理は応答の確定を待つ（[TC-166](../../rust/src/cli_tui/tests.rs) の `tc_166_discovery_cancel_supersedes_selection_until_settlement`）。
 - MUST: `Esc` / `Ctrl-C` は worker cancellation を要求し、terminal 復旧後に選択結果を出力せず exit 130 とする。batch CLI の Ctrl-C も FileList/walker の cancellable index path を停止して exit 130 とする。
 - MUST: `Tab` は現在行の pin を切り替え、pin がある場合の `Enter` は現在の filter 結果に含まれない pin も pin 順で出力する。選択可能な結果も pin もない `Enter` は終了してはならない。

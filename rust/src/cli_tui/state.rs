@@ -1,7 +1,7 @@
 use super::protocol::LatestSender;
 use super::protocol::{
     CandidateBatches, FileListDiscoveryOwnership, FileListWorkerResult, IndexRequest,
-    PreviewRequest, SearchRequest, TuiActionFreshness, TuiActionRequest,
+    PreviewRequest, RootFileList, SearchRequest, TuiActionFreshness, TuiActionRequest,
     TuiFileListDiscoveryRequest, TuiFileListRequest, TuiIndexFreshness, TuiRuntimeOptions,
     TuiSource,
 };
@@ -39,7 +39,7 @@ pub(super) struct TuiState {
     pub(super) indexed: bool,
     pub(super) root_filelist_known: bool,
     pub(super) filelist_root: Arc<super::protocol::FileListRoot>,
-    pub(super) root_filelist_exists: bool,
+    pub(super) root_filelist: Option<RootFileList>,
     pub(super) index_discovery_invalidated: bool,
     pub(super) entries: CandidateBatches,
     pub(super) root: PathBuf,
@@ -125,8 +125,13 @@ pub(super) struct RootPicker {
 
 #[derive(Clone, Debug)]
 pub(super) enum FileListConfirmation {
-    Mode { propagate_to_ancestors: bool },
-    Overwrite { propagate_to_ancestors: bool },
+    Mode {
+        propagate_to_ancestors: bool,
+    },
+    Overwrite {
+        propagate_to_ancestors: bool,
+        target: RootFileList,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -285,7 +290,7 @@ impl TuiState {
             indexed: false,
             root_filelist_known: false,
             filelist_root: Default::default(),
-            root_filelist_exists: false,
+            root_filelist: None,
             index_discovery_invalidated: false,
             entries: CandidateBatches::default(),
             root: PathBuf::new(),
@@ -469,11 +474,11 @@ impl TuiState {
         }
     }
 
-    pub(super) fn apply_index_discovery(&mut self, exists: bool) {
+    pub(super) fn apply_index_discovery(&mut self, discovered: Option<RootFileList>) {
         // F6 may have replaced the file or rediscovered it since this index began.
         if !self.index_discovery_invalidated {
             self.root_filelist_known = self.runtime_options.source != TuiSource::Walker;
-            self.root_filelist_exists = self.root_filelist_known && exists;
+            self.root_filelist = discovered.filter(|_| self.root_filelist_known);
         }
     }
 
@@ -484,7 +489,7 @@ impl TuiState {
         self.index_truncated_limit = None;
         self.indexed = false;
         self.root_filelist_known = false;
-        self.root_filelist_exists = false;
+        self.root_filelist = None;
         self.index_discovery_invalidated = false;
         self.entries.clear();
         self.results = Arc::default();
@@ -640,7 +645,7 @@ impl TuiState {
     pub(super) fn next_filelist_request(
         &mut self,
         propagate_to_ancestors: bool,
-        allow_root_overwrite: bool,
+        confirmed_output: Option<RootFileList>,
     ) -> TuiFileListRequest {
         self.next_filelist_request_id = self.next_filelist_request_id.wrapping_add(1);
         let request_id = self.next_filelist_request_id;
@@ -660,7 +665,7 @@ impl TuiState {
 
             root: self.root.clone(),
             propagate_to_ancestors,
-            allow_root_overwrite,
+            confirmed_output,
             cancel,
         }
     }

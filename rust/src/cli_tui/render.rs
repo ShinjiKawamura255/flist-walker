@@ -474,19 +474,57 @@ pub(super) fn render_filelist_confirmation<W: Rows>(
         ],
         FileListConfirmation::Overwrite {
             propagate_to_ancestors,
-        } => vec![
-            "Overwrite existing root FileList?".to_string(),
-            format!("Enter overwrite | {cancel_keys} cancel | Ctrl+C exit"),
-            format!(
+            target,
+        } => {
+            let mut lines = Vec::new();
+            let mut action = |verb: &str, name: &str| {
+                let line = format!("{verb} {name}");
+                if line.len() <= width as usize {
+                    lines.push(line);
+                } else {
+                    lines.push(verb.to_owned());
+                    if name.len() > width as usize {
+                        if let Some((stem, extension)) = name.rsplit_once('.') {
+                            lines.push(stem.to_owned());
+                            lines.push(format!(".{extension}"));
+                            return;
+                        }
+                    }
+                    lines.push(name.to_owned());
+                }
+            };
+            match target {
+                super::protocol::RootFileList::Text(name) => {
+                    action("Overwrite", &tui_path_label(name.as_ref()));
+                }
+                super::protocol::RootFileList::Cache => {
+                    let prompt = "Overwrite FileList.cache and create FileList.txt?";
+                    if prompt.len() <= width as usize {
+                        lines.push(prompt.to_owned());
+                    } else {
+                        action("Overwrite", "FileList.cache");
+                        action("Create", "FileList.txt");
+                    }
+                }
+            }
+            lines.push(if width < 16 {
+                "Enter/Esc".to_string()
+            } else if width < 30 {
+                "Enter yes Esc no".to_string()
+            } else {
+                format!("Enter overwrite | {cancel_keys} cancel | Ctrl+C exit")
+            });
+            lines.push(format!(
                 "Scope: {}",
                 if *propagate_to_ancestors {
                     "root and ancestors"
                 } else {
                     "root only"
                 }
-            ),
-            "This is the final write confirmation.".to_string(),
-        ],
+            ));
+            lines.push("This is the final write confirmation.".to_string());
+            lines
+        }
     };
     for (row, line) in lines.into_iter().take(height as usize).enumerate() {
         terminal_output.text(row as u16, &clip_to_width(&line, width as usize))?;
