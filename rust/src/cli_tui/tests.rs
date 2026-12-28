@@ -559,7 +559,7 @@ fn tc_162_f5_restores_only_the_same_path_until_the_user_moves() {
             WorkerResponse::IndexedFinished {
                 request_id: request.request_id,
                 root: request.root,
-                has_root_filelist: false,
+                root_filelist: None,
             },
         )
         .unwrap();
@@ -598,7 +598,7 @@ fn tc_162_failed_f5_never_confirms_an_intermediate_fallback() {
         WorkerResponse::IndexFailed {
             request_id: request.request_id,
             root: request.root,
-            has_root_filelist: true,
+            root_filelist: Some(RootFileList::Text("FileList.txt".into())),
             error: "interrupted".into(),
         },
     )
@@ -989,7 +989,7 @@ fn tc_162_index_failure_keeps_tui_recoverable() {
         WorkerResponse::IndexFailed {
             request_id: 1,
             root: PathBuf::from("root"),
-            has_root_filelist: false,
+            root_filelist: None,
             error: "broken FileList".to_string(),
         },
     )
@@ -998,7 +998,7 @@ fn tc_162_index_failure_keeps_tui_recoverable() {
     assert!(state.status.contains("broken FileList"));
     assert!(state.active_index_request.is_none());
     assert!(state.root_filelist_known);
-    assert!(!state.root_filelist_exists);
+    assert!(state.root_filelist.is_none());
     assert!(matches!(
         handle_key(&mut state, KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)),
         KeyAction::OpenFileList
@@ -1100,7 +1100,7 @@ fn tc_162_initial_filelist_discovery_is_consumed_without_rescan_regression() {
         response,
         WorkerResponse::IndexedFinished {
             request_id: 72,
-            has_root_filelist: true,
+            root_filelist: Some(RootFileList::Text(_)),
             ..
         }
     )));
@@ -1165,7 +1165,7 @@ fn tc_162_explicit_walker_performs_zero_filelist_discovery_regression() {
         response,
         WorkerResponse::IndexedFinished {
             request_id: 73,
-            has_root_filelist: false,
+            root_filelist: None,
             ..
         }
     )));
@@ -1179,7 +1179,7 @@ fn tc_162_explicit_walker_performs_zero_filelist_discovery_regression() {
         WorkerResponse::IndexedFinished {
             request_id: 73,
             root: temp.path.clone(),
-            has_root_filelist: false,
+            root_filelist: None,
         },
     )
     .expect("apply explicit Walker finish");
@@ -2244,7 +2244,7 @@ fn tc_162_stale_index_responses_are_discarded_by_identity() {
         WorkerResponse::IndexedFinished {
             request_id: 2,
             root: PathBuf::from("root-b"),
-            has_root_filelist: false,
+            root_filelist: None,
         },
     )
     .expect("fresh finish accepted");
@@ -3393,7 +3393,7 @@ fn tc_166_filelist_confirmation_requires_explicit_scope_and_overwrite_consent() 
     let mut state = TuiState::new("draft");
     state.root = PathBuf::from("fixture-root");
     state.root_filelist_known = true;
-    state.root_filelist_exists = true;
+    state.root_filelist = Some(RootFileList::Text("FileList.txt".into()));
 
     assert!(matches!(
         handle_key(&mut state, KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)),
@@ -3420,8 +3420,8 @@ fn tc_166_filelist_confirmation_requires_explicit_scope_and_overwrite_consent() 
         ),
         KeyAction::StartFileList {
             propagate_to_ancestors: false,
-            allow_root_overwrite: true,
-        }
+            confirmed_output: Some(RootFileList::Text(name)),
+        } if name == "FileList.txt"
     ));
     assert!(state.filelist_confirmation.is_none());
 }
@@ -3442,7 +3442,8 @@ fn tc_166_filelist_uses_fresh_walker_snapshot_not_partial_tui_entries() {
     state
         .entries
         .push(vec![temp.path.join("visible.txt").into()]);
-    let request = state.next_filelist_request(false, true);
+    let request =
+        state.next_filelist_request(false, Some(RootFileList::Text("FileList.txt".into())));
 
     let entries =
         build_filelist_snapshot(&request.root, request.follow_links, |_| Ok(()), &|| false)
@@ -3459,7 +3460,7 @@ fn tc_166_filelist_uses_fresh_walker_snapshot_not_partial_tui_entries() {
         &request.root,
         &entries,
         FileListWriteOptions {
-            allow_root_overwrite: request.allow_root_overwrite,
+            allow_root_overwrite: request.confirmed_output.is_some(),
             propagate_to_ancestors: request.propagate_to_ancestors,
         },
         &|| false,
@@ -3512,7 +3513,7 @@ fn tc_166_filelist_requires_completed_index_and_intent_priority_is_sticky() {
     assert!(state.open_filelist_if_ready().is_none());
     assert!(state.filelist_confirmation.is_some());
     state.filelist_confirmation = None;
-    let request = state.next_filelist_request(false, false);
+    let request = state.next_filelist_request(false, None);
     assert!(matches!(
         handle_key(
             &mut state,
@@ -3580,8 +3581,11 @@ fn tc_166_walker_f6_lazy_discovery_confirms_before_snapshot_regression() {
         FileListDiscoverySettlement::Completed(discovered)
     };
     settle_filelist_discovery_for_test(&mut state, request_id, &root, settlement);
-    state.apply_index_discovery(false);
-    assert!(state.root_filelist_exists);
+    state.apply_index_discovery(None);
+    assert_eq!(
+        state.root_filelist,
+        Some(RootFileList::Text("FileList.txt".into()))
+    );
     assert!(matches!(
         state.filelist_confirmation,
         Some(FileListConfirmation::Mode { .. })
@@ -3604,6 +3608,229 @@ fn tc_166_walker_f6_lazy_discovery_confirms_before_snapshot_regression() {
 }
 
 #[test]
+fn tc_166_f6_overwrite_requires_fresh_enter_press() {
+    let mut state = TuiState::new("");
+    state.emacs_keybindings_enabled = true;
+    state.root_filelist_known = true;
+    state.root_filelist = Some(RootFileList::Cache);
+    state.open_filelist_confirmation();
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(route_key(&mut state, enter), KeyAction::Continue));
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        assert!(matches!(
+            route_key(&mut state, KeyEvent { kind, ..enter }),
+            KeyAction::Continue
+        ));
+        let ctrl_m = KeyEvent::new_with_kind(KeyCode::Char('m'), KeyModifiers::CONTROL, kind);
+        assert!(matches!(route_key(&mut state, ctrl_m), KeyAction::Continue));
+        assert!(matches!(
+            state.filelist_confirmation,
+            Some(FileListConfirmation::Overwrite { .. })
+        ));
+    }
+    assert!(matches!(
+        route_key(&mut state, enter),
+        KeyAction::StartFileList {
+            confirmed_output: Some(RootFileList::Cache),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn tc_166_f6_narrow_cache_confirmation_names_both_files() {
+    for width in [10, 12, 16, 20, 32, 44] {
+        let mut output = Vec::new();
+        render_filelist_confirmation(
+            &mut output,
+            &FileListConfirmation::Overwrite {
+                propagate_to_ancestors: false,
+                target: RootFileList::Cache,
+            },
+            false,
+            width,
+            8,
+        )
+        .unwrap();
+        let prompt = String::from_utf8_lossy(&output);
+        for label in [
+            "Overwrite",
+            "FileList",
+            ".cache",
+            "Create",
+            ".txt",
+            "Enter",
+            "Esc",
+        ] {
+            assert!(prompt.contains(label), "{width}: {prompt}");
+        }
+        if width >= 14 {
+            assert!(prompt.contains("FileList.cache") && prompt.contains("FileList.txt"));
+        }
+    }
+}
+
+#[test]
+fn tc_166_f6_preserves_selected_filelist_spelling() {
+    for name in ["filelist.txt", "FILELIST.Txt"] {
+        let tmp = TestTempDir::new("filelist-spelling");
+        let root = tmp.path.canonicalize().unwrap();
+        let upper = root.join("FileList.txt");
+        let original = root.join(name);
+        fs::write(&original, "old\n").unwrap();
+        let mut state = TuiState::new("");
+        state.root = root.clone();
+        let request = state.next_index_request(root.clone());
+        process_index_request(request, &|| false, |response| {
+            apply_worker_response(&mut state, response).unwrap();
+        });
+        assert!(state.open_filelist_if_ready().is_none());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(route_key(&mut state, enter), KeyAction::Continue));
+        let alias = upper.exists();
+        if !alias {
+            fs::write(&upper, "new\n").unwrap();
+        }
+        let KeyAction::StartFileList {
+            confirmed_output, ..
+        } = route_key(&mut state, enter)
+        else {
+            panic!()
+        };
+        let worker =
+            spawn_filelist_worker(state.next_filelist_request(false, confirmed_output)).unwrap();
+        let response = worker.result.recv().unwrap();
+        worker.join();
+        if alias {
+            assert!(
+                matches!(response, FileListWorkerResult::Finished {report, ..} if report.status == FileListWriteStatus::Completed)
+            );
+        } else {
+            assert!(
+                matches!(response, FileListWorkerResult::Failed {error, ..} if error.contains("FileList target changed"))
+            );
+            assert_eq!(fs::read(&upper).unwrap(), b"new\n");
+            assert_eq!(fs::read(&original).unwrap(), b"old\n");
+        }
+        assert_ne!(
+            RootFileList::from_path(&original),
+            RootFileList::from_path(&upper)
+        );
+    }
+}
+
+#[test]
+fn tc_166_f6_cache_only_names_target_and_rejects_late_text() {
+    for source in [TuiSource::Walker, TuiSource::Auto, TuiSource::FileList] {
+        let tmp = TestTempDir::new("cache-only-f6");
+        let root = tmp.path.canonicalize().unwrap();
+        let text = root.join("FileList.txt");
+        let cache = root.join("FileList.cache");
+        let entry = root.join("one");
+        fs::write(&entry, []).unwrap();
+        plan_filelist_write_cancellable(&root, &[entry], FileListWriteOptions::default(), &|| {
+            false
+        })
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+        let original = fs::read(&cache).unwrap();
+        let mut state = TuiState::new("");
+        state.root = root.clone();
+        state.runtime_options.source = source;
+        let request = state.next_index_request(root.clone());
+        process_index_request(request, &|| false, |response| {
+            apply_worker_response(&mut state, response).unwrap();
+        });
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for cancel in [true, false] {
+            assert!(matches!(
+                handle_key(&mut state, key(KeyCode::F(6))),
+                KeyAction::OpenFileList
+            ));
+            if let Some(request) = state.open_filelist_if_ready() {
+                let worker = spawn_filelist_discovery_worker(request).unwrap();
+                let result = worker.result.recv().unwrap();
+                worker.join();
+                let FileListWorkerResult::DiscoveryFinished {
+                    request_id,
+                    discovered,
+                    canceled: false,
+                    ..
+                } = result
+                else {
+                    panic!()
+                };
+                settle_filelist_discovery_for_test(
+                    &mut state,
+                    request_id,
+                    &root,
+                    FileListDiscoverySettlement::Completed(discovered),
+                );
+            }
+            assert!(matches!(
+                handle_key(&mut state, key(KeyCode::Enter)),
+                KeyAction::Continue
+            ));
+            let mut output = Vec::new();
+            render_filelist_confirmation(
+                &mut output,
+                state.filelist_confirmation.as_ref().unwrap(),
+                false,
+                80,
+                8,
+            )
+            .unwrap();
+            let prompt = String::from_utf8_lossy(&output);
+            assert!(
+                prompt.contains("FileList.cache") && prompt.contains("FileList.txt"),
+                "{prompt}"
+            );
+            if cancel {
+                assert!(matches!(
+                    handle_key(&mut state, key(KeyCode::Esc)),
+                    KeyAction::Continue
+                ));
+                assert!(state.filelist_confirmation.is_none() && state.active_filelist.is_none());
+                assert!(!text.exists());
+            } else {
+                let changed = source != TuiSource::FileList;
+                if changed {
+                    fs::write(&text, "new text\n").unwrap();
+                }
+                let KeyAction::StartFileList {
+                    propagate_to_ancestors,
+                    confirmed_output,
+                } = handle_key(&mut state, key(KeyCode::Enter))
+                else {
+                    panic!()
+                };
+                assert_eq!(confirmed_output, Some(RootFileList::Cache));
+                let worker = spawn_filelist_worker(
+                    state.next_filelist_request(propagate_to_ancestors, confirmed_output),
+                )
+                .unwrap();
+                let response = worker.result.recv().unwrap();
+                worker.join();
+                if !changed {
+                    assert!(
+                        matches!(response, FileListWorkerResult::Finished {report, ..} if report.status == FileListWriteStatus::Completed)
+                    );
+                    assert_eq!(fs::read(&text).unwrap(), b"one\n");
+                    assert!(cache.is_file());
+                    continue;
+                }
+                assert!(
+                    matches!(response, FileListWorkerResult::Failed {error, ..} if error.contains("FileList target changed"))
+                );
+                assert_eq!(fs::read(&text).unwrap(), b"new text\n");
+            }
+            assert_eq!(fs::read(&cache).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn tc_166_walker_f6_absent_and_canceled_discovery_settle_regression() {
     let temp = TestTempDir::new("walker-f6-lazy-absent");
     let mut state = TuiState::new("");
@@ -3617,14 +3844,14 @@ fn tc_166_walker_f6_absent_and_canceled_discovery_settle_regression() {
         FileListDiscoverySettlement::Completed(None),
     );
     assert!(state.root_filelist_known);
-    assert!(!state.root_filelist_exists);
+    assert!(state.root_filelist.is_none());
     assert!(matches!(
         handle_key(
             &mut state,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
         ),
         KeyAction::StartFileList {
-            allow_root_overwrite: false,
+            confirmed_output: None,
             ..
         }
     ));
@@ -3978,14 +4205,14 @@ fn tc_166_late_index_does_not_restore_discovery_after_write_failure() {
             WorkerResponse::IndexFailed {
                 request_id,
                 root,
-                has_root_filelist: false,
+                root_filelist: None,
                 error: "read failed".into(),
             }
         } else {
             WorkerResponse::IndexedFinished {
                 request_id,
                 root,
-                has_root_filelist: false,
+                root_filelist: None,
             }
         };
         apply_worker_response(&mut state, response).unwrap();
@@ -4223,7 +4450,7 @@ fn follow_links_tui_search_and_fresh_filelist_keep_link_options() {
             .any(|entry| entry.path.ends_with("alias/linked.txt")),
         _ => false,
     }));
-    let filelist_request = state.next_filelist_request(false, false);
+    let filelist_request = state.next_filelist_request(false, None);
     assert!(filelist_request.follow_links);
     let entries =
         build_filelist_snapshot(&root, filelist_request.follow_links, |_| Ok(()), &|| false)
@@ -4460,7 +4687,7 @@ fn tc_162_no_space_keeps_help_paging_and_f6_cancel() {
         if discovery {
             state.open_filelist_if_ready().unwrap();
         } else {
-            state.next_filelist_request(false, false);
+            state.next_filelist_request(false, None);
         }
         render_at(&mut vec![], &mut state, false, 40, 4).unwrap();
         for key in [KeyCode::Down, KeyCode::Enter] {
@@ -4641,7 +4868,7 @@ fn tc_166_waiting_filelist_output_stays_with_confirmed_row_and_pins() {
             let request = if discovery {
                 Some(state.open_filelist_if_ready().unwrap())
             } else {
-                state.next_filelist_request(false, false);
+                state.next_filelist_request(false, None);
                 None
             };
             let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -4697,7 +4924,7 @@ fn tc_166_waiting_filelist_output_stays_with_confirmed_row_and_pins() {
 #[test]
 fn tc_166_write_wait_never_substitutes_later_selection() {
     let mut state = TuiState::new("query");
-    state.next_filelist_request(false, false);
+    state.next_filelist_request(false, None);
     state.results = test_rows(vec![("aaa".into(), 1.), ("bbb".into(), 0.)]);
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     let KeyAction::Select(output) = route_key(&mut state, enter) else {
@@ -4719,7 +4946,7 @@ fn tc_166_write_wait_never_substitutes_later_selection() {
 #[test]
 fn tc_166_failure_retry_and_second_enter_keep_first_selection() {
     let mut state = TuiState::new("query");
-    state.next_filelist_request(false, false);
+    state.next_filelist_request(false, None);
     state.results = test_rows(vec![("aaa".into(), 1.), ("bbb".into(), 0.)]);
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
     for _ in 0..2 {
@@ -4767,11 +4994,8 @@ fn tc_165_confirmation_cannot_authorize_a_replaced_directory() {
             state.runtime_options.source = source;
             let request = state.next_index_request(root.clone());
             process_index_request(request, &|| false, |response| {
-                if let WorkerResponse::IndexedFinished {
-                    has_root_filelist, ..
-                } = response
-                {
-                    state.apply_index_discovery(has_root_filelist);
+                if let WorkerResponse::IndexedFinished { root_filelist, .. } = response {
+                    state.apply_index_discovery(root_filelist);
                 }
             });
             if source == TuiSource::Walker {
@@ -4810,11 +5034,14 @@ fn tc_165_confirmation_cannot_authorize_a_replaced_directory() {
             assert!(matches!(
                 handle_key(&mut state, enter),
                 KeyAction::StartFileList {
-                    allow_root_overwrite: true,
+                    confirmed_output: Some(RootFileList::Text(_)),
                     ..
                 }
             ));
-            let worker = spawn_filelist_worker(state.next_filelist_request(true, true)).unwrap();
+            let worker = spawn_filelist_worker(
+                state.next_filelist_request(true, Some(RootFileList::Text("FileList.txt".into()))),
+            )
+            .unwrap();
             let response = worker.result.recv().unwrap();
             worker.join();
             let FileListWorkerResult::Finished { report, .. } = response else {

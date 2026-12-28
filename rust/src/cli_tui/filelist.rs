@@ -1,7 +1,7 @@
 use super::protocol::LatestSender;
 use super::protocol::{
-    FileListWorkerResult, IndexRequest, TuiActionFreshness, TuiExit, TuiFileListDiscoveryRequest,
-    TuiFileListRequest, TuiIndexFreshness,
+    FileListWorkerResult, IndexRequest, RootFileList, TuiActionFreshness, TuiExit,
+    TuiFileListDiscoveryRequest, TuiFileListRequest, TuiIndexFreshness,
 };
 use super::state::{ActiveFileListWorker, PendingFileListIntent, TuiState};
 use crate::indexer::{
@@ -69,6 +69,29 @@ pub(super) fn spawn_filelist_discovery_worker(
     })
 }
 
+fn matches_confirmed_output(confirmed: Option<&RootFileList>, output: Option<&Path>) -> bool {
+    match (confirmed, output) {
+        (None, None) => true,
+        (Some(RootFileList::Cache), Some(path)) => crate::indexer::is_cache_list(path),
+        (Some(RootFileList::Text(name)), Some(path)) => {
+            if path.file_name() == Some(name.as_os_str()) {
+                return true;
+            }
+            // Discovery probes FileList.txt first. On a case-insensitive volume
+            // this may open the same regular file under a different spelling.
+            if name != "FileList.txt" || crate::indexer::is_cache_list(path) {
+                return false;
+            }
+            let probe = path.with_file_name(name);
+            probe.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                && probe.canonicalize().is_ok_and(|resolved| {
+                    path.canonicalize().is_ok_and(|actual| actual == resolved)
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn spawn_filelist_worker(request: TuiFileListRequest) -> Result<ActiveFileListWorker> {
     let cancel = Arc::clone(&request.cancel);
     let (done_tx, done) = mpsc::channel();
@@ -102,11 +125,21 @@ pub(super) fn spawn_filelist_worker(request: TuiFileListRequest) -> Result<Activ
                     &request.root,
                     &entries,
                     FileListWriteOptions {
-                        allow_root_overwrite: request.allow_root_overwrite,
+                        allow_root_overwrite: request.confirmed_output.is_some(),
                         propagate_to_ancestors: request.propagate_to_ancestors,
                     },
                     &should_cancel,
                 ) {
+                    Ok(plan) if !matches_confirmed_output(
+                        request.confirmed_output.as_ref(),
+                        plan.existing_output().as_deref(),
+                    ) => {
+                        return FileListWorkerResult::Failed {
+                            request_id,
+                            root: root.clone(),
+                            error: "FileList target changed. Refresh the index and retry.".into(),
+                        };
+                    }
                     Ok(plan) => execute_filelist_write_plan(&plan, &should_cancel),
                     Err(report) => *report,
                 };
@@ -251,7 +284,7 @@ pub(super) fn settle_filelist_discovery(
     match settlement {
         FileListDiscoverySettlement::Completed(discovered) => {
             state.root_filelist_known = true;
-            state.root_filelist_exists = discovered.is_some();
+            state.root_filelist = discovered.as_deref().map(RootFileList::from_path);
             state.open_filelist_confirmation();
         }
         FileListDiscoverySettlement::Canceled => {
@@ -260,7 +293,7 @@ pub(super) fn settle_filelist_discovery(
         }
         FileListDiscoverySettlement::Failed(error) => {
             state.root_filelist_known = false;
-            state.root_filelist_exists = false;
+            state.root_filelist = None;
             state.status = format!("FileList check failed: {error}");
             state.dirty = true;
         }
@@ -336,7 +369,7 @@ pub(super) fn settle_filelist(
             state.filelist_failure_scroll = 0;
             // A replacement may have changed the target before rollback failed.
             state.root_filelist_known = false;
-            state.root_filelist_exists = false;
+            state.root_filelist = None;
             state.index_discovery_invalidated = true;
         }
         FileListSettlement::Completed | FileListSettlement::Canceled => {

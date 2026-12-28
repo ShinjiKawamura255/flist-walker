@@ -1280,6 +1280,56 @@ fn tc_165_batch_create_filelist_requires_explicit_overwrite_and_keeps_stdout_emp
 }
 
 #[test]
+fn tc_165_cache_only_requires_overwrite_before_creating_text() {
+    let base = test_root("overwrite-cache");
+    let root = base.join("root");
+    let home = base.join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let run = |args: &[&str]| {
+        cli_command_in_settings(&home)
+            .args(["--cli", "--root"])
+            .arg(&root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    fs::write(root.join("first.txt"), []).unwrap();
+    assert!(run(&["--create-filelist"]).status.success());
+    let text = root.join("FileList.txt");
+    let cache = root.join("FileList.cache");
+    let heatmap = root.join("FileList.heatmap");
+    fs::remove_file(&text).unwrap();
+    let original = fs::read(&cache).unwrap();
+    let original_heatmap = fs::read(&heatmap).unwrap();
+    fs::write(root.join("later.txt"), []).unwrap();
+
+    let refused = run(&["--create-filelist"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("FileList.cache"));
+    assert!(!text.exists());
+    assert_eq!(fs::read(&cache).unwrap(), original);
+    assert_eq!(fs::read(&heatmap).unwrap(), original_heatmap);
+
+    let replaced = run(&["--create-filelist", "--overwrite-filelist"]);
+    assert!(replaced.status.success(), "{:?}", replaced.stderr);
+    assert!(replaced.stdout.is_empty());
+    let mut rows: Vec<_> = fs::read_to_string(&text)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    rows.sort();
+    assert_eq!(rows, ["first.txt", "later.txt"]);
+    fs::remove_file(text).unwrap();
+    let found = run(&["--source", "filelist", "later"]);
+    assert!(found.status.success(), "{:?}", found.stderr);
+    assert_eq!(String::from_utf8_lossy(&found.stdout).trim(), "later.txt");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn tc_165_batch_create_filelist_wires_root_saved_roots_and_flag_validation() {
     // Ancestor propagation is covered by a bounded unit test that uses the
     // production options builder and planner. Subprocess coverage must not walk

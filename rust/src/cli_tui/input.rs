@@ -305,32 +305,34 @@ pub(super) fn handle_filelist_confirmation_key(state: &mut TuiState, key: KeyEve
         (KeyCode::Enter, _) => match confirmation {
             FileListConfirmation::Mode {
                 propagate_to_ancestors,
-            } if state.root_filelist_known && state.root_filelist_exists => {
-                let propagate_to_ancestors = *propagate_to_ancestors;
-                state.filelist_confirmation = Some(FileListConfirmation::Overwrite {
-                    propagate_to_ancestors,
-                });
-            }
-            FileListConfirmation::Mode {
-                propagate_to_ancestors,
             } => {
                 let propagate_to_ancestors = *propagate_to_ancestors;
+                if let Some(target) = state.root_filelist.clone() {
+                    state.filelist_confirmation = Some(FileListConfirmation::Overwrite {
+                        propagate_to_ancestors,
+                        target,
+                    });
+                    state.dirty = true;
+                    return KeyAction::Continue;
+                }
                 state.filelist_confirmation = None;
                 state.dirty = true;
                 return KeyAction::StartFileList {
                     propagate_to_ancestors,
-                    allow_root_overwrite: false,
+                    confirmed_output: None,
                 };
             }
             FileListConfirmation::Overwrite {
                 propagate_to_ancestors,
+                target,
             } => {
                 let propagate_to_ancestors = *propagate_to_ancestors;
+                let confirmed_output = Some(target.clone());
                 state.filelist_confirmation = None;
                 state.dirty = true;
                 return KeyAction::StartFileList {
                     propagate_to_ancestors,
-                    allow_root_overwrite: true,
+                    confirmed_output,
                 };
             }
         },
@@ -571,6 +573,11 @@ pub(super) fn handle_key(state: &mut TuiState, key: KeyEvent) -> KeyAction {
         return handle_root_picker_key(state, key);
     }
     if state.filelist_confirmation.is_some() {
+        // Emacs normalization creates a new KeyEvent, losing the repeat flag.
+        if key.code == KeyCode::Enter && original_key.kind != crossterm::event::KeyEventKind::Press
+        {
+            return KeyAction::Continue;
+        }
         return handle_filelist_confirmation_key(state, key);
     }
     // Discovery and creation still show the result list. Enter must not

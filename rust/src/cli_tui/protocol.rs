@@ -96,7 +96,7 @@ pub(super) enum WorkerResponse {
     IndexedFinished {
         request_id: u64,
         root: PathBuf,
-        has_root_filelist: bool,
+        root_filelist: Option<RootFileList>,
     },
     IndexTruncated {
         request_id: u64,
@@ -106,7 +106,7 @@ pub(super) enum WorkerResponse {
     IndexFailed {
         request_id: u64,
         root: PathBuf,
-        has_root_filelist: bool,
+        root_filelist: Option<RootFileList>,
         error: String,
     },
     Searched {
@@ -345,6 +345,22 @@ impl TuiRuntimeOptions {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RootFileList {
+    Text(std::ffi::OsString),
+    Cache,
+}
+
+impl RootFileList {
+    pub(super) fn from_path(path: &Path) -> Self {
+        if crate::indexer::is_cache_list(path) {
+            Self::Cache
+        } else {
+            Self::Text(path.file_name().unwrap_or_default().to_owned())
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum FileListDiscoveryOwnership {
     WorkerOwned,
@@ -432,7 +448,7 @@ pub(super) struct TuiFileListRequest {
     pub(super) follow_links: bool,
     pub(super) root: PathBuf,
     pub(super) propagate_to_ancestors: bool,
-    pub(super) allow_root_overwrite: bool,
+    pub(super) confirmed_output: Option<RootFileList>,
     pub(super) cancel: Arc<AtomicBool>,
 }
 
@@ -555,7 +571,6 @@ pub(super) enum KeyAction {
     OpenFileList,
     StartFileList {
         propagate_to_ancestors: bool,
-
-        allow_root_overwrite: bool,
+        confirmed_output: Option<RootFileList>,
     },
 }

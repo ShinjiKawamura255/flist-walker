@@ -1,8 +1,8 @@
 use super::protocol::LatestSender;
 use super::protocol::{
-    CandidateBatch, FileListDiscoveryOwnership, IndexRequest, PreviewRequest, SearchRequest,
-    TuiActionBackend, TuiActionFreshness, TuiActionRequest, TuiIndexFreshness, TuiSource,
-    WorkerResponse, EVENT_POLL, WORKER_JOIN_TIMEOUT,
+    CandidateBatch, FileListDiscoveryOwnership, IndexRequest, PreviewRequest, RootFileList,
+    SearchRequest, TuiActionBackend, TuiActionFreshness, TuiActionRequest, TuiIndexFreshness,
+    TuiSource, WorkerResponse, EVENT_POLL, WORKER_JOIN_TIMEOUT,
 };
 use super::retirement::RetirementWorker;
 use crate::actions::execute_authorized_action_request;
@@ -449,7 +449,7 @@ pub(super) fn process_index_request_with_config<C, S>(
             send(WorkerResponse::IndexFailed {
                 request_id: request.request_id,
                 root: request.root,
-                has_root_filelist: false,
+                root_filelist: None,
                 error: "selected root is not a directory".to_string(),
             });
             return;
@@ -458,7 +458,7 @@ pub(super) fn process_index_request_with_config<C, S>(
             send(WorkerResponse::IndexFailed {
                 request_id: request.request_id,
                 root: request.root,
-                has_root_filelist: false,
+                root_filelist: None,
                 error: format!("failed to read selected root: {error}"),
             });
             return;
@@ -491,18 +491,18 @@ pub(super) fn process_index_request_with_config<C, S>(
     if request.source != TuiSource::Walker && !should_cancel() {
         request.filelist_root.observe(&request.root);
     }
-    let has_filelist = discovered_filelist.is_some();
+    let root_filelist = discovered_filelist.as_deref().map(RootFileList::from_path);
     let use_filelist = match request.source {
-        TuiSource::Auto => has_filelist,
+        TuiSource::Auto => root_filelist.is_some(),
         TuiSource::FileList => true,
         TuiSource::Walker => false,
     };
-    if request.source == TuiSource::FileList && !has_filelist {
+    if request.source == TuiSource::FileList && root_filelist.is_none() {
         if !should_cancel() {
             send(WorkerResponse::IndexFailed {
                 request_id: request.request_id,
                 root: request.root,
-                has_root_filelist: false,
+                root_filelist: None,
                 error: "FileList source selected but no FileList was found".to_string(),
             });
         }
@@ -537,7 +537,7 @@ pub(super) fn process_index_request_with_config<C, S>(
                     send(WorkerResponse::IndexFailed {
                         request_id: request.request_id,
                         root: request.root,
-                        has_root_filelist: has_filelist,
+                        root_filelist,
                         error: error.to_string(),
                     });
                 }
@@ -612,7 +612,7 @@ pub(super) fn process_index_request_with_config<C, S>(
         send(WorkerResponse::IndexedFinished {
             request_id: request.request_id,
             root: request.root,
-            has_root_filelist: has_filelist,
+            root_filelist,
         });
     }
 }
