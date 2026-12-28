@@ -37,16 +37,18 @@ The current list remains searchable during creation. Canceling the overwrite kee
 
 ### Saving a FileList
 
-In the GUI, choose `File List...` → `Create File List`. For a new list, choose how to save it.
+In the GUI, choose `File List...` → `Create File List` and select a format.
 
-- Choose `Include FileList.txt` for a text list. Use this option for references from parent lists. If a text list already exists, you can confirm or cancel overwriting it.
-- Choose `Cache only` to save `FileList.cache` and `FileList.heatmap`, even for small lists. Keep `FileList.cache` as it holds the list itself. Search and updates still work without `FileList.heatmap`.
+- Choose `Include FileList.txt` to save both the text list and the cache. Parent lists need the text file to reference this list.
+- Choose `Cache only` to save just `FileList.cache` and the search bitmaps in `FileList.heatmap`. Keep `FileList.cache` as it holds the list itself. Search and updates still work without `FileList.heatmap`.
 
-Search and updates prefer a text list in the root folder. If none exists, they use a list saved with `Cache only`. A cache generated alongside a text list cannot serve as a list on its own. When results come from a cache, the GUI shows `Source: FileList (FileList.cache)`.
+When both files exist, the text list takes priority. FlistWalker can load the cache after verifying it against the text. The GUI shows `Source: FileList (FileList.cache)` when it uses the cache. If the text list is absent, the same `FileList.cache` works on its own for search and updates.
+
+**To remove the text list and keep only the cache**, choose `Cache only...` in the overwrite dialog. Check the path and select `Save cache and delete text`. FlistWalker deletes the text list only after saving the cache. Parent lists can no longer reference it. You cannot switch if the scan has warnings or the root contains multiple text lists.
 
 ### Automatic FileList updates
 
-Both formats support automatic updates. All PCs using the list share its `AutoUpdate` and `UpdateInterval` settings. Text lists store these settings in `FileList.txt`. `Cache only` lists store them in `FileList.cache`.
+Both formats store `AutoUpdate` and `UpdateInterval` in the list. All PCs using that list share these settings.
 
 When an update is due, any PC with write access and the list open in the selected GUI tab can update it after verification. Only one PC scans at a time.
 
@@ -56,13 +58,13 @@ Load the existing list with `Use FileList` and open `File List...`. Select `Chec
 
 In `Create File List`, select `Enable auto-update on creation` when choosing how to save the list. It starts off for new lists. With `Cache only`, scheduled updates and `Update Now` update `FileList.cache` and `FileList.heatmap` without creating `FileList.txt`.
 
-Rebuilding preserves the settings. The checkbox starts checked if auto-update is on. When overwriting a text list, the label is `Enable auto-update`. Clear it and save to turn off auto-update for everyone using the saved list and keep the interval. Canceling leaves the list and its settings unchanged.
+Rebuilding preserves the auto-update settings. The checkbox starts checked if auto-update is on. When overwriting a text list, the label is `Enable auto-update`. Clear it and save to turn off auto-update for everyone using the saved list and keep the interval. Canceling leaves the list and its settings unchanged.
 
-Switching from `Cache only` to `Include FileList.txt` copies the settings to the new text list and keeps the original `FileList.cache`.
+Switching from `Cache only` to `Include FileList.txt` saves the same entries and settings in both files. FlistWalker keeps the cache in sync with the text list when you save auto-update settings, overwrite the list, or run a scheduled update, `Update Now` or `Full update...`. This includes scans that find no changes. If FlistWalker cannot safely sync an existing cache, it stops the save.
 
-When both lists exist, the text list takes priority. FlistWalker copies its entries and settings to `FileList.cache` when you save auto-update settings or overwrite the text list with `Create File List`. Scheduled updates, `Update Now` and `Full update...` also sync the lists, even when the scan finds no changes. FlistWalker stops the save if it cannot sync the lists safely. If you remove the text list, FlistWalker uses the entries and settings currently stored in `FileList.cache`.
+**Review your ignore rules before sharing a list.** Creating or rebuilding a list in the GUI saves the active global and root [Ignore List](#ignore-list) rules and case sensitivity in the list. People with access to the list can read names and paths in the global rules. Updates use the saved rules even after a restart or on another PC. To change which rules apply to updates, change your settings and rebuild the list.
 
-Use `Update Now` for a single scan, even with auto-update off. It replaces the list with the folder inventory, so avoid using it on curated lists. Like scheduled updates, it keeps old rows under unreadable paths.
+Use `Update Now` for a single scan with auto-update off. If the list needs verification, the first click checks it. Once the check finishes, select `Update Now` again in the same menu to start the scan. Auto-update stays off. The scan applies the saved exclusions and keeps old rows under unreadable paths. Avoid using it on curated lists.
 
 To remove unverified rows, choose `Full update...` beside `Update Now` and select `Confirm full update`. When rebuilding a text list with `Create File List`, the overwrite dialog also offers `Full update` if the scan has warnings. This changes the list for everyone who uses it. Full update itself leaves files on disk and the shared auto-update setting unchanged. If the large-deletion safeguard stops the update, review the target and rebuild it with `Create File List`. If the scan has warnings when rebuilding with `Cache only`, FlistWalker keeps the previous cache-only list.
 
@@ -276,12 +278,12 @@ In CLI mode:
 - `--action print|open|reveal` defaults to `print`. Open/reveal write diagnostics only to stderr and require `--action-all` before targeting more than one result; they reject `--absolute` and `--print0`.
 - `-x` / `--exec` consumes the remaining command template and replaces exactly one standalone `{}` argument with every post-limit result as separate absolute argv values. Results are packed greedily up to the current platform command-line limit and run sequentially; `--exec-max-args N` adds a per-batch path cap and `--dry-run` reports counts without starting the command. Zero results start no command. Exec mode rejects output framing and built-in non-print action options and never invokes a shell implicitly; put all FlistWalker options before `-x`.
 - The child inherits FlistWalker's user privileges, environment, and standard streams. On Windows, direct `.bat` / `.cmd` programs are rejected to prevent an implicit shell launch. Shell interpreters and batch scripts have their own parsing rules; using `sh -c`, `cmd.exe /C script.cmd`, or PowerShell command strings explicitly opts into those rules.
-- The `Create File List` notice reports whether the cache was saved and why it was skipped. Text lists from 256 KiB to 512 MiB with up to 5 million rows can be cached even when the cache is larger than the list. `Cache only` has no minimum size. You can still create and search larger text lists manually.
+- `Create File List` saves a cache even for small lists. The limits are 512 MiB and 5 million rows. If there is no existing cache and the list exceeds these limits or cannot be cached, you can still save a manually managed text list. The completion notice shows whether the cache was saved and why it was skipped.
 - With `Use FileList` on, you can change `Files` and `Folders` after a list with saved types finishes loading. Filtering uses the saved types and does not rescan the folder. LINK rows follow their saved target type. Select both to include unknown types and links with unknown targets. Without usable saved types, both stay checked unless a preset restricts the search.
 - Creation and updates save compressed relative paths and the observed entry types in `FileList.cache` and search bitmaps in `FileList.heatmap` next to the list. Other computers can use these files on the share. The GUI shows stored FILE, DIR and LINK labels immediately and checks visible rows in the background. With an older cache, labels appear as visible rows are checked. To refresh stored labels, use `Update Now` only if replacing its contents with a new scan is appropriate.
 - For text lists, a new computer verifies the shared cache against the original text. On shares with a usable change indicator, subsequent searches skip reading the unchanged text. Otherwise the app checks the source contents. Search reads the bitmaps only when needed.
 - Each computer also keeps up to eight cache slots and verification records in `%LOCALAPPDATA%\flistwalker\filelist-cache` on Windows or `~/.flistwalker/filelist-cache` on macOS and Linux. Shared and private caches contain relative paths and can outlive the list. Review access to the folder when sharing. You can remove generated caches while keeping `FileList.txt`.
-- `--create-filelist` builds a fresh walker-based root FileList without prompting and writes no stdout. `--overwrite-filelist` is required to replace an existing root FileList; `--propagate-ancestors` is an explicit opt-in for existing ancestor FileLists. Creation rejects query/search/output/action options, returns 0 on success, 130 on clean cancellation, and 1 for read/write/rollback failures.
+- `--create-filelist` builds a fresh walker-based root FileList without prompting and writes no stdout. Use `--overwrite-filelist` to replace an existing list, even if the root contains only `FileList.cache`. Use `--propagate-ancestors` to update existing parent lists. Creation rejects query/search/output/action options, returns 0 on success, 130 on clean cancellation, and 1 for read/write/rollback failures.
 
 ### Named Roots and Search Presets
 
@@ -365,7 +367,7 @@ This starts a lightweight terminal UI. `--root`, `--use-default-root`, and `--sa
 
 If no result row fits, enlarge the terminal to at least five columns and five lines. Navigation, pinning, selection and opening a result resume after the list redraws.
 
-`F2` opens an apply/cancel options overlay for Files, Folders, Regex, Ignore Case, loaded Ignore terms, and source (`Auto` / `FileList` / `Walker`); source and file-kind changes reindex, while search-only changes reuse the current snapshot. `F3` selects Score, name, full-path, modified, created, or size ordering (ascending/descending where applicable); non-score ordering ranks all matches before applying the limit. `F4` opens saved roots and switches to the highlighted root; `F5` refreshes the current root and restores the selected path if it remains in the results. Moving to another row during refresh takes precedence. `F6` creates a FileList after choosing root-only or ancestor propagation; an existing root FileList requires a separate overwrite confirmation. Creation runs in the background, and pending selection, exit, or root-switch requests wait for its committed cancellation/rollback result. Root switching clears old selections and pins but keeps the query, history, and options; refresh keeps pins.
+`F2` opens an apply/cancel options overlay for Files, Folders, Regex, Ignore Case, loaded Ignore terms, and source (`Auto` / `FileList` / `Walker`); source and file-kind changes reindex, while search-only changes reuse the current snapshot. `F3` selects Score, name, full-path, modified, created, or size ordering (ascending/descending where applicable); non-score ordering ranks all matches before applying the limit. `F4` opens saved roots and switches to the highlighted root; `F5` refreshes the current root and restores the selected path if it remains in the results. Moving to another row during refresh takes precedence. `F6` creates a FileList after you choose root-only or ancestor propagation. Confirm an overwrite separately. If only `FileList.cache` exists, the prompt asks you to replace it and create `FileList.txt`. If the target changes during confirmation, the save stops. Creation runs in the background, and pending selection, exit, or root-switch requests wait for its committed cancellation/rollback result. Root switching clears old selections and pins but keeps the query, history, and options; refresh keeps pins.
 
 `F7` opens preset management. Press `N` to name and save the current search, or select a preset and press `Delete`, then `Enter` to confirm deletion. Saving and deleting update the catalog without changing the current search or opening results. Failures keep the draft or confirmation available for retry; `Esc` closes it. An in-flight catalog write settles before selected paths are output or the TUI exits. Apply a saved preset at startup with `--preset NAME`.
 
@@ -418,7 +420,8 @@ log?.txt
 - Write one rule per line, up to 1 MiB and 4,096 rules per V2 file. Blank lines and lines beginning with `#` are ignored. Outer whitespace is trimmed and internal spaces are preserved. `*` matches zero or more characters and `?` matches one character within a path component. Ignore Case applies. Both `/` and `\` separate components.
 - `**` and leading `!` are unsupported. Double-quote a whole rule such as `"#notes"` or `"file?"` to match reserved characters and wildcards literally.
 - Matches from the executable-side legacy `flistwalker.ignore.txt` (V1), global V2 and root V2 lists are combined. Put `@inherit off` before the first rule of a root list to use just that list. A legacy `.git` rule will still hide `.github` while inherited.
-- After editing, use `Refresh Index` in the GUI or `F5` in the TUI. Hover over `Use Ignore List` for rule counts. Items omitted when you manually create a FileList in the GUI remain absent after disabling filtering. Switch to Walker or rebuild the list to recover them.
+- After editing, use `Refresh Index` in the GUI or `F5` in the TUI. Hover over `Use Ignore List` for rule counts. Disabling the filter cannot restore entries excluded at creation. To include them again, turn off `Use Ignore List` and rebuild the list in the GUI. The CLI and TUI include all entries in new lists and keep the saved exclusions when overwriting an existing list.
+- FileList settings, including compressed exclusions (`IgnoreRules`), must fit in 4 KiB. If the settings exceed the limit, FlistWalker stops the save. Reduce the rules and rebuild the list.
 
 **Legacy V1** keeps whitespace-separated literal substrings and `^`, `$`, and `|`. For example, `old ~` behaves like `!old !~` in search. FlistWalker creates the [V1 sample](flistwalker.ignore.txt.example) beside the executable at startup if missing. Rename it to `flistwalker.ignore.txt` to activate it.
 

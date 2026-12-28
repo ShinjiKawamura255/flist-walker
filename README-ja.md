@@ -36,16 +36,18 @@ GUI の `Index...` メニューで、`Refresh Index` は現在のタブを再試
 
 ### FileList の保存方法
 
-GUI の `File List...` → `Create File List` で、新規作成時に保存方法を選びます。
+GUI の `File List...` → `Create File List` で保存方法を選びます。
 
-- `Include FileList.txt` でテキスト一覧を保存します。親一覧から参照する場合はこちらを選びます。既存のテキスト一覧がある場合は上書きを確認します。
-- `Cache only` で `FileList.cache` と `FileList.heatmap` を保存します。小さな一覧にも使えます。`FileList.cache` が一覧本体なので、削除すると再作成が必要です。`FileList.heatmap` がなくても検索・更新できます。
+- `Include FileList.txt` はテキスト一覧とキャッシュを保存します。親一覧から参照する場合はこちらを選びます。
+- `Cache only` は `FileList.cache` と検索用の `FileList.heatmap` だけを保存します。一覧本体は `FileList.cache` です。`FileList.heatmap` がなくても検索・更新できます。
 
-検索と更新ではルート直下のテキスト一覧を優先します。テキスト一覧がないときは `Cache only` で作った一覧を使います。テキスト一覧に付属するキャッシュだけが残っていても、一覧としては使えません。キャッシュから読み込んだ場合、画面には `Source: FileList (FileList.cache)` と表示されます。
+両方あるときはテキスト一覧を優先し、内容を照合できたキャッシュを読み込みに使います。`Source: FileList (FileList.cache)` はキャッシュから読み込んだことを示します。テキスト一覧がなくても、同時に保存した `FileList.cache` だけで検索・更新できます。
+
+**テキスト一覧を削除してキャッシュだけに切り替えるには**、上書き画面で `Cache only...` を選び、削除対象のパスを確認して `Save cache and delete text` を押します。キャッシュの保存が完了してからテキスト一覧を削除します。親一覧からは参照できなくなります。走査に警告がある場合やテキスト一覧が複数ある場合は切り替えられません。
 
 ### FileList の自動更新
 
-どちらの保存方法でも自動更新できます。オン・オフ（`AutoUpdate`）と更新間隔（`UpdateInterval`）は、テキスト一覧では `FileList.txt` に、`Cache only` では `FileList.cache` に保存されます。同じ一覧を使うすべての PC に適用されます。
+どちらの保存方法でも、自動更新のオン・オフ（`AutoUpdate`）と更新間隔（`UpdateInterval`）を一覧に保存します。同じ一覧を使うすべての PC に適用されます。
 
 GUI の選択中のタブで一覧を開き、書き込み権限があれば、どの PC でも更新できます。期限になると、一覧の検証に成功した 1 台が走査・更新します。
 
@@ -55,13 +57,13 @@ GUI の選択中のタブで一覧を開き、書き込み権限があれば、�
 
 新しく作るときは `Create File List` の保存方法を選ぶ画面で `Enable auto-update on creation` をオンにします。初期値はオフです。`Cache only` なら、定期更新も `Update Now` も `FileList.cache` と `FileList.heatmap` を更新し、`FileList.txt` は作りません。
 
-作り直すときは既存の設定を引き継ぎ、自動更新が有効なら最初からチェック済みです。テキスト一覧の上書き画面では `Enable auto-update` と表示されます。チェックを外して保存すると、更新間隔は残り、保存した一覧の自動更新はすべての PC でオフになります。キャンセルすると一覧も設定も変わりません。
+作り直すときは自動更新の設定を引き継ぎ、有効なら最初からチェック済みです。テキスト一覧の上書き画面では `Enable auto-update` と表示されます。チェックを外して保存すると、更新間隔は残り、保存した一覧の自動更新はすべての PC でオフになります。キャンセルすると一覧も設定も変わりません。
 
-`Cache only` から `Include FileList.txt` に切り替えると、設定を引き継いでテキスト一覧を作り、元の `FileList.cache` を残します。
+`Cache only` から `Include FileList.txt` に切り替えた時点で、両方の内容と設定がそろいます。その後も自動更新の設定保存、上書き、定期更新、`Update Now`、`Full update...` でテキスト一覧に合わせてキャッシュを同期します。走査で変更が見つからない場合も同様です。既存のキャッシュを安全に同期できないときは保存を中止します。
 
-両方あるときはテキスト一覧を優先します。自動更新の設定を保存したときや `Create File List` で上書きしたときは、一覧の内容と設定を `FileList.cache` にも反映します。定期更新・`Update Now`・`Full update...` では、走査で変更が見つからなくても同期します。安全に同期できない場合は保存を中止します。テキスト一覧を削除すると、その時点で `FileList.cache` に保存されている一覧と設定が使われます。
+**共有前に除外ルールを確認してください。** GUI で作成・再作成すると、有効な共通・ルート別の [Ignore List](#ignore-list) のルールと大文字・小文字の区別を一覧に保存します。共通ルールに含まれる名前やパスも一覧の共有相手に伝わります。別の PC で更新しても、再起動後も、保存した条件を使います。更新時の除外条件を変えるには、設定を変えて一覧を作り直してください。
 
-自動更新がオフでも `Update Now` で今回だけ走査・更新できます。自動更新と同様に、アクセスできなかった範囲の旧行を残します。フォルダー全体を一覧にするため、手作業で項目を選んだ一覧では使わないでください。
+自動更新がオフでも `Update Now` で今回だけ更新できます。原文の確認が必要な場合は、最初のクリックで確認し、完了後に同じメニューで `Update Now` をもう一度押すと走査を始めます。自動更新はオフのままです。読めなかった範囲の旧行は残ります。保存した除外条件でフォルダーを走査するため、手作業で項目を選んだ一覧では使わないでください。
 
 未確認の旧行も一覧から外すには、`Update Now` の隣の `Full update...` を選び、`Confirm full update` で確定します。`Create File List` で既存のテキスト一覧を再作成する場合も、警告があれば上書き画面で `Full update` を選べます。`Cache only` で作り直すときに走査の警告が出た場合は、既存の単独キャッシュを残します。`Full update` 自体は実ファイルや自動更新の設定を変更しません。共有先では全員の一覧が変わります。大量削除のため更新が止まった場合は、対象を確認してから再作成してください。
 
@@ -259,12 +261,12 @@ CLI では:
 - `--action print|open|reveal` の既定は `print` です。open/reveal は診断だけを標準エラーへ出し、複数対象には `--action-all` が必要です。これらの action で `--absolute` と `--print0` は使えません。
 - `-x` / `--exec` は以後の引数を command template として受け取り、独立した `{}` 引数1個を post-limit の全結果へ展開します。各パスは正規化済み絶対パスの独立 argv とし、実行環境の command-line 上限まで貪欲にまとめて直列実行します。`--exec-max-args N` で1 batch のパス数をさらに制限でき、`--dry-run` は command を起動せず件数だけを表示します。結果0件では command を起動しません。shell は暗黙起動せず、FlistWalker 側の option はすべて `-x` より前に指定します。
 - child process は FlistWalker のユーザ権限、環境変数、標準 stream を継承します。Windows では暗黙の shell 起動を防ぐため `.bat` / `.cmd` の直接指定を拒否します。shell interpreter と batch script は独自の引数解釈を持つため、`sh -c`、`cmd.exe /C script.cmd`、PowerShell command string の指定はその解釈への明示的な opt-in です。
-- `Create File List` の完了通知には、キャッシュの保存結果と、保存を見送った場合はその理由が表示されます。テキスト一覧に付けるキャッシュは 256 KiB～512 MiB、500 万行以内が対象です。`Cache only` では下限はありません。キャッシュが元の一覧より大きくても保存できます。手動管理のテキスト一覧は上限を超えても作成・検索できます。
+- `Create File List` は小さな一覧でもキャッシュを保存します。上限は 512 MiB、500 万行です。キャッシュがまだなく、上限超過などで作成できない場合は、手動管理のテキスト一覧だけを保存できます。完了通知で保存結果と見送り理由を確認できます。
 - 作成・更新した一覧と同じフォルダーに、圧縮した相対パスと走査時の種類を `FileList.cache`、検索用ヒートマップを `FileList.heatmap` として保存します。同じ共有フォルダーを使う別の PC でも利用できます。GUI は保存された FILE・DIR・LINK を先に表示し、表示中の項目を確認して実際の種類に更新します。種類のない旧キャッシュでも、表示中の項目から確認して種類を表示します。`Update Now` で種類だけが更新された場合も自動で読み直します。
 - `Use FileList` がオンでも、保存した種類を使える一覧の読み込みが終わると `Files` と `Folders` を切り替えられます。再走査は行いません。LINK は保存されたリンク先の種類で絞り込みます。種類やリンク先が不明な行を見るには両方をオンにします。保存した種類を使えない一覧では、プリセットで指定した場合を除き、両方がオンで固定されます。
 - テキスト一覧がある場合、初めて使う PC は原文と照合します。ファイルの変更を識別できる共有先なら、次回からは変更がない限り原文全体の読み込みを省きます。識別できない場合や破損時は原文を確認します。検索に必要なときだけヒートマップを読みます。
 - 端末側の保存先は Windows では `%LOCALAPPDATA%\flistwalker\filelist-cache`、macOS と Linux では `~/.flistwalker/filelist-cache` です。最大8枠のキャッシュと検証記録を再利用します。共有・端末のキャッシュは一覧を削除しても残ることがあり、相対パスを含むため共有範囲に注意してください。正本の `FileList.txt` を残せば、生成したキャッシュは削除できます。
-- `--create-filelist` は prompt を出さず walker ベースで root の FileList を作成し、標準出力には書き込みません。既存 root FileList の置換には `--overwrite-filelist`、既存 ancestor FileList の更新には `--propagate-ancestors` が必要です。作成時は query/search/output/action の指定を拒否し、成功は exit 0、完全 rollback を伴う clean cancel は 130、read/write/rollback failure は 1 です。
+- `--create-filelist` は prompt を出さず walker ベースで root の FileList を作成し、標準出力には書き込みません。ルートに `FileList.cache` だけがある場合も、一覧の作り直しには `--overwrite-filelist` が必要です。既存の親一覧を更新するには `--propagate-ancestors` を指定します。作成時は query/search/output/action の指定を拒否し、成功は exit 0、完全 rollback を伴う clean cancel は 130、read/write/rollback failure は 1 です。
 
 ### 名前付き root と検索 preset
 
@@ -340,7 +342,7 @@ F6 の存在確認中や作成中に Enter を押すと、その時点の PIN �
 
 上限で9件中2件だけを返す場合は `2 of 9 result(s)` と表示します。長いパスが同じ省略表示になるときは、違いがある箇所と末尾を表示します。出力には省略前のパスを使います。
 
-軽量な TUI が起動します。`--root`、`--use-default-root`、`--saved-root` で起動 root を選択でき、`--sort` は初期並び順、`--no-ignore` は Ignore が無効と表示される初期状態へ反映されます。`--color auto|always|never` で CLI の色を制御できます。未指定時は `never` です。値なしの `--color` は `auto` と同じです。batch の `auto` は stdout が TTY のときだけ色を出し、空でない `NO_COLOR` 環境変数を尊重するため、pipe/redirect のパス出力はそのままです。`←` / `→` / `Home` / `End` / `Backspace` / `Delete` と貼り付けで query を編集し、`↑` / `↓` / `PageUp` / `PageDown` で移動します。`Tab` は選択項目を出力順に pin し、`Enter` は選択結果を確定します。`F2` は Files、Folders、Regex、Ignore Case、現在の Ignore List、Source（`Auto` / `FileList` / `Walker`）を確定/取消できる options overlay を開きます。Source と Files/Folders の変更は再インデックスし、検索だけに関わる変更は現在の snapshot を再利用します。`F3` は Score、名前、更新日時、作成日時、サイズの並び順（該当する昇順/降順）を選択し、Score 以外は limit 適用前に全 match を並べ替えます。`F4` は保存済みrootを開いて強調行へ切り替え、`F5` は現在のルートを更新し、選択したパスが残っていれば再選択します。更新中に別の行へ移動した場合は、その選択を優先します。`F6` は root のみ／ancestor までの作成範囲を選んで FileList を作成し、root に既存 FileList がある場合は別途上書き確認を要求します。作成はバックグラウンドで行われ、選択・終了・root 切替の要求は commit/cancel/rollback の完了後にだけ反映されます。root切替では旧選択とpinを消去しますが、query・履歴・optionsは維持し、更新時はpinを維持します。`Ctrl+O` は現在行だけを開く/実行し、`Shift+Enter` は現在行の格納フォルダだけを開きます。pin された行がこれらの副作用操作に含まれることはありません。`Ctrl+G` は query と pin をクリアし、`Alt+P` は幅に応じて表示される preview を切り替え、履歴永続化が有効なときの `Ctrl+R` は query 履歴検索を開き、長い結果は途中を省略してパスの末尾を表示します。`F1` のヘルプは端末幅に合わせて折り返し、上下キーや `PageUp` / `PageDown` でスクロールできます。履歴、help、options、sort、root、FileList の overlay 中は、`Enter` / `Esc` / `Ctrl+G` はその overlay だけを確定または閉じ、`Ctrl-C` は常に TUI 全体をキャンセルします。通常状態の `Esc` / `Ctrl-C` は端末を復旧して何も出力せず exit 130 で終了します。標準入力と標準エラー出力には TTY が必要ですが、標準出力はリダイレクトできるため、`fw --interactive > selection.txt` を利用できます。画面・status は標準エラー出力だけを使い、端末復旧後に選択パスを標準出力へ書くか、明示した `-x` command へ渡します。
+軽量な TUI が起動します。`--root`、`--use-default-root`、`--saved-root` で起動 root を選択でき、`--sort` は初期並び順、`--no-ignore` は Ignore が無効と表示される初期状態へ反映されます。`--color auto|always|never` で CLI の色を制御できます。未指定時は `never` です。値なしの `--color` は `auto` と同じです。batch の `auto` は stdout が TTY のときだけ色を出し、空でない `NO_COLOR` 環境変数を尊重するため、pipe/redirect のパス出力はそのままです。`←` / `→` / `Home` / `End` / `Backspace` / `Delete` と貼り付けで query を編集し、`↑` / `↓` / `PageUp` / `PageDown` で移動します。`Tab` は選択項目を出力順に pin し、`Enter` は選択結果を確定します。`F2` は Files、Folders、Regex、Ignore Case、現在の Ignore List、Source（`Auto` / `FileList` / `Walker`）を確定/取消できる options overlay を開きます。Source と Files/Folders の変更は再インデックスし、検索だけに関わる変更は現在の snapshot を再利用します。`F3` は Score、名前、更新日時、作成日時、サイズの並び順（該当する昇順/降順）を選択し、Score 以外は limit 適用前に全 match を並べ替えます。`F4` は保存済みrootを開いて強調行へ切り替え、`F5` は現在のルートを更新し、選択したパスが残っていれば再選択します。更新中に別の行へ移動した場合は、その選択を優先します。`F6` は root のみ／ancestor までの作成範囲を選んで FileList を作成し、既存の一覧があれば上書きを確認します。`FileList.cache` だけがある場合はキャッシュの置換と `FileList.txt` の作成を確認します。確認中に対象が変わると保存を中止します。作成はバックグラウンドで行われ、選択・終了・root 切替の要求は commit/cancel/rollback の完了後にだけ反映されます。root切替では旧選択とpinを消去しますが、query・履歴・optionsは維持し、更新時はpinを維持します。`Ctrl+O` は現在行だけを開く/実行し、`Shift+Enter` は現在行の格納フォルダだけを開きます。pin された行がこれらの副作用操作に含まれることはありません。`Ctrl+G` は query と pin をクリアし、`Alt+P` は幅に応じて表示される preview を切り替え、履歴永続化が有効なときの `Ctrl+R` は query 履歴検索を開き、長い結果は途中を省略してパスの末尾を表示します。`F1` のヘルプは端末幅に合わせて折り返し、上下キーや `PageUp` / `PageDown` でスクロールできます。履歴、help、options、sort、root、FileList の overlay 中は、`Enter` / `Esc` / `Ctrl+G` はその overlay だけを確定または閉じ、`Ctrl-C` は常に TUI 全体をキャンセルします。通常状態の `Esc` / `Ctrl-C` は端末を復旧して何も出力せず exit 130 で終了します。標準入力と標準エラー出力には TTY が必要ですが、標準出力はリダイレクトできるため、`fw --interactive > selection.txt` を利用できます。画面・status は標準エラー出力だけを使い、端末復旧後に選択パスを標準出力へ書くか、明示した `-x` command へ渡します。
 
 候補を表示できないときは、端末を5列×5行以上に広げてください。一覧が再表示されたら、行移動、PIN、確定、実行を再開できます。
 
@@ -393,7 +395,8 @@ My Build/
 - UTF-8 で1行に1ルールを書きます。1ファイルの上限は 1 MiB、4,096 ルールです。空行と `#` で始まる行はコメントです。前後の空白は除き、途中の空白は保持します。`*` は0文字以上、`?` は1文字に一致し、どちらもパス区切りを越えません。大文字・小文字は Ignore Case に従います。
 - `**` と先頭の `!` は未対応です。`"#資料"` や `"file?"` のように行全体を二重引用符で囲むと、予約文字やワイルドカードを文字どおりに扱います。パス区切りは `/` と `\` のどちらも使えます。
 - 実行ファイル横の旧形式 `flistwalker.ignore.txt`（V1）と V2、ルート直下の V2 のいずれかに一致すれば除外します。ルート固有の設定だけを使うには、ルート側の最初のルールの前に `@inherit off` と書きます。共通 V1 に `.git` が残っていると、共通設定の継承中は `.github` も引き続き除外されます。
-- 編集後は GUI の `Refresh Index` または TUI の `F5` で読み直します。GUI の `Use Ignore List` にポインターを置くと、読み込んだルール数を確認できます。GUI の手動作成で FileList に保存しなかった項目は、除外を解除しても一覧には戻りません。Walker に切り替えるか、一覧を再作成してください。
+- 編集後は GUI の `Refresh Index` または TUI の `F5` で読み直します。GUI の `Use Ignore List` にポインターを置くと、読み込んだルール数を確認できます。除外を解除しても、作成時に省いた項目は一覧に戻りません。再び含めるには、GUI で `Use Ignore List` をオフにして一覧を作り直します。CLI・TUI の新規作成は全件を対象とし、上書き時は一覧に保存済みの除外条件を維持します。
+- FileList の設定欄は圧縮した除外ルール（`IgnoreRules`）を含めて合計 4 KiB までです。収まらない場合は保存を中止します。ルールを減らして作り直してください。
 
 **既存の V1** は空白区切りの非 fuzzy 部分一致と `^`・`$`・`|` を維持します。例えば `old ~` は検索の `!old !~` に相当します。起動時に実行ファイル横へ生成される [V1 サンプル](flistwalker.ignore.txt.example) を使うには `flistwalker.ignore.txt` にリネームします。
 

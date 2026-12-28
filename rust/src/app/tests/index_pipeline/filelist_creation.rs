@@ -374,7 +374,9 @@ fn request_filelist_creation_schedules_filesystem_preflight_on_worker() {
         .expect("FileList worker should own filesystem preflight");
     assert_eq!(request.tab_id, tab_id);
     assert_eq!(request.root, root);
-    assert!(matches!(request.entries, Some(FileListInput::Paths(paths)) if paths == entries));
+    assert!(
+        matches!(request.entries, Some(FileListInput::Paths { entries: paths, .. }) if paths == entries)
+    );
     assert_eq!(request.phase, FileListRequestPhase::Preflight);
     assert!(app.shell.features.filelist.workflow.in_progress);
     let _ = fs::remove_dir_all(&root);
@@ -651,9 +653,13 @@ fn filelist_finished_triggers_reindex_when_enabled() {
 fn regression_filelist_completion_notice_survives_reindex_settlement() {
     use crate::indexer::CacheSkip;
     for (skip, reason) in [
-        (CacheSkip::TooSmall, "under 256 KiB"),
-        (CacheSkip::TooLarge, "over 512 MiB"),
-        (CacheSkip::TooManyRows, "over 5 million rows"),
+        (CacheSkip::TooSmall, "Cache skipped: under 256 KiB"),
+        (CacheSkip::TooLarge, "Cache skipped: over 512 MiB"),
+        (CacheSkip::TooManyRows, "Cache skipped: over 5 million rows"),
+        (
+            CacheSkip::SharedStorage,
+            "Shared cache skipped: check for conflicting files or permissions",
+        ),
     ] {
         check_completion_notice(skip, reason);
     }
@@ -702,11 +708,8 @@ fn check_completion_notice(skip: crate::indexer::CacheSkip, reason: &str) {
 
     app.poll_index_response();
 
-    assert!(app
-        .shell
-        .runtime
-        .notice
-        .contains(&format!("Cache skipped: {reason}")));
+    assert!(app.shell.runtime.notice.contains(reason));
+    assert!(!app.shell.runtime.notice.contains("Local cache saved"));
     assert!(app.shell.runtime.notice.contains("Created"));
     assert!(app.shell.runtime.notice.contains("5 entries"));
     assert!(app
@@ -1246,7 +1249,14 @@ fn create_filelist_reuses_complete_walker_without_index_request() {
         thread::yield_now();
     }
     let text = fs::read_to_string(root.join("FileList.txt")).unwrap();
-    let mut rows: Vec<_> = text.lines().collect();
+    assert!(text
+        .lines()
+        .any(|line| line.starts_with("#@FlistWalker IgnoreRules=")));
+    assert!(root.join("FileList.cache").is_file());
+    let mut rows: Vec<_> = text
+        .lines()
+        .skip_while(|line| line.starts_with("#@FlistWalker "))
+        .collect();
     rows.sort();
     assert_eq!(rows, ["alpha.txt", "dir"]);
     // The post-write refresh reads the new FileList, not another Walker snapshot.
@@ -1779,12 +1789,12 @@ fn check_cache_only_toggle(existing: Option<bool>) {
     };
     let output = frame(vec![]);
     check_update_help(&output, initial);
+    label(
+        &output,
+        "Including FileList.txt also saves FileList.cache. The text list takes priority.",
+    );
     if existing.is_some() {
         label(&output, "Cache only replaces the existing FileList.cache.");
-        label(
-            &output,
-            "FileList.txt takes priority if created. The existing cache is kept.",
-        );
     }
     frame(click(label(&output, "Enable auto-update on creation")));
     frame(vec![]);
@@ -1803,6 +1813,191 @@ fn check_cache_only_toggle(existing: Option<bool>) {
         .shared
         .take_creation(31)
         .is_none());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_052_switch_to_cache_only_requires_explicit_delete_confirmation() {
+    let root = test_root("filelist-switch-to-cache");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("filelist.txt");
+    fs::write(&list, "old\n").unwrap();
+    let mut app = FlistWalkerApp::new(root.clone(), 50, String::new());
+    let (tx, rx) = mpsc::channel();
+    let (reply, replies) = mpsc::channel();
+    app.shell.worker_bus.filelist.tx = tx;
+    app.shell.worker_bus.filelist.rx = replies;
+    let press = |app: &mut FlistWalkerApp, key| {
+        run_shortcuts_frame(
+            app,
+            false,
+            vec![crate::app::tests::support::key_event(
+                key,
+                egui::Modifiers::NONE,
+            )],
+        );
+    };
+    for key in [egui::Key::Escape, egui::Key::Enter, egui::Key::ArrowLeft] {
+        app.request_walked_filelist_creation(
+            app.current_tab_id().unwrap(),
+            root.clone(),
+            FileListInput::Dedicated {
+                entries: vec![],
+                ignore_terms: Some(Arc::new(vec!["ignored".to_string()].into())),
+                ignore_case: true,
+            },
+            None,
+        );
+        let id = rx.try_recv().unwrap().request_id;
+        reply
+            .send(FileListResponse::PreflightFinished {
+                request_id: id,
+                root: root.clone(),
+                existing_path: Some(list.clone()),
+                auto_update: Some(true),
+                ancestor_confirmation_needed: true,
+            })
+            .unwrap();
+        app.poll_filelist_response();
+        let dialogs = app.gui_surface_snapshot().filelist_dialogs;
+        assert_eq!(dialogs[0].buttons, ["Overwrite", "Cache only...", "Cancel"]);
+        assert!(dialogs[0]
+            .lines
+            .iter()
+            .any(|s| s.contains("including global rules")));
+        for key in [
+            egui::Key::ArrowLeft,
+            egui::Key::Space,
+            egui::Key::Tab,
+            egui::Key::Tab,
+            egui::Key::Enter,
+        ] {
+            press(&mut app, key);
+        }
+        assert!(rx.try_recv().is_err());
+        let dialogs = app.gui_surface_snapshot().filelist_dialogs;
+        assert_eq!(dialogs.len(), 1);
+        assert_eq!(dialogs[0].title, "Switch to cache only?");
+        assert_eq!(dialogs[0].buttons, ["Save cache and delete text", "Cancel"]);
+        let warning = dialogs[0].lines.join("\n");
+        assert!(warning.contains(&crate::ui_model::normalize_path_for_display(&list)));
+        assert!(warning.contains("only after saving FileList.cache"));
+        assert!(warning.contains("Parent FileLists"));
+        // Neither a repeated Cache only action nor another request's
+        // confirmation can authorize this text deletion.
+        app.confirm_pending_filelist_cache_only();
+        app.confirm_replace_text_with_cache(id - 1);
+        assert!(rx.try_recv().is_err());
+        press(&mut app, key);
+        if key == egui::Key::ArrowLeft {
+            assert!(rx.try_recv().is_err());
+            press(&mut app, egui::Key::Enter);
+            let write = rx.try_recv().unwrap();
+            assert_eq!(write.phase, FileListRequestPhase::ReplaceTextWithCache);
+            assert_eq!(write.prepared_request_id, Some(id));
+            assert_eq!(write.auto_update_change, Some(false));
+            assert!(!write.propagate_to_ancestors);
+        } else {
+            assert_eq!(rx.try_recv().unwrap().phase, FileListRequestPhase::Discard);
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(app.current_filelist_dialog_kind().is_none());
+        assert_eq!(fs::read_to_string(&list).unwrap(), "old\n");
+    }
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn tc_052_confirmed_cache_switch_reloads_the_saved_cache_without_text() {
+    let scope = test_settings_scope("filelist-confirm-cache");
+    let root = test_root("filelist-confirm-cache");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("FileList.txt");
+    fs::write(&list, "one\n").unwrap();
+    fs::write(root.join("one"), []).unwrap();
+    fs::write(root.join("two"), []).unwrap();
+    let mut app = scope.app(root.clone(), 50, String::new());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let settle = |app: &mut FlistWalkerApp| loop {
+        app.poll_index_response();
+        app.try_finish_active_index_after_pending_drain();
+        app.poll_filelist_response();
+        app.poll_search_response();
+        assert!(Instant::now() < deadline, "{}", app.shell.runtime.notice);
+        if !app.shell.indexing.in_progress
+            && app.shell.indexing.pending_finish.is_none()
+            && app.shell.indexing.pending_request_id.is_none()
+            && !app.shell.features.filelist.workflow.in_progress
+        {
+            break;
+        }
+        thread::yield_now();
+    };
+    settle(&mut app);
+    assert_eq!(app.shell.runtime.all_entries.len(), 1);
+    app.create_filelist();
+    app.confirm_pending_filelist_use_walker();
+    settle(&mut app);
+    let ctx = egui::Context::default();
+    let click = |app: &mut FlistWalkerApp, label: &str| {
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::app::render_dialogs::render_filelist_dialogs(app, ui.ctx());
+                    app.dispatch_render_commands(ui.ctx());
+                },
+            )
+        };
+        frame(vec![]);
+        let output = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![
+            egui::Event::PointerMoved(pos),
+            button(true),
+            button(false),
+        ]);
+    };
+    click(&mut app, "Cache only...");
+    assert_eq!(fs::read_to_string(&list).unwrap(), "one\n");
+    assert!(!app.shell.features.filelist.workflow.in_progress);
+    click(&mut app, "Save cache and delete text");
+    assert!(app.shell.features.filelist.workflow.in_progress);
+    settle(&mut app);
+    assert!(!list.exists(), "{}", app.shell.runtime.notice);
+    assert_eq!(
+        app.shell.runtime.freshness.as_ref().unwrap().source,
+        IndexSource::FileList(root.join("FileList.cache"))
+    );
+    let mut entries = app
+        .shell
+        .runtime
+        .all_entries
+        .iter()
+        .map(|entry| entry.path.to_path_buf())
+        .collect::<Vec<_>>();
+    entries.sort_unstable();
+    assert_eq!(entries, [root.join("one"), root.join("two")]);
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }

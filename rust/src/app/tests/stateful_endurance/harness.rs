@@ -808,19 +808,24 @@ impl StatefulHarness {
             (
                 FileListRequestPhase::Write
                 | FileListRequestPhase::WriteFull
-                | FileListRequestPhase::WriteCache,
+                | FileListRequestPhase::WriteCache
+                | FileListRequestPhase::ReplaceTextWithCache,
                 TerminalOutcome::Finished,
             ) => FileListResponse::Finished {
                 warning: String::new(),
                 cache_skip: None,
                 request_id: request.request_id,
-                path: request
-                    .root
-                    .join(if request.phase == FileListRequestPhase::WriteCache {
+                path: request.root.join(
+                    if matches!(
+                        request.phase,
+                        FileListRequestPhase::WriteCache
+                            | FileListRequestPhase::ReplaceTextWithCache
+                    ) {
                         "FileList.cache"
                     } else {
                         "FileList.txt"
-                    }),
+                    },
+                ),
                 root: request.root,
                 count: 1,
             },

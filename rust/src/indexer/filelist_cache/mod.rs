@@ -1,5 +1,5 @@
-//! Local and portable accelerators plus standalone portable lists. Only the
-//! latter may be discovered without their text source. Never publish a partial hit.
+//! Private text accelerators and portable lists. Portable lists can also
+//! accelerate matching text after verification. Never publish a partial hit.
 mod codec;
 mod encoder;
 #[cfg(test)]
@@ -13,7 +13,10 @@ pub(super) use encoder::{Generated, Generator};
 pub(super) use spool::Spool;
 mod version;
 use super::filelist_writer::FileSystemObjectIdentity;
-pub(super) use shared::{artifact_name, generated, standalone, standalone_parts, StandalonePart};
+pub(super) use shared::{
+    artifact_name, generated, standalone, standalone_parts, standalone_parts_with_reuse,
+    StandalonePart,
+};
 pub(super) const CACHE_NAME: &str = shared::CACHE;
 pub(super) const HEATMAP_NAME: &str = shared::HEATMAP;
 
@@ -223,13 +226,33 @@ pub(super) struct Reuse {
     spans: std::collections::VecDeque<Span>,
 }
 
+// Short text lists have no private accelerator. Seeding their first
+// portable hints does not invalidate a previously loaded set of kinds.
+pub(super) fn needs_kind_refresh(
+    list: &Path,
+    text: &[u8],
+    kinds: &[u8],
+    cancel: &impl Fn() -> bool,
+) -> bool {
+    if text.len() >= MIN {
+        return true;
+    }
+    reader::Cache::portable(list, text.len(), cancel).is_some_and(|cache| {
+        cache.kind_digest().is_some_and(|old| {
+            checksum(kinds, cancel).is_some_and(|new| old != new.as_slice())
+                && checksum(text, cancel)
+                    .is_some_and(|digest| cache.matches_source(list, text.len(), digest))
+        })
+    })
+}
+
 pub(super) fn current_kinds(
     list: &Path,
     text: &[u8],
     kinds: &[u8],
     cancel: &impl Fn() -> bool,
 ) -> bool {
-    if kinds.is_empty() || !(MIN..=MAX).contains(&text.len()) {
+    if text.len() > MAX {
         return true;
     }
     let Some(hash) = checksum(kinds, cancel) else {
@@ -239,11 +262,12 @@ pub(super) fn current_kinds(
         return false;
     };
     let current = |cache: reader::Cache| {
-        cache.kind_digest() == Some(hash.as_slice())
+        (kinds.is_empty() || cache.kind_digest() == Some(hash.as_slice()))
             && cache.matches_source(list, text.len(), source)
     };
     reader::Cache::portable(list, text.len(), cancel).is_some_and(current)
-        && (slot(list).is_none()
+        && (text.len() < MIN
+            || slot(list).is_none()
             || reader::Cache::read_index(list, text.len(), cancel).is_some_and(current))
 }
 
@@ -333,6 +357,23 @@ pub(crate) enum CacheSkip {
     Canceled,
 }
 
+impl std::fmt::Display for CacheSkip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Canceled => f.write_str("Canceled"),
+            Self::TooLarge | Self::TooManyRows | Self::CacheLimit => {
+                f.write_str("Cache limit exceeded. Choose FileList.txt instead.")
+            }
+            _ => write!(
+                f,
+                "Cannot encode FileList.cache ({self:?}). Choose FileList.txt instead."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CacheSkip {}
+
 pub(super) fn publish(list: &Path, text: &[u8], cancel: &impl Fn() -> bool) -> Option<()> {
     publish_with(list, text, cancel, None)
 }
@@ -376,7 +417,7 @@ pub(super) fn publish_inner(
     kinds: &[u8],
 ) -> Result<(), CacheSkip> {
     use CacheSkip::*;
-    if text.len() < MIN {
+    if parent.is_none() && text.len() < MIN {
         return Err(TooSmall);
     }
     if text.len() > MAX {
@@ -393,7 +434,7 @@ pub(super) fn publish_inner(
         return Err(Canceled);
     }
     let (_, before) = version::open(list, text.len()).ok_or(SourceUnavailable)?;
-    let local = slot(list).filter(|(path, _)| prepare_store(path).is_some());
+    let local = publication_slot(list, text.len());
     if local.is_none() && parent.is_none() {
         return Err(Storage);
     }
@@ -413,7 +454,19 @@ pub(super) fn publish_inner(
 
 type Slot = (PathBuf, [u8; 32]);
 
+// The size threshold applies only to the disposable, per-device accelerator.
+// A portable list must also preserve settings when there are no rows.
+fn publication_slot(list: &Path, size: usize) -> Option<Slot> {
+    if size < MIN {
+        return None;
+    }
+    slot(list).filter(|(path, _)| prepare_store(path).is_some())
+}
+
 impl Generated {
+    // The writer uses this pass to verify a newly committed text file.
+    // Storage (including an unavailable private slot) is reported only
+    // after publish_image has verified its complete contents.
     pub(super) fn publish(
         &self,
         list: &Path,
@@ -426,7 +479,7 @@ impl Generated {
         #[cfg(target_os = "linux")]
         version::wait_after_replace(list, cancel);
         let (_, before) = version::open(list, self.size).ok_or(CacheSkip::SourceUnavailable)?;
-        let local = slot(list).filter(|(path, _)| prepare_store(path).is_some());
+        let local = publication_slot(list, self.size);
         publish_image(
             list,
             parent,
@@ -733,11 +786,13 @@ pub(super) enum Lookup {
 }
 
 #[derive(Clone, Copy)]
-enum ReadMode<'a> {
+pub(super) enum ReadMode<'a> {
+    Paths,
     Rows(Option<&'a str>),
     Kinds,
 }
 
+#[cfg(test)]
 pub(super) fn lookup(
     list: &Path,
     root: &Path,
@@ -779,7 +834,7 @@ fn lookup_standalone(
     hit.ok_or_else(|| anyhow::anyhow!("Invalid or changed FileList cache: {}", list.display()))
 }
 
-fn lookup_for(
+pub(super) fn lookup_for(
     list: &Path,
     root: &Path,
     mode: ReadMode<'_>,
@@ -796,18 +851,20 @@ fn lookup_for(
     // Shared caches still require the full row-by-row proof on first contact.
     let q = match mode {
         ReadMode::Rows(q) => q,
-        ReadMode::Kinds => None,
+        ReadMode::Paths | ReadMode::Kinds => None,
     };
     let result = (|| {
         if list.parent() != Some(root) || cancel() {
             return None;
         }
         let size = usize::try_from(fs::metadata(list).ok()?.len()).ok()?;
-        if !(MIN..=MAX).contains(&size) {
+        // For a short list of paths, opening and verifying a second file
+        // costs more than parsing the text. Hints and queries still use it.
+        const MIN_PATHS_ONLY: usize = 16 * 1024;
+        if size > MAX || (size < MIN_PATHS_ONLY && matches!(mode, ReadMode::Paths)) {
             return None;
         }
-        let local = reader::Cache::read_index(list, size, cancel);
-        if let Some(cache) = local {
+        if let Some(cache) = reader::Cache::read_index(list, size, cancel) {
             // A peer can update kinds without replacing FileList.txt. Prefer
             // verified shared hints if the local slot is older or path-only.
             // A legacy digest-only slot may also use the peer generation proof.

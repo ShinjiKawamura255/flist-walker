@@ -17,6 +17,7 @@ pub(super) struct Policy {
     pub hierarchy_base: Option<SystemTime>,
     pub interval: Option<u64>,
     pub digest: Option<String>,
+    pub ignore_rules: Option<String>,
     pub offset: usize,
     extra: String,
     pub invalid: bool,
@@ -52,7 +53,7 @@ impl Policy {
 
     pub(super) fn parse(bytes: &[u8]) -> Self {
         let mut p = Self::default();
-        let mut seen = [false; 5];
+        let mut seen = [false; 6];
         let data = bytes.strip_prefix(BOM).unwrap_or(bytes);
         let bom = bytes.len() - data.len();
         // Keep the inspection bounded even for a single very long first row.
@@ -106,6 +107,7 @@ impl Policy {
                 "BodySHA256",
                 "Partial",
                 "HierarchyBase",
+                "IgnoreRules",
             ]
             .iter()
             .position(|s| s.eq_ignore_ascii_case(key)) else {
@@ -143,6 +145,14 @@ impl Policy {
                 continue;
             }
             match index {
+                5 if ignore::valid(value) => p.ignore_rules = Some(value.to_owned()),
+                5 => p.problem(
+                    n,
+                    "",
+                    "Invalid IgnoreRules setting.",
+                    "Repair the IgnoreRules line. Removing it clears the saved filter.",
+                    true,
+                ),
                 0 if value.eq_ignore_ascii_case("true") => p.enabled = true,
                 0 if value.eq_ignore_ascii_case("false") => (),
                 0 => p.problem(
@@ -277,6 +287,13 @@ impl Policy {
             data.extend_from_slice(b"#@FlistWalker Partial=true\n");
         }
         self.append_base(&mut data)?;
+        if let Some(rules) = &self.ignore_rules {
+            data.extend(format!("{PREFIX}IgnoreRules={rules}\n").bytes());
+            ensure!(
+                data.len() + self.extra.len() <= 4096,
+                "FileList settings exceed 4096 bytes. Reduce the Ignore List and retry."
+            );
+        }
         data.extend(self.extra.as_bytes());
         ensure!(
             data.len() <= 4096,

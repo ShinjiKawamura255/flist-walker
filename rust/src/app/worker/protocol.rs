@@ -226,7 +226,11 @@ pub(in crate::app) struct KindResolveResponse {
 }
 
 pub(in crate::app) enum FileListInput {
-    Paths(crate::indexer::WalkSnapshot),
+    Paths {
+        entries: crate::indexer::WalkSnapshot,
+        ignore_terms: Option<Arc<crate::ignore_list::IgnoreRules>>,
+        ignore_case: bool,
+    },
     Dedicated {
         entries: Vec<Entry>,
         ignore_terms: Option<Arc<crate::ignore_list::IgnoreRules>>,
@@ -237,6 +241,17 @@ pub(in crate::app) enum FileListInput {
         ignore_terms: Option<Arc<crate::ignore_list::IgnoreRules>>,
         ignore_case: bool,
     },
+}
+
+#[cfg(test)]
+impl From<Vec<PathBuf>> for FileListInput {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self::Paths {
+            entries: paths.into(),
+            ignore_terms: None,
+            ignore_case: false,
+        }
+    }
 }
 
 pub(in crate::app) struct FileListRequest {
@@ -261,6 +276,8 @@ pub(in crate::app) enum FileListRequestPhase {
     Write,
     WriteFull,
     WriteCache,
+    // Only sent after confirming removal of the prepared text list.
+    ReplaceTextWithCache,
     Discard,
 }
 

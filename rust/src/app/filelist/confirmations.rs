@@ -1,4 +1,4 @@
-use super::super::{FlistWalkerApp, PendingFileListAfterIndex};
+use super::super::{FileListDialogKind, FlistWalkerApp, PendingFileListAfterIndex};
 use crate::path_utils::path_key;
 use std::sync::atomic::Ordering;
 impl FlistWalkerApp {
@@ -167,9 +167,33 @@ impl FlistWalkerApp {
     }
 
     pub(in crate::app) fn confirm_pending_filelist_cache_only(&mut self) {
-        if self.current_filelist_dialog_kind() != Some(crate::app::FileListDialogKind::Output) {
-            return;
+        match self.current_filelist_dialog_kind() {
+            Some(FileListDialogKind::Output) => self.save_cache_only(false),
+            Some(FileListDialogKind::Overwrite) => {
+                let state = &self.shell.features.filelist.workflow;
+                let Some(pending) = &state.pending_confirmation else {
+                    return;
+                };
+                if !state.partial_for(pending.prepared_request_id) {
+                    self.sync_filelist_dialog_selection(FileListDialogKind::ReplaceTextWithCache(
+                        pending.prepared_request_id,
+                    ));
+                }
+            }
+            _ => {}
         }
+    }
+
+    pub(in crate::app) fn confirm_replace_text_with_cache(&mut self, request_id: u64) {
+        self.cancel_stale_pending_filelist_confirmations_for_active_root();
+        if self.current_filelist_dialog_kind()
+            == Some(FileListDialogKind::ReplaceTextWithCache(request_id))
+        {
+            self.save_cache_only(true);
+        }
+    }
+
+    fn save_cache_only(&mut self, replace_text: bool) {
         let filelist = &mut self.shell.features.filelist;
         let Some(pending) = filelist.workflow.pending_confirmation.take() else {
             return;
@@ -178,11 +202,18 @@ impl FlistWalkerApp {
             pending.tab_id,
             pending.root,
             pending.prepared_request_id,
+            replace_text,
         );
         self.dispatch_filelist_commands(commands);
     }
 
     pub(in crate::app) fn confirm_pending_filelist_overwrite(&mut self) {
+        if !matches!(
+            self.current_filelist_dialog_kind(),
+            Some(FileListDialogKind::Output | FileListDialogKind::Overwrite)
+        ) {
+            return;
+        }
         let Some(pending) = self
             .shell
             .features

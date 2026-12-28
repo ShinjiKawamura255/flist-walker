@@ -19,6 +19,22 @@ use std::time::{Duration, Instant};
 
 pub(super) const MAX_PENDING_INDEX_ENTRIES: usize = 32_768;
 
+impl super::PendingBackgroundIndexFinalize {
+    // Keep the filter that selected these rows, including the owner tab's case setting.
+    pub(super) fn filelist_input(
+        &self,
+        entries: crate::indexer::WalkSnapshot,
+    ) -> super::FileListInput {
+        super::FileListInput::Paths {
+            entries,
+            ignore_terms: self
+                .ignore_list_enabled
+                .then(|| Arc::clone(&self.ignore_terms_source)),
+            ignore_case: self.ignore_case,
+        }
+    }
+}
+
 impl FlistWalkerApp {
     fn pipeline_owner(&mut self) -> PipelineOwner<'_> {
         PipelineOwner::new(self)
@@ -2213,17 +2229,24 @@ impl FlistWalkerApp {
                 .map(|state| {
                     // The dedicated scan never becomes a search snapshot. Hand its
                     // selected vector to the writer without cloning the paths.
-                    std::mem::take(
+                    let entries = std::mem::take(
                         state
                             .filtered_entries
                             .as_mut()
                             .unwrap_or(&mut state.completed_entries),
+                    );
+                    (
+                        entries,
+                        state
+                            .ignore_list_enabled
+                            .then(|| Arc::clone(&state.ignore_terms_source)),
+                        state.ignore_case,
                     )
                 });
             if !self.try_retire_active_index_build_resources() {
                 // Backpressure must keep the snapshot with its original request.
                 if let Some(state) = self.shell.indexing.background_finalizations.get_mut(&id) {
-                    if let Some(entries) = paths {
+                    if let Some((entries, _, _)) = paths {
                         *state
                             .filtered_entries
                             .as_mut()
@@ -2235,18 +2258,14 @@ impl FlistWalkerApp {
             if owns_intent {
                 self.shell.features.filelist.workflow.pending_after_index = None;
             }
-            if let Some(entries) = paths {
+            if let Some((entries, ignore_terms, ignore_case)) = paths {
                 self.request_walked_filelist_creation(
                     self.current_tab_id().expect("owned creation request"),
                     root,
                     super::FileListInput::Dedicated {
                         entries,
-                        ignore_terms: self
-                            .shell
-                            .ui
-                            .ignore_list_enabled
-                            .then(|| Arc::clone(&self.shell.runtime.ignore_list_terms)),
-                        ignore_case: self.shell.runtime.ignore_case,
+                        ignore_terms,
+                        ignore_case,
                     },
                     snapshot.walked_root,
                 );
@@ -2496,7 +2515,10 @@ impl FlistWalkerApp {
                 std::mem::take(&mut finalization.unresolved_kind_paths);
             self.shell.indexing.build.pending_kind_paths_set =
                 std::mem::take(&mut finalization.unresolved_kind_paths_set);
-            finalized_filelist_paths = finalization.filelist_paths.take();
+            finalized_filelist_paths = finalization
+                .filelist_paths
+                .take()
+                .map(|entries| finalization.filelist_input(entries));
         }
         let snapshot = self.acquired_index_snapshot(
             request_id,

@@ -18,7 +18,7 @@ const PROTECTED_CLOSE: &str =
 pub(super) struct BackgroundIndexResponseEffect {
     pub(super) trigger_search: bool,
     pub(super) cleanup_request_id: Option<u64>,
-    pub(super) deferred_filelist: Option<(u64, PathBuf, crate::indexer::WalkSnapshot)>,
+    pub(super) deferred_filelist: Option<(u64, PathBuf, super::FileListInput)>,
     pub(super) follow_up: Option<super::PendingIndexRefreshMode>,
     pub(super) reclaim_build_request_id: Option<u64>,
 }
@@ -1030,10 +1030,11 @@ impl FlistWalkerApp {
                     && path_key(&pending.root) == path_key(&tab.root)
             });
         if pending_after_index_matches {
+            let entries = finalization.filelist_paths.take().unwrap_or_default();
             effect.deferred_filelist = Some((
                 tab.id,
                 tab.root.clone(),
-                finalization.filelist_paths.take().unwrap_or_default(),
+                finalization.filelist_input(entries),
             ));
             features.filelist.workflow.pending_after_index = None;
         }

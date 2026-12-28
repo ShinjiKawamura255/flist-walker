@@ -209,25 +209,35 @@ pub(super) fn gui_surface_snapshot(app: &FlistWalkerApp) -> GuiSurfaceSnapshot {
         .pending_confirmation
         .as_ref()
     {
-        if pending.dialog_kind() == super::FileListDialogKind::Output {
-            use super::render_dialogs::filelist::output_lines;
+        let workflow = &app.shell.features.filelist.workflow;
+        let lines = super::render_dialogs::filelist::creation_lines(pending, workflow);
+        let kind = workflow.confirmation_kind(pending);
+        if kind == super::FileListDialogKind::Output {
             filelist_dialogs.push(DialogSnapshot {
                 title: "Create File List".into(),
-                lines: output_lines(pending.existing_path.is_some()),
+                lines,
                 buttons: vec![
                     "Include FileList.txt".into(),
                     "Cache only".into(),
                     "Cancel".into(),
                 ],
             });
-        } else if let Some(path) = &pending.existing_path {
+        } else if matches!(kind, super::FileListDialogKind::ReplaceTextWithCache(_)) {
+            filelist_dialogs.push(DialogSnapshot {
+                title: "Switch to cache only?".into(),
+                lines,
+                buttons: vec!["Save cache and delete text".into(), "Cancel".into()],
+            });
+        } else {
+            let mut buttons = vec!["Overwrite".to_string()];
+            if !workflow.partial_for(pending.prepared_request_id) {
+                buttons.push("Cache only...".into());
+            }
+            buttons.push("Cancel".into());
             filelist_dialogs.push(DialogSnapshot {
                 title: "Overwrite FileList?".to_string(),
-                lines: vec![format!(
-                    "{} already exists. Overwrite it?",
-                    normalize_path_for_display(path)
-                )],
-                buttons: vec!["Overwrite".to_string(), "Cancel".to_string()],
+                lines,
+                buttons,
             });
         }
     }

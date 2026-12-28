@@ -22,6 +22,9 @@ use std::io::{self, Write};
 #[derive(Debug, Default)]
 pub(in crate::indexer) struct Image {
     bytes: Vec<u8>,
+    // A private accelerator may skip comments or noncanonical quoting.
+    // A standalone cache must reproduce the complete checksummed source.
+    pub(super) requires_source: bool,
     pub(super) frames: Spool,
     stamp: usize,
     pub(super) ascii: Spool,
@@ -88,8 +91,10 @@ pub(super) fn build_with_kinds(
     let mut image = Image {
         bytes,
         stamp,
+        requires_source: !shared::valid_prefix(&text[..prefix]),
         ..Default::default()
     };
+    let mut canonical = String::new();
     // A completed full enumeration has already checked uniqueness per directory.
     // Manual creation and peer imports still validate all rows.
     let mut seen = reuse.is_none().then(|| {
@@ -195,6 +200,7 @@ pub(super) fn build_with_kinds(
             rest = &rest[end + 1..];
             let line = if prefix == 0 && seen.is_some() {
                 let Some(path) = manual_entry(raw, line_no)? else {
+                    image.requires_source = true;
                     omitted += end + 1;
                     continue;
                 };
@@ -214,6 +220,15 @@ pub(super) fn build_with_kinds(
             } else {
                 return Err(CacheSkip::UnsupportedRow(line_no));
             };
+            if !image.requires_source {
+                if paths::drive_path(line) {
+                    image.requires_source = true;
+                } else if line.len() != raw.len() || raw.starts_with(['\'', '"', '\u{feff}']) {
+                    canonical.clear();
+                    crate::indexer::filelist_writer::append_path(&mut canonical, "", line);
+                    image.requires_source = canonical != raw;
+                }
+            }
             if seen
                 .as_mut()
                 .is_some_and(|set| !set.insert(shared::local_spelling(line)))

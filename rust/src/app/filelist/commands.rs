@@ -52,7 +52,7 @@ impl FlistWalkerApp {
                     if let Err(error) = self.shell.worker_bus.filelist.tx.send(req) {
                         // A reused snapshot is still held by the active tab.
                         if let Some(
-                            input @ (FileListInput::Paths(_) | FileListInput::Dedicated { .. }),
+                            input @ (FileListInput::Paths { .. } | FileListInput::Dedicated { .. }),
                         ) = error.0.entries
                         {
                             self.stage_filelist_snapshot_reclaim(input);

@@ -40,6 +40,7 @@ impl FileListManager {
         tab_id: u64,
         root: PathBuf,
         prepared_request_id: u64,
+        replace_text: bool,
     ) -> Vec<FileListCommand> {
         self.workflow.partial_overwrite = None;
         self.start_request_commands_for_phase(
@@ -47,7 +48,11 @@ impl FileListManager {
             root,
             None,
             Some(prepared_request_id),
-            FileListRequestPhase::WriteCache,
+            if replace_text {
+                FileListRequestPhase::ReplaceTextWithCache
+            } else {
+                FileListRequestPhase::WriteCache
+            },
             false,
         )
     }
@@ -84,6 +89,16 @@ impl FileListManager {
             .map(|(entries, root)| (Some(entries), root))
             .unwrap_or_default();
         if phase == FileListRequestPhase::Preflight {
+            // Match the actual snapshot passed to the worker, even if the
+            // active tab or Ignore List setting changes during preflight.
+            self.workflow.ignore_rules_request = matches!(
+                &entries,
+                Some(FileListInput::Walker { ignore_terms: Some(rules), .. }
+                    | FileListInput::Paths { ignore_terms: Some(rules), .. }
+                    | FileListInput::Dedicated { ignore_terms: Some(rules), .. })
+                    if !rules.is_empty()
+            )
+            .then_some(request_id);
             self.workflow.partial_overwrite = walked_root
                 .as_ref()
                 .filter(|w| !w.warnings.is_empty())
@@ -102,6 +117,7 @@ impl FileListManager {
             auto_update_change: match phase {
                 FileListRequestPhase::Write
                 | FileListRequestPhase::WriteFull
+                | FileListRequestPhase::ReplaceTextWithCache
                 | FileListRequestPhase::WriteCache => {
                     prepared_request_id.and_then(|id| self.shared.take_creation(id))
                 }

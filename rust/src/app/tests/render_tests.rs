@@ -1989,7 +1989,7 @@ fn gui_surface_snapshot_for_dialog_state_is_stable() {
                     "lines": [
                         format!("{} already exists. Overwrite it?", root.join("FileList.txt").display())
                     ],
-                    "buttons": ["Overwrite", "Cancel"]
+                    "buttons": ["Overwrite", "Cache only...", "Cancel"]
                 }
             ],
             "update_dialogs": [
