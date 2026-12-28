@@ -46,8 +46,32 @@ impl Cache {
         })
     }
 
+    pub(in crate::indexer::filelist_cache) fn standalone_inspection(
+        list: &Path,
+        cancel: &impl Fn() -> bool,
+        verify: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<StandaloneInspection> {
+        Self::with_standalone(list, cancel, |cache| {
+            let Stamp::Content(text) = cache.stamp else {
+                return None;
+            };
+            let header = cache.bytes[cache.prefix.clone()].to_vec();
+            let body = if verify(&header) {
+                Some(
+                    cache
+                        .verified_read(list, text, None, FramePolicy::Checksums, cancel)?
+                        .1,
+                )
+            } else {
+                None
+            };
+            Some(StandaloneInspection { header, text, body })
+        })
+    }
+
     pub(in crate::indexer::filelist_cache) fn lookup_standalone(
         list: &Path,
+        query: Option<&str>,
         cancel: &impl Fn() -> bool,
         text: Option<&mut Vec<u8>>,
     ) -> Option<Hit> {
@@ -55,35 +79,56 @@ impl Cache {
             let Stamp::Content(expected) = cache.stamp else {
                 return None;
             };
-            // Always decode and verify every frame, even for a filtered query.
-            // Only the extra cross-row checks can be reused. Maintenance still
-            // needs to reconstruct and verify the canonical text.
-            let (hit, blocks) = cache.read_all_rows(cancel)?;
-            let proof = if text.is_none() {
-                shared::StandaloneProof::new(
-                    list,
-                    cache.logical_size,
-                    &cache.bytes[cache.bytes.len() - 32..],
-                )
-            } else {
-                None
-            };
-            if proof
-                .as_ref()
-                .is_some_and(shared::StandaloneProof::verified)
-            {
+            // Maintenance always reconstructs the canonical text from scratch.
+            if let Some(text) = text {
+                let (hit, blocks) = cache.read_all_rows(cancel)?;
+                cache.check_rows(&hit, &blocks, expected, cancel, Some(text), None)?;
                 return Some(hit);
             }
-            cache.check_rows(&hit, &blocks, expected, cancel, text)?;
-            // The proof binds only the bytes just checked. Recheck the file
-            // identity in with_standalone after any local record I/O.
-            if let Some(proof) = proof {
-                if !cancel() {
-                    proof.remember(cancel);
-                }
-            }
-            Some(hit)
+            Some(
+                cache
+                    .verified_read(list, expected, query, FramePolicy::VerifyAll, cancel)?
+                    .0,
+            )
         })
+    }
+
+    fn verified_read(
+        &mut self,
+        list: &Path,
+        expected: [u8; 32],
+        query: Option<&str>,
+        policy: FramePolicy,
+        cancel: &impl Fn() -> bool,
+    ) -> Option<(Hit, [u8; 32])> {
+        let proof = shared::StandaloneProof::new(
+            list,
+            self.logical_size,
+            &self.bytes[self.bytes.len() - 32..],
+        );
+        if let Some(body) = proof
+            .as_ref()
+            .and_then(shared::StandaloneProof::verified_body)
+        {
+            let mode = ReadMode::Rows(query);
+            let (mut hit, frames, payload) =
+                self.parse_frames(self.logical_size, mode, policy, cancel)?;
+            read_frames(&mut self.file, &frames, payload, &mut hit, mode, cancel)?;
+            return Some((hit, body));
+        }
+
+        // First contact checks every decoded row, independently of the query.
+        // With no header the verified full digest is also the body digest.
+        let (hit, blocks) = self.read_all_rows(cancel)?;
+        let mut body = (!self.prefix.is_empty()).then(Sha256::new);
+        self.check_rows(&hit, &blocks, expected, cancel, None, body.as_mut())?;
+        let body = body.map_or(expected, |hash| hash.finalize().into());
+        if let Some(proof) = proof {
+            if !cancel() {
+                proof.remember(body, cancel);
+            }
+        }
+        Some((hit, body))
     }
 
     pub(in crate::indexer::filelist_cache) fn lookup_shared(
@@ -106,7 +151,7 @@ impl Cache {
         };
         if proof
             .as_ref()
-            .is_some_and(|(p, key)| shared::trusted(p, key))
+            .is_some_and(|(slots, key)| slots.trusted(key))
         {
             let hit = self.decode(size, q, cancel)?;
             return (version::open(list, size)?.1 == before).then_some(Lookup::Cached(hit));
@@ -142,13 +187,14 @@ impl Cache {
                 return Some(Lookup::Text(text));
             }
         }
-        self.check_rows(&hit, &blocks, expected, cancel, None)?;
+        self.check_rows(&hit, &blocks, expected, cancel, None, None)?;
         if cancel() || version::open(list, size)?.1 != before {
             return None;
         }
-        if let Some((path, key)) = proof {
-            if prepare_store(&path).is_some() {
-                let _ = store_image(&path, &key, cancel);
+        if let Some((slots, key)) = proof {
+            let path = slots.destination();
+            if prepare_store(path).is_some() {
+                let _ = store_image(path, &key, cancel);
             }
         }
         (version::open(list, size)?.1 == before).then_some(Lookup::Cached(hit))
@@ -161,6 +207,7 @@ impl Cache {
         expected: [u8; 32],
         cancel: &impl Fn() -> bool,
         mut text: Option<&mut Vec<u8>>,
+        mut body: Option<&mut Sha256>,
     ) -> Option<()> {
         #[cfg(test)]
         ROW_CHECKS.set(ROW_CHECKS.get() + 1);
@@ -194,6 +241,9 @@ impl Cache {
                 line.push('\n');
                 remaining = remaining.checked_sub(line.len())?;
                 hash.update(line.as_bytes());
+                if let Some(body) = &mut body {
+                    body.update(line.as_bytes());
+                }
                 if let Some(text) = &mut text {
                     text.extend_from_slice(line.as_bytes());
                 }

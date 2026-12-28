@@ -1969,6 +1969,167 @@ fn tc_237_noncanonical_text_publication_stays_private() {
 }
 
 #[test]
+fn tc_237_standalone_projects_verified_rows_but_checks_every_frame() {
+    let tmp = TempDir::new("standalone-query");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.cache");
+    let entries = (0..4096)
+        .map(|i| {
+            let name = if i == 1025 { "資料xyz" } else { "写真" };
+            root.join(format!("{name}_{i:05}.txt"))
+        })
+        .collect::<Vec<_>>();
+    plan_filelist_write(&root, &entries, Default::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    cache::with_test_dir(&root.join("private"), || {
+        let load = |q| {
+            cache::load(&list, &root, Some(q), &|| false)
+                .unwrap()
+                .unwrap()
+        };
+        cache::ROW_CHECKS.set(0);
+        assert!(load("xyz").paths(&root).any(|p| p == entries[1025]));
+        assert_eq!(cache::ROW_CHECKS.get(), 1);
+        for q in ["xyz", "資料"] {
+            let hit = load(q);
+            assert_eq!(hit.projected_total, Some(entries.len()));
+            assert!(hit.paths(&root).eq([entries[1025].clone()]));
+        }
+        assert_eq!(load("qqq").row_count(), 0);
+        assert!(load("!xyz").paths(&root).eq(entries.iter().cloned()));
+        assert_eq!(cache::ROW_CHECKS.get(), 1);
+
+        let mut bytes = fs::read(&list).unwrap();
+        let mtime = list.metadata().unwrap().modified().unwrap();
+        let restore = |data: &[u8]| {
+            fs::write(&list, data).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&list)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        // Neither query needs the damaged last frame, even when no rows match.
+        *bytes.last_mut().unwrap() ^= 1;
+        restore(&bytes);
+        for q in ["xyz", "qqq"] {
+            assert!(cache::load(&list, &root, Some(q), &|| false).is_err());
+        }
+        *bytes.last_mut().unwrap() ^= 1;
+        restore(&bytes);
+        cache::CACHE_BYTES.set(0);
+        assert!(
+            cache::load(&list, &root, Some("xyz"), &|| cache::CACHE_BYTES.get()
+                >= bytes.len())
+            .is_err()
+        );
+        fs::write(root.join("FileList.heatmap"), b"broken").unwrap();
+        assert!(load("xyz").paths(&root).eq(entries.iter().cloned()));
+    });
+}
+
+#[test]
+fn tc_237_proof_collisions_preserve_two_lists_without_more_private_indexes() {
+    use sha2::{Digest, Sha256};
+    let tmp = TempDir::new("proof-collision");
+    let base = tmp.path().canonicalize().unwrap();
+    let profile = base.join("private");
+    let entries = (0..2048)
+        .map(|n| base.join(format!("entry_{n:05}.txt")))
+        .collect::<Vec<_>>();
+    plan_filelist_write(&base, &entries, Default::default())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    // Find two canonical names sharing their first byte but not their second.
+    let mut seen = std::collections::HashMap::new();
+    let (a, b) = (0..4096)
+        .find_map(|n| {
+            let path = base.join(format!("share{n}")).join("FileList.cache");
+            let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
+            let (prior, second) = seen.insert(key[0], (path.clone(), key[1]))?;
+            (second != key[1]).then_some((prior, path))
+        })
+        .unwrap();
+    for path in [&a, &b] {
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::copy(base.join("FileList.cache"), path).unwrap();
+    }
+    cache::with_test_dir(&profile, || {
+        assert_eq!(cache::location(&a), cache::location(&b));
+        cache::ROW_CHECKS.set(0);
+        for path in [&a, &b, &a, &b] {
+            let root = path.parent().unwrap();
+            assert_eq!(
+                parse_filelist(path, root, true, true).unwrap().len(),
+                entries.len()
+            );
+        }
+        assert_eq!(cache::ROW_CHECKS.get(), 2);
+    });
+}
+
+#[test]
+fn tc_237_inspection_rechecks_frames_and_binds_the_body_to_its_record() {
+    use sha2::{Digest, Sha256};
+    let tmp = TempDir::new("standalone-body");
+    let root = tmp.path().canonicalize().unwrap();
+    let list = root.join("FileList.cache");
+    let rows = (0..2048)
+        .map(|n| root.join(format!("item-{n}.txt")))
+        .collect::<Vec<_>>();
+    auto::managed_plan(plan_filelist_write(&root, &rows, Default::default()).unwrap())
+        .unwrap()
+        .write_standalone(&|| false)
+        .unwrap();
+    let (text, _) = cache::standalone_snapshot(&list, &|| false).unwrap();
+    let profile = root.join("profile");
+    let inspect = || cache::standalone_inspection(&list, &|| false, |_| true);
+    cache::ROW_CHECKS.set(0);
+    cache::with_test_dir(&profile, || {
+        let header = cache::standalone_inspection(&list, &|| false, |_| false).unwrap();
+        assert!(header.body.is_none());
+        assert!(!header.header.is_empty());
+        assert_eq!(cache::ROW_CHECKS.get(), 0);
+        let first = inspect().unwrap();
+        assert_eq!(first.text, <[u8; 32]>::from(Sha256::digest(&text)));
+        assert_eq!(
+            first.body.unwrap(),
+            <[u8; 32]>::from(Sha256::digest(&text[first.header.len()..]))
+        );
+        assert_eq!(cache::ROW_CHECKS.get(), 1);
+    });
+    cache::with_test_dir(&profile, || {
+        cache::CACHE_BYTES.set(0);
+        let verified = inspect().unwrap();
+        assert_eq!(cache::ROW_CHECKS.get(), 1);
+        assert_eq!(
+            cache::CACHE_BYTES.get() as u64,
+            list.metadata().unwrap().len()
+        );
+        let record = fs::read_dir(&profile)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut bad = fs::read(&record).unwrap();
+        *bad.last_mut().unwrap() ^= 1;
+        fs::write(record, bad).unwrap();
+        assert_eq!(inspect().unwrap().body, verified.body);
+        assert_eq!(cache::ROW_CHECKS.get(), 2);
+        let mut broken = fs::read(&list).unwrap();
+        *broken.last_mut().unwrap() ^= 1;
+        fs::write(&list, broken).unwrap();
+        assert!(inspect().is_err());
+        assert!(cache::standalone_inspection(&list, &|| true, |_| true).is_err());
+    });
+}
+
+#[test]
 fn tc_237_standalone_reuses_only_fully_checked_content() {
     use sha2::{Digest, Sha256};
     let tmp = TempDir::new("standalone-proof");
@@ -2087,7 +2248,11 @@ fn tc_237_standalone_proof_is_optional_and_never_published_on_cancel() {
         assert_eq!(fs::read(&unavailable).unwrap(), b"occupied");
     });
     cache::with_test_dir(&root.join("private"), || {
-        let proof = cache::location(&list).unwrap().with_extension("verified");
+        use sha2::{Digest, Sha256};
+        let key = Sha256::digest(list.canonicalize().unwrap().as_os_str().as_encoded_bytes());
+        let proof = root
+            .join("private")
+            .join(format!("{:02x}.verified", key[0]));
         cache::ROW_CHECKS.set(0);
         assert!(cache::load(&list, &root, None, &|| cache::ROW_CHECKS.get() > 0).is_err());
         assert!(!proof.exists());

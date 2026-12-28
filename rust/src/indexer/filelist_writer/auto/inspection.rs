@@ -88,20 +88,16 @@ fn read_policy(
     if is_cache_list(path) {
         // An inactive list only needs its header to offer Review. Never
         // enable or schedule from a header without verifying the body.
-        if !review {
-            let policy = Policy::parse(&filelist_cache::standalone_header(path, cancel)?);
-            if !policy.enabled {
-                return Ok(Inspection {
-                    policy,
-                    verified: false,
-                    reviewed: None,
-                });
-            }
-        }
-        let (data, _) = filelist_cache::standalone_snapshot(path, cancel)?;
-        let policy = Policy::parse(&data);
-        let verified = policy.matches(&data);
-        let reviewed = (!verified).then(|| Sha256::digest(&data).into());
+        let snapshot = filelist_cache::standalone_inspection(path, cancel, |header| {
+            review || Policy::parse(header).enabled
+        })?;
+        let policy = Policy::parse(&snapshot.header);
+        let verified = policy.enabled
+            && snapshot.body.is_some_and(|body| {
+                let digest = crate::update_security::encode_hex(&body);
+                policy.digest.as_ref() == Some(&digest)
+            });
+        let reviewed = (!verified && snapshot.body.is_some()).then_some(snapshot.text);
         return Ok(Inspection {
             policy,
             verified,
