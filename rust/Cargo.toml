@@ -65,7 +65,7 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO",
     "Win32_System_Pipes", "Win32_System_Threading",
 ] }
